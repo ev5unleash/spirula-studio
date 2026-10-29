@@ -109,6 +109,7 @@ void sweep_sfm_intermediates(const std::string& ws) {
     remove_tree(dir / sfm::resume::kDir);
     std::error_code ec;
     fs::remove(dir / "matches.bin", ec);
+    fs::remove(dir / "matches.bin.bak", ec);
 }
 
 
@@ -364,6 +365,10 @@ void SfmRunner::sweep_intermediates() {
         ws.swap(_sweep_dir);
     }
     sweep_sfm_intermediates(ws);
+}
+void SfmRunner::keep_intermediates() {
+    std::lock_guard<std::mutex> lk(_mu);
+    _sweep_dir.clear();
 }
 void SfmRunner::log(const std::string& line, bool detail) {
     _prog.note(line, detail);
@@ -821,8 +826,8 @@ void SfmRunner::run(SfmJob job) {
         const DatasetRecord rec = read_plan_record(ws.string(), job.prep);
         const PlanRequest req = job.request;
         DatasetPlan plan = plan_dataset(plan_job(job), prior, rec, req);
-        if (req.keep_built && !req.redo_frames && !plan[Step::Frames].can_keep)
-            return fail(spirula::i18n::msg::dataset::rerun_frames.get());
+        if (!req.redo_frames && !plan[Step::Frames].can_keep)
+            return fail(spirula::i18n::msg::dataset::rerun_section_help.get());
         StepRecorder record(ws.string(), rec);
         auto say = [&](Step s) {
             for (const std::string& l : plan_log_lines(s, plan[s], ws.string()))

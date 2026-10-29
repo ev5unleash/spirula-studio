@@ -511,8 +511,8 @@ void ColmapRunner::run(ColmapJob job) {
         const DatasetRecord rec = read_plan_record(ws.string(), pj);
         const PlanRequest req = job.request;
         DatasetPlan plan = plan_dataset(plan_job(job, pj), prior, rec, req);
-        if (req.keep_built && !req.redo_frames && !plan[Step::Frames].can_keep)
-            return fail(spirula::i18n::msg::dataset::rerun_frames.get());
+        if (!req.redo_frames && !plan[Step::Frames].can_keep)
+            return fail(spirula::i18n::msg::dataset::rerun_section_help.get());
         StepRecorder record(ws.string(), rec);
         auto say = [&](Step s) {
             for (const std::string& l : plan_log_lines(s, plan[s], ws.string())) log(l);

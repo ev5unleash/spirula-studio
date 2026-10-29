@@ -549,6 +549,26 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/AppPaths.cpp)
     ss_configure_app(preset_roundtrip_test)
 
+    add_executable(match_matrix_editor_test
+        ${SS_SRC}/app/gui/tests/match_matrix_editor_test.cpp
+        ${SS_SRC}/app/gui/MatchMatrixEditor.cpp
+        ${SS_SRC}/app/gui/MatchMatrix.cpp
+        ${SS_SRC}/app/gui/PairPreview.cpp
+        ${SS_SRC}/app/gui/Picture.cpp
+        ${SS_SRC}/app/gui/SfmProgress.cpp
+        ${SS_SRC}/app/gui/GlLoader.cpp
+        ${SS_SRC}/app/gui/Layout.cpp
+        ${SS_SRC}/app/gui/Automation.cpp
+        ${SS_SRC}/app/AppPaths.cpp
+        ${SS_SRC}/app/FrameMask.cpp
+        ${SS_SRC}/app/FrameMaskSvg.cpp
+        ${SS_SRC}/app/FrameLook.cpp
+        ${SS_SRC}/app/gui/Subprocess.cpp
+        ${SS_SRC}/app/gui/HeifPhoto.cpp)
+    ss_configure_app(match_matrix_editor_test)
+    target_link_libraries(match_matrix_editor_test PRIVATE imgui_glfw OpenGL::GL)
+    target_compile_definitions(match_matrix_editor_test PRIVATE SS_TOOL_SFM=1)
+
     add_executable(stencil_edit_test
         ${SS_SRC}/app/gui/tests/stencil_edit_test.cpp
         ${SS_SRC}/app/gui/StencilEdit.cpp
@@ -612,6 +632,27 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/Pano360.cpp
         ${SS_FILM_REEL_SOURCES})
     ss_configure_app(dataset_prep_test)
+
+    if(SS_BUILD_SAM)
+        get_target_property(SS_DATASET_PREP_TEST_SOURCES dataset_prep_test SOURCES)
+        list(REMOVE_ITEM SS_DATASET_PREP_TEST_SOURCES
+            ${SS_SRC}/app/gui/tests/dataset_prep_test.cpp)
+        add_executable(dataset_prep_streaming_test
+            ${SS_SRC}/app/gui/tests/dataset_prep_streaming_test.cpp
+            ${SS_DATASET_PREP_TEST_SOURCES}
+            ${SS_SRC}/app/DepthPng.cpp
+            ${SS_SRC}/app/FrameExtract.cpp
+            ${SS_SRC}/app/FrameDecodeFfmpeg.cpp)
+        ss_configure_app(dataset_prep_streaming_test)
+        target_compile_definitions(dataset_prep_streaming_test PRIVATE
+            SS_BUILD_SAM=1 SS_HAVE_BLUR_GPU=1)
+        target_link_libraries(dataset_prep_streaming_test PRIVATE ss_sam ss_blur)
+        if(SS_ENABLE_PATENTED)
+            target_sources(dataset_prep_streaming_test PRIVATE
+                ${SS_SRC}/app/FrameDecodeVulkan.cpp)
+            target_link_libraries(dataset_prep_streaming_test PRIVATE ss_video)
+        endif()
+    endif()
 
     # Which steps a dataset run reuses and which it redoes, against records
     # written to a scratch workspace. The same sources as above, no model.

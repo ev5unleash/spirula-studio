@@ -830,7 +830,11 @@ the GUI's software fallback. Builds without `SS_BUILD_SAM` retain the legacy
 candidate-file route, whose clipped stems instead use a recorded `time_offset`.
 Stored capture timing remains authoritative when frames are reused. Missing
 video provenance requires explicitly rebuilding the frames; Keep cannot
-silently reinterpret their names. Changing the clip also re-extracts.
+silently reinterpret their names. Confirm **Redo them** or choose **Frames again**
+on the dataset screen to authorize replacement. Batch rows cannot give that
+consent: they fail without changing the existing frames or dataset record, so
+rebuild interactively first or choose a fresh output folder for the batch.
+Changing the clip also re-extracts.
 See docs/notes/source-preview.md and docs/notes/dataset-rerun.md.
 
 ### Colour LUTs
