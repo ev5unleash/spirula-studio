@@ -2686,20 +2686,31 @@ SS_MSG(status_idle,
 
 // The metric names are the ones the literature and the logs use; only the
 // labelling around them changes.
+SS_MSG(metric_loss,
+    EN("Loss"), JA("損失"), ZH_HANS("损失"), ZH_HANT("損失"),
+    KO("손실"), DE("Verlust"), FR("Perte"), ES("Pérdida"),
+    PT("Perda"), IT("Perdita"), NL("Verlies"), RU("Потери"), TR("Kayıp"));
+
+SS_MSG(metric_loss_log,
+    EN("Loss (log)"), JA("損失 (対数)"), ZH_HANS("损失 (对数)"), ZH_HANT("損失 (對數)"),
+    KO("손실 (로그)"), DE("Verlust (log)"), FR("Perte (log)"), ES("Pérdida (log)"),
+    PT("Perda (log)"), IT("Perdita (log)"), NL("Verlies (log)"), RU("Потери (лог)"),
+    TR("Kayıp (log)"));
+
 SS_MSG(status_metrics,
-    EN("splats: {0}   ssim: {1}   loss: {2}"),
-    JA("スプラット: {0}   ssim: {1}   損失: {2}"),
-    ZH_HANS("泼溅数：{0}   ssim：{1}   损失：{2}"),
-    ZH_HANT("潑濺數：{0}   ssim：{1}   損失：{2}"),
-    KO("스플랫: {0}   ssim: {1}   손실: {2}"),
-    DE("Splats: {0}   ssim: {1}   Verlust: {2}"),
-    FR("splats : {0}   ssim : {1}   perte : {2}"),
-    ES("splats: {0}   ssim: {1}   pérdida: {2}"),
-    PT("splats: {0}   ssim: {1}   perda: {2}"),
-    IT("splat: {0}   ssim: {1}   perdita: {2}"),
-    NL("splats: {0}   ssim: {1}   verlies: {2}"),
-    RU("сплатов: {0}   ssim: {1}   потери: {2}"),
-    TR("splat: {0}   ssim: {1}   kayıp: {2}"));
+    EN("splats: {0}   psnr: {1}   ssim: {2}   loss: {3}"),
+    JA("スプラット: {0}   psnr: {1}   ssim: {2}   損失: {3}"),
+    ZH_HANS("泼溅数：{0}   psnr: {1}   ssim：{2}   损失：{3}"),
+    ZH_HANT("潑濺數：{0}   psnr: {1}   ssim：{2}   損失：{3}"),
+    KO("스플랫: {0}   psnr: {1}   ssim: {2}   손실: {3}"),
+    DE("Splats: {0}   psnr: {1}   ssim: {2}   Verlust: {3}"),
+    FR("splats : {0}   psnr: {1}   ssim : {2}   perte : {3}"),
+    ES("splats: {0}   psnr: {1}   ssim: {2}   pérdida: {3}"),
+    PT("splats: {0}   psnr: {1}   ssim: {2}   perda: {3}"),
+    IT("splat: {0}   psnr: {1}   ssim: {2}   perdita: {3}"),
+    NL("splats: {0}   psnr: {1}   ssim: {2}   verlies: {3}"),
+    RU("сплатов: {0}   psnr: {1}   ssim: {2}   потери: {3}"),
+    TR("splat: {0}   psnr: {1}   ssim: {2}   kayıp: {3}"));
 
 SS_MSG(vram_help,
     EN("GPU memory (GiB): used by this process / total in use system-wide / "
@@ -4541,6 +4552,49 @@ SS_MSG(compare_link_views_help,
        "место сцены."),
     TR("Tüm bölmeler için tek bir kamera; böylece sahnenin aynı yeri hepsinde "
        "aynı anda görünür."));
+
+SS_MSG(compare_wipe,
+    EN("Wipe"),
+    JA("ワイプ"),
+    ZH_HANS("划像对比"),
+    ZH_HANT("劃像對比"),
+    KO("와이프"),
+    DE("Wischen"),
+    FR("Volet"),
+    ES("Cortinilla"),
+    PT("Cortina"),
+    IT("Tendina"),
+    NL("Veegbalk"),
+    RU("Шторка"),
+    TR("Perde"));
+
+SS_MSG(compare_wipe_help,
+    EN("Show all open models in one pane with one camera. Drag the dividers to "
+       "adjust each model's section."),
+    JA("開いているすべてのモデルを同じカメラで1つのペインに表示します。"
+       "境界線をドラッグして各モデルの表示範囲を調整できます。"),
+    ZH_HANS("在一个窗格中用同一台相机显示所有已打开的模型。"
+            "拖动分界线可调整各模型的显示范围。"),
+    ZH_HANT("在一個窗格中用同一台相機顯示所有已開啟的模型。"
+            "拖動分界線可調整各模型的顯示範圍。"),
+    KO("열린 모든 모델을 같은 카메라로 한 창에 표시합니다. "
+       "경계선을 끌어서 각 모델의 표시 영역을 조절합니다."),
+    DE("Alle geöffneten Modelle in einem Bereich mit einer Kamera anzeigen. "
+       "Die Trennlinien ziehen, um den Bereich jedes Modells anzupassen."),
+    FR("Afficher tous les modèles ouverts dans un volet avec une seule caméra. "
+       "Faites glisser les séparateurs pour ajuster la zone de chaque modèle."),
+    ES("Muestra todos los modelos abiertos en un panel con una cámara. "
+       "Arrastra los separadores para ajustar la sección de cada modelo."),
+    PT("Mostra todos os modelos abertos num painel com uma câmera. "
+       "Arraste as divisórias para ajustar a seção de cada modelo."),
+    IT("Mostra tutti i modelli aperti in un riquadro con una telecamera. "
+       "Trascina i divisori per regolare la sezione di ogni modello."),
+    NL("Toon alle geopende modellen in één venster met één camera. "
+       "Sleep de scheidingslijnen om het deel van elk model aan te passen."),
+    RU("Все открытые модели в одной панели с одной камерой. "
+       "Перетаскивайте разделители, чтобы настроить область каждой модели."),
+    TR("Açık tüm modelleri tek bölmede, tek kamerayla gösterin. "
+       "Her modelin alanını ayarlamak için ayırıcıları sürükleyin."));
 
 SS_MSG(compare_placement_help,
     EN("Where this model sits, and where its pane is."),
@@ -9981,19 +10035,19 @@ SS_MSG(mesh_memory_help,
     TR("Ağ oluşturmanın şu anda kullandığı bellek. Her çubuk bu işi koyu, öngörülen tepeyi açık, diğer programları gri gösterir. Tepe, her aşamadan önce modelin boyutundan hesaplanır: noktaların üçgenlenmesi ve dokunun pişirilmesi en büyük ikisidir. Risk yüksekse yüzey ayrıntısı değerini artırın, doku boyutunu düşürün ya da diğer programları kapatın."));
 
 SS_MSG(sfm_memory_help,
-    EN("Memory the reconstruction is using now. Each bar shows this run solid, its projected peak faint, then other programs in grey. The peak is extrapolated from how memory has grown with the mapping step's progress so far, so it is wide early on and narrows as images join the model. If the risk is high, lower the image size or the features per image, or close other programs."),
-    JA("再構成が現在使用しているメモリです。各バーは、この処理を濃い色、予測ピークまでを薄い色、他のプログラムを灰色で示します。ピークはこれまでのマッピングの進み具合に対するメモリの増え方から外挿するため、序盤は幅が広く、画像がモデルに加わるにつれて狭まります。リスクが高い場合は、画像サイズや画像あたりの特徴点数を下げるか、他のプログラムを閉じてください。"),
-    ZH_HANS("重建当前使用的内存。每个条中，本次处理为实色，预测峰值为浅色，其他程序为灰色。峰值根据到目前为止内存随建图进度的增长外推，因此早期范围较宽，随着图像加入模型而变窄。如果风险高，请降低图像尺寸或每张图像的特征点数，或关闭其他程序。"),
-    ZH_HANT("重建目前使用的記憶體。每個條中，本次處理為實色，預測峰值為淺色，其他程式為灰色。峰值根據到目前為止記憶體隨建圖進度的增長外推，因此早期範圍較寬，隨著影像加入模型而變窄。如果風險高，請降低影像尺寸或每張影像的特徵點數，或關閉其他程式。"),
-    KO("재구성이 지금 사용 중인 메모리입니다. 각 막대는 이 작업을 진하게, 예측 최대치까지를 연하게, 다른 프로그램을 회색으로 보여 줍니다. 최대치는 지금까지 매핑 진행에 따라 메모리가 늘어난 정도에서 외삽하므로 초반에는 범위가 넓고 이미지가 모델에 더해질수록 좁아집니다. 위험이 높으면 이미지 크기나 이미지당 특징점 수를 낮추거나 다른 프로그램을 닫으세요."),
-    DE("Speicher, den die Rekonstruktion gerade belegt. Jeder Balken zeigt diesen Lauf kräftig, seine erwartete Spitze blass und andere Programme grau. Die Spitze wird daraus hochgerechnet, wie der Speicher bisher mit dem Fortschritt der Kartierung gewachsen ist; sie ist daher anfangs breit und wird schmaler, je mehr Bilder im Modell sind. Ist das Risiko hoch, die Bildgröße oder die Merkmale pro Bild senken oder andere Programme schließen."),
-    FR("Mémoire utilisée en ce moment par la reconstruction. Chaque barre montre ce calcul en plein, son pic prévu en clair, puis les autres programmes en gris. Le pic est extrapolé de la croissance de la mémoire avec l'avancement de la cartographie jusqu'ici : il est large au début et se resserre à mesure que les images rejoignent le modèle. Si le risque est élevé, réduisez la taille des images ou le nombre de points par image, ou fermez d'autres programmes."),
-    ES("Memoria que usa ahora la reconstrucción. Cada barra muestra este proceso en sólido, su pico previsto en claro y los demás programas en gris. El pico se extrapola de cómo ha crecido la memoria con el avance del mapeo hasta ahora, así que es amplio al principio y se estrecha a medida que las imágenes entran en el modelo. Si el riesgo es alto, baja el tamaño de imagen o los puntos por imagen, o cierra otros programas."),
-    PT("Memória que a reconstrução está usando agora. Cada barra mostra este processo em sólido, o pico previsto em claro e os outros programas em cinza. O pico é extrapolado de como a memória cresceu com o avanço do mapeamento até agora, por isso é largo no início e se estreita à medida que as imagens entram no modelo. Se o risco for alto, reduza o tamanho das imagens ou os pontos por imagem, ou feche outros programas."),
-    IT("Memoria che la ricostruzione sta usando ora. Ogni barra mostra questa elaborazione piena, il picco previsto chiaro e gli altri programmi in grigio. Il picco è estrapolato da come la memoria è cresciuta finora con l'avanzare della mappatura, quindi all'inizio è ampio e si restringe man mano che le immagini entrano nel modello. Se il rischio è alto, riduci la dimensione delle immagini o i punti per immagine, oppure chiudi altri programmi."),
-    NL("Geheugen dat de reconstructie nu gebruikt. Elke balk toont deze run vol, de verwachte piek licht en andere programma's grijs. De piek wordt geëxtrapoleerd uit hoe het geheugen tot nu toe met de voortgang van het mappen is gegroeid, dus hij is in het begin breed en wordt smaller naarmate er beelden bij het model komen. Is het risico hoog, verlaag dan de beeldgrootte of de kenmerken per beeld, of sluit andere programma's."),
-    RU("Память, которую сейчас использует реконструкция. Каждая полоса показывает этот процесс сплошным цветом, ожидаемый пик — бледным, другие программы — серым. Пик экстраполируется по тому, как память росла с ходом построения модели до сих пор, поэтому вначале диапазон широкий и сужается по мере добавления снимков в модель. Если риск высокий, уменьшите размер изображений или число особых точек на изображение либо закройте другие программы."),
-    TR("Yeniden oluşturmanın şu anda kullandığı bellek. Her çubuk bu işi koyu, öngörülen tepeyi açık, diğer programları gri gösterir. Tepe, belleğin şimdiye kadar eşleme ilerledikçe nasıl büyüdüğünden dışdeğerlenir; bu yüzden başta geniştir ve görüntüler modele katıldıkça daralır. Risk yüksekse görüntü boyutunu ya da görüntü başına öznitelik sayısını düşürün veya diğer programları kapatın."));
+    EN("Memory the reconstruction is using now. Each bar shows this run solid, its projected peak faint, then other programs in grey. The peak is extrapolated from how memory has grown with the mapping step's progress so far, so it is wide early on and narrows as images join the model. If the risk is high, lower the number of images or the features per image, or close other programs."),
+    JA("再構成が現在使用しているメモリです。各バーは、この処理を濃い色、予測ピークまでを薄い色、他のプログラムを灰色で示します。ピークはこれまでのマッピングの進み具合に対するメモリの増え方から外挿するため、序盤は幅が広く、画像がモデルに加わるにつれて狭まります。リスクが高い場合は、画像の枚数や画像あたりの特徴点数を下げるか、他のプログラムを閉じてください。"),
+    ZH_HANS("重建当前使用的内存。每个条中，本次处理为实色，预测峰值为浅色，其他程序为灰色。峰值根据到目前为止内存随建图进度的增长外推，因此早期范围较宽，随着图像加入模型而变窄。如果风险高，请减少图像数量或每张图像的特征点数，或关闭其他程序。"),
+    ZH_HANT("重建目前使用的記憶體。每個條中，本次處理為實色，預測峰值為淺色，其他程式為灰色。峰值根據到目前為止記憶體隨建圖進度的增長外推，因此早期範圍較寬，隨著影像加入模型而變窄。如果風險高，請減少影像數量或每張影像的特徵點數，或關閉其他程式。"),
+    KO("재구성이 지금 사용 중인 메모리입니다. 각 막대는 이 작업을 진하게, 예측 최대치까지를 연하게, 다른 프로그램을 회색으로 보여 줍니다. 최대치는 지금까지 매핑 진행에 따라 메모리가 늘어난 정도에서 외삽하므로 초반에는 범위가 넓고 이미지가 모델에 더해질수록 좁아집니다. 위험이 높으면 이미지 수나 이미지당 특징점 수를 낮추거나 다른 프로그램을 닫으세요."),
+    DE("Speicher, den die Rekonstruktion gerade belegt. Jeder Balken zeigt diesen Lauf kräftig, seine erwartete Spitze blass und andere Programme grau. Die Spitze wird daraus hochgerechnet, wie der Speicher bisher mit dem Fortschritt der Kartierung gewachsen ist; sie ist daher anfangs breit und wird schmaler, je mehr Bilder im Modell sind. Ist das Risiko hoch, die Anzahl der Bilder oder die Merkmale pro Bild senken oder andere Programme schließen."),
+    FR("Mémoire utilisée en ce moment par la reconstruction. Chaque barre montre ce calcul en plein, son pic prévu en clair, puis les autres programmes en gris. Le pic est extrapolé de la croissance de la mémoire avec l'avancement de la cartographie jusqu'ici : il est large au début et se resserre à mesure que les images rejoignent le modèle. Si le risque est élevé, réduisez le nombre d'images ou le nombre de points par image, ou fermez d'autres programmes."),
+    ES("Memoria que usa ahora la reconstrucción. Cada barra muestra este proceso en sólido, su pico previsto en claro y los demás programas en gris. El pico se extrapola de cómo ha crecido la memoria con el avance del mapeo hasta ahora, así que es amplio al principio y se estrecha a medida que las imágenes entran en el modelo. Si el riesgo es alto, baja el número de imágenes o los puntos por imagen, o cierra otros programas."),
+    PT("Memória que a reconstrução está usando agora. Cada barra mostra este processo em sólido, o pico previsto em claro e os outros programas em cinza. O pico é extrapolado de como a memória cresceu com o avanço do mapeamento até agora, por isso é largo no início e se estreita à medida que as imagens entram no modelo. Se o risco for alto, reduza o número de imagens ou os pontos por imagem, ou feche outros programas."),
+    IT("Memoria che la ricostruzione sta usando ora. Ogni barra mostra questa elaborazione piena, il picco previsto chiaro e gli altri programmi in grigio. Il picco è estrapolato da come la memoria è cresciuta finora con l'avanzare della mappatura, quindi all'inizio è ampio e si restringe man mano che le immagini entrano nel modello. Se il rischio è alto, riduci il numero di immagini o i punti per immagine, oppure chiudi altri programmi."),
+    NL("Geheugen dat de reconstructie nu gebruikt. Elke balk toont deze run vol, de verwachte piek licht en andere programma's grijs. De piek wordt geëxtrapoleerd uit hoe het geheugen tot nu toe met de voortgang van het mappen is gegroeid, dus hij is in het begin breed en wordt smaller naarmate er beelden bij het model komen. Is het risico hoog, verlaag dan het aantal beelden of de kenmerken per beeld, of sluit andere programma's."),
+    RU("Память, которую сейчас использует реконструкция. Каждая полоса показывает этот процесс сплошным цветом, ожидаемый пик — бледным, другие программы — серым. Пик экстраполируется по тому, как память росла с ходом построения модели до сих пор, поэтому вначале диапазон широкий и сужается по мере добавления снимков в модель. Если риск высокий, уменьшите количество изображений или число особых точек на изображение либо закройте другие программы."),
+    TR("Yeniden oluşturmanın şu anda kullandığı bellek. Her çubuk bu işi koyu, öngörülen tepeyi açık, diğer programları gri gösterir. Tepe, belleğin şimdiye kadar eşleme ilerledikçe nasıl büyüdüğünden dışdeğerlenir; bu yüzden başta geniştir ve görüntüler modele katıldıkça daralır. Risk yüksekse görüntü sayısını ya da görüntü başına öznitelik sayısını düşürün veya diğer programları kapatın."));
 
 SS_MSG(progress_time,
     EN("elapsed {0}   ETA {1}"),
