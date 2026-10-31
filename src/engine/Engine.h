@@ -732,9 +732,10 @@ void engine_save_checkpoint(
     int step
 );
 
-// Restore engine state from `input_dir`/state.tar (resume training). The engine
-// skeleton must already be configured (world seeded at max_num_splats; any
-// bilagrid/PPISP channels in the checkpoint initialized). Sets runtime scalars +
-// optimizer layout from state.json, force-allocates optimizer/appearance-optim
-// buffers, and restores every saved buffer by slot name. Returns the saved step.
+// Restore a preconfigured full-resume skeleton, including optimizer layout.
+// Returns the saved training step; see docs/training-resume.md.
 int engine_load_checkpoint(std::string input_dir);
+
+// Restore only matching allocated appearance values; byte-verify against archive.
+// Does not change world, optimizer state or training position. Returns payload count.
+int engine_load_appearance_checkpoint(const std::string& input_dir);

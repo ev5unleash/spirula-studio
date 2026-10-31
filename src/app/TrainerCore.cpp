@@ -1230,7 +1230,7 @@ static float estimate_views_per_point(const ParsedDataset& ds, float quantile) {
     return (float)counts[k];
 }
 
-void TrainerSession::setup_engine() {
+void TrainerSession::setup_engine(const SplatCloud* raw_initial_world) {
 #ifndef SS_BACKEND_VULKAN
     check_cuda_runtime();
 #endif
@@ -1269,24 +1269,49 @@ void TrainerSession::setup_engine() {
         else log(lfmt(lmsg::perf_log_failed, {_perf_dir.string()}));
     }
 
+    if (raw_initial_world) {
+        const auto& raw = *raw_initial_world;
+        if (raw.sh_degree < 0 || raw.sh_degree > ColorBasis::kMaxShDegree ||
+            raw.sb_lobes < 0 || raw.sb_lobes > ColorBasis::kMaxSbLobes ||
+            raw.sh_degree != cfg.sh_degree || raw.sb_lobes != cfg.sb_lobes)
+            throw std::runtime_error("setup_engine: raw world color basis/config mismatch");
+        const int64_t K = ColorBasis{cfg.sh_degree, cfg.sb_lobes}.coeffs();
+        if (!cfg.resume.empty() || raw.num <= 0 ||
+            (uint64_t)raw.num > SIZE_MAX / (3u * (uint64_t)std::max<int64_t>(K, 4)) ||
+            raw.opacities.size() != (size_t)raw.num ||
+            raw.means.size() != (size_t)raw.num * 3 ||
+            raw.quats.size() != (size_t)raw.num * 4 ||
+            raw.scales.size() != (size_t)raw.num * 3 ||
+            raw.features_dc.size() != (size_t)raw.num * 3 ||
+            raw.features_sh.size() != (size_t)raw.num * (size_t)K * 3)
+            throw std::runtime_error("setup_engine: raw world layout/config mismatch");
+    }
+
     // ---- Engine setup -------------------------------------------------
     engine_reset();
 
     ColorResolution color = resolve_color(cfg);
-    SeedSplats seed = seed_world(color);
-    int64_t cap = (int64_t)seed.opacities.size();
-    const int64_t K = ColorBasis{cfg.sh_degree, cfg.sb_lobes}.coeffs();
-    auto tv = [](std::vector<float>& v, std::vector<int64_t> shape) -> TorchTensorView {
+    auto tv = [](const std::vector<float>& v, std::vector<int64_t> shape) -> TorchTensorView {
         return {(uint64_t)(uintptr_t)v.data(), (uint32_t)sizeof(float), std::move(shape)};
     };
-    set_data_3dgs(seed.num,
-                  tv(seed.means,       {cap, 3}),
-                  tv(seed.quats,       {cap, 4}),
-                  tv(seed.scales,      {cap, 3}),
-                  tv(seed.opacities,   {cap, 1}),
-                  tv(seed.features_dc, {cap, 3}),
-                  tv(seed.features_sh, {cap, K, 3}),
-                  cfg.sb_lobes);
+    const int64_t K = ColorBasis{cfg.sh_degree, cfg.sb_lobes}.coeffs();
+    if (raw_initial_world) {
+        const auto& raw = *raw_initial_world;
+        const int64_t N = raw.num;
+        set_data_3dgs(N,
+                     tv(raw.means, {N, 3}), tv(raw.quats, {N, 4}),
+                     tv(raw.scales, {N, 3}), tv(raw.opacities, {N, 1}),
+                     tv(raw.features_dc, {N, 3}), tv(raw.features_sh, {N, K, 3}),
+                     raw.sb_lobes);
+    } else {
+        SeedSplats seed = seed_world(color);
+        int64_t cap = (int64_t)seed.opacities.size();
+        set_data_3dgs(seed.num,
+                     tv(seed.means, {cap, 3}), tv(seed.quats, {cap, 4}),
+                     tv(seed.scales, {cap, 3}), tv(seed.opacities, {cap, 1}),
+                     tv(seed.features_dc, {cap, 3}), tv(seed.features_sh, {cap, K, 3}),
+                     cfg.sb_lobes);
+    }
 
     // Binning granularity for the splat-tile intersection (0 = automatic).
     engine_set_bin_tile_size(cfg.bin_tile_size);

@@ -15,6 +15,9 @@
 #include "checkpoint/SplatPly.h"
 #include "core/CheckpointIO.h"
 #include "external/npy.hpp"
+#include "data/Json.h"
+#include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -152,6 +155,28 @@ static std::string _json_str(const std::string& s, const std::string& key) {
     if (!_json_find(s, key, v) || s[v] != '"') return "";
     size_t e = s.find('"', v + 1);
     return (e == std::string::npos) ? "" : s.substr(v + 1, e - v - 1);
+}
+
+static void _ckpt_restore_payload(std::istream& in, const ckpt::NpyInfo& info,
+                                  void* ptr, size_t nbytes, std::vector<char>& stage,
+                                  bool verify) {
+    ckpt::read_into_device(in, info.data_offset, ptr, nbytes, stage);
+    if (!verify) return;
+    if (!in) throw std::runtime_error("appearance checkpoint: truncated payload");
+    constexpr size_t CHUNK = 16u << 20;
+    const size_t chunk = std::min(nbytes, CHUNK);
+    stage.resize(2 * chunk);
+    in.clear();
+    in.seekg((std::streamoff)info.data_offset);
+    for (size_t off = 0; off < nbytes; off += chunk) {
+        const size_t n = std::min(chunk, nbytes - off);
+        in.read(stage.data(), (std::streamsize)n);
+        if (!in) throw std::runtime_error("appearance checkpoint: truncated verification payload");
+        backend::memcpy_sync(stage.data() + chunk, (const char*)ptr + off, n,
+                             backend::MemcpyKind::DeviceToHost);
+        if (std::memcmp(stage.data(), stage.data() + chunk, n) != 0)
+            throw std::runtime_error("appearance checkpoint: restored bytes differ from archive");
+    }
 }
 
 } // anon namespace
@@ -377,21 +402,7 @@ void engine_save_checkpoint(
 }
 
 
-// Restore engine state from a checkpoint's state.tar for resuming training.
-//
-// Preconditions (established by the resume flow from config.json): the engine
-// skeleton is configured -- world buffers seeded/allocated at max_num_splats
-// (set_data_3dgs), and any bilagrid/PPISP channels present in the checkpoint
-// initialized (engine_init_bilagrid_*/engine_init_ppisp). This function then:
-//   1. reads state.json and installs runtime scalars + the optimizer-state
-//      layout flags (quant bits, FPBO, bias correction),
-//   2. force-allocates optimizer + appearance-optimizer buffers to that layout
-//      (no training step is run; the _ensure_* calls only allocate + zero, and
-//      no-op for absent components),
-//   3. memcpies every saved .npy back into its pool slot by name (chunked
-//      H->D, no extra device memory), validating byte sizes,
-//   4. leaves *_initialized flags set so the lazy guards won't re-zero data.
-// Returns the saved training `step`.
+// Requires a configured full-resume skeleton; see docs/training-resume.md.
 int engine_load_checkpoint(std::string input_dir) {
     EngineState& s = engine();
 
@@ -479,10 +490,134 @@ int engine_load_checkpoint(std::string input_dir) {
                 "engine_load_checkpoint: size mismatch for '" + base + "': checkpoint "
                 + std::to_string(info.data_bytes) + " vs slot " + std::to_string(nbytes));
 
-        ckpt::read_into_device(in, info.data_offset, ptr, nbytes, host_stage);
+        _ckpt_restore_payload(in, info, ptr, nbytes, host_stage, false);
         ++restored;
     }
 
     backend::device_synchronize();
     return step;
+}
+
+int engine_load_appearance_checkpoint(const std::string& input_dir) {
+    const EngineState& s = engine();
+    const fs::path tarpath = fs::path(input_dir) / "state.tar";
+    std::ifstream in(tarpath.string(), std::ios::binary);
+    if (!in) throw std::runtime_error("appearance checkpoint: cannot open " + tarpath.string());
+    in.seekg(0, std::ios::end);
+    const auto archive_end = in.tellg();
+    const auto members = ckpt::tar_index(in);
+    const ckpt::TarMember* state_member = nullptr;
+    for (const auto& m : members) {
+        if (m.data_offset > (uint64_t)archive_end ||
+            m.size > (uint64_t)archive_end - m.data_offset)
+            throw std::runtime_error("appearance checkpoint: truncated archive member");
+        if (m.name == "state.json") {
+            if (state_member) throw std::runtime_error("appearance checkpoint: duplicate state.json");
+            state_member = &m;
+        }
+    }
+    if (!state_member) throw std::runtime_error("appearance checkpoint: missing state.json");
+    const JsonValue saved = json_parse(ckpt::tar_read_member(in, *state_member));
+    const JsonValue active = json_parse(_build_state_json(engine(), 0, false));
+    const auto* version = saved.find("format_version");
+    if (!version || version->as_int(-1) != 1)
+        throw std::runtime_error("appearance checkpoint: unsupported format_version");
+    auto match_field = [](const JsonValue& a, const JsonValue& b, const char* key) {
+        const auto* x = a.find(key);
+        const auto* y = b.find(key);
+        if (!x || !y || x->type != y->type ||
+            (x->type == JsonValue::Type::Number && x->num != y->num) ||
+            (x->type == JsonValue::Type::String && x->str != y->str))
+            throw std::runtime_error(std::string("appearance checkpoint: metadata mismatch: ") + key);
+    };
+    if ((s.bilagrid_rgb.enabled && s.bilagrid_rgb.value_bits != 32) ||
+        (s.bilagrid_normal.enabled && s.bilagrid_normal.value_bits != 32))
+        for (const char* key : {"quant_codec", "quant_block_size", "quant_eps"})
+            match_field(saved, active, key);
+    std::vector<std::string> expected;
+    if (s.color_space.splat_enabled) expected.emplace_back("color_space.splat_matrix");
+    auto grid = [&](const char* key, const auto& bg, const char* prefix, bool rgb) {
+        const auto* a = saved.find(key);
+        const auto* b = active.find(key);
+        if (!a || !b) throw std::runtime_error("appearance checkpoint: missing grid metadata");
+        match_field(*a, *b, "enabled");
+        if (!bg.enabled) return;
+        for (const char* f : {"L", "H", "W", "value_bits"}) match_field(*a, *b, f);
+        if (rgb) for (const char* f : {"type", "C"}) match_field(*a, *b, f);
+        if (bg.value_bits == 32) expected.emplace_back(std::string(prefix) + ".grids");
+        else {
+            expected.emplace_back(std::string(prefix) + ".grids_q.q");
+            expected.emplace_back(std::string(prefix) + ".grids_q.qb");
+        }
+    };
+    grid("bilagrid_rgb", s.bilagrid_rgb, "eng.bg.rgb", true);
+    grid("bilagrid_normal", s.bilagrid_normal, "eng.bg.normal", false);
+    const auto* depth = saved.find("bilagrid_depth");
+    const auto* depth_enabled = depth ? depth->find("enabled") : nullptr;
+    if (!depth_enabled || depth_enabled->as_int(-1) != 0 || s.bilagrid_depth.enabled)
+        throw std::runtime_error("appearance checkpoint: depth appearance is outside this API");
+    const auto* pp = saved.find("ppisp");
+    const auto* current_pp = active.find("ppisp");
+    if (!pp || !current_pp) throw std::runtime_error("appearance checkpoint: missing PPISP metadata");
+    match_field(*pp, *current_pp, "enabled");
+    if (s.ppisp.enabled) {
+        match_field(*pp, *current_pp, "param_type");
+        match_field(*pp, *current_pp, "num_params");
+        expected.emplace_back("eng.ppisp.params");
+    }
+
+    struct Payload {
+        void* ptr;
+        size_t nbytes;
+        ckpt::NpyInfo info;
+    };
+    std::vector<Payload> payloads;
+    const auto allocated = DevicePool::global().saved(SaveClass::Always);
+    std::vector<bool> found(expected.size(), false);
+    for (const auto& m : members) {
+        if (m.name == "state.json") continue;
+        if (m.name.size() < 4 || m.name.compare(m.name.size() - 4, 4, ".npy") != 0)
+            throw std::runtime_error("appearance checkpoint: unexpected member " + m.name);
+        const std::string base = m.name.substr(0, m.name.size() - 4);
+        const auto it = std::find(expected.begin(), expected.end(), base);
+        if (it == expected.end())
+            throw std::runtime_error("appearance checkpoint: disallowed payload " + base);
+        const size_t index = (size_t)(it - expected.begin());
+        if (found[index]) throw std::runtime_error("appearance checkpoint: duplicate payload " + base);
+        found[index] = true;
+        PoolSlot slot;
+        uint32_t sub;
+        void* ptr = nullptr;
+        size_t nbytes = 0;
+        if (!parse_saved_name(base, slot, sub) ||
+            !DevicePool::global().lookup(slot, sub, ptr, nbytes))
+            throw std::runtime_error("appearance checkpoint: target not allocated: " + base);
+        const auto target = std::find_if(allocated.begin(), allocated.end(),
+            [&](const auto& item) { return item.name == base; });
+        if (target == allocated.end())
+            throw std::runtime_error("appearance checkpoint: target is not an appearance value");
+        const auto dtype = npy_scalar_descr((NpyScalar)target->dtype_tag);
+        const std::string expected_header = ckpt::npy_header(dtype.first, nbytes / dtype.second);
+        if (m.size != expected_header.size() + nbytes)
+            throw std::runtime_error("appearance checkpoint: payload layout mismatch: " + base);
+        std::string header(expected_header.size(), '\0');
+        in.clear();
+        in.seekg((std::streamoff)m.data_offset);
+        in.read(header.data(), (std::streamsize)header.size());
+        if (!in || header != expected_header)
+            throw std::runtime_error("appearance checkpoint: noncanonical flat NPY header: " + base);
+        const auto info = ckpt::npy_locate(in, m.data_offset, m.size);
+        if (!in || info.descr != dtype.first || info.data_bytes != nbytes ||
+            info.data_offset != m.data_offset + expected_header.size())
+            throw std::runtime_error("appearance checkpoint: payload layout mismatch: " + base);
+        payloads.push_back({ptr, nbytes, info});
+    }
+    if (payloads.size() != expected.size())
+        throw std::runtime_error("appearance checkpoint: missing expected appearance payload");
+    backend::device_synchronize();
+    std::vector<char> stage;
+    for (const auto& p : payloads)
+        _ckpt_restore_payload(in, p.info, p.ptr, p.nbytes, stage, true);
+    backend::device_synchronize();
+    return (int)payloads.size();
 }

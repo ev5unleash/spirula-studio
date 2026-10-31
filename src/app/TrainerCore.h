@@ -43,6 +43,8 @@
 #include <vector>
 
 namespace spirula {
+struct SplatCloud;
+
 
 // ===========================================================================
 // Color-space handling
@@ -300,9 +302,8 @@ public:
     void load_region();
     void setup_region();
 
-    // Create the output dir, dump config.json, reset + seed the engine,
-    // set up the DataManager and bilagrid/PPISP. Requires load_dataset().
-    void setup_engine();
+    // Requires load_dataset(); supplied raw parameters bypass all seed conversion.
+    void setup_engine(const SplatCloud* raw_initial_world = nullptr);
 
     // The training loop. Returns when all steps ran or stop_requested was
     // set (a final checkpoint is saved either way unless steps_per_save==0

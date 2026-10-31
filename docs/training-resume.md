@@ -50,6 +50,33 @@ splats for viewing, export and meshing, but cannot continue training.
 **Stop without saving** writes nothing, and `steps_per_save = 0` disables
 checkpoints entirely, including the one on stop.
 
+## Internal forward-only import
+
+`TrainerSession::setup_engine(const SplatCloud*)` accepts raw exported Gaussian
+arrays after dataset loading. The default null input retains ordinary seeding.
+The supplied world must match the configured SH degree/lobes and array shapes;
+it uploads directly without seed augmentation, color conversion, quaternion
+normalization or SH re-quantization. A supplied world cannot also request resume.
+Output overrides and `write_config_json` remain the caller's responsibility.
+
+`engine_load_appearance_checkpoint(const std::string&)` then restores only the
+allocated splat color matrix, RGB and normal grid values/bounds, and PPISP
+parameters from `state.tar`. It preflights component metadata, grid codec,
+the production writer's canonical flat NPY v1 headers and allocated byte layouts
+before writing, rejects missing,
+duplicate or other payloads (including depth/background/world/optimizer slots),
+and byte-compares device readback with the archive using bounded host scratch.
+Its return value is the restored payload count, not a training step.
+
+This API neither allocates optimizer state nor imports world counts, Gaussian
+arrays, optimizer layout/moments/counters or training position. Restore failure
+is fatal to the import; callers must not render a partially restored engine.
+Per-image table ordering must be established independently by the caller; equal
+table lengths do not prove identity. This is exported-world inference with
+archived appearance, not recovery of the original session. Ordinary resume
+still uses `ckpt::check_resumable` and rejects `full_resume=0`.
+
+
 ## On the command line
 
 ```text
