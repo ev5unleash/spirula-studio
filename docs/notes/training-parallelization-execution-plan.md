@@ -1,7 +1,7 @@
 # Training parallelization: execution plan
 
-Status: **IN PROGRESS.** Plan written 2026-11-02; Phase 0 done 2026-11-03; Phase 1 running. Owner: Evan. Single writer:
-the main session.
+Status: **DONE** 2026-11-03. Every track is terminal; Track R adopted, the rest closed (Phase 3). Owner: Evan.
+Single writer: the main session.
 
 This plan supersedes the private multi-GPU autonomous master, which is closed (`CPU_READINESS_CLOSED_UNQUALIFIED`,
 SHA-256 `09361614a2f76d76c86aa55c94d33bde1212f814595fdfe933507fe17f15769c`), together with its readiness harness.
@@ -14,7 +14,7 @@ the [investigation report](training-investigation-report.md) and its [portfolio 
 Execution handoff
 Goal: Find which ways of parallelizing Spirula training give real gains: more trainings per day, and/or one training
   reaching native quality sooner. Test each proposed path to a decision without beating a dead horse.
-Active phase: Phase 1 (screens): Track R stage 2, then Tracks T and S. Phase 0 is done; B, BR and C are closed.
+Active phase: none; the plan is done (Phase 3 summary).
 Done when: tracks H, B, R, BR, S, T and C each have a terminal ledger entry (ADOPT, CLOSE with the named kill
   criterion, or BLOCKED with the named blocker), and the Phase 3 summary is written in this file.
 Acceptance and evidence: the quality, speed and validity rules under "Ground rules"; one folder per run under the
@@ -27,7 +27,7 @@ Prerequisites: none; 0.6 needs owner actions only if the two cards do not match.
 Stop and ask Evan: GPU or engineering budget exhausted; any change to a margin, threshold, kill criterion or arm
   recipe; an authority or policy gap; a host change beyond 0.6; a problem still unsolved after the escalation
   ladder (two failed attempts per rung: task -> expert -> expert-max).
-Readiness: READY. 0.6 ended MATCHED, so no owner action is pending.
+Readiness: DONE. Nothing is pending; reopening a closed track needs new evidence and the owner.
 ```
 
 ## Owner decisions, 2026-11-02
@@ -68,6 +68,9 @@ Each entry is at most 120 words: change, authority, result, evidence, rollback.
 | 2026-11-03 | **Track BR: CLOSE** (precondition: both B and R must PASS; B closed). **Track C: CLOSE** (Phase 2 precondition: Track B must PASS; B closed). The camera-parallel prototype was not rebuilt or run. |
 | 2026-11-03 | Track R passes stage 1 (R/N = 0.777 on `6fd345`). Stage 2: R-2 on `6fd345`, R-3 on `94f229`, then N-3 on `94f229` with a filler native N-4 on `6fd345` so both cards stay busy. N-4 enters the quality decision only as one of the noise guard's two extra native runs. |
 | 2026-11-03 | **Track R: ADOPT** (`--progressive-resolution 1`, upstream defaults). Quality rule, R-1..3 against N-1..3: PASS. All six primary metrics inside their margins (PSNR +0.009 dB, cc_PSNR −0.003 dB, SSIM +0.0003, cc_SSIM +0.0006, L1 −0.05%, cc_L1 +0.16%); secondary at most 6/108 views per metric, worst view −1.15 dB cc_PSNR; noise guard clear (native PSNR range 0.047 dB). Shell wall, same card: `94f229` R-3 6,030 s vs N-1/N-3 mean 7,645 s (−21.1%); `6fd345` R-1/R-2 mean 6,389 s vs N-2 8,240 s (−22.5%). `training_time` ratios 0.782 and 0.770. All exits 0, 108 finite views each. No fallback needed. GPU so far: about 17 h. Evidence: runs `N-1..3`, `R-1..3`, `R-stage2-gate.json`. |
+| 2026-11-03 | **Track T: CLOSE** (stage-1 kill criterion: combined throughput below 1.2× of one run). On `94f229`, other card idle, native 3,000 updates: one alone ran 5.04 updates/s (595 s `training_time`, 783 s shell); two at once ran 4.14 updates/s combined (0.82×; 1,427 and 1,449 s, shell 1,741 and 1,786 s), so two concurrent jobs finish later than the same two run back to back. Peak card memory 2.9 GB alone, 5.1 GB for the pair (`engine_vram` 1.57–1.75 GB each). One job per GPU stays the rule; no scheduler change. GPU: about 0.7 h. Evidence: runs `T-*`. |
+| 2026-11-03 | **Track S: CLOSE** (stage-1 kill criterion). Nsight Systems is not installed, so `SS_PROFILE=1` only: two resumes of N-4's step-16,000 full checkpoint on `94f229` (other card idle), 100 and 200 updates, differenced to drop startup and eval. Per update: 254 ms wall with profiling (238 ms without), 235 ms of GPU kernels, so GPU idle is 7.6% profiled and about 1% unprofiled, under 10%. Uploads 8 per update (4.4 ms), readbacks 6 (2.2 ms). Kernels: raster backward 70.6 ms (30%), blur-tolerant SSIM backward 49.1 (21%), raster forward 39.7 (17%), bilateral-grid/PPISP backward 30.4 (13%). The named example, folding blur and blur-adjoint into fused SSIM, is worth at most 4.5 ms (1.8%); no other specific change promising ≥5% was identified. GPU: about 0.2 h. |
+| 2026-11-03 | Phase 3 written. All seven tracks are terminal: H MATCHED, R ADOPT, B, BR, T, S and C CLOSE. GPU used: about 18 h of 50. N-4's intermediate checkpoints were deleted after Track S (steps 16,000 and 30,000 kept). No push, no shipped default changed. |
 
 **Defaults** (proposed by the planner, approved by the owner 2026-11-02):
 - **Execution base:** clean commit `18be06c` on a new branch `investigation/parallel-training`.
@@ -237,7 +240,7 @@ the linked worktrees. Local commits, no push:
 
 ## Phase 1: screens
 
-Status: IN PROGRESS. Stage 1 done 2026-11-03 (B closed, R continues); Track R stage 2 running.
+Status: DONE 2026-11-03. R adopted; B, T and S closed at stage 1.
 
 **Order of runs:**
 1. **Stage-1 pairs**, sequentially on each card:
@@ -293,7 +296,7 @@ Status: **CLOSED** 2026-11-03: Track B did not pass (ledger).
 
 ### Track T: more trainings at once
 
-Status: NOT STARTED.
+Status: **CLOSED** 2026-11-03 at stage 1: two jobs on one card gave 0.82× the throughput of one (ledger).
 - **What already works:** GUI Batch rows with a GPU chosen per row, or one `spirula train --device` per card. This gave
   about 2× throughput on two cards in the investigation.
 - **Stage 1** (healthy card, about 1 GPU-hour): run two native trainings at once for 3,000 steps, against one alone.
@@ -307,7 +310,7 @@ Status: NOT STARTED.
 
 ### Track S: single-GPU stalls and hot spots, same training math
 
-Status: NOT STARTED.
+Status: **CLOSED** 2026-11-03 at stage 1: GPU idle under 10% and no kernel change worth ≥5% found (ledger).
 - **Stage 1** (healthy card, about 0.5 GPU-hours):
   - **Profile:** about 100 updates past step 15,000 of an `N` run, with Nsight Systems (Vulkan trace) if installed, plus
     one `SS_PROFILE=1` run.
@@ -367,7 +370,40 @@ Status: **CLOSED** 2026-11-03: Track B did not pass, so the precondition fails (
 
 ## Phase 3: wrap-up
 
-Status: NOT STARTED.
+Status: **DONE** 2026-11-03. The optional confirmation was not run.
+
+**Summary.** About 18 of the 50 GPU-hours were used, all on this host's two RTX 3060s through Vulkan, with one exe
+(`510e0d61…`) built from `18be06c` and one dataset (975 training and 108 held-out views).
+
+| Track | Terminal state | Measured |
+|---|---|---|
+| H | MATCHED | Solo 0.6% apart; median SM clocks 5.4% apart with both cards running. Both cards are capped at 100 W. |
+| B | CLOSE at stage 1 | B2 0.4% faster than native per run; per image it costs the same (248 vs 249 ms). |
+| R | **ADOPT** | Quality PASS on 3+3 runs; shell wall 21.1% and 22.5% lower on the two cards. |
+| BR | CLOSE | Needs B to pass. |
+| T | CLOSE at stage 1 | Two jobs on one card: 0.82× the throughput of one. |
+| S | CLOSE at stage 1 | GPU idle 7.6% profiled (about 1% unprofiled); no specific kernel change worth ≥5% found. |
+| C | CLOSE | Needs B to pass. |
+
+**Recommendations.**
+- **Single job sooner:** `--progressive-resolution 1` with its upstream defaults (start at 1/4 resolution, full
+  resolution at 30% of the run, splat budget following the resolution). About 21–23% less wall time at native
+  quality on this dataset. This plan changes no shipped default; making it the default is the owner's call.
+- **More jobs per day:** one training per GPU, one GPU per job, as GUI Batch rows or `spirula train --device` already
+  allow. Do not stack two jobs on a card, and do not split one job across cards.
+- **Not worth pursuing on this hardware:** batch two per update, camera-parallel or any other multi-GPU single-job
+  scheme built on it, and two jobs per card.
+
+**What to port to the product branch** (the port is out of scope here). `continue/device-job-scheduling-headless` is
+168 commits behind upstream and lacks progressive resolution, so the port is upstream's `progressive_resolution*`
+options with their schedule code, plus the `b1_merge_contract` fixture fix (`8f814de9`) wherever that test runs on
+the post-merge config reader. The scorer already lives on the product branch.
+
+**Observed, not tested:** in late training a native update took 238 ms on `94f229` alone and 279 ms with the other
+card also training (N-1 at steps 16,000–16,200), while the 2,000-step qualification showed no such gap. If two-card
+throughput matters, the cause is worth a separate check (host CPU, PCIe or disk contention); this plan does not
+claim it.
+
 - **Summary**, written in this file:
   - each track's terminal state and measured gain;
   - recommended presets and defaults;
@@ -386,6 +422,9 @@ Do not reopen without new evidence.
 | PPISP offload | Moves ~199 MB to save ~2.5 ms | portfolio §3 |
 | Camera-parallel with a replicated optimizer | Replicas cannot stay identical (Phase 2) | Astra review, 2026-11-02 |
 | SSIM/raster/bilagrid rewrites justified only by the literature | Already fused, splat-owned and gather-reduced; only Track S's profile may reopen a kernel | source mapping, 2026-11-02 |
+| Batch two per update on one GPU (B2) | 0.4% faster per run; no per-image saving on `18be06c` | ledger, 2026-11-03 |
+| Two trainings on one GPU (T) | 0.82× the throughput of one | ledger, 2026-11-03 |
+| Single-GPU stall removal (S) | GPU idle under 10%; largest named fusion is 1.8% | ledger, 2026-11-03 |
 
 ## Budget summary
 
