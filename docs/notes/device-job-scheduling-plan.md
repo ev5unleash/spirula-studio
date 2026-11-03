@@ -478,7 +478,7 @@ and notification acceptance. The original desktop checklist in
 [the handoff](../../HANDOFF.md) is closed under the reconciled scope rather than
 claiming every historical exhaustive scenario was replayed.
 
-CUDA/NVIDIA work, speculative fault-window expansion, patented native-video
+CUDA work, speculative fault-window expansion, patented native-video
 coverage, and throughput work without a measured regression are outside the
 closed continuation. The authoritative evidence and disposition are retained
 in [the root handoff](../../HANDOFF.md).

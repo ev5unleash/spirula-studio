@@ -54,7 +54,7 @@ bash build_develop.bash -DSS_BACKEND=vulkan
 ./build_vulkan/spirula sfm ba /path/to/sparse/0 --real cpu        # ... on the host
 ./build_vulkan/sfm_cholesky_test 500 --real df          # dense solver unit test
 ./build_vulkan/sfm_ba_cpu_test                          # host solver vs a written-out reference
-./build_vulkan/sfm_bounded_schur_test --device uuid:<supported-non-NVIDIA-UUID>
+./build_vulkan/sfm_bounded_schur_test --device uuid:<physical-GPU-UUID>
 ```
 
 Given a *directory* rather than a BAL file, `ba` reads a COLMAP sparse model and
@@ -206,7 +206,7 @@ reassembly and solver reuse; it does not split pair-Schur or implicit CG work.
 `sfm_bounded_schur_test` exercises the actual DF `BundleSolver` route against
 the host oracle across every column tier, multi-chunk/partial-tail assembly,
 rejected-step restoration and cold/reused solves. It requires an explicit
-supported physical non-NVIDIA device and refuses CPU fallback. This is a
+physical GPU and refuses CPU fallback. This is a
 behavioral gate, not a reconstruction-quality or watchdog-causality guarantee.
 
 

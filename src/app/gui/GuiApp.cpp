@@ -397,7 +397,6 @@ eligible_training_workers(
                    required_build.empty() || required_build == "unknown" ||
                    status.build != required_build ||
                    gpu.find("vulkan") == std::string::npos ||
-                   gpu.find("nvidia") != std::string::npos ||
                    std::find(status.capabilities.begin(),
                              status.capabilities.end(),
                              app::agent::wire::Capability::Training) ==
@@ -700,17 +699,11 @@ eligible_feature_workers(
     workers.erase(std::remove_if(workers.begin(), workers.end(),
         [&](const app::agent::LeaderServer::WorkerSnapshot& worker) {
             const auto& status = worker.status;
-            std::string gpu = status.gpu;
-            std::transform(gpu.begin(), gpu.end(), gpu.begin(),
-                [](unsigned char ch) {
-                    return static_cast<char>(std::tolower(ch));
-                });
             return !worker.ready || worker.revoked || !worker.connected ||
                    worker.pairing_status != app::agent::pairing::WorkerStatus::Paired ||
                    status.compatibility != app::agent::wire::CompatibilityState::Compatible ||
                    required_build.empty() || required_build == "unknown" ||
                    status.build != required_build || status.gpu.empty() ||
-                   gpu.find("nvidia") != std::string::npos ||
                    std::find(status.capabilities.begin(),
                              status.capabilities.end(),
                              app::agent::wire::Capability::Feature) ==
@@ -744,7 +737,6 @@ eligible_reconstruction_workers(
                    required_build.empty() || required_build == "unknown" ||
                    status.build != required_build ||
                    gpu.find("vulkan") == std::string::npos ||
-                   gpu.find("nvidia") != std::string::npos ||
                    std::find(status.capabilities.begin(),
                              status.capabilities.end(),
                              app::agent::wire::Capability::Reconstruction) ==

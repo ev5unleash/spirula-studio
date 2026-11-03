@@ -35,7 +35,7 @@ or reboot is authorized by this document.
   and a sealed collection transferred to a coordinator through an approved
   mechanism. The coordinator remains the sole owner of the mutable
   reconstruction workspace.
-- Existing native Vulkan on non-NVIDIA hardware with `SS_ENABLE_PATENTED=OFF`.
+- Existing native Vulkan with `SS_ENABLE_PATENTED=OFF`.
   A worker may use CPU work that the accepted native path already uses, but
   remote acceptance is for the explicitly selected native workload, not for
   arbitrary GPU programs.
@@ -51,8 +51,7 @@ or reboot is authorized by this document.
   masking, arbitrary shell/plugin execution, remote GUI or live viewport
   attachment, and a general DAG or command broker.
 - Automatic migration, retry, device failover, GPU hot switching, priority or
-  preemption, multi-job VRAM packing, machine-wide GPU reservation, CUDA, and
-  NVIDIA validation.
+  preemption, multi-job VRAM packing, machine-wide GPU reservation, and CUDA.
 - An unauthenticated listener, public discovery, Internet exposure workflow,
   relay, shared fleet password, custom cryptography, or remote shell.
 
@@ -307,7 +306,7 @@ principal.
 ### Prerequisites and service configuration
 
 Use matching, trusted Windows `spirula.exe` builds on the interactive leader
-and each worker. A worker needs a usable Vulkan, non-NVIDIA physical GPU, its
+and each worker. A worker needs a usable Vulkan physical GPU, its
 canonical `uuid:<32 lowercase hex digits>` selector in the worker policy, and
 enough configured disk budget/free storage. Worker admission requires a
 connected, paired, ready, healthy, compatible worker with the exact build and
@@ -435,7 +434,7 @@ automatic worker failover.
 3. **Whole training:** In `Train`, select a `Training worker` (default `This
    computer (local)`), configure the dataset/run including an explicit resume
    checkpoint if needed, then use `Train on worker`. The worker must be paired,
-   ready, compatible, on the same build, and report non-NVIDIA Vulkan training
+   ready, compatible, on the same build, and report Vulkan training
    capability. Check the remote job and identity status; after verified
    success use `Resume Locally` only if the returned checkpoint and rebound
    dataset are available. `Cancel remote training` fences/supersedes the

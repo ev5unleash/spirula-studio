@@ -754,7 +754,7 @@ PASS/FAIL and returns 0/1 — the same convention as `src/backend/tests/`.
 | `sfm_map_test` | synthetic reconstruction end to end, incl. assembly/audit/split | yes |
 | `sfm_rig_test` | rig bundle adjustment, GPU against host; a synthetic two-lens rig through the mapper and the merger | yes |
 | `sfm_ba_cpu_test` | host bundle adjustment against the written-out normal equations, rigs included | no |
-| `sfm_bounded_schur_test --device uuid:<supported-non-NVIDIA-UUID>` | actual DF DenseObs assembly, partial tails, rejected-step restore and cold/reused solver parity against CPU; refuses CPU fallback | yes |
+| `sfm_bounded_schur_test --device uuid:<physical-GPU-UUID>` | actual DF DenseObs assembly, partial tails, rejected-step restore and cold/reused solver parity against CPU; refuses CPU fallback | yes |
 | `sfm_cholesky_test` | dense GPU Cholesky vs a CPU reference | yes |
 | `sfm_geometry_test` | F, H, E, P3P, triangulation, RANSAC, SVD/eigen kernels | no |
 | `sfm_merge_test` | Sim(3) algebra, model alignment, track splicing, fold detection | no |

@@ -1,6 +1,6 @@
 // Actual DF DenseObs assembly and LM solves against the host oracle.
 // sfm_bounded_schur_test --device N|uuid:<hex> [--validate]
-// Refuses automatic selection, software devices, NVIDIA and CPU fallback.
+// Refuses automatic selection, software devices and CPU fallback.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -268,7 +268,6 @@ int run(int argc, char** argv) {
     const auto& resolution = VkContext::cachedSelector(request);
     if (!resolution.ok()) throw std::runtime_error(resolution.error);
     const auto& props = resolution.device.props;
-    require(props.vendorID != 0x10de, "NVIDIA execution is not supported");
     require(props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
             props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
             "a physical discrete or integrated GPU is required");

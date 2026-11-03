@@ -7,10 +7,10 @@ For the current committed baseline and acceptance disposition, use
 the original specification; their paused-merge and proposed-command wording is
 historical, not a new work queue.
 
-The NVIDIA lanes in this original plan are superseded by the current
-[backend support policy](../../AGENTS.md#backend-support-policy). NVIDIA-specific
-implementation, investigation and validation have stopped; no further CUDA or
-NVIDIA-Vulkan checks are required. Existing legacy code remains untouched.
+The CUDA lanes in this original plan are superseded by the current
+[backend support policy](../../AGENTS.md#backend-support-policy). CUDA
+implementation, investigation and validation have stopped; Vulkan checks may
+use any vendor's GPU, NVIDIA included. Existing legacy code remains untouched.
 
 Original paused snapshot on Windows:
 - GUI-enabled Vulkan headless suite: 19/19 passed in 7.63 s; two concurrent
@@ -51,7 +51,7 @@ This specification covers:
 It does not introduce a GUI-driving CLI, a daemon, a new test framework, a Python
 runtime dependency, a second scheduler, a second configuration parser, automatic
 model downloads, or a universal end-to-end suite for every inference model.
-Kernel changes require relevant numerical checks on supported non-NVIDIA Vulkan
+Kernel changes require relevant numerical checks on supported Vulkan
 hardware. A passing headless suite does not certify layout, live previews or
 real-GPU rendering.
 
@@ -248,8 +248,8 @@ publication instruction. Deterministic mid-publication fault injection belongs
 to the existing checkpoint/scheduler fault-window acceptance, outside this small
 smoke; no timing-based kill is accepted as evidence for that separate claim.
 
-The baseline GPU check targets supported non-NVIDIA Vulkan hardware and is
-currently deferred. CUDA/NVIDIA checks are excluded by the backend policy.
+The baseline GPU check targets supported Vulkan hardware and is
+currently deferred. CUDA checks are excluded by the backend policy.
 Vulkan scheduler/device acceptance remains governed by the scheduling plan.
 Multi-GPU concurrency, cross-vendor numerical parity and SfM/model quality are
 separate acceptance workloads, not claims made by G1.
@@ -398,7 +398,7 @@ support from Phase 3, test build/registration and `docs/testing.md` via Main.
   rejection, and deterministic mid-publication fault-window testing.
 - Register only this self-contained scenario under `gpu` initially, with a shared
   resource lock. When deferred GPU validation resumes, run it on actual supported
-  non-NVIDIA Vulkan hardware; no hosted-CI software-renderer result substitutes.
+  Vulkan hardware; no hosted-CI software-renderer result substitutes.
 - Document the exact command, toolchain/device identity, fixture settings
   and retained failure evidence. Do not auto-download models or parity references.
 

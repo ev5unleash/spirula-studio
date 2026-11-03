@@ -418,32 +418,32 @@ SS_MSG(remote_training_local,
     NL("Deze computer (lokaal)"), RU("Этот компьютер (локально)"),
     TR("Bu bilgisayar (yerel)"));
 SS_MSG(remote_training_worker_help,
-    EN("Choose a paired, ready, build-compatible Vulkan worker with a "
-       "non-NVIDIA GPU. This applies only to this training run."),
-    JA("ペアリング済みで準備完了、ビルド互換の Vulkan ワーカー "
-       "（NVIDIA 以外の GPU）を選びます。この選択は今回の学習だけに適用されます。"),
-    ZH_HANS("选择已配对、就绪且版本兼容的 Vulkan 工作节点（使用非 NVIDIA GPU）。"
+    EN("Choose a paired, ready, build-compatible Vulkan worker. "
+       "This applies only to this training run."),
+    JA("ペアリング済みで準備完了、ビルド互換の Vulkan ワーカーを選びます。"
+       "この選択は今回の学習だけに適用されます。"),
+    ZH_HANS("选择已配对、就绪且版本兼容的 Vulkan 工作节点。"
             "此选择仅用于本次训练。"),
-    ZH_HANT("選擇已配對、就緒且版本相容的 Vulkan 工作節點（使用非 NVIDIA GPU）。"
+    ZH_HANT("選擇已配對、就緒且版本相容的 Vulkan 工作節點。"
             "此選擇僅用於本次訓練。"),
-    KO("페어링되어 있고 준비 상태이며 빌드가 호환되는 Vulkan 워커"
-       "(NVIDIA 이외 GPU)를 선택합니다. 이 선택은 이번 학습에만 적용됩니다."),
-    DE("Wählen Sie einen gekoppelten, bereiten Vulkan-Worker mit passendem Build "
-       "und einer Nicht-NVIDIA-GPU. Die Auswahl gilt nur für diesen Trainingslauf."),
-    FR("Choisissez un nœud Vulkan associé, prêt, compatible avec cette version "
-       "et doté d’un GPU autre que NVIDIA. Ce choix ne vaut que pour cet entraînement."),
-    ES("Elija un trabajador Vulkan vinculado, listo, compatible con esta compilación "
-       "y con una GPU distinta de NVIDIA. La elección solo afecta a este entrenamiento."),
-    PT("Escolha um trabalhador Vulkan pareado, pronto, compatível com esta versão "
-       "e com GPU que não seja NVIDIA. A escolha vale apenas para este treinamento."),
-    IT("Scegli un worker Vulkan abbinato, pronto, compatibile con questa build "
-       "e con una GPU non NVIDIA. La scelta vale solo per questo addestramento."),
-    NL("Kies een gekoppelde, gereedstaande Vulkan-worker met een compatibele build "
-       "en een niet-NVIDIA-GPU. Deze keuze geldt alleen voor deze trainingsrun."),
-    RU("Выберите сопряжённый, готовый Vulkan-воркер с совместимой сборкой "
-       "и не-NVIDIA GPU. Выбор действует только для этого запуска обучения."),
-    TR("Eşleştirilmiş, hazır, derleme uyumlu ve NVIDIA dışı GPU kullanan bir "
-       "Vulkan çalışanı seçin. Bu seçim yalnızca bu eğitim çalıştırması içindir."));
+    KO("페어링되어 있고 준비 상태이며 빌드가 호환되는 Vulkan 워커를 "
+       "선택합니다. 이 선택은 이번 학습에만 적용됩니다."),
+    DE("Wählen Sie einen gekoppelten, bereiten Vulkan-Worker mit passendem Build. "
+       "Die Auswahl gilt nur für diesen Trainingslauf."),
+    FR("Choisissez un nœud Vulkan associé, prêt et compatible avec cette version. "
+       "Ce choix ne vaut que pour cet entraînement."),
+    ES("Elija un trabajador Vulkan vinculado, listo y compatible con esta compilación. "
+       "La elección solo afecta a este entrenamiento."),
+    PT("Escolha um trabalhador Vulkan pareado, pronto e compatível com esta versão. "
+       "A escolha vale apenas para este treinamento."),
+    IT("Scegli un worker Vulkan abbinato, pronto e compatibile con questa build. "
+       "La scelta vale solo per questo addestramento."),
+    NL("Kies een gekoppelde, gereedstaande Vulkan-worker met een compatibele build. "
+       "Deze keuze geldt alleen voor deze trainingsrun."),
+    RU("Выберите сопряжённый, готовый Vulkan-воркер с совместимой сборкой. "
+       "Выбор действует только для этого запуска обучения."),
+    TR("Eşleştirilmiş, hazır ve derleme uyumlu bir Vulkan çalışanı seçin. "
+       "Bu seçim yalnızca bu eğitim çalıştırması içindir."));
 SS_MSG(remote_training_no_workers,
     EN("No eligible training workers are connected."),
     JA("利用可能な学習ワーカーが接続されていません。"),

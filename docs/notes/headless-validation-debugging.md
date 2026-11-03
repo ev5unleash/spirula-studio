@@ -6,8 +6,8 @@ desktop checks below are closed in [the root handoff](../../HANDOFF.md). This
 document retains the earlier failure analysis and reproduction record.
 
 The [backend support policy](../../AGENTS.md#backend-support-policy) excludes
-NVIDIA implementation and validation, including Vulkan on NVIDIA. Do not restart
-those lanes when resuming this work.
+CUDA implementation and validation. Do not restart those lanes when resuming
+this work.
 
 ## Resume outcome
 

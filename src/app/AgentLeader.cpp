@@ -3749,8 +3749,7 @@ struct LeaderServer::Impl final {
         std::string gpu = status.gpu;
         std::transform(gpu.begin(), gpu.end(), gpu.begin(),
             [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        return gpu.find("nvidia") == std::string::npos &&
-               gpu.find("vulkan") != std::string::npos;
+        return gpu.find("vulkan") != std::string::npos;
     }
 
     bool ReconstructionSessionStatus(const std::shared_ptr<Session>& session,
@@ -3858,8 +3857,7 @@ struct LeaderServer::Impl final {
         std::string gpu = status.gpu;
         std::transform(gpu.begin(), gpu.end(), gpu.begin(),
             [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        return gpu.find("nvidia") == std::string::npos &&
-               gpu.find("vulkan") != std::string::npos;
+        return gpu.find("vulkan") != std::string::npos;
     }
 
     bool TrainingSessionStatus(const std::shared_ptr<Session>& session,
@@ -4620,10 +4618,7 @@ struct LeaderServer::Impl final {
             std::find(status.capabilities.begin(), status.capabilities.end(),
                       wire::Capability::Feature) == status.capabilities.end())
             return false;
-        std::string gpu = status.gpu;
-        std::transform(gpu.begin(), gpu.end(), gpu.begin(),
-            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        return gpu.find("nvidia") == std::string::npos;
+        return true;
     }
 
     bool FeatureSessionStatus(const std::shared_ptr<Session>& session,
@@ -4664,15 +4659,6 @@ struct LeaderServer::Impl final {
                 else if (std::find(status.capabilities.begin(), status.capabilities.end(),
                                    wire::Capability::Feature) == status.capabilities.end())
                     reason = "worker does not advertise feature capability";
-                else {
-                    std::string gpu = status.gpu;
-                    std::transform(gpu.begin(), gpu.end(), gpu.begin(),
-                        [](unsigned char ch) {
-                            return static_cast<char>(std::tolower(ch));
-                        });
-                    if (gpu.find("nvidia") != std::string::npos)
-                        reason = "NVIDIA workers are not eligible for feature shards";
-                }
                 if (queued && !reason.empty()) {
                     std::string ignored;
                     if (!SetFeatureStateLocked(*attempt,

@@ -742,7 +742,7 @@ wire::Status feature_worker_status() {
     status.build = "unknown";
 #endif
     status.platform = "loopback";
-    status.gpu = "AMD Vulkan loopback";
+    status.gpu = "NVIDIA Vulkan loopback";
     return status;
 }
 
@@ -1040,7 +1040,7 @@ wire::Status reconstruction_worker_status() {
     status.capabilities = {wire::Capability::Reconstruction};
     status.build = agent::ReconstructionBuildIdentity();
     status.platform = "loopback";
-    status.gpu = "AMD Vulkan loopback";
+    status.gpu = "NVIDIA Vulkan loopback";
     return status;
 }
 
@@ -1363,7 +1363,7 @@ wire::Status training_worker_status() {
     status.build = "unknown";
 #endif
     status.platform = "loopback";
-    status.gpu = "AMD Vulkan loopback";
+    status.gpu = "NVIDIA Vulkan loopback";
     return status;
 }
 

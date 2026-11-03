@@ -35,7 +35,7 @@ instructions are not replacement policy.
 **Spirula Studio**, a 3D Gaussian Splatting trainer, formerly spirulae-splat.
 It began as a Nerfstudio/gsplat fork and is now a **standalone C++ codebase**:
 one executable, `spirula`, with Vulkan via Slang as the actively supported
-compute backend. Legacy CUDA code remains in the tree, but NVIDIA support is
+compute backend. Legacy CUDA code remains in the tree, but the CUDA backend is
 deprecated. There is no Python package, no pybind module and no PyTorch anywhere —
 the trainer, dataset parsers, viewer, resume, meshing and eval are all native.
 
@@ -44,21 +44,21 @@ The repository directory keeps the old name (the GitHub Pages URL under
 
 ## Backend support policy
 
-**NVIDIA support is deprecated. Stop NVIDIA-specific implementation, debugging,
-testing, benchmarking, optimization and compatibility work.** This includes both
-the CUDA backend and Vulkan execution on NVIDIA hardware. Do not build CUDA, run
-NVIDIA validation, generate new CUDA reference dumps, or make NVIDIA/CUDA checks
-a completion requirement unless the user explicitly re-enables that work.
+**The CUDA backend is deprecated. Stop CUDA implementation, debugging, testing,
+benchmarking, optimization and compatibility work.** Do not build CUDA, generate
+new CUDA reference dumps, or make CUDA checks a completion requirement unless
+the user explicitly re-enables that work.
 
-Active development and GPU validation target **Vulkan on non-NVIDIA hardware**.
-CPU-only/headless checks remain in scope. An unavailable or failing supported GPU
-lane must be reported truthfully; do not substitute an NVIDIA run for acceptance.
+Vulkan is the supported backend on every GPU vendor, NVIDIA included; keep
+Vulkan work vendor-agnostic. Active development and GPU validation target
+**Vulkan on any supported GPU**. CPU-only/headless checks remain in scope. An
+unavailable or failing GPU lane must be reported truthfully.
 
 Keep existing legacy code unless its removal is explicitly requested. Shared
 source and codegen changes required by the active Vulkan path remain allowed;
-they do not require a parallel CUDA implementation or NVIDIA verification.
-This policy supersedes older two-backend and CUDA/NVIDIA validation requirements
-in other plans, skills and documentation.
+they do not require a parallel CUDA implementation or CUDA verification.
+This policy supersedes older two-backend, CUDA-validation and non-NVIDIA-only
+requirements in other plans, skills and documentation.
 
 Direction of travel, so you don't push the wrong way:
 
@@ -316,12 +316,12 @@ constants, weights formats and pipeline policy stay in `sam/` (or the next
 
 Kernel-level changes must keep the active Vulkan implementation and launcher
 correct and include a relevant behavioral or numerical check on supported
-non-NVIDIA hardware. Use the existing shared Slang math and backend test patterns;
+Vulkan hardware. Use the existing shared Slang math and backend test patterns;
 do not add a duplicate implementation for test convenience.
 
-A matching CUDA implementation, CUDA build, NVIDIA hardware run or fresh
-CUDA-vs-Vulkan reference comparison is **not required and must not be undertaken**
-under the deprecated NVIDIA support policy above.
+A matching CUDA implementation, CUDA build or fresh CUDA-vs-Vulkan reference
+comparison is **not required and must not be undertaken** under the CUDA
+deprecation above.
 
 If the Vulkan side isn't ready, `tools/codegen/generate_vulkan_stubs.py` emits a throwing
 stub so the portable engine still links — that's a deliberate TODO marker, not
@@ -340,9 +340,9 @@ cmake -E chdir build_vulkan ctest -L headless --output-on-failure --no-tests=err
 
 Each `src/backend/tests/*.cpp` becomes an executable of the same name.
 `backend/tests/engine/*` drive the real engine end to end. Use relevant
-Vulkan-only checks on supported non-NVIDIA hardware for GPU changes.
+Vulkan-only checks on supported hardware for GPU changes.
 `docs/testing.md` describes the runners and retained parity tooling; its legacy
-CUDA/NVIDIA instructions are superseded by the support policy above.
+CUDA instructions are superseded by the support policy above.
 
 ## Comments — write fewer, and shorter
 

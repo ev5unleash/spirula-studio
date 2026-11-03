@@ -29,7 +29,7 @@ This is deliberately not distributed bundle adjustment or distributed training. 
 - Exactly one coordinator owns a mutable reconstruction workspace. Workers never write into its feature directory, match database, resume journal, or sparse output.
 - Prepare source frames, names, masks, and capture metadata before freezing the work plan. Do not independently resample the same source video on each worker.
 - Support existing extractor families when their modules/models are available. Pin model content, not just model filenames. Use existing model acquisition/licensing policy; do not bundle weights into work packages.
-- GPU policy remains Vulkan on non-NVIDIA hardware. Do not use CUDA or NVIDIA for this campaign. Keep `SS_ENABLE_PATENTED=OFF`.
+- GPU policy is Vulkan on any vendor's GPU, NVIDIA included. Do not use CUDA for this campaign. Keep `SS_ENABLE_PATENTED=OFF`.
 - No runtime Python, database service, message broker, generic DAG engine, new mapper, or custom remote process launcher.
 
 ## 2. Implementation baseline and ownership
@@ -485,15 +485,15 @@ to reconfirm the report. The headless result is not native-video acceptance.
 
 ### Completed: Matroska presentation ordering
 
-The contract, synthetic fixture set, source correction, supported non-NVIDIA
-Vulkan Video run, and real extraction/provenance handoff are complete. The
+The contract, synthetic fixture set, source correction, AMD Vulkan Video
+run, and real extraction/provenance handoff are complete. The
 frozen timing and decoded-luma oracles pass on the selected AMD device.
 
 Keep `SS_ENABLE_PATENTED=OFF` by default. This native-video item is separate from
 ordinary ffmpeg-backed preparation and extraction-shard acceptance; it does not
 make patented decoding a requirement for those workflows. Any later native run
-must be explicitly opted in on supported non-NVIDIA Vulkan hardware. No CUDA or
-NVIDIA work is authorized by this status update.
+must be explicitly opted in on supported Vulkan hardware. No CUDA work is
+authorized by this status update.
 
 #### Source boundary and ownership
 
@@ -575,7 +575,7 @@ and [`cmake/SsTests.cmake`](../../cmake/SsTests.cmake) owns CTest registration.
 `gpu;native_video` labels plus the shared `training_gpu` resource lock.
 
 After the contract and fixture are ready, use the dev build entrypoint with an
-explicit `SS_ENABLE_PATENTED=ON` opt-in and select a supported non-NVIDIA Vulkan
+explicit `SS_ENABLE_PATENTED=ON` opt-in and select a supported Vulkan
 video device. An absent fixture, unavailable decoder/device, skipped test, or
 empty test selection is **unverified**, not a pass. Keep a native-fixture result
 separate from ordinary headless results. Restore `SS_ENABLE_PATENTED=OFF`
@@ -676,7 +676,7 @@ open.
    subsequent rebuild cannot silently change the control or worker binary.
 3. Bind coordinator **C** and a second physical host **W**. C may also execute
    shard 0; W executes shard 1. Prefer the existing local AMD lane for C.
-   Use supported non-NVIDIA Vulkan devices. Record physical
+   Use supported Vulkan devices. Record physical
    device UUID, name, driver, relevant capabilities and the actual selected
    device for each participating runtime; host ordinals are not portable.
    Retain the existing CPU BA fallback when a Vulkan capability is unavailable.

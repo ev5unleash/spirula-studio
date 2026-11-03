@@ -15,7 +15,7 @@ No next-session work remains from this handoff. The accepted scope superseded
 the unchecked exhaustive UI scenarios below rather than claiming each one was
 replayed. Production seams, retained regressions, supported-device execution,
 and the required visible desktop behavior now provide the accepted evidence.
-CUDA/NVIDIA validation is outside this continuation.
+CUDA validation is outside this continuation.
 
 ## Relevant files
 

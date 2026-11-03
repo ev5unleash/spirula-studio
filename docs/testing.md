@@ -4,9 +4,9 @@ Use CTest's `headless` label for the ordinary post-build feedback loop. GPU
 integration and native parity tests are separate gates; desktop rendering and
 input still require the real application.
 
-**Support policy:** NVIDIA support is deprecated, including CUDA and Vulkan on
-NVIDIA GPUs. Do not run or extend those lanes unless explicitly re-enabled by
-the user. Active GPU checks use Vulkan on non-NVIDIA hardware; CPU-only checks
+**Support policy:** the CUDA backend is deprecated. Do not run or extend CUDA
+lanes unless explicitly re-enabled by the user. Active GPU checks use Vulkan
+on any vendor's GPU, NVIDIA included; CPU-only checks
 remain supported. Historical cross-backend results below are reference material,
 not current acceptance requirements. See [AGENTS.md](../AGENTS.md).
 
@@ -46,10 +46,10 @@ job-owned `Testing/` directory on failure. Fast/worker/GPU outer timeouts are
 
 ## Real training lifecycle
 
-After building Vulkan, explicitly select a compatible non-NVIDIA device:
+After building Vulkan, explicitly select a compatible device:
 
 ```bat
-rem Prefer the non-NVIDIA device UUID printed by the device listing.
+rem Use a device UUID printed by the device listing.
 set SS_TEST_DEVICE=uuid:YOUR_DEVICE_UUID
 cmake -E chdir build_vulkan ctest -L gpu --output-on-failure --no-tests=error
 ```
@@ -99,9 +99,9 @@ scalar per camera, and the no-GT sentinels passing through untouched).
 sort/scan).
 
 **Historical reference-generation workflow — not an active validation requirement.**
-The same source can still build under both backends, but CUDA/NVIDIA execution
+The same source can still build under both backends, but CUDA execution
 is deprecated. The following recipe documents existing reference provenance;
-do not run its CUDA step or regenerate NVIDIA references under the current policy.
+do not run its CUDA step or regenerate CUDA references under the current policy.
 
 ```bash
 # on the CUDA machine
@@ -170,7 +170,7 @@ Each `.cpp` becomes an executable of the same base name in `build_vulkan/`
 ### Historical cross-machine / cross-vendor runs
 
 The following transfer procedure describes how existing CUDA references were
-produced. It is historical, not a request to run NVIDIA validation:
+produced. It is historical, not a request to run CUDA validation:
 
 1. Transfer a matching `slangc` to the target and point `-DSS_SLANGC=` at
    it — SPIR-V is compiled at build time and never committed, so the target
@@ -271,16 +271,16 @@ collection and replan-adoption contracts without a GPU. `scheduler_test`
 exercises real `sfm-extract` ordering and reload, while
 `scheduler_result_test` rejects invalid extraction results before a dependent
 phase can run. The desktop shard count, status, cancellation and restart paths
-still require D2 on a supported non-NVIDIA Vulkan device.
+still require D2 on a supported Vulkan device.
 
 ## What to run before calling a change done
 
 | change | gate |
 |---|---|
-| any kernel | Vulkan build + relevant behavioral/numerical check on supported non-NVIDIA hardware |
-| engine logic | Vulkan build + relevant real-engine workload on supported non-NVIDIA hardware |
+| any kernel | Vulkan build + relevant behavioral/numerical check on supported Vulkan hardware |
+| engine logic | Vulkan build + relevant real-engine workload on supported Vulkan hardware |
 | config field | add the row in `src/config/TrainConfig.h`; check `spirula train --help` and the GUI's All Options editor |
-| training-loop logic | `step_config_test`, then `cli_training_smoke` on supported non-NVIDIA Vulkan hardware |
+| training-loop logic | `step_config_test`, then `cli_training_smoke` on supported Vulkan hardware |
 | build system | affected supported Vulkan modes in [build.md](build.md) |
 | a comment you wrote | `python3 tools/check_comment_length.py` — the build runs it anyway ([lints](build.md#lints)) |
 | `SS_FILE` or `SS_SOURCE_ROOT` | `source_path` on each supported host toolchain |

@@ -257,8 +257,8 @@ std::vector<LocalDevice> approved_devices(const Config& config,
     std::vector<LocalDevice> approved;
     for (const std::string& allowed : config.allowed_vulkan_uuids) {
         for (const VkDeviceRecord& device : devices) {
-            if (!device.usable || device.props.vendorID == 0x10de ||
-                device.type == "cpu" || device.type == "other")
+            if (!device.usable || device.type == "cpu" ||
+                device.type == "other")
                 continue;
             const std::string selector =
                 spirula::vkselect::selectorFor(device);
@@ -275,7 +275,7 @@ std::vector<LocalDevice> approved_devices(const Config& config,
     if (!approved.empty()) return approved;
     reason = devices.empty()
                  ? "no Vulkan compute device is available"
-                 : "no usable non-NVIDIA Vulkan device matches worker policy";
+                 : "no usable Vulkan device matches worker policy";
     return {};
 #else
     (void)config;
