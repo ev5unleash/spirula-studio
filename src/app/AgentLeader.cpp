@@ -3746,10 +3746,7 @@ struct LeaderServer::Impl final {
             std::find(status.capabilities.begin(), status.capabilities.end(),
                       wire::Capability::Reconstruction) == status.capabilities.end())
             return false;
-        std::string gpu = status.gpu;
-        std::transform(gpu.begin(), gpu.end(), gpu.begin(),
-            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        return gpu.find("vulkan") != std::string::npos;
+        return true;
     }
 
     bool ReconstructionSessionStatus(const std::shared_ptr<Session>& session,
@@ -3854,10 +3851,7 @@ struct LeaderServer::Impl final {
             std::find(status.capabilities.begin(), status.capabilities.end(),
                       wire::Capability::Training) == status.capabilities.end())
             return false;
-        std::string gpu = status.gpu;
-        std::transform(gpu.begin(), gpu.end(), gpu.begin(),
-            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        return gpu.find("vulkan") != std::string::npos;
+        return true;
     }
 
     bool TrainingSessionStatus(const std::shared_ptr<Session>& session,

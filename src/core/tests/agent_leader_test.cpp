@@ -742,7 +742,7 @@ wire::Status feature_worker_status() {
     status.build = "unknown";
 #endif
     status.platform = "loopback";
-    status.gpu = "NVIDIA Vulkan loopback";
+    status.gpu = "NVIDIA GeForce RTX 3060";
     return status;
 }
 
@@ -1040,7 +1040,7 @@ wire::Status reconstruction_worker_status() {
     status.capabilities = {wire::Capability::Reconstruction};
     status.build = agent::ReconstructionBuildIdentity();
     status.platform = "loopback";
-    status.gpu = "NVIDIA Vulkan loopback";
+    status.gpu = "NVIDIA GeForce RTX 3060";
     return status;
 }
 
@@ -1363,7 +1363,7 @@ wire::Status training_worker_status() {
     status.build = "unknown";
 #endif
     status.platform = "loopback";
-    status.gpu = "NVIDIA Vulkan loopback";
+    status.gpu = "NVIDIA GeForce RTX 3060";
     return status;
 }
 
@@ -1967,7 +1967,7 @@ int run_reconstruction_roundtrip(const fs::path& root) {
     if (!channel) return 1;
     ReconstructionWorker fake(std::move(*channel), worker_root / "artifacts", budget);
     check(fake.Start(),
-          "worker advertises the exact build and supported AMD Vulkan capability");
+          "worker advertises the exact build and Vulkan reconstruction capability");
     if (!wait_for_snapshot(*server, worker_id, true, true)) {
         check(false, "reconstruction worker becomes dispatch-eligible");
         return 1;
@@ -2116,7 +2116,7 @@ int run_training_roundtrip(const fs::path& root) {
     if (!channel) return 1;
     TrainingWorker interrupted(std::move(*channel), worker_root / "artifacts", budget);
     check(interrupted.Start(),
-          "advertises exact-build Training capability on AMD Vulkan");
+          "advertises exact-build Training capability on Vulkan");
     if (!wait_for_snapshot(*server, worker_id, true, true)) {
         check(false, "training worker becomes dispatch eligible");
         return 1;

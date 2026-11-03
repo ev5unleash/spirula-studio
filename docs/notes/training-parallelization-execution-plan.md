@@ -13,7 +13,7 @@ the [investigation report](training-investigation-report.md) and its [portfolio 
 Execution handoff
 Goal: Find which ways of parallelizing Spirula training give real gains: more trainings per day, and/or one training
   reaching native quality sooner. Test each proposed path to a decision without beating a dead horse.
-Active phase: Phase 0 (prerequisites); 0.1 and 0.2 are done.
+Active phase: Phase 0 (prerequisites); 0.1, 0.2 and 0.4 are done.
 Done when: tracks H, B, R, BR, S, T and C each have a terminal ledger entry (ADOPT, CLOSE with the named kill
   criterion, or BLOCKED with the named blocker), and the Phase 3 summary is written in this file.
 Acceptance and evidence: the quality, speed and validity rules under "Ground rules"; one folder per run under the
@@ -22,11 +22,11 @@ Authority (owner, 2026-11-02): run this plan end to end within its budgets; run 
   2x RTX 3060 (AGENTS.md amended); commit locally; old master superseded; light protocol; margins per decision 4.
 Exclusions: CUDA; push, PR or upstream merge; changing shipped defaults; productizing outside the branches named here;
   reopening a closed path without new evidence; any host change other than the owner actions in 0.6.
-Prerequisites: dataset location (0.4).
+Prerequisites: none; 0.6 needs owner actions only if the two cards do not match.
 Stop and ask Evan: GPU or engineering budget exhausted; any change to a margin, threshold, kill criterion or arm
   recipe; an authority or policy gap; a host change beyond 0.6; a problem still unsolved after the escalation
   ladder (two failed attempts per rung: task -> expert -> expert-max).
-Readiness: PARTLY READY. 0.3, 0.5 and 0.7 can start now; 0.4 and everything after it need the dataset location.
+Readiness: READY. The rest of Phase 0 (0.3, 0.5–0.7) needs no owner input.
 ```
 
 ## Owner decisions, 2026-11-02
@@ -56,6 +56,7 @@ Each entry is at most 120 words: change, authority, result, evidence, rollback.
 | 2026-11-02 | Decisions 5–8. `AGENTS.md` and `docs/testing.md` now deprecate CUDA only; Vulkan on NVIDIA is supported. NVIDIA refusals removed from the remote-worker device filter, leader admission and GUI worker lists (`AgentFeatureWorker.cpp`, `AgentLeader.cpp`, `GuiApp.cpp`), the worker-picker text in 13 languages, and `sfm_bounded_schur_test`; `agent_leader_test` fixtures now report an NVIDIA GPU. Verification: see the next entry. Rollback: revert those files. |
 | 2026-11-02 | Verification of decisions 5–8: incremental Vulkan build (GUI on) passed; headless suite 38/38 passed, including `agent_leader_test` with workers reporting an NVIDIA GPU for feature, reconstruction and training; `sfm_bounded_schur_test` passed on an RTX 3060 (vendor 0x10de). Font coverage and the comment budget pass. `check_i18n.sh` and `check_private_paths.sh` fail only on pre-existing lines this change did not touch. Not exercised: the GUI worker lists and a real remote worker. |
 | 2026-11-02 | Owner: fix the older notes and project memory; git identity ev5unleash <ev5unleash@gmail.com>, set repo-local. Older notes now state the amended policy (`HANDOFF.md`, the device-scheduling, dataset-creation, headless-testing, headless-debugging and remote-worker notes, plus the report packet's overview, readiness chapter and source README); supersession banners added to the report and readiness chapter; packet `--verify-only` still passes. Project memory names this plan and the amended policy. Commits: worktree WIP `b2aa6aaf`, policy `91a2eea7`, then the report packet with this plan. No push. |
+| 2026-11-02 | Owner: reuse the earlier dataset; 0.4 done (see 0.4). The old "2880² inputs" note was wrong: 537 views are 3840², and mixed sizes keep FPBO. Owner: admit remote workers on a Vulkan test, not a name. The leader (`SupportsReconstructionBuild`, `SupportsTrainingBuild`) and the GUI's training and reconstruction worker lists required "vulkan" in the GPU name, which real device names lack; they now rely on the Reconstruction and Training capabilities, which a worker advertises only after its Vulkan probe approves a device (`approved_devices`). `agent_leader_test` now reports "NVIDIA GeForce RTX 3060": it failed before the fix (neither worker became eligible) and passes after; headless suite 38/38. Not exercised: a real remote worker, the GUI lists. |
 
 **Defaults** (proposed by the planner, approved by the owner 2026-11-02):
 - **Execution base:** clean commit `18be06c` on a new branch `investigation/parallel-training`.
@@ -119,7 +120,7 @@ Each entry is at most 120 words: change, authority, result, evidence, rollback.
 
 ## Phase 0: prerequisites
 
-Status: IN PROGRESS; 0.1 and 0.2 done.
+Status: IN PROGRESS; 0.1, 0.2 and 0.4 done.
 
 **0.1 Policy (P0). Done 2026-11-02.** Option (a): `AGENTS.md` now deprecates only CUDA and supports Vulkan on any
 vendor, NVIDIA included (decision 5).
@@ -144,13 +145,16 @@ the linked worktrees. Local commits, no push:
 - **Why not this checkout.** It is 168 commits behind upstream/master. It lacks progressive resolution and the perf
   CSV, and the prior batch-two evidence came from the newer tree.
 
-**0.4 Dataset (owner gives the location; agent checks).**
-- Use the 1,083-view reconstruction named in the Oct 21 gate: 2880² inputs, 975 training and 108 held-out views with
-  `--eval-mode fraction`.
-- Record its path, file count and bytes in the private run index only.
-- Confirm that all training views share one image size. Otherwise FPBO turns off at batch sizes above 1
-  (`_resolve_split_vs_fpbo` in `EngineDataManager.cpp`).
-- If the dataset is unavailable, the owner names a replacement with at least 100 held-out views before Phase 1.
+**0.4 Dataset. Done 2026-11-02.**
+- The dataset the earlier runs used; its path is in the private run index (`training-parallelization/run-index.md`
+  under the evidence root).
+- COLMAP model: 1,083 registered views from four thin-prism fisheye cameras. Two cameras are 3840² (537 views) and
+  two are 2880² (546 views); 1,104 JPEGs, 1.37 GB.
+- `--eval-mode fraction` gives 975 training and 108 held-out views.
+- Mixed sizes keep FPBO. A batch comes from one same-size group (`build_index_groups_member` in `DataManager.cpp`), and
+  with `warp_to_pinhole` off each fisheye renders in one pass. FPBO turns off only under `split_batch` at batch sizes
+  above 1, hence `--split-batch 0` in the batch-two arms.
+- If the dataset becomes unavailable, the owner names a replacement with at least 100 held-out views before Phase 1.
 
 **0.5 Scorer (agent).**
 - **Update `reference/python/quality_gate.py`** to implement:
