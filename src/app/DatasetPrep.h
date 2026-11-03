@@ -1,18 +1,23 @@
 #pragma once
 
-// DatasetPrep prepares image datasets shared by the built-in and COLMAP SfM
-// paths: frame extraction, frame selection, track splitting, masking, and
-// resumable workspace handling.
-//
-// Built-in video/masking backends fall back to ffmpeg/Python when unavailable.
+// Dataset preparation shared by the built-in SfM and external COLMAP runners
+// and the headless worker: streaming frame selection, multi-lens captures,
+// masking and resume rules. Observers attach through DatasetPrepSinks.
+// SS_BUILD_SAM uses FrameExtract with native decode or software ffmpeg; builds
+// without it use disk candidates and fixed-area stencils. `Backends` says
+// which, so a caller can say so up front.
 
+#include "app/FfmpegVideo.h"
+#include "app/FrameClip.h"
 #include "app/FrameLook.h"
 #include "app/FrameMotion.h"
 #include "app/FrameMask.h"
+#include "app/FramePick.h"
 #include "app/Pano360.h"
-#include "app/ReconStamp.h"
+#include "app/Subprocess.h"
 #include "video/Demuxer.h"
 
+#include <cstddef>
 #include <algorithm>
 #include <cstdint>
 #include <atomic>
@@ -52,11 +57,29 @@ struct SubCamera {
     std::string camera_model;        // empty = the input's own
     float focal_factor = 0.0f;       // 0 = no focal prior
     int rig = 0;                     // see PrepInput::rig
+    bool rig_dual_fisheye = false;   // see PrepInput::rig_dual_fisheye
 };
 
 // A row's rig choice: nothing, the lenses of its own input, or one of the
 // shared letters that join rows across inputs (SfmRunner::build_rigs).
-inline constexpr int kRigNone = 0, kRigOwn = 1, kRigFirstShared = 2, kRigShared = 4;
+inline constexpr int kRigNone = 0, kRigOwn = 1, kRigFirstShared = 2;
+// How many letters the rig picker may offer; it shows one per two rows.
+inline constexpr int kRigShared = 32;
+
+// A, B, ... Z, AA, AB, ...
+inline std::string rig_letter(int letter) {
+    std::string s;
+    for (int n = letter + 1; n > 0; n = (n - 1) / 26)
+        s.insert(s.begin(), (char)('A' + (n - 1) % 26));
+    return s;
+}
+
+// PrepInput::fps for "every frame" -- a 0 there already means "^". Everywhere
+// else, a rate of 0 is every frame.
+inline constexpr float kFpsEveryFrame = -1.0f;
+
+// PrepInput::lut for "no LUT", where empty would find one (input_lut).
+inline constexpr const char* kLutNone = "none";
 
 // One picked video or photo folder. Jobs keep inputs together so their images
 // land in one reconstruction tree.
@@ -76,10 +99,33 @@ struct PrepInput {
     // Which rig this input's lenses belong to (kRig*). A multi-lens video
     // starts on its own; folders sharing a letter form one rig by file name.
     int rig = kRigNone;
+    // That rig's two folders are the back-to-back lenses of one dual-fisheye
+    // camera, so the reconstruction starts from their known relative rotation.
+    // Any row of the rig saying so is enough. A video's file says it itself.
+    bool rig_dual_fisheye = false;
     // Kept frames per second for THIS video; 0 takes the job's. A capture shot
     // as several clips is rarely shot at one pace, and a clip walked through
     // slowly wants fewer frames than the one that ran past the same wall.
     float fps = 0.0f;
+    // The part of this video extracted, seconds into it; `clip_end` 0 is the
+    // end.
+    double clip_start = 0.0, clip_end = 0.0;
+    bool clipped() const { return is_video && (clip_start > 0.0 || clip_end > 0.0); }
+    // The colour LUT baked into this video's frames as they are extracted: a
+    // spec (app/CubeLut.h), kLutNone, or empty for automatic (input_lut).
+    std::string lut;
+    // The built-in the file's own metadata asks for (app::detect_log_lut).
+    // Probed, never saved.
+    std::string lut_detected;
+    // Hand the reconstruction this input's frame order (SfmRunner::build_sequences).
+    // Off by default for videos too: off came out more accurate on captures
+    // with no repeated structure for the order to tell apart.
+    bool sequential = false;
+    // Whether the reconstruction reads this input's own sensors at all: a
+    // video's IMU and GPS track, or a photo's recorded attitude and EXIF GPS.
+    // How what is read is used is SfmJob's (sensor_gauge, metric_gps, ...).
+    bool use_imu = true;
+    bool use_gps = true;
     int video_tracks = 0;            // 0 = not probed yet
     // The camera folders found under this input, when it arrived with more
     // than one. Empty means the lens above describes all of it.
@@ -91,9 +137,15 @@ struct PrepInput {
     // Set instead when the file says it IS a 360 packing this build cannot
     // place, for the line that says its tracks are being left as they are.
     bool pano360_unsupported = false;
-    // Frame regions that are never scene, such as borders, rigs, or watermarks.
-    // Per-input geometry is resolved per camera folder so a dual-fisheye file
-    // can fit two circles.
+    // Fisheye circles packed into each frame of a .lrv / .prx / unstitched QooCam
+    // .mp4, or each .insp of a folder (app::packed_lens_count); two become cam0/, cam1/.
+    // 0 = not such an input, or not measured yet.
+    int packed_lenses = 0;
+    // The folder holds HEIC photos, which nothing downstream reads: they are
+    // converted whatever the import mode, so it cannot be read in place.
+    bool heif = false;
+    // Never-scene areas (fisheye border, watermark, rig). Per input because it
+    // describes a lens; a fitted border resolves per camera folder.
     app::FrameStencil stencil;
 };
 
@@ -114,6 +166,10 @@ inline int& group_rig(std::vector<PrepInput>& in, const CameraGroup& g) {
 }
 inline int group_rig(const std::vector<PrepInput>& in, const CameraGroup& g) {
     return g.sub < 0 ? in[g.input].rig : in[g.input].subcameras[(size_t)g.sub].rig;
+}
+inline bool& group_rig_dual_fisheye(std::vector<PrepInput>& in, const CameraGroup& g) {
+    return g.sub < 0 ? in[g.input].rig_dual_fisheye
+                     : in[g.input].subcameras[(size_t)g.sub].rig_dual_fisheye;
 }
 
 // Where a row's settings are stored.
@@ -158,6 +214,46 @@ inline constexpr int kNumPhotoImports = 4;
 // photometric loss can tell from sensor noise.
 inline constexpr int kPhotoJpegQuality = 95;
 
+// A stream descriptor is written once per original container; frame rows carry
+// only its numeric stream index.
+struct PrepStream {
+    std::string stream_id;
+    std::string media_type = "video";
+    std::string codec;
+    int32_t time_base_num = 0;
+    int32_t time_base_den = 0;
+};
+
+struct PrepFrameSource {
+    std::string output_name;  // normalized path relative to the image root
+    std::string output_source_id;
+    uint64_t export_ordinal = video::kUnknownOrdinal;
+    video::FrameTiming timing;
+};
+
+// A video's stem timing: fps 0 uses the source rate; a zero time_offset also
+// means the stems are absolute source indices rather than clip-relative.
+// `frames` and `streams` are the provenance rows of what was written.
+struct PrepCapture {
+    std::string subdir;
+    std::string path;
+    double fps = 0;
+    // Every track kept the same instants, so the frames of one stem are a rig.
+    bool lockstep = false;
+    // Seconds stem 0 stands for; legacy resampling starts at the clip's start.
+    double time_offset = 0;
+    std::string source_id;
+    std::vector<PrepStream> streams;
+    std::vector<PrepFrameSource> frames;
+    bool source_indices() const { return fps == 0.0 && time_offset == 0.0; }
+};
+
+
+// What the blur rule left out of images/, one path a line after a "# rule"
+// line: "- path" as the frames were made (it has no camera), a bare path when
+// moved aside since. A run that keeps the frames takes both out again.
+inline constexpr const char* kSkippedListFile = ".spirula-skipped";
+
 struct PrepJob {
     std::vector<PrepInput> inputs;   // in the order the user added them
     std::string workspace;           // output dataset dir (created)
@@ -166,6 +262,9 @@ struct PrepJob {
     // a mask prompt does not repeat extraction.
     bool redo_frames = false;
     bool redo_masks = false;
+    // The masks on disk are current (DatasetPlan.h): neither segmentation nor
+    // the stencil pass runs, so not one mask file is rewritten.
+    bool keep_masks = false;
     // The masks that came with the photos mark what to REMOVE, not what to
     // keep. Applied where those files are read, so everything this run writes
     // is in the one convention every reader uses (sfm/core/Mask.h).
@@ -176,7 +275,7 @@ struct PrepJob {
 
     // The device request for built-in decoding and masking: "auto", an ordinal,
     // a name substring or "uuid:<32 hex>". Frozen at the top of run(); a bad
-    // value fails the run. External Python masking does not read this.
+    // value fails the run.
     std::string device;
 
     // ---- video extraction ----
@@ -186,22 +285,53 @@ struct PrepJob {
 
     // Video frame extraction and selection policy.
     FrameSelectionSettings selection;
+    // Which chosen frames are left out after all (pick_rule below): blurred
+    // across more than `blur_px` pixels, or under `similar_bits` different
+    // from the last one kept (0 = off). Photographs too.
+    bool  skip_blurry = false;
+    float blur_px = 8.0f;
+    bool  blur_neighbour = true;
+    int   similar_bits = 0;
+    // The threshold is to be set at a pause, looking at the frames, rather
+    // than taken as it stands.
+    bool  blur_review = false;
+    // Frames left out stay in images_skipped/ beside images/. On by default:
+    // a threshold can then be eased without extracting again.
+    bool  keep_skipped = true;
+    // Stop once the frames are out and wait for run()'s `review_frames`: the
+    // screen is there to look at them. Not a setting; a batch never waits.
+    bool  review_frames = false;
+    // Not a setting: this run makes the frames step (DatasetPlan) rather than
+    // keeping an earlier run's. Kept photographs are not sorted again.
+    bool  make_frames = true;
+    // Not a setting either: the rule is applied to the frames where they lie
+    // (DatasetPrep::sort_frames), as StepPlan::sort says.
+    bool  sort_frames = false;
     // Turn every extracted frame by the rotation the capture asks for, so a
     // portrait clip lands upright and the written files need no metadata read
     // to be shown the right way up.
     bool  auto_rotate = true;
     bool  force_external_decode = false;
     std::string ffmpeg_exe = "ffmpeg";
+    // How the frames already on disk were cut from each video, from the
+    // workspace's record (DatasetPlan's recorded_captures). A run that keeps
+    // them reports these, not what its own settings would have made.
+    std::vector<PrepCapture> recorded_captures;
 
     // The photographs' colour space. Frames convert to sRGB before the
     // segmenter sees them, which is what it was trained on.
     std::string image_gamut;
     std::optional<bool> image_is_linear;
+    std::string image_exposure;      // --image-exposure: "", "auto" or stops
 
     // ---- masking ----
     bool mask_enable = false;
     std::string mask_prompt;         // "people; cars; ..."
     std::string mask_negative_prompt;
+    // What reconstruction skips and training keeps ("sky; cloud"): its own
+    // tree, feature_masks/, which SfM intersects with masks/. Needs a text
+    // model, and is run even over an input that brought its own masks.
+    std::string mask_feature_prompt;
     bool mask_keep_subject = false;  // prompt names what to KEEP, not remove
     // Share of its own size every matched object's boundary moves by before
     // the mask is written, so the PNGs on disk carry it. SIGNED as
@@ -226,23 +356,23 @@ struct PrepJob {
     // its own, and run() refuses the job rather than half-mask the capture.
     std::vector<MaskClick> mask_clicks;
 
-    // Built-in: a checkpoint file (ModelCache resolves it). External: the
-    // model name reference/scripts/mask.py understands.
+    // Checkpoint files (ModelCache resolves them), with the text detector when
+    // one is paired.
     std::string mask_model_path;
-    std::string mask_model_name = "sam2.1_hiera_large";
-    bool  force_external_masking = false;
-    std::string python_exe = "python3";
+    std::string mask_detector_path;
+    float mask_detector_threshold = 0.3f;   // sam::MaskOptions::detector_threshold
 };
 
-// The rate a row is actually extracted at. 0 means "the same as the row above",
-// which is how the lens column already spells a decision made once for a run of
-// clips; the first row falls back to the dataset's own rate.
+// The rate a row is actually extracted at (0 = every frame). A row's 0 means
+// "the same as the row above", as the lens column spells a decision made once
+// for a run of clips; the first row falls back to the dataset's own rate.
 inline float input_fps(const std::vector<PrepInput>& inputs, float dataset_fps,
                        size_t at) {
     for (size_t k = std::min(at, inputs.size() - (inputs.empty() ? 0 : 1)) + 1;
          k-- > 0;)
-        if (k < inputs.size() && inputs[k].fps > 0.0f) return inputs[k].fps;
-    return dataset_fps;
+        if (k < inputs.size() && inputs[k].fps != 0.0f)
+            return std::max(inputs[k].fps, 0.0f);
+    return std::max(dataset_fps, 0.0f);
 }
 
 // Rows extracted at one rate, named by the one that states it -- so an adaptive
@@ -251,7 +381,7 @@ inline float input_fps(const std::vector<PrepInput>& inputs, float dataset_fps,
 inline size_t fps_group(const std::vector<PrepInput>& inputs, size_t at) {
     size_t g = 0;
     for (size_t k = 1; k <= at && k < inputs.size(); k++)
-        if (inputs[k].fps > 0.0f) g = k;
+        if (inputs[k].fps != 0.0f) g = k;
     return g;
 }
 
@@ -266,19 +396,80 @@ inline float input_fps(const PrepJob& job, const PrepInput& in) {
     return input_fps(job.inputs, job.selection.video_fps, input_index(job, in));
 }
 
+// The LUT a row's frames go through, "" for none. Automatic is the file's own
+// detected LUT, else the nearest choice above; a detected one never carries
+// down -- a phone clip below a D-Log M one is not D-Log M.
+inline std::string input_lut(const std::vector<PrepInput>& inputs, size_t at) {
+    if (at >= inputs.size()) return {};
+    if (inputs[at].lut.empty() && !inputs[at].lut_detected.empty())
+        return inputs[at].lut_detected;
+    for (size_t k = at + 1; k-- > 0;)
+        if (!inputs[k].lut.empty())
+            return inputs[k].lut == kLutNone ? std::string() : inputs[k].lut;
+    return {};
+}
+
+inline std::string input_lut(const PrepJob& job, const PrepInput& in) {
+    return input_lut(job.inputs, input_index(job, in));
+}
+
+// The rule PrepJob's settings make (app/FramePick.h). Similar frames are one
+// of its settings: nothing is left out unless skip_blurry is on.
+inline app::PickRule pick_rule(const PrepJob& job) {
+    if (!job.skip_blurry) return {};
+    return app::PickRule{job.blur_px, job.blur_neighbour, job.similar_bits};
+}
+
+// The rule as kSkippedListFile's first line states it: what the frames on
+// disk are sorted by. Empty when it is off.
+inline std::string blur_rule_text(const PrepJob& job) {
+    if (!job.skip_blurry) return {};
+    char text[96];
+    std::snprintf(text, sizeof text, "blur=%g neighbour=%d similar=%d%s", job.blur_px,
+                  job.blur_neighbour ? 1 : 0, job.similar_bits,
+                  job.blur_review ? " by-hand" : "");
+    return text;
+}
+
+// No selection happens at all: no sharpness window, no motion plan.
+inline bool every_frame(const PrepJob& job, const PrepInput& in) {
+    return in.is_video && !(input_fps(job, in) > 0.0f);
+}
+
+// Nothing left for adaptive spacing to decide, which the panel warns about.
+inline bool all_videos_every_frame(const std::vector<PrepInput>& inputs,
+                                   float dataset_fps) {
+    bool any = false;
+    for (size_t i = 0; i < inputs.size(); i++) {
+        if (!inputs[i].is_video) continue;
+        if (input_fps(inputs, dataset_fps, i) > 0.0f) return false;
+        any = true;
+    }
+    return any;
+}
+
 // Images read where they are instead of gathered into the dataset's own
 // images/ (see DatasetPrep::run). Several inputs reconstruct from ONE image
 // tree, so there is nowhere for a second one to be read in place from.
 inline bool reads_photos_in_place(const std::vector<PrepInput>& inputs,
                                   PhotoImport mode) {
     return mode == PhotoImport::InPlace && inputs.size() == 1 &&
-           !inputs[0].is_video;
+           !inputs[0].is_video && inputs[0].packed_lenses == 0 && !inputs[0].heif;
 }
 
 // Where a job's images will be, before it has run: what PrepResult::image_dir
 // comes out as, for the panels that must read a dataset a previous run wrote.
 std::string planned_image_dir(const std::vector<PrepInput>& inputs,
                               const std::string& workspace, PhotoImport mode);
+
+#ifdef SS_BUILD_SAM
+inline constexpr bool kStreamingFrameExtraction = true;
+#else
+inline constexpr bool kStreamingFrameExtraction = false;
+#endif
+
+// The numbering that wrote a capture, independent of today's decoder/device.
+PrepCapture video_capture(const PrepJob& job, const PrepInput& in, bool source_indices);
 
 inline constexpr const char* kPrepProvenanceSchema =
     "spirula-prep-provenance-v1";
@@ -287,33 +478,6 @@ inline constexpr const char* kPrepProvenanceName =
 inline constexpr const char* kPrepProvenanceFile =
     ".spirula/prep-provenance.json";
 std::string prep_provenance_path(const std::string& workspace);
-
-// A stream descriptor is written once per original container; frame rows carry
-// only its numeric stream index.
-struct PrepStream {
-    std::string stream_id;
-    std::string media_type = "video";
-    std::string codec;
-    int32_t time_base_num = 0;
-    int32_t time_base_den = 0;
-};
-
-struct PrepFrameSource {
-    std::string output_name;  // normalized path relative to the image root
-    std::string output_source_id;
-    uint64_t export_ordinal = video::kUnknownOrdinal;
-    video::FrameTiming timing;
-};
-
-// A video the run extracted frames from, for the manifest's `captures`.
-struct PrepCapture {
-    std::string subdir;
-    std::string path;
-    double fps = 0;
-    std::string source_id;
-    std::vector<PrepStream> streams;
-    std::vector<PrepFrameSource> frames;
-};
 
 // Writes and verifies frame provenance. A reader never accepts a row whose
 // output bytes no longer match its recorded source identity.
@@ -338,6 +502,9 @@ struct PrepResult {
     // only where the run handed them on untouched; what it wrote itself is in
     // the usual convention and the readers need no flag.
     bool mask_dir_flipped = false;
+    // Absolute, "" when this run asked for none: PrepJob::mask_feature_prompt's
+    // masks, for feature extraction only. Never flipped.
+    std::string feature_mask_dir;
     int  n_images = 0;
     // images/ came out holding one sub-folder per camera -- several inputs, or
     // a multi-track video -- so intrinsics must not be shared across them.
@@ -373,44 +540,9 @@ inline PrepResult resolve_prep_outputs(
     return out;
 }
 
-// Everything that decides which pictures land in images/, and nothing that
-// decides what becomes of them: masking and the reconstruction stamp their own
-// settings, and folding those in would re-extract a video over a prompt.
-inline ReconStamp frames_stamp(const PrepJob& job) {
-    auto num = [](double v) {
-        char b[32];
-        std::snprintf(b, sizeof b, "%g", v);
-        return std::string(b);
-    };
-    ReconStamp st;
-    st.present = true;
-    st.engine = job.force_external_decode ? "ffmpeg" : "builtin";
-    st.args = {"--fps",         num(job.selection.video_fps),
-               "--adaptive",    job.selection.adaptive ? "1" : "0",
-               "--range",       num(job.selection.adaptive_range),
-               "--sharp",       num(job.selection.sharp_window),
-               "--minimum-sharpness", num(job.selection.minimum_sharpness),
-               "--rescue-frames",    num(job.selection.rescue_frames),
-               "--sync",        job.selection.sync_tracks ? "1" : "0",
-               "--max-frames",  num(job.selection.max_frames),
-               "--rotate",      job.auto_rotate ? "1" : "0",
-               "--photos",      num((int)job.photo_import),
-               "--360",         num((int)job.pano.mode),
-               "--360-size",    num(job.pano.size),
-               "--360-orient",  num(job.pano.yaw) + "," + num(job.pano.pitch) +
-                                    "," + num(job.pano.roll)};
-    for (const PrepInput& in : job.inputs) {
-        st.args.push_back("--input");
-        st.args.push_back(in.path);
-        st.args.push_back(in.subdir);
-        st.args.push_back(num(in.fps));
-    }
-    return st;
-}
 
-// Build capabilities that need no external tool or device context.
-// `*_reason` names the missing feature for diagnostics; `*_note` describes
-// the resulting user-visible behavior.
+// What this build can do in-process; `*_reason` names the missing option or
+// device feature for a log or tooltip, `video_note` what happens instead.
 struct Backends {
     // Build-level answers only. The runtime answers (can THIS device decode?)
     // are not here: probing them creates the inference context, which must wait
@@ -420,7 +552,6 @@ struct Backends {
     std::string video_note;
     bool builtin_masking = false;
     std::string masking_reason;
-    std::string masking_note;
 };
 // What this binary was built with. Creates no device, so it is safe on the UI
 // thread and before a GPU choice exists.
@@ -428,7 +559,7 @@ const Backends& backends();
 
 // Video container extensions the GUI offers, in the file dialog and for
 // drag-and-drop. Sized here so a range-for over it works from another TU.
-inline constexpr int kNumVideoExtensions = 13;
+inline constexpr int kNumVideoExtensions = 15;
 extern const char* const kVideoExtensions[kNumVideoExtensions];
 
 // Does this path name one of them? (Extension only; the file need not exist.)
@@ -439,25 +570,28 @@ bool is_dual_fisheye_path(const std::string& path);
 // A GoPro MAX .360 by its name. The packing itself is what probe_pano360
 // confirms; this only decides whether it is worth asking.
 bool is_pano360_path(const std::string& path);
+// An Insta360 .insp photo or .lrv / .prx proxy: one or two fisheye circles packed
+// into each frame, which PrepInput::packed_lenses counts.
+bool is_packed_lens_path(const std::string& path);
+
+// Two fisheye lenses back to back, as tracks or packed into one frame.
+inline bool is_dual_lens(const PrepInput& in) {
+    return is_dual_fisheye_path(in.path) || in.packed_lenses >= 2;
+}
+// A lens the default camera model does not fit.
+inline bool has_fisheye_lens(const PrepInput& in) {
+    return is_dual_fisheye_path(in.path) || is_packed_lens_path(in.path) ||
+           in.packed_lenses > 0;
+}
+// The lenses of the first .insp under `dir`, or 0 when it holds none.
+int probe_packed_lenses(const std::string& dir);
 
 // ---- the ffmpeg fallback, for callers that are not a preparation run -------
-//
-// Video probing used by previews and preparation. Only ffmpeg is assumed;
-// ffmpeg -i emits stream metadata even without an output file.
+// A capture's length and one frame of it, without the built-in decoder or a
+// run (app/FfmpegVideo.h).
 
-// What an external ffmpeg says about a video. A zero means it did not say.
-struct VideoFacts {
-    double duration = 0.0;    // seconds
-    double fps = 0.0;
-    long long frames = 0;     // duration * fps; the container's own count is
-                              // not printed by `ffmpeg -i`
-    int width = 0, height = 0;   // one frame, before any scaling
-    // One entry per video stream, in the order ffmpeg lists them, which is the
-    // order `[0:v:N]` and the built-in demuxer both number them by.
-    std::vector<std::pair<int, int>> tracks;
-};
-bool ffmpeg_probe_video(const std::string& ffmpeg_exe, const std::string& path,
-                        VideoFacts& out, const std::atomic<bool>& cancel);
+using app::VideoFacts;
+using app::ffmpeg_probe_video;
 
 // What one still has to reproduce of the run's own ffmpeg invocation.
 struct FfmpegStillOpts {
@@ -468,6 +602,9 @@ struct FfmpegStillOpts {
     // A 360 capture: both tracks are decoded and the overlap strips cut out,
     // so what lands in `out_path` is the EAC canvas (app::pano360_graph).
     app::Pano360Layout eac;
+    // The sync sample at or before `seconds` instead: one decode, for a thumbnail.
+    bool keyframe = false;
+    int max_side = 0;   // scaled down to fit a square this size; 0 = as decoded
 };
 
 // One frame, `seconds` into the file, written to `out_path` as a JPEG.
@@ -476,6 +613,13 @@ bool ffmpeg_extract_frame(const std::string& ffmpeg_exe, const std::string& vide
                           double seconds, const std::string& out_path,
                           const std::atomic<bool>& cancel,
                           const FfmpegStillOpts& opts = {});
+// Track `tracks[i]` to `out_paths[i]` from ONE run, so a rig's streams cost one
+// seek. `opts.track` is unused; a 360 canvas fills `out_paths[0]` alone.
+bool ffmpeg_extract_frames(const std::string& ffmpeg_exe, const std::string& video,
+                           double seconds, const std::vector<int>& tracks,
+                           const std::vector<std::string>& out_paths,
+                           const std::atomic<bool>& cancel,
+                           const FfmpegStillOpts& opts = {});
 
 // The 360 packing a video carries, asked of the built-in demuxer where there is
 // one and of ffmpeg otherwise, so the answer does not depend on the decode path
@@ -496,8 +640,15 @@ int probe_video_tracks(const std::string& ffmpeg_exe, const std::string& path,
 // dual-fisheye file or per view of a 360 plan, none for a single lens.
 std::vector<std::string> lens_dirs(const PrepJob& job, const PrepInput& in);
 
-// Resolve a picked folder to its image tree and matching mask tree. This
-// follows existing dataset conventions and accepts symlinked captures.
+// The frame sequences a `sequential` input is, as folders under images/: a
+// video's lens folders, or a photo folder -- one per top-level camera folder
+// when they nest (a/cam0, a/cam1, b), as a dataset made from several videos does.
+std::vector<std::vector<std::string>> input_sequences(const PrepJob& job,
+                                                      const PrepInput& in);
+
+// `picked`, `picked/images` or a dataset's images/ -> the folder to index and
+// its mask tree (`picked/masks` or a sibling masks/; "" when none). Walks
+// follow directory symlinks: either half may link into the raw capture.
 void resolve_photo_folder(const std::string& picked, std::string& images,
                           std::string& masks);
 
@@ -516,6 +667,11 @@ inline constexpr size_t kMaxCameraFolders = 64;
 // symlinks (a prepared capture's images/ is often a link into the raw one) and
 // stops at the first hit, so it is cheap enough for the UI thread.
 bool folder_has_images(const std::string& dir);
+// ... and a HEIC photo, on the same terms.
+bool folder_has_heif(const std::string& dir);
+
+// The photo extensions an input folder is indexed for.
+bool is_image_file(const std::filesystem::path& p);
 
 // Shallow check for an already reconstructed dataset. It routes UI drops; the
 // dataset readers remain responsible for full parse validation.
@@ -526,15 +682,28 @@ bool folder_looks_like_dataset(const std::string& dir);
 struct WorkspaceState {
     bool frames = false;    // images/ this run would extract into
     bool features = false;  // features/, matches.bin, database.db -- reusable
-    bool masks = false;     // masks/ this run would generate into
+    bool masks = false;     // masks/ or feature_masks/ this run would generate into
+    bool input_masks = false;  // masks an input came with (PrepInput::mask_dir)
     // A reconstruction any dataset reader can open: this run's own sparse/, or
-    // the transforms.json / Metashape export of a dataset that arrived
-    // finished. A run pointed at one ADDS to it rather than rebuilding it.
+    // the transforms.json, root-level COLMAP files or Metashape export of a
+    // dataset that arrived finished. A run pointed at one ADDS to it.
     bool model = false;
     bool geometry = false;  // normals/ or depths/, which a run adds to
-    // Whether the model's option stamp is present; without it reuse cannot
-    // compare the requested reconstruction settings.
-    bool recon_stamp = false;
+    bool dense = false;
+    // The folder says what built it (DatasetRecord.h).
+    bool record = false;
+    // features/ and matches.bin under the signatures `spirula sfm` checks
+    // before reusing them, and the journal of a matching it did not finish.
+    bool extracted = false, matched = false, matching_part = false;
+    // The image folder the extraction signed, absolute: a moved dataset's
+    // features are extracted again.
+    std::string extracted_images;
+    // sparse/0 aligned to laser scans by `spirula lidar`, and with what.
+    bool aligned = false;
+    std::vector<std::string> aligned_clouds;
+    bool aligned_kept_frame = false;
+    // blur_rule_text of the rule the frames are sorted by; "" for none.
+    std::string sorted_rule;
     // Something a resumed run can pick up instead of redoing.
     bool resumable() const { return frames || features || masks; }
 };
@@ -567,6 +736,9 @@ struct PrepFrame {
     const uint8_t* rgb = nullptr;
     int width = 0, height = 0;
     const uint8_t* mask = nullptr;
+    // PrepJob::mask_feature_prompt's mask, for feature extraction alone.
+    std::string feature_mask_path;
+    const uint8_t* feature_mask = nullptr;
     video::FrameTiming timing;
 };
 
@@ -576,8 +748,11 @@ struct PrepScanRow {
     int64_t frames = 0;
 };
 
-// Optional execution observers. The core never owns a GUI object; sinks may
-// forward these events to a progress view or a film reel.
+class PickSheet;
+
+// Optional observers; the core never owns a GUI object. `relist` replaces the
+// listed frames (name, image_path) after moves/splits. `picks` is the review
+// sheet re-sorted after the run; null keeps the blur rule's first verdicts.
 struct DatasetPrepSinks {
     std::function<void(Stage, const std::string&, bool)> log;
     std::function<void(Stage, const std::string&)> enter;
@@ -591,7 +766,26 @@ struct DatasetPrepSinks {
     std::function<void(size_t, const std::vector<FrameSegmentSpan>&)> scan_spans;
     std::function<void(size_t, const FramePlan&, int64_t)> scan_plan;
     std::function<void(size_t, const FrameSelectionDecision&)> scan_decision;
+    std::function<void(std::vector<PrepFrame>)> relist;
+    // The frames that have a mask or a feature mask, once masking is done.
+    std::function<void(std::vector<PrepFrame>)> relist_masks;
+    PickSheet* picks = nullptr;
 };
+
+// The correction editor's layer folder (app/MaskLayer.h), which a finished
+// dataset carries beside images/ and masks/ and which holds PNGs.
+bool is_mask_edits_folder(const std::string& path);
+
+// Where PrepJob::mask_feature_prompt's masks go, beside masks/ and mirroring it.
+inline constexpr const char* kFeatureMaskDirName = "feature_masks";
+bool is_feature_mask_folder(const std::string& path);
+
+// After PrepResult::frames_rebuilt: features/, matches.bin and the resume
+// signatures describe the old frames, and the signature cannot see that.
+void discard_rebuilt_frame_intermediates(const std::string& workspace);
+
+// The record of what built a dataset folder (app/DatasetRecord.h).
+inline constexpr const char* kDatasetRecordFile = ".spirula-dataset.json";
 
 // One tally spans all inputs so a multi-input step does not rewind its bar.
 // Totals begin as estimates and settle to produced counts.
@@ -618,12 +812,17 @@ class DatasetPrep {
 public:
     DatasetPrep(const std::atomic<bool>& cancel, DatasetPrepSinks sinks = {})
         : _sinks(std::move(sinks)), _cancel(cancel) {}
-    // Called before masking so UI edits to mask options are applied after frame
-    // extraction has completed.
+
+    // Called once, immediately before masking starts, and free to replace the
+    // job's mask_* fields with the screen's -- so masking stays editable while
+    // frames are extracted -- and to decide redo_masks / keep_masks.
     using RefreshFn = std::function<void(PrepJob&)>;
+    // Called as the frames, then the masks, are finished.
+    using DoneFn = std::function<void(Stage, const PrepJob&)>;
 
     bool run(const PrepJob& job, PrepResult& out, std::string& error,
-             const RefreshFn& refresh_masks = {});
+             const RefreshFn& refresh_masks = {}, const DoneFn& done = {},
+             const RefreshFn& review_frames = {});
 
     static int count_images(const std::string& dir, const std::string& skip = "");
     static bool first_image_dims(const std::string& dir, int& w, int& h);
@@ -641,12 +840,18 @@ private:
 
     // False with `error` set on failure ("cancelled" when the token was set).
     bool extract_video(const PrepJob& job, const PrepInput& in,
-                       const std::string& images, const std::string& masks,
-                       PrepResult& out, bool& masked, std::string& error);
-    bool extract_video_builtin(const PrepJob& job, const PrepInput& in,
-                               const std::string& source_id,
-                               const std::string& images,
-                               PrepResult& out, std::string& error);
+                       const std::string& images, PrepResult& out,
+                       std::string& error);
+#ifdef SS_BUILD_SAM
+    bool extract_video_streaming(const PrepJob& job, const PrepInput& in,
+                                 const std::string& source_id,
+                                 const std::string& images,
+                                 PrepResult& out, std::string& error);
+#else
+    // The row's LUT appended to an ffmpeg filter chain, once the file has been
+    // read as one; false with `error` set when it cannot be.
+    bool append_lut_filter(const PrepJob& job, const PrepInput& in,
+                           std::string& chain, std::string& error);
     bool extract_video_ffmpeg(const PrepJob& job, const PrepInput& in,
                               const std::string& source_id,
                               const std::string& images,
@@ -658,51 +863,52 @@ private:
                             const std::string& source_id,
                             const std::string& images,
                             PrepCapture& capture, std::string& error);
+#endif
+    // A packed video's frames, written whole into `images`, cut into one
+    // folder per lens. Each frame goes once its lenses are written, so a
+    // resumed run finishes an interrupted pass.
+    bool split_packed_frames(const PrepInput& in, const std::string& images,
+                             PrepResult& out, std::string& error);
     // Photos into the dataset's own images/<subdir>, by whichever of
     // PhotoImport the job asked for -- and the masks they came with into the
     // matching masks/<subdir>, so the two trees still mirror each other.
+    bool judge_photos(const PrepJob& job, const PrepInput& in, const std::string& images,
+                      std::string& error);
+    bool sort_frames(const PrepJob& job, const PrepInput& in, const std::string& images,
+                     std::string& error);
     bool gather_photos(const PrepJob& job, const PrepInput& in,
                        const std::string& images, const std::string& masks,
                        bool& have_masks, std::string& error);
-    // Generate masks per input so memory banks and clicks never cross captures.
-    // `folded` reports whether the input stencil was applied during generation.
+    // ONE input's masks, so a memory bank or a click never crosses captures.
+    // `folded`: its stencil went in as they were made, sparing apply_stencil a
+    // re-encode. `train` false writes only `feature_masks` ("" for none).
     bool generate_masks(const PrepJob& job, const PrepInput& in,
-                        const std::string& images, const std::string& images_rel,
-                        const std::string& masks, const std::string& masks_rel,
+                        const std::string& images, const std::string& masks,
+                        const std::string& feature_masks, bool train,
                         bool& folded, std::string& error);
     bool generate_masks_builtin(const PrepJob& job, const PrepInput& in,
                                 const std::string& images, const std::string& masks,
+                                const std::string& feature_masks, bool train,
                                 bool& folded, std::string& error);
-    bool generate_masks_python(const PrepJob& job, const std::string& images_rel,
-                               const std::string& masks_rel, std::string& error);
     // The static stencil on its own, for the masks segmentation did not make.
     // `merge_from` names the masks it folds in when they are not the ones it
     // writes -- the tree the photos arrived with; "" is `masks` itself.
     bool apply_stencil(const PrepJob& job, const PrepInput& in,
                        const std::string& images, const std::string& masks,
                        const std::string& merge_from, std::string& error);
-    int exec(const std::vector<std::string>& argv,
-             const std::function<void(const std::string&)>& on_line = {});
-    // Expected frame count for the progress tally: sampled container frames, photo
-    // files, or resumed output already present.
+    proc::ProcessResult exec(const std::vector<std::string>& argv,
+                             const std::function<void(const std::string&)>& on_line = {});
+    // The step bar's estimate: sampled container frames, photo files, or what
+    // a resumed run keeps.
     int64_t estimate_frames(const PrepJob& job, const PrepInput& in,
                             const std::string& images);
-    // Measures every video on `at`'s rate and spaces them against one budget,
-    // once per group. A no-op unless the rate is adaptive and the built-in
-    // decoder is the one reading the file.
+    // Measures every video on `at`'s rate and spaces them together, once per
+    // group.
     bool plan_group(const PrepJob& job, size_t at, std::string& error);
-
-    // Whether the settings the frames on disk were extracted with still read
-    // the same (ReconStamp.h). A run that changes how a video is unwrapped has
-    // to go back to the video, and `resume` cannot see that by itself.
-    bool frames_stale(const PrepJob& job) const {
-        return job.redo_frames || _frames_stale;
-    }
 
     DatasetPrepSinks _sinks;
     Stage _stage = Stage::Frames;
     const std::atomic<bool>& _cancel;
-    bool _frames_stale = false;
     bool _resume_provenance_loaded = false;
     bool _resume_provenance_present = false;
     std::vector<PrepCapture> _resume_captures;
@@ -712,6 +918,11 @@ private:
     std::vector<FramePlan> _plans;
     std::vector<bool> _planned;
     StageTally _frames_tally, _masks_tally;
+    std::vector<std::string> _left_out;   // kSkippedListFile, as this run sorts
+    std::vector<std::string> _unbuilt;    // ... and its "- " lines
+    std::vector<bool> _streamed;          // ruled on by streaming extraction as it went
+    bool _split_later = false;            // packed lenses wait for the review
+    bool _sorted = false;                 // sort_frames ran on some input
 };
 
 }  // namespace app

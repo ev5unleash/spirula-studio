@@ -9,6 +9,7 @@
 // frames themselves.
 
 #include "app/FrameMotion.h"
+#include "app/FramePick.h"
 
 #include <cstddef>
 #include <atomic>
@@ -70,6 +71,18 @@ struct FrameSelectOptions {
     std::function<void(const FrameSelectOutput&)> selected;
     // Synchronized selection callback with the output track identity.
     std::function<void(size_t, const FrameSelectOutput&)> selected_track;
+    // Which picks are left out after all (app/FramePick.h, PickRule). Ruled on
+    // by a single-track select_sharpest_frames; a synchronized rig ignores it.
+    float blur_reject = 0.0f;
+    bool  blur_neighbour = true;
+    int   similar_bits = 0;
+    // Where a pick left out is moved rather than deleted, so it can still be
+    // looked at. Empty deletes it.
+    std::string skipped_dir;
+    // Each pick as the rule sees it, kept or not, with its thumbnail as a JPEG
+    // (PickSheet.h) and the file it ends up as, "" for none.
+    std::function<void(const FramePick&, std::vector<uint8_t>&&,
+                       const std::string&)> judged;
 };
 
 // Picks the sharpest common ordinal across all tracks. Every score vector must
@@ -105,8 +118,6 @@ int select_synchronized_frames(
     const std::function<void(const std::string&)>& log,
     const std::atomic<bool>& cancel);
 
-
-
 // Scores every image in cand_dir (sorted by filename) across all hardware
 // threads and MOVES the keepers to out_dir as <prefix>NNNNN.<ext>, numbered by
 // their place in cand_dir; the losers are deleted. -1 on error or cancellation.
@@ -116,5 +127,20 @@ int select_sharpest_frames(const std::string& cand_dir,
                            const FrameSelectOptions& options,
                            const std::function<void(const std::string&)>& log,
                            const std::atomic<bool>& cancel);
+
+// The same rule over a folder of images that already ARE the frames, by name.
+// Those left out MOVE under `options.skipped_dir`, or are DELETED when it is
+// empty; `options.scanning` hears (measured, all). Returns kept, -1 cancelled.
+int judge_image_folder(const std::string& dir, const FrameSelectOptions& options,
+                       const std::function<void(const std::string&)>& log,
+                       const std::atomic<bool>& cancel);
+
+// The same over a rig: each of `folders` under `dir` is a camera, files of one
+// name are one frame, as blurred as its worst lens, moved or deleted whole as
+// above. `judged` gets the first folder's.
+int judge_image_sets(const std::string& dir, const std::vector<std::string>& folders,
+                     const FrameSelectOptions& options,
+                     const std::function<void(const std::string&)>& log,
+                     const std::atomic<bool>& cancel);
 
 }  // namespace app

@@ -57,6 +57,21 @@ int cmdGeomSelftest(int, char**) {
 
     int fails = 0;
 
+    // ---- angle-axis round trip, up to and at 180 degrees ----
+    {
+        double worst = 0;
+        std::uniform_real_distribution<double> u(-1, 1), ue(1, 16);
+        for (int k = 0; k < 20000; k++) {
+            const Vec3 n = Vec3{u(rng), u(rng), u(rng)}.normalized();
+            const double th = k % 2 ? M_PI - std::pow(10.0, -ue(rng)) : M_PI * 0.5 * (1 + u(rng));
+            const Mat3 R = angleAxisToRotation(n * th);
+            const Mat3 R2 = angleAxisToRotation(rotationToAngleAxis(R));
+            for (int i = 0; i < 9; i++) worst = std::max(worst, std::fabs(R[i] - R2[i]));
+        }
+        printf("angle-axis round trip near pi: %.2e\n", worst);
+        if (worst > 1e-12) { printf("  FAIL: angle-axis round trip\n"); fails++; }
+    }
+
     // ---- non-planar scene with noise + outliers ----
     {
         std::vector<Vec2> p1, p2;
@@ -451,7 +466,7 @@ int cmdGeomSelftest(int, char**) {
             for (size_t i = 0; i < p1.size(); i++) {
                 fs1.keypoints.push_back({(float)p1[i].x, (float)p1[i].y, 1, 0, 0});
                 fs2.keypoints.push_back({(float)p2[i].x, (float)p2[i].y, 1, 0, 0});
-                mm.push_back({(uint32_t)i, (uint32_t)i, 0});
+                mm.push_back({(uint32_t)i, (uint32_t)i});
             }
             std::vector<FeatureSet> feats = {fs1, fs2};
             Camera guess = Camera::defaultFor(1, 1920, 1920, 0, CamModel::ThinPrismFisheye);

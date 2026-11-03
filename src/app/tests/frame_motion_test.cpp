@@ -1,7 +1,8 @@
-// frame_motion -- the adaptive frame plan and Pano360's source scoring
-// regions. Motion errors are silent: the count has to land on the budget, the
-// gaps have to stay inside the rate bounds, and a burst of motion must not
-// swallow the budget it cannot spend.
+// frame_motion -- the adaptive frame plan (app/FrameMotion.h) and Pano360's
+// source scoring regions. Motion errors are silent, so each is asserted: the
+// count has to land on the budget, the gaps have to stay inside the rate
+// bounds, a burst of motion must not swallow the budget it cannot spend, and a
+// view change that comes back must not be paid for twice.
 
 #include "app/FrameMotion.h"
 #include "app/Pano360.h"
@@ -18,6 +19,15 @@ int g_failures = 0;
 void expect(bool ok, const std::string& what) {
     std::printf("%s  %s\n", ok ? "ok  " : "BAD ", what.c_str());
     if (!ok) g_failures++;
+}
+
+// A step whose whole cost is parallax, so there is nothing to compose through.
+app::MotionStep drift_step(app::FramePosition end, float cost) {
+    app::MotionStep s;
+    s.end = end;
+    s.cost = cost;
+    s.drift = cost;
+    return s;
 }
 
 // One sample per source frame, so the plan is in the units the test states.
@@ -175,7 +185,7 @@ int main() {
             in[k].spans = {{0, 0, 599}};
             in[k].steps.reserve(600);
             for (int64_t i = 0; i < 600; i++)
-                in[k].steps.push_back({{0, i}, k == 0 ? 0.002f : 0.06f});
+                in[k].steps.push_back(drift_step({0, i}, k == 0 ? 0.002f : 0.06f));
             in[k].frames = 600;
             in[k].skip = 15;
             in[k].window = 3;
@@ -197,8 +207,8 @@ int main() {
         app::MotionPlanInput segmented;
         segmented.spans = {{0, 0, 2}, {1, 3, 5}};
         segmented.steps = {};
-        segmented.steps.push_back({{0, 2}, 0.9f});
-        segmented.steps.push_back({{1, 5}, 0.9f});
+        segmented.steps.push_back(drift_step({0, 2}, 0.9f));
+        segmented.steps.push_back(drift_step({1, 5}, 0.9f));
         segmented.frames = 6;
         segmented.skip = 1;
         segmented.window = 3;
@@ -225,8 +235,8 @@ int main() {
         app::MotionPlanInput segmented;
         segmented.spans = {{0, 0, 1}, {1, 2, 5}};
         segmented.steps = {};
-        segmented.steps.push_back({{0, 1}, 0.9f});
-        segmented.steps.push_back({{1, 4}, 0.9f});
+        segmented.steps.push_back(drift_step({0, 1}, 0.9f));
+        segmented.steps.push_back(drift_step({1, 4}, 0.9f));
         segmented.skip = 1;
         segmented.window = 3;
         const std::vector<app::FramePlan> plans =
@@ -236,6 +246,74 @@ int main() {
         for (const app::FramePosition& position : plans[0].frames)
             expect(position.segment == 1 && position.ordinal >= 4,
                    "short segment: no plan/window crosses its boundary");
+    }
+
+    // One wrist that wobbles and one that pans, step for step the same amount
+    // of frame turning over. Composed, the wobbler changes nothing and takes
+    // the slowest rate; summed, it used to buy the average one.
+    {
+        std::vector<app::MotionPlanInput> in(2);
+        for (int k = 0; k < 2; k++) {
+            in[k].spans = {{0, 0, 599}};
+            in[k].frames = 600;
+            in[k].skip = 15;
+            in[k].window = 3;
+            for (int64_t i = 0; i < 600; i++) {
+                app::MotionStep s = drift_step({0, i}, 0.0f);
+                s.cost = 0.06f;
+                s.turn[2] = (k == 0 && (i % 2)) ? -0.06f : 0.06f;
+                in[k].steps.push_back(s);
+            }
+        }
+        const std::vector<app::FramePlan> got = app::plan_by_motion(in, 4.0f);
+        const int wobble = (int)got[0].size(), pan = (int)got[1].size();
+        expect(wobble <= 600 / 60 + 1,
+               "wobble: " + std::to_string(wobble) +
+                   " frames, at most the slowest rate");
+        expect(pan > 4 * wobble, "wobble: the pan takes what the wobble does not, " +
+                                     std::to_string(pan) + " frames");
+        expect(wobble + pan <= 80, "wobble: " + std::to_string(wobble + pan) +
+                                       " frames within a budget of 80");
+    }
+
+    // A sphere's cost and a flat capture's are different numbers, so they do
+    // not compete: each keeps the frames the fixed schedule would have given
+    // it, however much more the flat one appears to move.
+    {
+        std::vector<app::MotionPlanInput> in(2);
+        for (int k = 0; k < 2; k++) {
+            in[k].spans = {{0, 0, 599}};
+            for (int64_t i = 0; i < 600; i++)
+                in[k].steps.push_back(drift_step({0, i}, k == 0 ? 0.004f : 0.06f));
+            in[k].frames = 600;
+            in[k].skip = 15;
+            in[k].window = 3;
+        }
+        in[0].view = app::MotionView::Fisheye;
+        in[0].out_fov = 3.4034f;
+        const std::vector<app::FramePlan> got = app::plan_by_motion(in, 4.0f);
+        const int a = (int)got[0].size(), b = (int)got[1].size();
+        expect(a >= 36 && a <= 40, "scales: the sphere keeps its own 40 frames, got " +
+                                       std::to_string(a));
+        expect(b >= 36 && b <= 40, "scales: the flat one keeps its own 40 frames, got " +
+                                       std::to_string(b));
+    }
+
+    // A clip is budgeted on its own length, not the video's: 300 of 3000
+    // frames measured at a skip of 15 is 20 kept frames, all inside it.
+    {
+        app::MotionPlanInput in;
+        in.spans = {{0, 1000, 1299}};
+        for (int64_t i = 1000; i < 1300; i++) in.steps.push_back(drift_step({0, i}, 0.02f));
+        in.frames = 3000;
+        in.span = 300;
+        in.skip = 15;
+        in.window = 3;
+        const std::vector<app::FramePlan> got = app::plan_by_motion({in}, 4.0f);
+        const size_t n = got.empty() ? 0 : got[0].size();
+        expect(n >= 18 && n <= 20, "clip: its own budget, got " + std::to_string(n));
+        expect(n > 0 && got[0][0].ordinal >= 1000 && got[0][n - 1].ordinal < 1300,
+               "clip: inside it");
     }
 
     // Nothing to plan from.

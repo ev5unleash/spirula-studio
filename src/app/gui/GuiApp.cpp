@@ -15,32 +15,62 @@
 #include <unistd.h>
 #endif
 #include "app/gui/GuiApp.h"
-#include "app/TextFile.h"
+#include "i18n/catalog/Dense.h"
+#include "roma/model/Fetch.h"
+#include "dense/ConfigFields.h"
+#include "dense/Artifact.h"
 #include "app/gui/DatasetPreset.h"
 
+#include "core/ColorBasis.h"
 #include "core/ColorSpace.h"
-#include "core/ExrImage.h"
+#include "core/ImageFile.h"
 
+#include "checkpoint/SplatMerge.h"
 #include "checkpoint/SplatPly.h"
+#include "data/ScenePartition.h"
+#include "data/RegionMesh.h"
+#include "data/RoiDocument.h"
+#include "data/ResolutionSchedule.h"
+#include "app/webviewer/RegionOverlay.h"
 #include "data/Json.h"
 #include "config/TrainConfigJson.h"
 #include "data/ProjectManifest.h"
 #include "app/AppPaths.h"
 #include "app/CrashLog.h"
 #include "app/DatasetPrep.h"
-#include "app/ReconStamp.h"
+#include "app/CubeLut.h"
+#include "app/DeviceIssue.h"
+#include "app/FramePick.h"
+#include "app/LogLuts.h"
+#include "app/TextFile.h"
 #include "app/gui/MaskPrompt.h"
+#include "app/Subprocess.h"
 #include "app/gui/Subprocess.h"
+#include "app/gui/ViewBookmarks.h"
 #include "mesh/MeshImport.h"
 #include "app/gui/Ui.h"
+#include "app/gui/ProgressView.h"
+#include "app/gui/SfmInProcess.h"
+#include "app/gui/VramForecastView.h"
+#include "i18n/TimeFormat.h"
+#include "checkpoint/Resume.h"
 
 #include "i18n/Locale.h"
+#include "i18n/catalog/Cli.h"
 #include "i18n/catalog/Brand.h"
 #include "i18n/catalog/Dataset.h"
+#include "i18n/catalog/Lidar.h"
 #include "i18n/catalog/Geometry.h"
+#include "data/SparseEdit.h"
+#include "i18n/catalog/Edit.h"
 #include "i18n/catalog/Gui.h"
 #include "i18n/catalog/AgentPanel.h"
 #include "i18n/catalog/Log.h"
+#include "i18n/catalog/MaskEdit.h"
+#include "i18n/catalog/Partition.h"
+#include "i18n/catalog/Render.h"
+#include "i18n/catalog/Roi.h"
+#include "i18n/catalog/SourcePreview.h"
 #include "i18n/catalog/Train.h"
 #include "i18n/catalog/TrainFields.h"
 
@@ -49,6 +79,9 @@
 #include "external/stb_image.h"
 
 #include "core/Env.h"
+#include "core/LicenseConsent.h"
+#include "core/LicenseFamilies.h"
+#include "core/LongPath.h"
 #if defined(SS_BUILD_SAM) || defined(SS_TOOL_SFM) || defined(SS_BACKEND_VULKAN)
 #include "core/VulkanDeviceSelection.h"
 #endif
@@ -75,6 +108,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -82,43 +116,26 @@
 #include <sstream>
 #include <stdexcept>
 #include <atomic>
+#include <map>
 #include <set>
 
 namespace fs = std::filesystem;
 namespace i18n = spirula::i18n;
 namespace msg = spirula::i18n::msg::gui;
+namespace emsg = spirula::i18n::msg::edit;
 namespace amsg = spirula::i18n::msg::agent_panel;
 namespace fld = spirula::i18n::msg::field;
 namespace dmsg = spirula::i18n::msg::dataset;
+namespace ldmsg = spirula::i18n::msg::lidar;
 namespace gmsg = spirula::i18n::msg::geometry;
 namespace tmsg = spirula::i18n::msg::train;
+namespace rmsg = spirula::i18n::msg::render;
+namespace mmsg = spirula::i18n::msg::maskedit;
+namespace svmsg = spirula::i18n::msg::preview;
 using spirula::i18n::Msg;
-using spirula::format_duration;
+using spirula::i18n::format_duration_coarse;
 
 namespace gui {
-using app::backends;
-using app::kNumPhotoImports;
-using app::kRigFirstShared;
-using app::kRigNone;
-using app::kRigOwn;
-using app::kRigShared;
-using app::kNumVideoExtensions;
-using app::kVideoExtensions;
-using app::camera_groups;
-using app::camera_group_models;
-using app::camera_subfolders;
-using app::folder_has_images;
-using app::folder_looks_like_dataset;
-using app::group_focal;
-using app::group_rig;
-using app::is_dual_fisheye_path;
-using app::is_mask_folder;
-using app::is_video_path;
-using app::lens_dirs;
-using app::planned_image_dir;
-using app::probe_workspace;
-using app::resolve_photo_folder;
-using app::workspace_artifacts;
 
 namespace {
 
@@ -133,8 +150,6 @@ inline const Msg& device_detail(spirula::vkselect::ResolveStatus s) {
             return msg::device_detail_malformed;
         case spirula::vkselect::ResolveStatus::OutOfRange:
             return msg::device_detail_out_of_range;
-        case spirula::vkselect::ResolveStatus::Ambiguous:
-            return msg::device_detail_ambiguous;
         case spirula::vkselect::ResolveStatus::Unusable:
             return msg::device_unusable_native;
         case spirula::vkselect::ResolveStatus::NoDevice:
@@ -235,6 +250,40 @@ bool bind_project_reference(app::worker::ProjectReference& reference,
     }
 }
 
+// What a train-only row reads from its dataset, which the project reference
+// binds.
+void append_train_sources(const TrainConfig& cfg, std::vector<fs::path>& roots,
+                          std::vector<fs::path>& artifacts) {
+    const fs::path dataset = fs::u8path(cfg.data);
+    auto append_dataset_path = [&](const std::string& value) {
+        if (value.empty()) return;
+        fs::path path = fs::u8path(value);
+        if (path.is_relative()) path = dataset / path;
+        append_unique_path(roots, std::move(path));
+    };
+    append_dataset_path(cfg.image_dir);
+    if (cfg.load_masks) append_dataset_path(cfg.mask_dir);
+    if (cfg.load_depths) append_dataset_path(cfg.depth_dir);
+    if (cfg.load_normals) append_dataset_path(cfg.normal_dir);
+    append_dataset_path(cfg.colmap_recon_dir);
+    append_dataset_path(cfg.metashape_xml);
+    append_dataset_path(cfg.metashape_ply);
+    append_dataset_path(cfg.metashape_psx);
+    artifacts = project_consumed_artifacts(cfg.data, {});
+    for (const fs::path& artifact : artifacts) {
+        const fs::path relative = artifact.lexically_relative(dataset);
+        std::string extension = relative.extension().string();
+        for (char& c : extension)
+            c = static_cast<char>(std::tolower((unsigned char)c));
+        if (relative == "transforms.json" || relative == "sparse" ||
+            relative == "colmap" ||
+            (relative.parent_path().empty() &&
+             (extension == ".xml" || extension == ".ply" ||
+              extension == ".psx")))
+            append_unique_path(roots, artifact);
+    }
+}
+
 std::string format_gib(uint64_t bytes) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "%.2f", (double)bytes / (1024.0 * 1024.0 * 1024.0));
@@ -300,6 +349,12 @@ bool parse_settings_equal(const TrainConfig& a, const TrainConfig& b) {
 const std::vector<std::string> kViewableExtensions = {".ply", ".obj", ".gltf",
                                                       ".glb", ".stl"};
 
+// What "Open a Model or Reconstruction" shows. The rest are how a
+// reconstruction is named when the desktop's own picker cannot return a
+// folder: transforms.json, cameras.bin, points3D.txt, a Metashape .xml / .psx.
+const std::vector<std::string> kOpenableExtensions = {
+    ".ply", ".obj", ".gltf", ".glb", ".stl", ".json", ".bin", ".txt", ".xml", ".psx"};
+
 // Can this format carry this color? The child's own answer, asked through the
 // same function it refuses the run with.
 bool mesh_format_carries(int format, int color) {
@@ -310,8 +365,8 @@ bool mesh_format_carries(int format, int color) {
 }
 
 std::vector<std::string> video_dialog_filters() {
-    return std::vector<std::string>(kVideoExtensions,
-                                    kVideoExtensions + kNumVideoExtensions);
+    return std::vector<std::string>(app::kVideoExtensions,
+                                    app::kVideoExtensions + app::kNumVideoExtensions);
 }
 
 #ifdef SS_TOOL_SFM
@@ -1143,7 +1198,8 @@ std::string scheduler_payload_field(const std::string& payload,
 
 bool write_feature_central_args(
     const std::string& path, const std::vector<std::string>& args,
-    const std::string& payload, const std::vector<std::string>& plan_args,
+    const std::string& payload, const std::string& record,
+    const std::vector<std::string>& plan_args,
     const std::vector<app::sched::Phase>& tail, std::string& error) {
     const fs::path target = fs::u8path(path);
     const fs::path temp = fs::u8path(path + ".tmp");
@@ -1166,6 +1222,7 @@ bool write_feature_central_args(
     file << static_cast<uint64_t>(args.size()) << '\n';
     for (const std::string& arg : args) write(arg);
     write(payload);
+    write(record);
     file << static_cast<uint64_t>(plan_args.size()) << '\n';
     for (const std::string& arg : plan_args) write(arg);
     file << static_cast<uint64_t>(tail.size()) << '\n';
@@ -1178,6 +1235,9 @@ bool write_feature_central_args(
         file << static_cast<uint64_t>(phase.args.size()) << '\n';
         for (const std::string& arg : phase.args) write(arg);
         write(phase.payload);
+        write(phase.dataset_record);
+        file << static_cast<uint64_t>(phase.expected_outputs.size()) << '\n';
+        for (const std::string& output : phase.expected_outputs) write(output);
     }
     file.close();
     if (!file) {
@@ -1196,7 +1256,8 @@ bool write_feature_central_args(
 
 bool read_feature_central_args(
     const std::string& path, std::vector<std::string>& args,
-    std::string& payload, std::vector<std::string>& plan_args,
+    std::string& payload, std::string& record,
+    std::vector<std::string>& plan_args,
     std::vector<app::sched::Phase>* tail = nullptr) {
     std::ifstream file(path, std::ios::binary);
     if (!file) return false;
@@ -1227,7 +1288,7 @@ bool read_feature_central_args(
         if (!read(value)) return false;
         args.push_back(std::move(value));
     }
-    if (!read(payload)) return false;
+    if (!read(payload) || !read(record)) return false;
     if (!read_count(4096, count)) return false;
     plan_args.clear();
     plan_args.reserve(static_cast<size_t>(count));
@@ -1239,7 +1300,7 @@ bool read_feature_central_args(
     if (!tail) return true;
     tail->clear();
     uint64_t phase_count = 0;
-    if (!read_count(4, phase_count)) return false;
+    if (!read_count(64, phase_count)) return false;
     for (uint64_t i = 0; i < phase_count; ++i) {
         app::sched::Phase phase;
         std::string optional;
@@ -1257,7 +1318,14 @@ bool read_feature_central_args(
             if (!read(value)) return false;
             phase.args.push_back(std::move(value));
         }
-        if (!read(phase.payload)) return false;
+        if (!read(phase.payload) || !read(phase.dataset_record)) return false;
+        uint64_t output_count = 0;
+        if (!read_count(4096, output_count)) return false;
+        for (uint64_t j = 0; j < output_count; ++j) {
+            std::string value;
+            if (!read(value)) return false;
+            phase.expected_outputs.push_back(std::move(value));
+        }
         tail->push_back(std::move(phase));
     }
     return file.peek() == std::char_traits<char>::eof();
@@ -1267,25 +1335,6 @@ bool feature_coordinator_closed(const std::string& plan_dir) {
     std::error_code ec;
     return !plan_dir.empty() &&
            fs::is_directory(fs::u8path(plan_dir) / ".closed", ec);
-}
-
-bool reuse_sfm_model(const SfmJob& job,
-                     const std::vector<std::string>& model_args) {
-    const app::WorkspaceState prior =
-        app::probe_workspace(job.prep.workspace, job.prep.inputs);
-    if (!prior.model || job.redo_model || job.prep.redo_frames) return false;
-    if (!app::recon_stamp_change(
-             app::read_recon_stamp(job.prep.workspace,
-                                   app::kFramesStampFile),
-             app::frames_stamp(job.prep)).empty())
-        return false;
-    if (!job.settings_built_model) return true;
-    app::ReconStamp requested;
-    requested.present = true;
-    requested.engine = "builtin";
-    requested.args = model_args;
-    return app::recon_stamp_change(
-               app::read_recon_stamp(job.prep.workspace), requested).empty();
 }
 
 bool close_feature_coordinator(const std::string& plan_dir,
@@ -1312,9 +1361,15 @@ bool feature_scheduler_job_closed(const app::sched::Job& job) {
 // Lifecycle + persistence
 // ===========================================================================
 
+static ModelContent classify_recent_model(const std::string& path);
+
 GuiApp::GuiApp()
     : _scheduler(app::config_dir(), app::exe_path()) {
+    init_dense();
     load_settings();
+    // Before the first frame, so an entry that is gone is never drawn.
+    _recent.start_probe(classify_recent_model);
+    _recent_probed_at = 0.0;
     _batch = load_batch_list();
     _scheduler.set_event_callback([this](const app::sched::Event& e) {
         if (!e.line.empty()) {
@@ -1322,6 +1377,7 @@ GuiApp::GuiApp()
             tail.push_back(e.line);
             while (tail.size() > 256) tail.pop_front();
             log("[" + e.job_id + "] " + e.line);
+            if (_batch_active) observe_scheduler_progress(e.job_id, e.line);
         }
         if (!e.error.empty()) {
             auto& tail = _scheduler_log_tail[e.job_id];
@@ -1544,10 +1600,10 @@ GuiApp::GuiApp()
                 if (c.device_name.empty())
                     c.device_name = prep.planned_device_name;
                 try {
-                    const PrepJob frozen =
+                    const app::PrepJob frozen =
                         app::worker::deserialize_prep_job(prep.payload);
-                    const PrepResult planned = app::planned_prep(frozen);
-                    const PrepResult actual =
+                    const app::PrepResult planned = app::planned_prep(frozen);
+                    const app::PrepResult actual =
                         app::resolve_prep_outputs(planned, prep.outputs);
                     c.sfm.prep = frozen;
                     c.workspace = frozen.workspace;
@@ -1604,10 +1660,11 @@ GuiApp::GuiApp()
             if (c.plan_dir.empty() ||
                 !read_feature_central_args(
                     (fs::path(c.plan_dir) / "central.args").u8string(),
-                    c.central_args, c.central_payload, c.plan_args,
-                    &c.central_tail)) {
+                    c.central_args, c.central_payload, c.central_record,
+                    c.plan_args, &c.central_tail)) {
                 c.central_args.clear();
                 c.central_payload.clear();
+                c.central_record.clear();
                 c.plan_args.clear();
                 c.central_tail.clear();
                 c.failed = true;
@@ -1707,9 +1764,103 @@ GuiApp::GuiApp()
     if (!builtin_sfm_available()) _engine = Engine::Colmap;
     _compare.set_pick_file([this] {
         open_pick(PickAction::AddSplatFile, msg::viewer_pick_file.get(),
-                  FileDialog::Mode::File, kViewableExtensions);
+                  FileDialog::Mode::FileOrFolder, kOpenableExtensions);
     });
+    // A saved reconstruction or dense seed invalidates the trainer's preview.
+    _compare.set_on_model_saved([this](const std::string& saved) {
+        if (_cfg.data.empty()) return;
+        std::string dataset;
+        spirula::dense::ArtifactFiles files;
+        try {
+            std::error_code ec;
+            if (fs::equivalent(saved, _cfg.data, ec) ||
+                (spirula::dense::edited_artifact(saved, dataset, files) &&
+                 fs::equivalent(dataset, _cfg.data, ec))) {
+                _parse_dirty = true;
+                _viewport.invalidate_framing();
+            }
+        } catch (const std::exception&) {}
+    });
+    _compare.set_siblings_of([this](const std::string& path) {
+        std::vector<std::string> outs = _mesh.output_paths();
+        for (const std::string& o : outs)
+            if (o == path) return outs;
+        return std::vector<std::string>{};
+    });
+    _compare.edit().set_to_trainer(
+        [this](const std::string& dataset, const std::string& source) {
+            _edit_train_dataset = dataset;
+            _edit_train_source = source;
+        });
+    _compare.edit().set_pick_save(
+        [this](int target, const std::string& ext, bool folder,
+               const std::string& suggested) {
+            _edit_save_target = target;
+            open_pick(folder ? PickAction::EditSaveFolder
+                             : PickAction::EditSaveFile,
+                      emsg::save_pick_title.get(),
+                      folder ? FileDialog::Mode::Folder : FileDialog::Mode::Save,
+                      ext.empty() ? std::vector<std::string>{}
+                                  : std::vector<std::string>{ext},
+                      "", false, suggested);
+        });
+    using RPick = gui::render::RenderSession::Pick;
+    _compare.render().set_pick(
+        [this](RPick kind, const std::string& start, const std::string& suggested) {
+            // The folder a render's files are suggested into may not be there
+            // yet, and a picker handed a missing folder opens somewhere else.
+            if (kind == RPick::SaveProject || kind == RPick::Output) {
+                std::error_code ec;
+                const fs::path d = fs::u8path(start);
+                if (!start.empty() && !fs::exists(d, ec) && fs::is_directory(d.parent_path(), ec))
+                    fs::create_directories(d, ec);
+            }
+            switch (kind) {
+                case RPick::SaveProject:
+                    open_pick(PickAction::RenderProjectSave, rmsg::pick_save_project.get(),
+                              FileDialog::Mode::Save, {".json"}, start, false, suggested);
+                    break;
+                case RPick::OpenProject:
+                    open_pick(PickAction::RenderProjectOpen, rmsg::pick_open_project.get(),
+                              FileDialog::Mode::File, {".json"}, start);
+                    break;
+                case RPick::Output:
+                    open_render_output_pick(start, suggested);
+                    break;
+                case RPick::AddModel:
+                    open_pick(PickAction::RenderAddModel, msg::viewer_pick_file.get(),
+                              FileDialog::Mode::FileOrFolder, kOpenableExtensions);
+                    break;
+            }
+        });
     recover_remote_training_assignments();
+}
+
+// Where a render goes: a file for a photo or a video, a folder for frames.
+void GuiApp::open_render_output_pick(const std::string& start, const std::string& suggested) {
+    using gui::render::OutputKind;
+    const gui::render::Output& o = _compare.render().output();
+    std::string dir = start;
+    std::string name = suggested;
+    if (!o.path.empty()) {
+        gui::render::Output fitted = o;
+        gui::render::fit_output_path(fitted);
+        dir = fs::u8path(fitted.path).parent_path().string();
+        name = fs::u8path(fitted.path).filename().string();
+    }
+    if (o.kind == OutputKind::Frames) {
+        open_pick(PickAction::RenderOutput, rmsg::pick_output_folder.get(),
+                  FileDialog::Mode::Folder, {}, dir);
+        return;
+    }
+    using gui::render::Codec;
+    const bool video = o.kind == OutputKind::Video;
+    const std::string ext = video ? (o.codec == Codec::Gif ? ".gif"
+                                     : o.codec == Codec::Av1Webm ? ".webm" : ".mp4")
+                            : o.format == gui::render::ImageFormat::Jpeg ? ".jpg" : ".png";
+    if (name.empty()) name = (video ? "render" : "photo") + ext;
+    open_pick(PickAction::RenderOutput, rmsg::pick_output_file.get(),
+              FileDialog::Mode::Save, {ext}, dir, false, name);
 }
 
 GuiApp::~GuiApp() = default;
@@ -1729,12 +1880,19 @@ void GuiApp::shutdown() {
     _compare.destroy_gl();
     _compare.close();
     _mesh_preview_open = false;
-    close_native_previews();
+    stop_inference_users();
     _segment.destroy_gl();
+    // Same ordering as _compare above: destroy_gl while GL is still current.
+    _mask_editor.destroy_gl();
+    _mask_editor.close();
+    _mask_editor.sam_drain_retiring();   // before nn::shutdown() frees the device
     _geometry_panel.destroy_gl();
+    _partition_panel.destroy_gl();
+    _roi_editor.destroy_gl();
     _colmap.cancel();
     _sfm.cancel();
     reset_dataset_preview();
+    close_source_preview();
     _source_probe.stop();
     _download.cancel();
     _geom_download.cancel();
@@ -1770,6 +1928,20 @@ static std::string unescape_setting(const std::string& v) {
     return out;
 }
 
+// A tool location is typed as the folder that holds the program as often as
+// the program itself (issue #201). A bare name stays a PATH lookup.
+static std::string tool_in_folder(const std::string& path, const std::string& name) {
+    const fs::path dir(path);
+    std::error_code ec;
+    if (!dir.has_parent_path() || !fs::is_directory(dir, ec)) return path;
+#ifdef _WIN32
+    const fs::path exe = dir / (name + ".exe");
+#else
+    const fs::path exe = dir / name;
+#endif
+    return fs::is_regular_file(exe, ec) ? exe.string() : path;
+}
+
 std::string GuiApp::settings_path() {
     return (fs::path(app::config_dir()) / "gui.conf").string();
 }
@@ -1792,16 +1964,9 @@ void GuiApp::load_settings() {
         size_t eq = s.find('=');
         if (eq == std::string::npos) continue;
         std::string k = s.substr(0, eq), v = s.substr(eq + 1);
-        if (k == "recent" && !v.empty() &&
-            std::find(_recents.begin(), _recents.end(), v) == _recents.end())
-            _recents.push_back(v);
-        else if (k == "recent_model" && !v.empty() &&
-                 std::find(_model_recents.begin(), _model_recents.end(), v) ==
-                     _model_recents.end())
-            _model_recents.push_back(v);
-        else if (k == "colmap_exe" && !v.empty()) _colmap_exe = v;
-        else if (k == "ffmpeg_exe" && !v.empty()) _ffmpeg_exe = v;
-        else if (k == "python_exe" && !v.empty()) _python_exe = v;
+        if (_recent.read_setting(k, v)) continue;
+        if (k == "colmap_exe" && !v.empty()) _colmap_exe = tool_in_folder(v, "colmap");
+        else if (k == "ffmpeg_exe" && !v.empty()) _ffmpeg_exe = tool_in_folder(v, "ffmpeg");
         else if (k == "sfm_engine") _engine = v == "colmap" ? Engine::Colmap
                                                             : Engine::BuiltIn;
 #ifdef SS_TOOL_SFM
@@ -1809,13 +1974,13 @@ void GuiApp::load_settings() {
             _reconstruction_worker_id = v;
 #endif
         else if (k == "batch_command") _batch_cmd = unescape_setting(v);
-        else if (k == "accepted_license" && !v.empty() && !license_accepted(v))
-            _accepted_licenses.push_back(v);
+        // accepted_license= is read from the file on demand (license_accepted).
         else if (k == "lang" && !v.empty()) saved_lang = v;
         else if (k == "ui_scale") _scale.set_user(std::clamp((float)atof(v.c_str()),
                                                              0.0f, 3.0f));
         else if (k == "panel_w") _panel_w = (float)atof(v.c_str());
         else if (k == "ds_panel_w") _ds_panel_w = (float)atof(v.c_str());
+        else if (k == "edit_panel_w") _edit_panel_w = (float)atof(v.c_str());
         else if (k == "log_h") _log_h = (float)atof(v.c_str());
         else if (k == "show_log") _show_log = v != "0";
         else if (k == "log_details") _log_details = v != "0";
@@ -1826,8 +1991,10 @@ void GuiApp::load_settings() {
         // Absent -- an upgrade from a build that did not write it -- leaves the
         // default, which is ON: the files are what makes a run resumable.
         else if (k == "keep_intermediate") _sfm_job.keep_intermediate = v != "0";
+        else if (k == "save_full_checkpoint") _keep_full_ckpt = v != "0";
         else if (k.rfind(kDirPrefix, 0) == 0 && !v.empty())
             _dialog_dirs[k.substr(sizeof kDirPrefix - 1)] = v;
+        else if (read_screenshot_setting(_shot, k, v)) {}
     }
     std::fclose(f);
 
@@ -1837,6 +2004,7 @@ void GuiApp::load_settings() {
     _log_h = std::clamp(_log_h, 60.0f, 800.0f);
     _preview_h = std::clamp(_preview_h, 60.0f, 800.0f);
     _ds_panel_w = std::clamp(_ds_panel_w, 320.0f, 1200.0f);
+    _edit_panel_w = std::clamp(_edit_panel_w, 220.0f, 900.0f);
 
     // The settings file is the third step of the chain and loses to both
     // --lang and SS_LANG, so the whole chain is re-run rather than the stored
@@ -1846,15 +2014,16 @@ void GuiApp::load_settings() {
 }
 
 void GuiApp::save_settings() {
-    FILE* f = std::fopen(settings_path().c_str(), "w");
+    // Read before the file is truncated: the CLI may have added to it since load.
+    const std::vector<std::string> accepted = spirula::license::accepted_all();
+    // Written beside and renamed over: a crash or a full disk mid-write must not
+    // leave a truncated gui.conf, which would also forget every accepted licence.
+    const std::string tmp = spirula::license::scratch_path_for(settings_path());
+    FILE* f = std::fopen(tmp.c_str(), "w");
     if (!f) return;
-    for (const auto& r : _recents)
-        std::fprintf(f, "recent=%s\n", r.c_str());
-    for (const auto& r : _model_recents)
-        std::fprintf(f, "recent_model=%s\n", r.c_str());
+    _recent.write_settings(f);
     std::fprintf(f, "colmap_exe=%s\n", _colmap_exe.c_str());
     std::fprintf(f, "ffmpeg_exe=%s\n", _ffmpeg_exe.c_str());
-    std::fprintf(f, "python_exe=%s\n", _python_exe.c_str());
     std::fprintf(f, "sfm_engine=%s\n",
                  _engine == Engine::Colmap ? "colmap" : "builtin");
 #ifdef SS_TOOL_SFM
@@ -1866,6 +2035,7 @@ void GuiApp::save_settings() {
     std::fprintf(f, "ui_scale=%.3f\n", _scale.user());
     std::fprintf(f, "panel_w=%.1f\n", _panel_w);
     std::fprintf(f, "ds_panel_w=%.1f\n", _ds_panel_w);
+    std::fprintf(f, "edit_panel_w=%.1f\n", _edit_panel_w);
     std::fprintf(f, "log_h=%.1f\n", _log_h);
     std::fprintf(f, "show_log=%d\n", _show_log ? 1 : 0);
     std::fprintf(f, "log_details=%d\n", _log_details ? 1 : 0);
@@ -1874,26 +2044,36 @@ void GuiApp::save_settings() {
     std::fprintf(f, "show_settings=%d\n", _show_settings ? 1 : 0);
     std::fprintf(f, "native_dialogs=%d\n", _dialog.native_enabled() ? 1 : 0);
     std::fprintf(f, "keep_intermediate=%d\n", _sfm_job.keep_intermediate ? 1 : 0);
+    std::fprintf(f, "save_full_checkpoint=%d\n", _keep_full_ckpt ? 1 : 0);
     for (const auto& [key, dir] : _dialog_dirs)
         std::fprintf(f, "%s%s=%s\n", kDirPrefix, key.c_str(), dir.c_str());
-    for (const auto& l : _accepted_licenses)
+    write_screenshot_settings(f, _shot);
+    for (const auto& l : accepted)
         std::fprintf(f, "accepted_license=%s\n", l.c_str());
-    std::fclose(f);
+    const bool ok = std::ferror(f) == 0;
+    const bool closed = std::fclose(f) == 0;
+    std::error_code ec;
+    if (ok && closed) fs::rename(tmp, settings_path(), ec);
+    if (!ok || !closed || ec) fs::remove(tmp, ec);
 }
 
-void GuiApp::add_recent(std::string path) {
-    _recents.erase(std::remove(_recents.begin(), _recents.end(), path),
-                   _recents.end());
-    _recents.insert(_recents.begin(), path);
-    if (_recents.size() > 10) _recents.resize(10);
+void GuiApp::remember(RecentKind kind, std::string path) {
+    if (path.empty()) return;
+    // A run folder opened in the viewer is still that run, not a second entry.
+    if (kind == RecentKind::Model && _recent.contains(RecentKind::Run, path))
+        kind = RecentKind::Run;
+    _recent.add(kind, path, (int64_t)std::time(nullptr));
+    save_settings();
 }
 
-void GuiApp::add_model_recent(std::string path) {
-    _model_recents.erase(
-        std::remove(_model_recents.begin(), _model_recents.end(), path),
-        _model_recents.end());
-    _model_recents.insert(_model_recents.begin(), std::move(path));
-    if (_model_recents.size() > 10) _model_recents.resize(10);
+static std::tm local_tm(std::time_t t) {
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    return tm;
 }
 
 // Local wall-clock stamp for log lines: [yyyy-MM-dd HH:mm:ss.fff].
@@ -1902,12 +2082,7 @@ static std::string log_stamp() {
     const std::time_t t = std::chrono::system_clock::to_time_t(now);
     const int ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(
                            now.time_since_epoch()).count() % 1000);
-    std::tm tm{};
-#ifdef _WIN32
-    localtime_s(&tm, &t);
-#else
-    localtime_r(&t, &tm);
-#endif
+    const std::tm tm = local_tm(t);
     char date[32], frac[16];
     std::strftime(date, sizeof(date), "[%Y-%m-%d %H:%M:%S", &tm);
     std::snprintf(frac, sizeof(frac), ".%03d] ", ms);
@@ -1916,14 +2091,8 @@ static std::string log_stamp() {
 
 // Run-start stamp for log file names: yyyyMMddHHmmss.
 static std::string run_log_stamp() {
-    const std::time_t t =
-        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    std::tm tm{};
-#ifdef _WIN32
-    localtime_s(&tm, &t);
-#else
-    localtime_r(&t, &tm);
-#endif
+    const std::tm tm = local_tm(
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
     char buf[24];
     std::strftime(buf, sizeof(buf), "%Y%m%d%H%M%S", &tm);
     return buf;
@@ -1971,6 +2140,12 @@ static void file_log_line(std::ofstream& f, const std::string& s) {
     f.flush();
 }
 
+static std::string cached_model_path(const std::string& id) {
+    const ModelEntry* e = find_model(id);
+    if (!e || !model_is_cached(*e)) return "";
+    return model_path(*e);
+}
+
 // Value formatting for the settings snapshot.
 static std::string cfg_str(const std::string& v) { return v; }
 static std::string cfg_str(bool v) { return v ? "true" : "false"; }
@@ -1994,12 +2169,12 @@ static std::string cfg_str(const std::array<T, N>& v) {
     return s;
 }
 
-static const char* photo_import_name(PhotoImport m) {
+static const char* photo_import_name(app::PhotoImport m) {
     switch (m) {
-        case PhotoImport::ConvertJpeg: return "convert-jpeg";
-        case PhotoImport::Copy:        return "copy";
-        case PhotoImport::Move:        return "move";
-        case PhotoImport::InPlace:     return "in-place";
+        case app::PhotoImport::ConvertJpeg: return "convert-jpeg";
+        case app::PhotoImport::Copy:        return "copy";
+        case app::PhotoImport::Move:        return "move";
+        case app::PhotoImport::InPlace:     return "in-place";
     }
     return "?";
 }
@@ -2056,8 +2231,12 @@ void GuiApp::write_run_settings(std::ofstream& f) {
     section(msg::runlog_section_prep.get());
     line("workspace", _workspace);
     line("photo_import", photo_import_name(_photo_import));
-    for (const PrepInput& s : _sources)
+    for (const app::PrepInput& s : _sources) {
         line(s.is_video ? "video_source" : "photo_source", s.path);
+        line("sequential", cfg_str(s.sequential));
+        if (!s.use_imu) line(s.is_video ? "imu" : "attitude", cfg_str(false));
+        if (!s.use_gps) line("gps", cfg_str(false));
+    }
     line("use_found_masks", cfg_str(_use_found_masks));
     line("flip_found_masks", cfg_str(_flip_found_masks));
     line("masking_enabled", cfg_str(_mask_enable));
@@ -2073,6 +2252,7 @@ void GuiApp::write_run_settings(std::ofstream& f) {
     line("pairs", std::to_string(j.pairs));
     line("overlap", std::to_string(j.overlap));
     line("loop_closure", cfg_str(j.loop_closure));
+    // line("prefilter_sequential", cfg_str(j.prefilter_sequential));
     line("features", std::to_string(j.features));
     line("matcher", std::to_string(j.matcher));
     line("mapper", std::to_string(j.mapper));
@@ -2085,22 +2265,37 @@ void GuiApp::write_run_settings(std::ofstream& f) {
     line("max_image_size", std::to_string(j.max_image_size));
     line("metric_gps", std::to_string(j.metric_gps));
     line("sensor_gauge", std::to_string(j.sensor_gauge));
+    line("exif_attitude", std::to_string(j.exif_attitude));
     line("keep_intermediate", cfg_str(j.keep_intermediate));
     line("ba_cpu", cfg_str(j.ba_cpu));
     line("subprocess", cfg_str(j.subprocess));
     line("force_external_decode", cfg_str(j.prep.force_external_decode));
-    line("force_external_masking", cfg_str(j.prep.force_external_masking));
     line("video_fps", cfg_str(j.prep.selection.video_fps));
     line("adaptive_fps", cfg_str(j.prep.selection.adaptive));
     if (j.prep.selection.adaptive)
         line("adaptive_range", cfg_str(j.prep.selection.adaptive_range));
-    for (const PrepInput& s : _sources)
-        if (s.is_video && s.fps > 0.0f)
+    for (const app::PrepInput& s : _sources)
+        if (s.is_video && s.fps != 0.0f)
             line("video_fps:" + (s.subdir.empty() ? s.path : s.subdir),
-                 cfg_str(s.fps));
+                 cfg_str(std::max(s.fps, 0.0f)));
+    for (size_t i = 0; i < _sources.size(); i++)
+        if (const std::string lut = app::input_lut(_sources, i); _sources[i].is_video && !lut.empty())
+            line("video_lut:" + (_sources[i].subdir.empty() ? _sources[i].path : _sources[i].subdir),
+                 lut);
+    for (const app::PrepInput& s : _sources)
+        if (s.clipped())
+            line("video_clip:" + (s.subdir.empty() ? s.path : s.subdir),
+                 cfg_str((float)s.clip_start) + "-" +
+                     (s.clip_end > 0.0 ? cfg_str((float)s.clip_end) : std::string("end")));
     line("sharp_window", std::to_string(j.prep.selection.sharp_window));
     line("minimum_sharpness", cfg_str(j.prep.selection.minimum_sharpness));
     line("rescue_frames", std::to_string(j.prep.selection.rescue_frames));
+    line("skip_blurry", cfg_str(j.prep.skip_blurry));
+    if (j.prep.skip_blurry) {
+        line("blur_px", cfg_str(j.prep.blur_px));
+        line("blur_neighbour", cfg_str(j.prep.blur_neighbour));
+        if (j.prep.similar_bits > 0) line("similar_bits", std::to_string(j.prep.similar_bits));
+    }
     line("sync_tracks", cfg_str(j.prep.selection.sync_tracks));
     line("max_frames", std::to_string(j.prep.selection.max_frames));
     if (!j.extra_args.empty()) line("extra_args", j.extra_args);
@@ -2112,12 +2307,19 @@ void GuiApp::write_run_settings(std::ofstream& f) {
         line("camera_mode", std::to_string(_colmap_job.camera_mode));
     }
 
+    section(spirula::i18n::msg::dense::title.get());
+    line("enabled", cfg_str(_dense.enable));
+    line("use_for_training", cfg_str(_dense.use_for_training));
+    line("log_performance", cfg_str(_dense.log_performance));
+    line("settings", spirula::dense::config_json(_dense.config));
+
     section(msg::runlog_section_geometry.get());
     line("enabled", cfg_str(_geometry.enable));
     line("model", _geometry.model);
     line("want_depth", cfg_str(_geometry.want_depth));
     line("want_normal", cfg_str(_geometry.want_normal));
     line("max_size", std::to_string(_geometry.max_size));
+    line("face_res", _geometry.face_res == 1 ? "source" : "output");
 
     // The training config, grouped the way the options editor groups it.
     for (int si = 0; si < kTrainNumSections; si++) {
@@ -2184,7 +2386,8 @@ void GuiApp::append_logs() {
 
 bool GuiApp::training_busy() const {
     TrainRunner::Phase ph = _runner.phase();
-    if (ph == TrainRunner::Phase::Training || ph == TrainRunner::Phase::Preparing)
+    if (ph == TrainRunner::Phase::Training || ph == TrainRunner::Phase::Preparing ||
+        ph == TrainRunner::Phase::Evaluating)
         return true;
     return false;
 }
@@ -2192,7 +2395,9 @@ bool GuiApp::training_busy() const {
 bool GuiApp::foreground_device_in_use() const {
     return native_work_busy() || _runner.engine_ready() ||
            _compare.holds_engine() || _mesh_preview_open ||
-           _segment.is_open() || _geometry_panel.is_open();
+           _segment.is_open() || _geometry_panel.is_open() || _source_gpu_held ||
+           _mask_editor.sam_busy() || _mask_editor.sam_retiring() ||
+           _mask_editor.sam_vram_mib() > 0.0;
 }
 
 std::string GuiApp::desktop_device_selector() const {
@@ -2224,17 +2429,20 @@ void GuiApp::update_scheduler_admission() {
 }
 
 void GuiApp::apply_preset(const std::string& preset) {
-    if (native_work_busy()) return;
+    if (native_work_busy() || _batch_active) return;
     TrainConfig fresh;
     train_apply_preset(fresh, preset);
     // Keep GUI-managed context across preset switches.
     fresh.data = _cfg.data;
     fresh.image_dir = _cfg.image_dir;
+    fresh.seed_pointcloud = _cfg.seed_pointcloud;
     fresh.output_dir_prefix = _cfg.output_dir_prefix;
     fresh.output_dir_name = _cfg.output_dir_name;
+    fresh.roi_region = _cfg.roi_region;
     // The native viewport replaces the web viewer by default; it can be
     // re-enabled in Basic Options for remote monitoring.
     fresh.disable_viewer = true;
+    fresh.save_full_checkpoint = _keep_full_ckpt;
     _preset = preset;
     _train_presets.file.clear();
     _train_presets.display.clear();
@@ -2250,16 +2458,17 @@ void GuiApp::apply_preset(const std::string& preset) {
 }
 
 // A saved preset carries the whole config, so this replaces more than a
-// built-in preset does -- but the same four fields stay out of its reach
+// built-in preset does -- but the same five fields stay out of its reach
 // (SS_PRESET_CONTEXT_FIELDS), because a preset is "how", not "where".
 void GuiApp::apply_user_preset(const TrainPreset& p) {
-    if (native_work_busy()) return;
+    if (native_work_busy() || _batch_active) return;
     const TrainConfig stock;
     TrainConfig fresh = p.cfg;
     fresh.data = _cfg.data;
     fresh.resume = _cfg.resume;
     fresh.output_dir_prefix = _cfg.output_dir_prefix;
     fresh.output_dir_name = _cfg.output_dir_name;
+    fresh.roi_region = _cfg.roi_region;
     // The image and mask folders are ordinary dataset options and travel with
     // a preset, but a preset that never moved them must not move them here:
     // the handoff out of a reconstruction points them at folders that only
@@ -2267,6 +2476,7 @@ void GuiApp::apply_user_preset(const TrainPreset& p) {
     if (fresh.image_dir == stock.image_dir) fresh.image_dir = _cfg.image_dir;
     if (fresh.mask_dir == stock.mask_dir) fresh.mask_dir = _cfg.mask_dir;
     fresh.disable_viewer = true;   // as apply_preset: the native viewport
+    fresh.save_full_checkpoint = p.cfg.save_full_checkpoint || _keep_full_ckpt;
 
     _preset = p.base;
     _train_presets.file = p.path;
@@ -2346,8 +2556,10 @@ DatasetSettings GuiApp::capture_dataset_settings() const {
     s.colmap = _colmap_job;
     s.mask = _mask;
     s.mask_model_id = _model_id;
+    s.mask_detector_id = _mask_detector_id;
     s.use_found_masks = _use_found_masks;
     s.border_enable = _border_enable;
+    s.frame_shapes = _frame_shapes;
     // The panel-level copies are what the user edits; sync_dataset_jobs() fans
     // them out, and a preset has to carry what was edited rather than what a
     // sync happened to leave behind.
@@ -2360,6 +2572,7 @@ DatasetSettings GuiApp::capture_dataset_settings() const {
     s.sfm.prep.mask_memory_frames = _mask_memory_frames;
     s.sfm.mask_features = _mask_features;
     s.sfm.geometry = _geometry;
+    s.sfm.dense = _dense;
     return s;
 }
 
@@ -2372,24 +2585,29 @@ void GuiApp::apply_dataset_settings(const DatasetSettings& in) {
     _colmap_job = s.colmap;
     // Clicks belong to the frames they were drawn on, so a preset neither
     // carries them nor is allowed to throw away the ones on screen.
-    const std::vector<MaskClick> clicks = _mask.clicks;
+    const std::vector<app::MaskClick> clicks = _mask.clicks;
     const int objects = _mask.object_count, current = _mask.current_object;
     _mask = s.mask;
     _mask.clicks = clicks;
     _mask.object_count = objects;
     _mask.current_object = current;
     if (find_model(s.mask_model_id)) _model_id = s.mask_model_id;
+    if (find_detector(s.mask_detector_id)) _mask_detector_id = s.mask_detector_id;
     _use_found_masks = s.use_found_masks;
     _border_enable = s.border_enable;
+    _frame_shapes = s.frame_shapes;
+    apply_frame_shapes(_sources, _frame_shapes);
     _resume = s.sfm.prep.resume;
     _photo_import = s.sfm.prep.photo_import;
     _flip_found_masks = s.sfm.prep.flip_found_masks;
-    _mask_enable = s.sfm.prep.mask_enable;
+    _mask_enable = s.sfm.prep.mask_enable && app::backends().builtin_masking;
     _mask_memory = s.sfm.prep.mask_memory;
     _mask_detect_every = s.sfm.prep.mask_detect_every;
     _mask_memory_frames = s.sfm.prep.mask_memory_frames;
     _mask_features = s.sfm.mask_features;
     _geometry = s.sfm.geometry;
+    _dense = s.sfm.dense;
+    _dense_config_error.clear();
     // A colour space the preset spelled out is a decision, so the EXR probe
     // must not overwrite it later.
     _color_space_touched =
@@ -2402,13 +2620,14 @@ void GuiApp::apply_dataset_settings(const DatasetSettings& in) {
     rescan_found_masks();
     _workspace = ws;
     _workspace_auto = ws_auto;
-    // These settings did not build whatever model is sitting in the output
-    // folder, so its stamp no longer describes the screen.
-    _built_workspace.clear();
 }
 
 void GuiApp::apply_dataset_preset(const DatasetPreset& p) {
     apply_dataset_settings(p.s);
+    // The rows' Sequential switches are not saved; a capture type of video
+    // frames is what stands for them, as a batch row reads it too.
+    for (app::PrepInput& in : _sources)
+        if (in.is_video) in.sequential = p.s.sfm.data_type == 1;
     _ds_presets.file = p.path;
     _ds_presets.builtin.clear();
     _ds_presets.display = p.name;
@@ -2514,7 +2733,21 @@ void GuiApp::open_dataset(std::string dir, std::string image_dir,
     close_mesh_preview();
     close_splat();
     if (dir != _cfg.data && !keep_log) clear_log();
+    // Another dataset's region choice and resume target mean nothing here.
+    if (dir != _cfg.data) { _cfg.roi_region.clear(); _cfg.resume.clear(); }
     _cfg.data = dir;
+    // The trainer picks a dense cloud up by itself; only the dense step's
+    // "not for training" needs saying, and only for the dataset it made.
+    if (!_dense_selected_seed.empty() && _cfg.seed_pointcloud == _dense_selected_seed) {
+        _cfg.seed_pointcloud.clear(); _dense_selected_seed.clear();
+    }
+    const bool force_dense = std::exchange(_force_dense_seed, false);
+    if (dir == _workspace && !force_dense && _dense.enable && !_dense.use_for_training &&
+        !_cfg_ui.touched.count("seed_pointcloud") && _cfg.seed_pointcloud.empty()) {
+        _dense_selected_seed = spirula::dense::kSparseSeed;
+        _cfg.seed_pointcloud = _dense_selected_seed;
+    }
+    // In-place photo inputs can use image and mask folders outside the workspace.
     _cfg.image_dir = !image_dir.empty() ? image_dir : _defaults.image_dir;
     _cfg.mask_dir = mask_dir.value_or(_defaults.mask_dir);
     _cfg.flip_mask = mask_flipped;
@@ -2526,13 +2759,46 @@ void GuiApp::open_dataset(std::string dir, std::string image_dir,
     _defaults.image_dir = _cfg.image_dir;
     _defaults.mask_dir = _cfg.mask_dir;
     _defaults.output_dir_prefix = _cfg.output_dir_prefix;
-    add_recent(dir);
+    // However it was opened -- picked, dropped, from the recents list -- this
+    // is where the picker starts next time.
     remember_dir("dataset", dir);
-    save_settings();
+    remember(RecentKind::Dataset, dir);
     detach_session_views();
     reset_dataset_preview();
+    close_source_preview();
+    _parse_dirty = false;
     _runner.load_dataset(_cfg, _preset);
     _screen = Screen::Train;
+}
+
+void GuiApp::open_edited_dataset() {
+    const std::string dataset = std::exchange(_edit_train_dataset, {});
+    const std::string source = std::exchange(_edit_train_source, {});
+    if (native_work_busy()) return;
+    auto same = [](const std::string& a, const std::string& b) {
+        std::error_code ec;
+        return !a.empty() && !b.empty() && fs::equivalent(a, b, ec);
+    };
+    _force_dense_seed = same(dataset, source) && same(source, _sparse_edit_src.dir) &&
+                        dense_completed(source);
+    DatasetFolders from;
+    if (same(source, _sparse_edit_src.dir) ||
+        same(source, spirula::resolve_sparse_dir(_sparse_edit_src.dir)))
+        from = _sparse_edit_src;
+    else if (same(source, _cfg.data))
+        from = {_cfg.data, _cfg.image_dir, _cfg.mask_dir, _cfg.flip_mask};
+    if (!same(dataset, source)) {
+        const TrainConfig stock;
+        auto absolute = [&](std::string d, const std::string& fallback) {
+            if (d.empty()) d = fallback;
+            const fs::path p = fs::path(source) / d;
+            std::error_code ec;
+            return fs::is_directory(p, ec) ? p.lexically_normal().string() : std::string();
+        };
+        from.image_dir = absolute(from.image_dir, stock.image_dir);
+        from.mask_dir = absolute(from.mask_dir, stock.mask_dir);
+    }
+    request_open_dataset(dataset, from.image_dir, from.mask_dir, from.mask_flipped);
 }
 
 void GuiApp::request_open_dataset(std::string dir, std::string image_dir,
@@ -2600,25 +2866,36 @@ void GuiApp::open_splat(std::string path) {
     detach_session_views();
     _runner.note_engine_taken();
     _compare.open(path);
-    add_model_recent(path);
+    if (_edit_after_open) {
+        _compare.edit_first_when_ready();
+        _edit_after_open = false;
+    }
+    if (_render_after_open) {
+        _compare.render_first_when_ready();
+        _render_after_open = false;
+    }
+    if (!_render_project_after_open.empty()) {
+        _compare.render_project_when_ready(_render_project_after_open);
+        _render_project_after_open.clear();
+    }
     remember_dir("model", path);
-    save_settings();
+    remember(RecentKind::Model, path);
     _screen = Screen::Viewer;
 }
 
 void GuiApp::add_splat(std::string path) {
     if (path.empty() || native_work_busy()) return;
+
 #ifdef SS_BACKEND_VULKAN
     if (!freeze_native_device()) return;
 #else
     if (!freeze_cuda_device()) return;
 #endif
     if (!reserve_foreground_device()) return;
-    close_native_previews();
+    stop_inference_users();
     _compare.add(path);
-    add_model_recent(path);
     remember_dir("model", path);
-    save_settings();
+    remember(RecentKind::Model, path);
 }
 
 void GuiApp::request_open_splat(std::string path) {
@@ -2628,8 +2905,37 @@ void GuiApp::request_open_splat(std::string path) {
         _open_confirm = true;
         return;
     }
-    if (native_work_busy()) return;
+    if (native_work_busy()) {
+        // The request is dropped, so the intent behind it goes with it: a
+        // model opened later must not arrive in edit mode by surprise.
+        _edit_after_open = false;
+        _render_after_open = false;
+        _render_project_after_open.clear();
+        return;
+    }
     open_splat(std::move(path));
+}
+
+// A camera project dropped or picked: its first model opens on the viewer
+// screen, the render starts on it with the project, and the project opens
+// whatever other models it names. False when the file is not a project.
+bool GuiApp::open_render_project(const std::string& path) {
+    gui::render::RenderProject p;
+    try {
+        p = gui::render::load_project(path);
+    } catch (const std::exception&) {
+        return false;
+    }
+    std::error_code ec;
+    const std::string model = p.sources.empty() ? std::string() : p.sources[0].path;
+    if (model.empty() || !fs::exists(fs::u8path(model), ec)) {
+        log(i18n::format(rmsg::project_model_missing, {model.empty() ? path : model}));
+        return true;
+    }
+    remember(RecentKind::Project, path);
+    _render_project_after_open = path;
+    request_open_splat(model);
+    return true;
 }
 
 // The engine is a process-global singleton and the viewer is holding it, so
@@ -2640,8 +2946,20 @@ void GuiApp::close_splat() {
     _mesh_preview_open = false;
 }
 void GuiApp::close_native_previews() {
+    // Back to idle on the device before whatever closes these opens the next user.
+    _source_view.yield_gpu();
+    _source_gpu_held = false;
     _segment.close();
     _geometry_panel.close();
+    _partition_panel.close();
+}
+
+// Every site that starts inference (or tears it down) calls this, never the
+// bare close: the editor's SAM session shares the pool's slots and one
+// unsynchronised stream, and a dataset run ends in nn::shutdown().
+void GuiApp::stop_inference_users() {
+    close_native_previews();
+    _mask_editor.sam_yield();
 }
 
 void GuiApp::launch_training(const TrainConfig& cfg, const std::string& preset,
@@ -2657,7 +2975,7 @@ void GuiApp::launch_training(const TrainConfig& cfg, const std::string& preset,
     if (!freeze_cuda_device()) return;
 #endif
     if (!reserve_foreground_device()) return;
-    close_native_previews();
+    stop_inference_users();
     close_splat();
     app::set_crash_note("training " + cfg.data);
     close_mesh_preview();
@@ -3153,6 +3471,14 @@ void GuiApp::detach_session_views() {
 }
 
 void GuiApp::request_close() {
+    if (_compare.edit_dirty()) {
+        _edit_exit_confirm = true;
+        return;
+    }
+    if (!_render_discarded && _compare.render().dirty()) {
+        _render_exit_confirm = true;
+        return;
+    }
     if (training_busy()) {
         _pending = Pending::Quit;
         _open_confirm = true;
@@ -3165,7 +3491,11 @@ void GuiApp::run_pending_if_stopped() {
     if (_pending == Pending::None || native_work_busy()) return;
     // Only fire once the user confirmed the stop (or training was never
     // busy); a dismissed modal must not leave a delayed action armed.
-    if (!_stop_confirmed) { _pending = Pending::None; return; }
+    if (!_stop_confirmed) {
+        _pending = Pending::None;
+        _render_project_after_open.clear();
+        return;
+    }
     _stop_confirmed = false;
     Pending p = _pending;
     _pending = Pending::None;
@@ -3178,7 +3508,7 @@ void GuiApp::run_pending_if_stopped() {
             break;
         case Pending::OpenSplat:  open_splat(_pending_path); break;
         case Pending::Quit:       _quit = true; break;
-        case Pending::StartBatch: start_batch(_pending_batch_skip); break;
+        case Pending::StartBatch: begin_batch(_pending_batch_skip); break;
         default: break;
     }
 }
@@ -3216,9 +3546,9 @@ bool GuiApp::persist_remote_reconstruction(
 }
 
 bool GuiApp::submit_remote_reconstruction_prep(
-    const SfmJob& sfm_job, const PrepJob& frozen,
-    const std::string& work_dir, const std::string& device,
-    const std::string& device_name) {
+    const SfmJob& sfm_job, const app::sched::WorkflowSubmitOpts& workflow,
+    const std::string& device) {
+    const app::PrepJob& frozen = sfm_job.prep;
     RemoteReconstructionCoordinator c;
     c.worker_id = _reconstruction_worker_id;
     c.metadata_dir =
@@ -3264,41 +3594,11 @@ bool GuiApp::submit_remote_reconstruction_prep(
         return false;
     }
 
-    app::sched::WorkflowSubmitOpts submit;
-    submit.work_dir = work_dir;
-    submit.workspace = frozen.workspace;
+    app::sched::WorkflowSubmitOpts submit = workflow;
     submit.options_payload = "gui:remote-reconstruction:v1\nrole=prep\njob=" +
                              c.job_id;
     submit.add_scheduler_publish = false;
-    const std::vector<fs::path> source_roots = prep_source_roots(frozen.inputs);
-    for (const fs::path& source : source_roots)
-        submit.source_paths.push_back(source.u8string());
-    if (!bind_project_reference(
-            static_cast<app::worker::ProjectReference&>(submit),
-            frozen.workspace, source_roots,
-            project_consumed_artifacts(frozen.workspace, frozen.inputs),
-            error)) {
-        c.phase = "failed";
-        c.error = error;
-        (void)persist_remote_reconstruction(c, error);
-        log(c.error);
-        return false;
-    }
-    const app::sched::PathClaim workspace_claim{frozen.workspace, true};
-    submit.path_claims.push_back(workspace_claim);
-    for (const fs::path& source : source_roots) {
-        const app::sched::PathClaim source_claim{source.u8string(), false};
-        if (!app::sched::path_claims_conflict(source_claim, workspace_claim))
-            submit.path_claims.push_back(source_claim);
-    }
-    app::sched::Phase prep;
-    prep.phase = "prep";
-    if (!app::reads_photos_in_place(frozen.inputs, frozen.photo_import))
-        prep.output = app::planned_prep(frozen).image_dir;
-    prep.planned_device = device;
-    prep.planned_device_name = device_name;
-    prep.payload = app::worker::serialize_prep_job(frozen);
-    submit.phases.push_back(std::move(prep));
+    submit.phases.resize(1);
     c.prep_job_id = _scheduler.submit(submit);
     if (c.prep_job_id.empty()) {
         c.phase = "failed";
@@ -3343,7 +3643,7 @@ void GuiApp::advance_remote_reconstructions() {
             c.error += "; " + persist_error;
     };
     auto prepare_request = [&](RemoteReconstructionCoordinator& c,
-                               const PrepResult& prep) {
+                               const app::PrepResult& prep) {
         try {
             std::string manifest_payload;
             const std::vector<std::string> scheduled =
@@ -3534,7 +3834,7 @@ void GuiApp::advance_remote_reconstructions() {
                     const app::sched::Phase& phase = prep_job->phases.front();
                     const app::PrepJob frozen =
                         app::worker::deserialize_prep_job(phase.payload);
-                    const PrepResult actual = app::resolve_prep_outputs(
+                    const app::PrepResult actual = app::resolve_prep_outputs(
                         app::planned_prep(frozen), phase.outputs);
                     c.sfm.prep = frozen;
                     c.prep_result = actual;
@@ -3743,11 +4043,6 @@ void GuiApp::advance_remote_reconstructions() {
                                    : c.error);
                 continue;
             }
-            app::ReconStamp stamp;
-            stamp.present = true;
-            stamp.engine = "builtin";
-            stamp.args = _sfm.stamp_args(c.sfm, c.prep_result);
-            app::write_recon_stamp(c.sfm.prep.workspace, stamp);
             c.phase = "geometry";
             c.error.clear();
             std::string error;
@@ -3809,40 +4104,54 @@ void GuiApp::cancel_remote_reconstruction() {
 #endif
 
 bool GuiApp::submit_feature_shard_prep(
-    FeatureShardCoordinator& c, const PrepJob& frozen,
-    const std::string& work_dir, const std::string& device,
-    const std::string& device_name) {
-    app::sched::WorkflowSubmitOpts submit;
-    submit.work_dir = work_dir;
-    submit.workspace = frozen.workspace;
+    FeatureShardCoordinator& c, const app::sched::WorkflowSubmitOpts& workflow) {
+    app::sched::WorkflowSubmitOpts submit = workflow;
     submit.options_payload = feature_scheduler_payload(
-        "prep", c.key, c.plan_dir, c.plan_path, frozen.workspace, -1,
+        "prep", c.key, c.plan_dir, c.plan_path, submit.workspace, -1,
         c.configured_shards, c.batch_row);
-    const std::vector<fs::path> source_roots = prep_source_roots(frozen.inputs);
-    for (const fs::path& source : source_roots)
-        submit.source_paths.push_back(source.u8string());
-    if (!bind_project_reference(
-            static_cast<app::worker::ProjectReference&>(submit),
-            frozen.workspace, source_roots,
-            project_consumed_artifacts(frozen.workspace, frozen.inputs),
-            c.error))
-        return false;
-
-    app::sched::Phase prep;
-    prep.phase = "prep";
-    const app::PrepResult planned = app::planned_prep(frozen);
-    if (!app::reads_photos_in_place(frozen.inputs, frozen.photo_import))
-        prep.output = planned.image_dir;
-    prep.planned_device = device;
-    prep.planned_device_name = device_name;
-    prep.payload = app::worker::serialize_prep_job(frozen);
-    submit.phases.push_back(std::move(prep));
+    submit.phases.resize(1);
     const std::string id = _scheduler.submit(submit);
     if (id.empty()) {
         c.error = _scheduler.state_error();
         return false;
     }
     c.prep_job_id = id;
+    return true;
+}
+
+bool GuiApp::submit_sharded_dataset(
+    const DatasetWorkflowInfo& info,
+    const app::sched::WorkflowSubmitOpts& workflow, int batch_row,
+    std::string& error) {
+    FeatureShardCoordinator c;
+    const std::string run_id = std::to_string(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    c.plan_dir = (fs::u8path(info.job.prep.workspace) / ".feature-plan" / run_id)
+                     .u8string();
+    c.key = c.plan_dir;
+    c.workspace = info.job.prep.workspace;
+    c.sfm = info.job;
+    c.device = info.job.device_selector;
+    c.device_name = workflow.phases[0].planned_device_name;
+    c.configured_shards = info.job.feature_shards;
+    c.batch_row = batch_row;
+    c.central_record = workflow.phases[1].dataset_record;
+    c.central_tail.assign(workflow.phases.begin() + 2, workflow.phases.end());
+    c.plan_path = (fs::absolute(fs::u8path(c.plan_dir)) / "plan.json").u8string();
+    c.plan_args = _sfm.feature_plan_model_args(c.sfm, info.planned);
+    c.central_args = _sfm.scheduler_args(c.sfm, c.central_payload, c.plan_path);
+    c.central_args.insert(c.central_args.end(), info.matching_args.begin(),
+                          info.matching_args.end());
+    if (!write_feature_central_args(
+            (fs::path(c.plan_dir) / "central.args").u8string(), c.central_args,
+            c.central_payload, c.central_record, c.plan_args, c.central_tail,
+            error))
+        return false;
+    if (!submit_feature_shard_prep(c, workflow)) {
+        error = c.error;
+        return false;
+    }
+    _feature_coordinators.push_back(std::move(c));
     return true;
 }
 
@@ -4002,10 +4311,10 @@ void GuiApp::advance_feature_shards() {
                 if (prep->phases.empty())
                     throw std::runtime_error("feature-shard preparation has no phase");
                 const app::sched::Phase& prep_phase = prep->phases.front();
-                const PrepJob frozen =
+                const app::PrepJob frozen =
                     app::worker::deserialize_prep_job(prep_phase.payload);
-                const PrepResult planned = app::planned_prep(frozen);
-                const PrepResult actual =
+                const app::PrepResult planned = app::planned_prep(frozen);
+                const app::PrepResult actual =
                     app::resolve_prep_outputs(planned, prep_phase.outputs);
                 c.workspace = frozen.workspace;
                 c.image_dir = actual.image_dir;
@@ -4301,8 +4610,8 @@ void GuiApp::advance_feature_shards() {
             if (c.central_args.empty() &&
                 !read_feature_central_args(
                     (fs::path(c.plan_dir) / "central.args").u8string(),
-                    c.central_args, c.central_payload, c.plan_args,
-                    &c.central_tail)) {
+                    c.central_args, c.central_payload, c.central_record,
+                    c.plan_args, &c.central_tail)) {
                 c.failed = true;
                 c.local_failure = true;
                 c.error = "feature-shard coordinator metadata is unavailable";
@@ -4339,6 +4648,7 @@ void GuiApp::advance_feature_shards() {
             sfm.planned_device_name = c.device_name;
             sfm.args = c.central_args;
             sfm.payload = c.central_payload;
+            sfm.dataset_record = c.central_record;
             submit.phases.push_back(std::move(sfm));
             for (const app::sched::Phase& tail : c.central_tail)
                 submit.phases.push_back(tail);
@@ -4364,11 +4674,6 @@ void GuiApp::advance_feature_shards() {
             c.local_failure = true;
             c.error = "central SfM job disappeared";
         } else if (central->state == app::sched::JobState::Succeeded) {
-            app::ReconStamp stamp;
-            stamp.present = true;
-            stamp.engine = "builtin";
-            stamp.args = c.plan_args;
-            app::write_recon_stamp(c.workspace, stamp);
             std::string error;
             if (!close_feature_coordinator(c.plan_dir, error)) {
                 c.failed = true;
@@ -4556,7 +4861,50 @@ void GuiApp::handle_scheduler_dataset_done(const app::sched::Job& job) {
         }
     }
     _scheduled_dataset_id.clear();
+    if (_dataset_training.pending && !_batch_active && !native_work_busy()) {
+        _dataset_training.pending = false;
+        start_dataset_training(job.workspace, image_dir, mask_dir, mask_flipped);
+        return;
+    }
     open_dataset(job.workspace, image_dir, mask_dir, mask_flipped, true);
+}
+
+void GuiApp::observe_scheduler_progress(const std::string& id, const std::string& line) {
+    const auto* job = scheduler_job(id);
+    if (!job || job->current_phase >= job->phases.size()) return;
+    auto& times = _batch_phase_times[id];
+    times.resize(job->phases.size());
+    auto& time = times[job->current_phase];
+    const auto& phase = job->phases[job->current_phase].phase;
+    if (phase == "mesh") {
+        time.mesh.note_line(line);
+        time.fraction = time.mesh.fraction();
+        return;
+    }
+    std::vector<std::string> fields;
+    for (unsigned i = 0; i < i18n::kLangCount; ++i) {
+        const auto language = static_cast<i18n::Lang>(i);
+        const size_t end = line.find(']');
+        if (phase == "train" && end != std::string::npos &&
+            i18n::scan(i18n::msg::cli::train_step_line.in(language), line.substr(0, end + 1), fields) && fields.size() == 6) {
+            const double done = std::atof(fields[0].c_str());
+            const double total = std::atof(fields[1].c_str());
+            if (total > 0.0 && done >= 0.0 && done <= total) time.fraction = done / total;
+            return;
+        }
+        if (phase == "dense") {
+            if (i18n::scan(i18n::msg::dense::progress.in(language), line, fields) && fields.size() == 3) {
+                const double done = std::atof(fields[1].c_str()), total = std::atof(fields[2].c_str());
+                if (total > 0.0 && done >= 0.0 && done <= total) time.fraction = done / total;
+                return;
+            }
+            if (i18n::scan(i18n::msg::dense::progress_percent.in(language), line, fields) && fields.size() == 2) {
+                const double percent = std::atof(fields[1].c_str());
+                if (percent >= 0.0 && percent <= 100.0) time.fraction = percent / 100.0;
+                return;
+            }
+        }
+    }
 }
 
 void GuiApp::advance_scheduler_jobs() {
@@ -4590,21 +4938,60 @@ void GuiApp::advance_scheduler_jobs() {
         if (c.batch_row >= 0 && !c.finished &&
             (feature_shard_job_live(c) || !c.failed))
             live = true;
-    for (const BatchRow& row : _batch) {
-        for (const std::string& id : row.scheduler_ids) {
-            const app::sched::Job* job = scheduler_job(id);
-            if (!job) continue;
-            live = live ||
-                   (job->pending_resume &&
-                    !feature_scheduler_job_closed(*job)) ||
-                   job->state == app::sched::JobState::Queued ||
-                   job->state == app::sched::JobState::Starting ||
-                   job->state == app::sched::JobState::Running ||
-                   job->state == app::sched::JobState::Stopping;
+    const double now = ImGui::GetTime();
+    for (const auto& row : _batch) for (const auto& id : row.scheduler_ids) {
+        const auto* job = scheduler_job(id);
+        if (!job) continue;
+        auto& times = _batch_phase_times[id];
+        times.resize(job->phases.size());
+        const bool running = job->state == app::sched::JobState::Starting ||
+                             job->state == app::sched::JobState::Running || job->state == app::sched::JobState::Stopping;
+        live = live || running || job->state == app::sched::JobState::Queued ||
+               (job->pending_resume && !feature_scheduler_job_closed(*job));
+        for (size_t p = 0; p < job->phases.size(); ++p) {
+            auto& time = times[p];
+            if (running && p == job->current_phase) {
+                if (time.attempt_id != job->attempt_id) {
+                    time.attempt_id = job->attempt_id;
+                    time.fraction = -1.0;
+                    time.mesh = {};
+                    time.status_mtime = 0;
+                    time.next_status_at = 0.0;
+                    time.dataset.reset();
+                }
+                if (time.entered < 0.0) time.entered = now;
+                if (job->phases[p].phase == "sfm" && now >= time.next_status_at) {
+                    time.next_status_at = now + 0.5;
+                    const std::string dir = (fs::u8path(job->workspace) / ".progress").u8string();
+                    RunStatus status;
+                    if (sfm_progress_for_attempt(dir, job->attempt_id) && read_status(dir, time.status_mtime, status)) {
+                        if (!time.dataset) time.dataset = std::make_unique<RunProgress>();
+                        apply_sfm_status(*time.dataset, status);
+                        double fraction = 0.0;
+                        bool observed = false;
+                        for (const Stage stage : {Stage::Features, Stage::Matching, Stage::Mapping}) {
+                            const auto value = time.dataset->stage(stage);
+                            if (value.status == StageStatus::Done || value.status == StageStatus::Skipped) { fraction += 1.0; observed = true; }
+                            else if (value.fraction >= 0.0f) { fraction += value.fraction; observed = true; }
+                        }
+                        time.fraction = observed ? fraction / 3.0 : -1.0;
+                    }
+                }
+            } else if (time.entered >= 0.0) {
+                time.seconds += std::max(0.0, now - time.entered);
+                time.entered = -1.0;
+            }
+            if (job->phases[p].phase == "merge" && job->phases[p].completed &&
+                job->phases[p].outcome == "success" && !job->phases[p].outputs.empty())
+                _open_after_batch = job->phases[p].outputs.front();
         }
+        const auto stop = _batch_stop_after.find(id);
+        if (stop != _batch_stop_after.end() && job->state == app::sched::JobState::Queued)
+            _scheduler.cancel(id);
     }
     if (!live) finish_batch();
 }
+
 
 void GuiApp::request_force_stop(const std::string& job_id) {
     if (job_id.empty()) return;
@@ -4673,14 +5060,21 @@ BatchCapabilities GuiApp::batch_capabilities() const {
     caps.device = backend::device_count() > 0 && backend::device_current() >= 0;
     caps.builtin_sfm = builtin_sfm_available();
     caps.colmap = colmap_available();
-    caps.masking = backends().builtin_masking;
+    caps.masking = app::backends().builtin_masking;
     caps.geometry = geometry_availability().empty();
-    caps.mask_model_ready = [](const std::string& id) {
+    caps.mask_model_ready = [](const std::string& id, const std::string& detector_id) {
+        return !cached_mask_model(id, detector_id).empty();
+    };
+    caps.mask_model_prompted = [](const std::string& id) {
         const ModelEntry* e = find_model(id);
-        return e && model_is_cached(*e);
+        return !e || e->kind != MaskModelKind::Subject;
     };
     caps.geometry_model_ready = [](const std::string& id) {
         return geometry_model_cached(id);
+    };
+    // A local checkpoint path is the dense step's own to report.
+    caps.dense_model_ready = [](const std::string& checkpoint) {
+        return checkpoint != dense_model_entry().id || model_is_cached(dense_model_entry());
     };
     return caps;
 }
@@ -4720,65 +5114,138 @@ void GuiApp::request_start_batch(bool skip_invalid) {
         return;
     }
     if (native_work_busy()) return;
-    start_batch(skip_invalid);
+    begin_batch(skip_invalid);
 }
 
-void GuiApp::start_batch(bool skip_invalid) {
-    if (_batch_active) return;
-    check_batch();
-
-    int bad = 0, runnable = 0;
-    for (const BatchRow& r : _batch) {
-        if (!r.enabled) continue;
-        (batch_has_error(r.issues) ? bad : runnable)++;
+// Every checkpoint the enabled rows read, over what is on disk now.
+GuiApp::BatchFetchPlan GuiApp::batch_fetch_plan() const {
+    BatchFetchPlan plan;
+    std::vector<std::string> lists;
+    for (const BatchRow& row : _batch) {
+        BatchModelNeeds n;
+        if (!batch_model_needs(row, n)) continue;
+        if (n.mask) {
+            const ModelEntry* e = find_model(n.mask_model_id);
+            const auto pick = std::make_pair(n.mask_model_id, n.mask_detector_id);
+            if (e && cached_mask_model(pick.first, pick.second).empty() &&
+                std::find(plan.masks.begin(), plan.masks.end(), pick) == plan.masks.end()) {
+                plan.masks.push_back(pick);
+                const TextDetector* d = detector_for(*e, pick.second);
+                if (!model_is_cached(*e)) lists.push_back(e->family);
+                if (d && !detector_is_cached(*d)) lists.push_back(spirula::license::family::kGdino);
+            }
+        }
+        if (n.geometry && !geometry_model_cached(n.geometry_model) &&
+            std::find(plan.geometries.begin(), plan.geometries.end(), n.geometry_model) ==
+                plan.geometries.end()) {
+            plan.geometries.push_back(n.geometry_model);
+            for (const PendingDownload& d : geometry_model_downloads(n.geometry_model))
+                lists.push_back(d.license_family);
+        }
+        for (size_t i = 0; i < _batch_fetchers.size(); ++i)
+            if (std::find(plan.fetchers.begin(), plan.fetchers.end(), i) == plan.fetchers.end() &&
+                _batch_fetchers[i].due(n, lists))
+                plan.fetchers.push_back(i);
     }
-    if (bad > 0 && !skip_invalid) {
-        _batch_msg = i18n::format(msg::batch_blocked, {(long long)bad});
-        _batch_msg_err = true;
+    for (const std::string& f : spirula::license::unique_families(lists))
+        if (!license_accepted(f)) plan.families.push_back(f);
+    return plan;
+}
+
+// The one place a batch can ask a question: here, before anything has run.
+void GuiApp::begin_batch(bool skip_invalid) {
+    const BatchFetchPlan plan = batch_fetch_plan();
+    if (plan.empty()) {
+        start_batch(skip_invalid);
         return;
     }
-    if (runnable == 0) {
-        _batch_msg = msg::batch_no_runnable.get();
-        _batch_msg_err = true;
+    _license_notice.clear();
+    request_licenses(
+        plan.families,
+        [this, plan, skip_invalid] {
+            _batch_fetch = plan;
+            _batch_fetch_skip = skip_invalid;
+            _batch_fetching = true;
+        },
+        [this] {
+            _batch_msg = dmsg::batch_licence_declined.get();
+            _batch_msg_err = true;
+            _license_notice = _batch_msg;
+            log(_batch_msg);
+        });
+}
+
+// Steps the fetches one at a time, then starts the batch. A model that failed to
+// arrive is not handled here: start_batch's own pre-flight names it per row.
+void GuiApp::pump_batch_fetch() {
+    if (!_batch_fetching) return;
+    FileDownload* running = nullptr;
+    if (_download.state() == FileDownload::State::Running || !_download_model_id.empty())
+        running = &_download;
+    else if (_geom_download.running() || _geom_download.pending())
+        running = &_geom_download.current();
+    for (const BatchFetcher& f : _batch_fetchers)
+        if (!running) running = f.active();
+    if (running) {
+        _batch_msg = running->status();
+        _batch_msg_err = false;
         return;
     }
-
-    for (BatchRow& row : _batch) {
-        row.scheduler_ids.clear();
-        row.scheduler_active = false;
+    BatchFetchPlan& p = _batch_fetch;
+    while (!p.masks.empty()) {
+        const auto pick = p.masks.front();
+        p.masks.erase(p.masks.begin());
+        const ModelEntry* e = find_model(pick.first);
+        if (e && _download.start(*e, detector_for(*e, pick.second))) {
+            _download_model_id = pick.first;
+            _download_detector_id = pick.second;
+            return;
+        }
     }
-    _feature_coordinators.clear();
+    if (!p.geometries.empty()) {
+        const std::string id = p.geometries.front();
+        p.geometries.erase(p.geometries.begin());
+        _geom_download.start(geometry_model_downloads(id));
+        return;
+    }
+    if (!p.fetchers.empty()) {
+        const size_t i = p.fetchers.front();
+        p.fetchers.erase(p.fetchers.begin());
+        _batch_fetchers[i].start();
+        return;
+    }
+    _batch_fetching = false;
+    _batch_msg.clear();
+    start_batch(_batch_fetch_skip);
+}
 
-    std::error_code ec;
-    const std::string work_dir = fs::current_path(ec).u8string();
-    auto absolute_config_paths = [&](TrainConfig& cfg) {
-        auto absolute = [&](std::string& path) {
-            if (path.empty()) return;
-            const fs::path value = fs::absolute(fs::u8path(path), ec);
-            if (!ec) path = value.u8string();
-            ec.clear();
-        };
-        absolute(cfg.data);
-        absolute(cfg.output_dir_prefix);
-        absolute(cfg.resume);
-    };
-    auto set_phase_device = [](app::sched::Phase& phase,
-                               const std::string& device,
-                               const std::string& name) {
-        phase.planned_device = device;
-        phase.planned_device_name = name;
-    };
-    auto geometry_phase = [&](const GeometryJob& geometry,
-                              const std::string& workspace,
-                              const std::string& image_dir,
-                              const std::string& device,
-                              const std::string& device_name) {
+static void configure_masking(app::PrepJob& prep, const MaskSettings& mask,
+                              const MaskModelFiles& model) {
+    prep.mask_prompt = model.text ? mask.prompt : "";
+    prep.mask_negative_prompt = model.text ? mask.negative_prompt : "";
+    prep.mask_feature_prompt = model.text ? mask.feature_prompt : "";
+    prep.mask_keep_subject = mask.keep_subject;
+    prep.mask_max_image_size = mask.max_image_size;
+    prep.mask_dilate_ratio = mask.boundary_ratio();
+    prep.mask_threshold = mask.threshold;
+    prep.mask_nms = mask.nms;
+    prep.mask_clicks = mask.clicks;
+    prep.mask_model_path = model.model;
+    prep.mask_detector_path = model.detector;
+    prep.mask_detector_threshold = mask.box_threshold;
+}
+
+    static app::sched::Phase make_geometry_phase(
+        const GeometryJob& geometry, const std::string& workspace,
+        const std::string& image_dir, const std::string& device,
+        const std::string& device_name) {
         app::sched::Phase phase;
         phase.phase = "geometry";
         phase.optional = true;
         phase.output = (fs::path(workspace) /
                         (geometry.want_normal ? "normals" : "depths")).u8string();
-        set_phase_device(phase, device, device_name);
+        phase.planned_device = device;
+        phase.planned_device_name = device_name;
         phase.args.push_back(workspace);
         const std::string image_arg =
             image_dir == (fs::path(workspace) / "images").u8string()
@@ -4804,254 +5271,390 @@ void GuiApp::start_batch(bool skip_invalid) {
         if (geometry.image_is_linear.has_value())
             phase.args.push_back(*geometry.image_is_linear ? "--image-linear"
                                                            : "--no-image-linear");
+        if (!geometry.image_exposure.empty())
+            phase.args.insert(phase.args.end(),
+                              {"--image-exposure", geometry.image_exposure});
         return phase;
+    }
+
+bool GuiApp::dataset_workflow(SfmJob job, const std::string& device_name,
+                              const std::string& settings_json,
+                              app::sched::WorkflowSubmitOpts& submit,
+                              std::string& error, DatasetWorkflowInfo* info) {
+    try {
+        submit.work_dir = fs::current_path().u8string();
+        if (!app::worker::freeze_prep_job(job.prep, submit.work_dir, error))
+            return false;
+        const std::string& workspace = job.prep.workspace;
+        const std::string& device = job.prep.device;
+        job.device_selector = device;
+        job.geometry.device_uuid = device;
+        job.dense.config.device = device;
+        submit.workspace = workspace;
+        const std::vector<fs::path> source_roots = prep_source_roots(job.prep.inputs);
+        for (const fs::path& source : source_roots)
+            submit.source_paths.push_back(source.u8string());
+        if (!bind_project_reference(
+                static_cast<app::worker::ProjectReference&>(submit), workspace,
+                source_roots, project_consumed_artifacts(workspace, job.prep.inputs),
+                error))
+            return false;
+        const app::sched::PathClaim workspace_claim{workspace, true};
+        submit.path_claims.push_back(workspace_claim);
+        for (const fs::path& source : source_roots) {
+            const app::sched::PathClaim source_claim{source.u8string(), false};
+            if (!app::sched::path_claims_conflict(source_claim, workspace_claim))
+                submit.path_claims.push_back(source_claim);
+        }
+
+        const app::WorkspaceState prior = app::probe_workspace(workspace, job.prep.inputs);
+        const app::DatasetRecord record = read_plan_record(workspace, job.prep);
+        DatasetPlan plan = plan_dataset(plan_job(job), prior, record, job.request);
+        std::atomic<bool> cancelled{false};
+        verify_dense_reuse(plan, workspace, cancelled);
+        app::DatasetRecordPlan provenance;
+        provenance.settings_json = settings_json;
+        provenance.inputs_json = app::encode_record_inputs(
+            {job.prep.inputs, job.prep.mask_clicks});
+        auto descriptor = [&](std::vector<app::DatasetRecordStep> steps) {
+            provenance.steps = std::move(steps);
+            return provenance.steps.empty() ? std::string()
+                : app::encode_dataset_record_plan(provenance);
+        };
+        job.prep.redo_frames = plan[app::Step::Frames].act == Act::Redo;
+        job.prep.make_frames = makes(plan[app::Step::Frames].act);
+        job.prep.sort_frames = plan[app::Step::Frames].sort;
+        job.prep.recorded_captures = recorded_captures(workspace, job.prep);
+        apply_masks_plan(plan[app::Step::Masks], job.prep);
+        app::PrepResult planned = app::planned_prep(job.prep);
+        if (planned.per_folder_cameras && job.camera_mode == 0) job.camera_mode = 1;
+        auto phase = [&](const char* kind) {
+            app::sched::Phase p;
+            p.phase = kind;
+            p.planned_device = device;
+            p.planned_device_name = device_name;
+            return p;
+        };
+        app::sched::Phase prep = phase("prep");
+        if (!app::reads_photos_in_place(job.prep.inputs, job.prep.photo_import))
+            prep.output = planned.image_dir;
+        prep.payload = app::worker::serialize_prep_job(job.prep);
+        std::vector<app::DatasetRecordStep> prep_steps;
+        if (makes(plan[app::Step::Frames].act))
+            prep_steps.push_back({app::Step::Frames, frames_fields(job.prep), {}});
+        if (makes(plan[app::Step::Masks].act))
+            prep_steps.push_back({app::Step::Masks, masks_fields(job.prep), {}});
+        prep.dataset_record = descriptor(std::move(prep_steps));
+        submit.phases.push_back(std::move(prep));
+
+        if (makes(plan[app::Step::Model].act)) {
+            app::sched::Phase sfm = phase("sfm");
+            sfm.output = (fs::u8path(workspace) / "sparse" / "0").u8string();
+            sfm.args = _sfm.scheduler_args(job, sfm.payload);
+            sfm.dataset_record = descriptor(
+                {{app::Step::Model, model_fields(job), {}}});
+            for (const auto& [part, flag] : {
+                     std::pair{ModelPart::Features, "--reuse-features"},
+                     std::pair{ModelPart::Matching, "--reuse-matches"}}) {
+                const StepPlan& p = plan[part];
+                std::vector<std::string> reuse;
+                if (p.act == Act::Keep) reuse = {flag, "keep"};
+                else if (p.act == Act::Redo && p.why == Why::Requested)
+                    reuse = {flag, "redo"};
+                sfm.args.insert(sfm.args.end(), reuse.begin(), reuse.end());
+                if (info && part == ModelPart::Matching) info->matching_args = reuse;
+            }
+            submit.phases.push_back(std::move(sfm));
+        }
+
+        if (makes(plan[app::Step::Dense].act)) {
+            auto config = job.dense.config;
+            config.image_dir = planned.image_dir;
+            config.rebuild = plan[app::Step::Dense].act == Act::Redo;
+            if (config.mask_dir == "masks" && !planned.mask_dir_cfg.empty()) {
+                config.mask_dir = planned.mask_dir_cfg;
+                config.invert_masks = config.invert_masks != planned.mask_dir_flipped;
+            }
+            config.validate_run();
+            const fs::path options = fs::u8path(app::config_dir()) /
+                                     "job-options" / app::new_step_id() / "dense.json";
+            fs::create_directories(options.parent_path());
+            error = app::write_text_file(options, spirula::dense::config_json(config));
+            if (!error.empty()) return false;
+            submit.source_paths.push_back(options.u8string());
+            app::sched::Phase dense = phase("dense");
+            // Generation paths are chosen by the native writer, after the
+            // run. The worker verifies that generation's manifest/checksum.
+            dense.output = workspace;
+            dense.dataset_record = descriptor(
+                {{app::Step::Dense, dense_fields(job.dense), {"roma.ply"}}});
+            const std::string perf = job.dense.log_performance
+                ? (fs::u8path(workspace) / "dense" / "perf" /
+                   app::new_step_id()).u8string() : std::string();
+            dense.args = dense_job_args(workspace, options.u8string(), perf);
+            submit.phases.push_back(std::move(dense));
+        }
+        if (makes(plan[app::Step::Geometry].act)) {
+            auto geometry = make_geometry_phase(
+                geometry_for_plan(job.geometry, plan[app::Step::Geometry]), workspace,
+                planned.image_dir, device, device_name);
+            geometry.dataset_record = descriptor(
+                {{app::Step::Geometry, geometry_fields(job.geometry),
+                  geometry_made(plan[app::Step::Geometry], record)}});
+            submit.phases.push_back(std::move(geometry));
+        }
+        if (info) {
+            info->shard_features = job.feature_shards > 1 &&
+                makes(plan[app::Step::Model].act) &&
+                makes(plan[ModelPart::Features].act);
+            info->job = job;
+            info->planned = std::move(planned);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+void GuiApp::start_batch(bool skip_invalid) {
+    if (_batch_active) return;
+    check_batch();
+
+    int bad = 0, runnable = 0;
+    for (const BatchRow& r : _batch) {
+        if (!r.enabled) continue;
+        (batch_has_error(r.issues) ? bad : runnable)++;
+    }
+    if (bad > 0 && !skip_invalid) {
+        _batch_msg = i18n::format(msg::batch_blocked, {(long long)bad});
+        _batch_msg_err = true;
+        return;
+    }
+    if (runnable == 0) {
+        _batch_msg = msg::batch_no_runnable.get();
+        _batch_msg_err = true;
+        return;
+    }
+    stop_inference_users();
+    if (!training_busy()) {
+        close_splat();
+        detach_session_views();
+        _runner.release_engine();
+    }
+    for (BatchRow& row : _batch) {
+        row.scheduler_ids.clear();
+        row.scheduler_active = false;
+    }
+    _batch_phase_times.clear();
+    _batch_stop_after.clear();
+    const std::string batch_id = app::new_step_id();
+    _feature_coordinators.clear();
+
+    std::error_code ec;
+    const std::string work_dir = fs::current_path(ec).u8string();
+    auto absolute_config_paths = [&](TrainConfig& cfg) {
+        auto absolute = [&](std::string& path) {
+            if (path.empty()) return;
+            const fs::path value = fs::absolute(fs::u8path(path), ec);
+            if (!ec) path = value.u8string();
+            ec.clear();
+        };
+        absolute(cfg.data);
+        absolute(cfg.output_dir_prefix);
+        absolute(cfg.resume);
+        absolute(cfg.partition);
+    };
+    auto set_phase_device = [](app::sched::Phase& phase,
+                               const std::string& device,
+                               const std::string& name) {
+        phase.planned_device = device;
+        phase.planned_device_name = name;
     };
 
     int submitted = 0;
-    for (BatchRow& row : _batch) {
+    for (size_t index = 0; index < _batch.size(); ++index) {
+        BatchRow& row = _batch[index];
         if (!row.enabled || batch_has_error(row.issues)) continue;
-
-        const std::string request = row.device.empty() ? _scheduled_device_request
-                                                        : row.device;
-        std::string device, device_name, error;
-        if (!resolve_scheduled_device(
-                request, !row.device.empty() || _scheduled_device_choice_set,
-                device, device_name, error)) {
-            log(error);
-            continue;
-        }
-
-        if (row.does(BatchStage::Dataset)) {
-            std::vector<PrepInput> sources;
-            DatasetSettings settings;
-            std::string workspace;
-            if (!batch_build_dataset_job(row, _ffmpeg_exe, sources, settings,
-                                         workspace, error)) {
+        try {
+            const std::string request = row.device.empty() ? _scheduled_device_request
+                                                           : row.device;
+            std::string device, device_name, error;
+            const bool gpu = row.does(BatchStage::Dataset) ||
+                             row.does(BatchStage::Train) || row.does(BatchStage::Mesh);
+            if (gpu && !resolve_scheduled_device(
+                    request, !row.device.empty() || _scheduled_device_choice_set,
+                    device, device_name, error)) {
                 log(error);
-                continue;
-            }
-
-            app::PrepJob frozen = settings.sfm.prep;
-            frozen.inputs = std::move(sources);
-            frozen.workspace = workspace;
-            frozen.ffmpeg_exe = _ffmpeg_exe;
-            frozen.python_exe = _python_exe;
-            frozen.device = device;
-            frozen.mask_prompt = settings.mask.prompt;
-            frozen.mask_negative_prompt = settings.mask.negative_prompt;
-            frozen.mask_keep_subject = settings.mask.keep_subject;
-            frozen.mask_dilate_ratio = settings.mask.boundary_ratio();
-            frozen.mask_max_image_size = settings.mask.max_image_size;
-            frozen.mask_threshold = settings.mask.threshold;
-            frozen.mask_nms = settings.mask.nms;
-            frozen.mask_clicks.clear();
-            frozen.flip_found_masks = settings.use_found_masks &&
-                                      frozen.flip_found_masks;
-            if (!settings.border_enable)
-                for (PrepInput& input : frozen.inputs)
-                    input.stencil = app::FrameStencil{};
-            if (const ModelEntry* model = find_model(settings.mask_model_id)) {
-                frozen.mask_model_path = model_path(*model);
-                frozen.mask_model_name = model->legacy_name;
-            }
-            if (!app::worker::freeze_prep_job(frozen, work_dir, error) ||
-                app::worker::reject_external_masking(frozen, error)) {
-                log(error.empty() ? msg::scheduler_external_interactive.get()
-                                  : error);
-                continue;
-            }
-
-            SfmJob scheduled_sfm = settings.sfm;
-            scheduled_sfm.prep = frozen;
-            scheduled_sfm.device_selector = device;
-            scheduled_sfm.geometry.device_uuid = device;
-            const app::PrepResult planned = app::planned_prep(frozen);
-            const std::vector<std::string> feature_plan_args =
-                _sfm.feature_plan_model_args(scheduled_sfm, planned);
-            const bool reuse_model =
-                reuse_sfm_model(scheduled_sfm, feature_plan_args);
-
-            if (scheduled_sfm.feature_shards > 1 && !reuse_model) {
-                FeatureShardCoordinator c;
-                const std::string run_id = std::to_string(
-                    std::chrono::high_resolution_clock::now()
-                        .time_since_epoch()
-                        .count());
-                c.plan_dir =
-                    (fs::u8path(frozen.workspace) / ".feature-plan" / run_id)
-                        .u8string();
-                c.key = c.plan_dir;
-                c.workspace = frozen.workspace;
-                c.sfm = scheduled_sfm;
-                c.device = device;
-                c.device_name = device_name;
-                c.configured_shards = scheduled_sfm.feature_shards;
-                c.batch_row = static_cast<int>(&row - _batch.data());
-                if (scheduled_sfm.geometry.enable)
-                    c.central_tail.push_back(geometry_phase(
-                        scheduled_sfm.geometry, frozen.workspace,
-                        planned.image_dir, device, device_name));
-                if (row.does(BatchStage::Train)) {
-                    TrainConfig cfg;
-                    std::string preset_base;
-                    if (!batch_build_train_config(
-                            row, 0, frozen.workspace, planned.image_dir,
-                            planned.mask_dir, planned.mask_dir_flipped, cfg,
-                            preset_base, error)) {
-                        log(error);
-                        continue;
-                    }
-                    absolute_config_paths(cfg);
-                    app::sched::Phase train;
-                    train.phase = "train";
-                    set_phase_device(train, device, device_name);
-                    train.args = batch_config_args(cfg);
-                    c.central_tail.push_back(std::move(train));
-                }
-                c.plan_path =
-                    (fs::absolute(fs::u8path(c.plan_dir)) / "plan.json")
-                        .u8string();
-                c.plan_args = feature_plan_args;
-                c.central_args =
-                    _sfm.scheduler_args(c.sfm, c.central_payload, c.plan_path);
-                if (!write_feature_central_args(
-                        (fs::path(c.plan_dir) / "central.args").u8string(),
-                        c.central_args, c.central_payload, c.plan_args,
-                        c.central_tail, error)) {
-                    log(error);
-                    continue;
-                }
-                if (!submit_feature_shard_prep(
-                        c, frozen, work_dir, device, device_name)) {
-                    log(c.error);
-                    continue;
-                }
-                row.scheduler_ids.push_back(c.prep_job_id);
-                row.scheduler_active = true;
-                _feature_coordinators.push_back(std::move(c));
-                submitted++;
                 continue;
             }
 
             app::sched::WorkflowSubmitOpts submit;
             submit.work_dir = work_dir;
-            submit.workspace = frozen.workspace;
             submit.options_payload = "gui:batch:v1";
-            const std::vector<fs::path> source_roots = prep_source_roots(frozen.inputs);
-            for (const fs::path& source : source_roots)
-                submit.source_paths.push_back(source.u8string());
-            if (!bind_project_reference(
-                    static_cast<app::worker::ProjectReference&>(submit),
-                    frozen.workspace, source_roots,
-                    project_consumed_artifacts(frozen.workspace, frozen.inputs),
-                    error)) {
-                log(error);
-                continue;
-            }
-
-            app::sched::Phase prep;
-            prep.phase = "prep";
-            if (!app::reads_photos_in_place(frozen.inputs, frozen.photo_import))
-                prep.output = planned.image_dir;
-            set_phase_device(prep, device, device_name);
-            prep.payload = app::worker::serialize_prep_job(frozen);
-            submit.phases.push_back(std::move(prep));
-
-            if (!reuse_model) {
-                app::sched::Phase sfm;
-                sfm.phase = "sfm";
-                sfm.output =
-                    (fs::path(frozen.workspace) / "sparse" / "0").u8string();
-                set_phase_device(sfm, device, device_name);
-                sfm.args = _sfm.scheduler_args(scheduled_sfm, sfm.payload);
-                submit.phases.push_back(std::move(sfm));
-            }
-
-            if (scheduled_sfm.geometry.enable)
-                submit.phases.push_back(geometry_phase(
-                    scheduled_sfm.geometry, frozen.workspace, planned.image_dir,
-                    device, device_name));
-
-            if (row.does(BatchStage::Train)) {
-                TrainConfig cfg;
-                std::string preset_base;
-                if (!batch_build_train_config(row, 0, frozen.workspace,
-                                              planned.image_dir, planned.mask_dir,
-                                              planned.mask_dir_flipped, cfg,
-                                              preset_base, error)) {
+            std::string dataset = row.dataset.empty() ? std::string()
+                : fs::absolute(fs::u8path(row.dataset)).u8string();
+            std::string images, masks;
+            bool mask_flipped = row.mask_flipped;
+            bool sparse_seed = false;
+            DatasetWorkflowInfo info;
+            if (row.does(BatchStage::Dataset)) {
+                std::vector<app::PrepInput> sources;
+                DatasetSettings settings;
+                std::string workspace;
+                if (!batch_build_dataset_job(row, _ffmpeg_exe, sources, settings,
+                                             workspace, error)) {
                     log(error);
                     continue;
                 }
-                absolute_config_paths(cfg);
-                app::sched::Phase train;
-                train.phase = "train";
-                set_phase_device(train, device, device_name);
-                train.args = batch_config_args(cfg);
-                submit.phases.push_back(std::move(train));
+                SfmJob job = settings.sfm;
+                job.prep.inputs = std::move(sources);
+                job.prep.workspace = workspace;
+                job.prep.ffmpeg_exe = _ffmpeg_exe;
+                job.prep.device = device;
+                configure_masking(job.prep, settings.mask,
+                    cached_mask_model(settings.mask_model_id, settings.mask_detector_id));
+                job.prep.mask_clicks.clear();
+                job.prep.flip_found_masks = settings.use_found_masks &&
+                                            job.prep.flip_found_masks;
+                if (!settings.border_enable)
+                    for (app::PrepInput& input : job.prep.inputs)
+                        input.stencil = app::FrameStencil{};
+                if (!dataset_workflow(job, device_name, dataset_settings_json(settings),
+                                      submit, error, &info)) {
+                    log(error);
+                    continue;
+                }
+                dataset = submit.workspace;
+                images = info.planned.image_dir;
+                masks = info.planned.mask_dir;
+                mask_flipped = info.planned.mask_dir_flipped;
+                sparse_seed = job.dense.enable && !job.dense.use_for_training;
+            } else {
+                images = row.image_dir;
+                masks = row.mask_dir;
+                if (!dataset.empty()) submit.source_paths.push_back(dataset);
             }
 
-            const std::string id = _scheduler.submit(submit);
-            if (id.empty()) {
-                log(_scheduler.state_error());
-                continue;
-            }
-            row.scheduler_ids.push_back(id);
-            row.scheduler_active = true;
-            submitted++;
-            continue;
-        }
-
-        if (!row.does(BatchStage::Train)) continue;
-        for (int variant = 0; variant < batch_num_runs(row); ++variant) {
-            TrainConfig cfg;
-            std::string preset_base;
-            if (!batch_build_train_config(row, variant, row.dataset, {}, {},
-                                          false, cfg, preset_base, error)) {
-                log(error);
-                continue;
-            }
-            absolute_config_paths(cfg);
-            app::sched::SubmitOpts submit;
-            submit.phase = "train";
-            submit.device = device;
-            submit.device_name = device_name;
-            submit.work_dir = work_dir;
-            submit.args = batch_config_args(cfg);
-            const fs::path dataset = fs::u8path(cfg.data);
-            std::vector<fs::path> source_roots;
-            auto append_dataset_path = [&](const std::string& value) {
-                if (value.empty()) return;
-                fs::path path = fs::u8path(value);
-                if (path.is_relative()) path = dataset / path;
-                append_unique_path(source_roots, std::move(path));
+            auto add_mesh = [&](const std::string& model) {
+                MeshJob job;
+                if (!batch_build_mesh_job(row, model, dataset, job, error)) return false;
+                job.device_uuid = device;
+                app::sched::Phase mesh;
+                mesh.phase = "mesh";
+                set_phase_device(mesh, device, device_name);
+                mesh.args = mesh_job_args(job);
+                mesh.expected_outputs = mesh_job_outputs(job);
+                for (std::string& output : mesh.expected_outputs)
+                    output = fs::absolute(fs::u8path(output)).u8string();
+                mesh.output = fs::absolute(fs::u8path(job.output)).u8string();
+                submit.path_claims.push_back(
+                    {fs::u8path(mesh.output).parent_path().u8string(), true});
+                submit.phases.push_back(std::move(mesh));
+                return true;
             };
-            append_dataset_path(cfg.image_dir);
-            if (cfg.load_masks) append_dataset_path(cfg.mask_dir);
-            if (cfg.load_depths) append_dataset_path(cfg.depth_dir);
-            if (cfg.load_normals) append_dataset_path(cfg.normal_dir);
-            append_dataset_path(cfg.colmap_recon_dir);
-            append_dataset_path(cfg.metashape_xml);
-            append_dataset_path(cfg.metashape_ply);
-            append_dataset_path(cfg.metashape_psx);
-            const std::vector<fs::path> artifacts =
-                project_consumed_artifacts(cfg.data, {});
-            for (const fs::path& artifact : artifacts) {
-                const fs::path relative = artifact.lexically_relative(dataset);
-                std::string extension = relative.extension().string();
-                for (char& c : extension)
-                    c = static_cast<char>(std::tolower((unsigned char)c));
-                if (relative == "transforms.json" || relative == "sparse" ||
-                    relative == "colmap" ||
-                    (relative.parent_path().empty() &&
-                     (extension == ".xml" || extension == ".ply" ||
-                      extension == ".psx")))
-                    append_unique_path(source_roots, artifact);
+            std::vector<fs::path> train_roots, train_artifacts;
+            bool valid = true;
+            if (row.does(BatchStage::Train)) {
+                for (int variant = 0; variant < batch_num_runs(row); ++variant) {
+                    TrainConfig cfg;
+                    std::string preset_base;
+                    if (!batch_build_train_config(row, variant, dataset, images, masks,
+                                                  mask_flipped, cfg, preset_base, error)) {
+                        valid = false;
+                        break;
+                    }
+                    if (sparse_seed && cfg.seed_pointcloud.empty())
+                        cfg.seed_pointcloud = "sparse";
+                    absolute_config_paths(cfg);
+                    if (!row.does(BatchStage::Dataset))
+                        append_train_sources(cfg, train_roots, train_artifacts);
+                    cfg.output_dir_name = "batch-" + batch_id + "-" +
+                        std::to_string(index + 1) + "-" + std::to_string(variant + 1);
+                    app::sched::Phase train;
+                    train.phase = "train";
+                    train.output = (fs::u8path(cfg.output_dir_prefix) /
+                                    cfg.output_dir_name).u8string();
+                    const std::string run = train.output;
+                    set_phase_device(train, device, device_name);
+                    train.args = batch_config_args(cfg);
+                    submit.phases.push_back(std::move(train));
+                    if (row.does(BatchStage::Mesh) && batch_run_of(row, variant).mesh &&
+                        !add_mesh(run)) {
+                        valid = false;
+                        break;
+                    }
+                }
+            } else if (row.does(BatchStage::Mesh)) {
+                const std::string model = fs::absolute(fs::u8path(row.model)).u8string();
+                submit.source_paths.push_back(model);
+                valid = add_mesh(model);
             }
-            if (!bind_project_reference(
-                    static_cast<app::worker::ProjectReference&>(submit),
-                    cfg.data, source_roots, artifacts, error)) {
+            if (!valid) {
                 log(error);
                 continue;
+            }
+            if (!train_roots.empty() &&
+                !bind_project_reference(
+                    static_cast<app::worker::ProjectReference&>(submit),
+                    dataset, train_roots, train_artifacts, error)) {
+                log(error);
+                continue;
+            }
+            if (info.shard_features && !row.does(BatchStage::Mesh) &&
+                !row.does(BatchStage::Merge)) {
+                if (!submit_sharded_dataset(info, submit, static_cast<int>(index), error)) {
+                    log(error);
+                    continue;
+                }
+                row.scheduler_ids.push_back(_feature_coordinators.back().prep_job_id);
+                row.scheduler_active = true;
+                ++submitted;
+                continue;
+            }
+            if (row.does(BatchStage::Merge)) {
+                if (!submit.phases.empty()) {
+                    const std::string trained = _scheduler.submit(submit);
+                    if (trained.empty()) {
+                        log(_scheduler.state_error());
+                        continue;
+                    }
+                    row.scheduler_ids.push_back(trained);
+                    ++submitted;
+                    submit = app::sched::WorkflowSubmitOpts{};
+                    submit.work_dir = work_dir;
+                    submit.options_payload = "gui:batch:v1";
+                    submit.depends_on.push_back(trained);
+                }
+                const fs::path partition = fs::absolute(fs::u8path(row.partition));
+                std::string partition_dataset;
+                spirula::read_partition(partition.u8string(), &partition_dataset);
+                if (dataset.empty())
+                    dataset = partition_dataset.empty() ? partition.parent_path().u8string()
+                        : fs::absolute(fs::u8path(partition_dataset)).u8string();
+                const fs::path runs = row.output_dir.empty()
+                    ? fs::u8path(dataset) / "outputs"
+                    : fs::absolute(fs::u8path(row.output_dir));
+                const fs::path output = runs /
+                    (partition.stem().u8string() + "_merged_" + app::new_step_id() + ".ply");
+                app::sched::Phase merge;
+                merge.phase = "merge";
+                merge.output = output.u8string();
+                merge.expected_outputs.push_back(merge.output);
+                merge.args = {partition.u8string(), "--runs", runs.u8string(),
+                              "--output", merge.output};
+                submit.path_claims.push_back({runs.u8string(), true});
+                submit.source_paths.push_back(partition.u8string());
+                for (size_t earlier = 0; earlier < index; ++earlier) {
+                    const BatchRow& part = _batch[earlier];
+                    if (!part.does(BatchStage::Train) || part.partition_part < 0 ||
+                        part.partition.empty()) continue;
+                    if (fs::absolute(fs::u8path(part.partition)).lexically_normal() !=
+                        partition.lexically_normal()) continue;
+                    submit.depends_on.insert(submit.depends_on.end(),
+                                             part.scheduler_ids.begin(), part.scheduler_ids.end());
+                }
+                submit.phases.push_back(std::move(merge));
             }
             const std::string id = _scheduler.submit(submit);
             if (id.empty()) {
@@ -5060,7 +5663,9 @@ void GuiApp::start_batch(bool skip_invalid) {
             }
             row.scheduler_ids.push_back(id);
             row.scheduler_active = true;
-            submitted++;
+            ++submitted;
+        } catch (const std::exception& e) {
+            log(e.what());
         }
     }
 
@@ -5151,6 +5756,14 @@ void GuiApp::finish_batch() {
             log(error);
         }
     }
+    // A row that ran through is left unticked: re-running the list should
+    // not redo it, and "clear done rows" is what removes it.
+    for (int i = 0; i < (int)_batch.size(); i++)
+        if (_batch[(size_t)i].enabled && batch_row_done(i)) {
+            _batch[(size_t)i].enabled = false;
+            _batch[(size_t)i].done = true;
+            _batch_dirty = true;
+        }
     _batch_active = false;
     _scheduler.pause_dispatch(false);
     _batch_msg = i18n::format(msg::batch_log_summary,
@@ -5164,6 +5777,11 @@ void GuiApp::finish_batch() {
     run_batch_command(i18n::format(msg::batch_cmd_message,
                                    {(long long)done, (long long)failed,
                                     (long long)other}));
+    // What the queue made last is worth looking at, unless whoever is here
+    // is already looking at a model of their own.
+    std::string merged;
+    merged.swap(_open_after_batch);
+    if (!merged.empty() && _screen != Screen::Viewer) open_splat(merged);
 }
 
 void GuiApp::resume_batch_job(const std::string& job_id) {
@@ -5196,7 +5814,7 @@ void GuiApp::resume_batch_job(const std::string& job_id) {
 void GuiApp::run_batch_command(const std::string& message) {
     if (_batch_cmd.empty()) return;
     const std::vector<std::string> argv =
-        command_argv(_batch_cmd, kBatchMessageToken, message);
+        gui::command_argv(_batch_cmd, kBatchMessageToken, message);
     if (argv.empty()) return;
     log(i18n::format(msg::batch_cmd_running, {_batch_cmd}));
     if (!_batch_cmd_run.start(argv)) log(msg::batch_cmd_busy.get());
@@ -5206,8 +5824,8 @@ void GuiApp::run_batch_command(const std::string& message) {
 void GuiApp::poll_batch_command() {
     for (const std::string& s : _batch_cmd_run.drain_log()) log(s);
     const int code = _batch_cmd_run.take_exit_code();
-    if (code == CommandRunner::kNoResult || code == kCancelled) return;
-    if (code == kSpawnFailed)
+    if (code == CommandRunner::kNoResult || code == gui::kCancelled) return;
+    if (code == gui::kSpawnFailed)
         log(i18n::format(msg::batch_cmd_missing, {_batch_cmd_run.program()}));
     else if (code != 0)
         log(i18n::format(msg::batch_cmd_exit, {(long long)code}));
@@ -5239,6 +5857,7 @@ void GuiApp::cancel_batch(bool save) {
 // The screen a running stage belongs to, unless whoever is here has walked off
 // to the list or the viewer to look at something else.
 
+
 // A path's extension, lowercased, for the tables that list them.
 static std::string lower_ext(const fs::path& p) {
     std::string e = p.extension().string();
@@ -5268,8 +5887,102 @@ static bool looks_like_model(const fs::path& p) {
     return false;
 }
 
+// What the viewer will find in a recent model, asked of the file the way the
+// viewer asks it. Runs on the recent list's probe thread.
+static ModelContent classify_recent_model(const std::string& path) {
+    std::error_code ec;
+    const fs::path p = fs::u8path(path);
+    if (fs::is_directory(p, ec))
+        return looks_like_model(p) ? ModelContent::Splats : ModelContent::Points;
+    const std::string ext = lower_ext(p);
+    if (ext == ".ply") {
+        if (spirula::is_splat_ply(path)) return ModelContent::Splats;
+        return meshing::ply_is_mesh(path) ? ModelContent::Mesh : ModelContent::Points;
+    }
+    if (meshing::is_mesh_path(path)) return ModelContent::Mesh;
+    // transforms.json, cameras.bin, a Metashape .xml: a reconstruction.
+    return ModelContent::Points;
+}
+
+// What the viewer's "add a model" menu offers: models and finished runs.
+static std::vector<std::string> recent_models(const RecentList& r) {
+    std::vector<std::string> out;
+    for (const RecentItem& it : r.items())
+        if (it.kind == RecentKind::Model || it.kind == RecentKind::Run) out.push_back(it.path);
+    return out;
+}
+
+// The folder that several dropped files all come from, when they are a
+// reconstruction's files rather than photos or videos and it reads as one.
+static std::string model_files_folder(const std::vector<std::string>& paths) {
+    if (paths.size() < 2) return {};
+    std::error_code ec;
+    const fs::path dir = fs::path(paths[0]).parent_path();
+    bool model_file = false;
+    for (const std::string& s : paths) {
+        const fs::path p(s);
+        if (!fs::is_regular_file(p, ec) || p.parent_path() != dir || is_image_ext(p) ||
+            app::is_video_path(s))
+            return {};
+        const std::string ext = lower_ext(p);
+        model_file = model_file || p.filename() == "transforms.json" || ext == ".bin" ||
+                     ext == ".txt" || ext == ".db" || ext == ".xml" || ext == ".psx";
+    }
+    if (!model_file || spirula::resolve_sparse_dir(dir.string()).empty()) return {};
+    return dir.string();
+}
+
+// Videos and folders of photos out of a drop; the rest is logged.
+std::vector<std::string> GuiApp::raw_inputs(const std::vector<std::string>& paths) {
+    std::error_code ec;
+    std::vector<std::string> sources;
+    for (const std::string& path : paths) {
+        const fs::path p(path);
+        if (fs::is_directory(p, ec)) {
+            if (app::folder_has_images(path)) sources.push_back(path);
+            else log(i18n::format(dmsg::log_drop_no_images, {path}));
+        } else if (fs::is_regular_file(p, ec)) {
+            if (app::is_video_path(path)) sources.push_back(path);
+            else log(i18n::format(dmsg::log_drop_unsupported, {path}));
+        }
+    }
+    return sources;
+}
+
 void GuiApp::handle_drop(const std::vector<std::string>& paths) {
     std::error_code ec;
+    // A laser scan is an input of the dataset screen wherever it lands, and so
+    // is a point-cloud PLY there or dropped with photos, videos or scans; a
+    // lone one elsewhere is to be looked at.
+    std::vector<std::string> scans, clouds, rest;
+    for (const std::string& p : paths) {
+        const bool file = fs::is_regular_file(p, ec);
+        if (file && is_lidar_drop(p)) scans.push_back(p);
+        else if (file && ply_is_point_cloud(p)) clouds.push_back(p);
+        else rest.push_back(p);
+    }
+    const bool raw_beside = std::any_of(rest.begin(), rest.end(), [&](const std::string& p) {
+        return fs::is_directory(p, ec) ? app::folder_has_images(p) : app::is_video_path(p);
+    });
+    if (_screen == Screen::NewDataset || raw_beside || !scans.empty())
+        scans.insert(scans.end(), clouds.begin(), clouds.end());
+    if (!scans.empty()) {
+        if (native_work_busy()) {
+            if (training_busy()) log(dmsg::log_drop_while_training.get());
+            return;
+        }
+        close_native_previews();
+        close_splat();
+        if (_screen != Screen::NewDataset) {
+            clear_sources();
+            clear_lidar_sources();
+            _screen = Screen::NewDataset;
+        }
+        const std::vector<std::string> sources = raw_inputs(rest);
+        if (!sources.empty()) add_sources(sources, /*replace=*/false);
+        add_lidar_sources(scans);
+        return;
+    }
     // The mesh screen is asking two specific questions -- which model, and
     // which photos -- so a drop there ANSWERS one of them instead of
     // navigating away. Dropping a splat .ply on a screen whose first field
@@ -5298,14 +6011,17 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
             set_mesh_source(paths[0]);
             // The same folder is often the dataset too; offer it rather than
             // making the user type it again.
-            if (folder_looks_like_dataset(paths[0]))
+            if (app::folder_looks_like_dataset(paths[0]))
                 _mesh_job.data_dir = paths[0];
             return;
         }
-        if (is_dir && folder_looks_like_dataset(paths[0])) {
+        // `sparse/0` stands for the dataset it sits in.
+        std::string data = paths[0];
+        if (is_dir && !app::folder_looks_like_dataset(data)) data = spirula::resolve_sparse_dir(data);
+        if (is_dir && !data.empty() && app::folder_looks_like_dataset(data)) {
             close_mesh_preview();
             _mesh_job.use_data = true;
-            _mesh_job.data_dir = paths[0];
+            _mesh_job.data_dir = data;
             return;
         }
     }
@@ -5332,6 +6048,9 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
             return;
         }
     }
+    // A camera project: its model on the viewer screen, and the render with it.
+    if (paths.size() == 1 && lower_ext(paths[0]) == ".json" && open_render_project(paths[0]))
+        return;
     // Dropping onto the batch screen extends the queue, which is how a
     // five-dataset run gets set up without typing five paths. What each path
     // is decides what its row does.
@@ -5339,10 +6058,10 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
         std::vector<std::string> datasets, models, raw;
         for (const std::string& p : paths) {
             if (fs::is_directory(p, ec) && looks_like_model(p)) models.push_back(p);
-            else if (fs::is_directory(p, ec) && folder_looks_like_dataset(p))
+            else if (fs::is_directory(p, ec) && app::folder_looks_like_dataset(p))
                 datasets.push_back(p);
-            else if (fs::is_directory(p, ec) && folder_has_images(p)) raw.push_back(p);
-            else if (fs::is_regular_file(p, ec) && is_video_path(p)) raw.push_back(p);
+            else if (fs::is_directory(p, ec) && app::folder_has_images(p)) raw.push_back(p);
+            else if (fs::is_regular_file(p, ec) && app::is_video_path(p)) raw.push_back(p);
             else if (fs::is_regular_file(p, ec) &&
                      std::find(kViewableExtensions.begin(), kViewableExtensions.end(),
                                lower_ext(p)) != kViewableExtensions.end())
@@ -5397,11 +6116,27 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
         request_open_splat(paths[0]);
         return;
     }
+    // An XGRIDS export: its dataset and its LiDAR map, on the dataset screen.
+    if (paths.size() == 1 && fs::is_directory(paths[0], ec) && !native_work_busy() &&
+        add_xgrids_export(paths[0])) {
+        close_splat();
+        _screen = Screen::NewDataset;
+        return;
+    }
+    // A reconstruction that is not a trainable dataset -- a bare `sparse/`,
+    // one of its models, or a folder holding one without the images -- is
+    // something to look at and clean up, not something to train on.
+    if (paths.size() == 1 && fs::is_directory(paths[0], ec) &&
+        !app::folder_looks_like_dataset(paths[0]) &&
+        !spirula::resolve_sparse_dir(paths[0]).empty()) {
+        request_open_splat(paths[0]);
+        return;
+    }
     // ... except on the dataset screen, where a finished dataset is an input
     // like any other: that is how one gets masks, depth and normals added to
     // it without its cameras being solved a second time.
     if (paths.size() == 1 && fs::is_directory(paths[0], ec) &&
-        folder_looks_like_dataset(paths[0])) {
+        app::folder_looks_like_dataset(paths[0])) {
         if (_screen == Screen::NewDataset && !dataset_busy())
             add_existing_dataset(paths[0]);
         else
@@ -5409,10 +6144,10 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
         return;
     }
     if (paths.size() == 1 && fs::is_regular_file(paths[0], ec) &&
-        !is_video_path(paths[0])) {
+        !app::is_video_path(paths[0])) {
         // A file from inside a dataset (transforms.json, database.db, a
-        // COLMAP .bin/.txt, a Metashape camera .xml) opens the dataset it
-        // belongs to.
+        // COLMAP .bin/.txt, a Metashape camera .xml or .psx) opens the dataset
+        // it belongs to.
         const fs::path p(paths[0]);
         std::string ext = p.extension().string();
         for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
@@ -5425,24 +6160,28 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
             return;
         }
         if (p.filename() == "transforms.json" || ext == ".db" ||
-            ext == ".bin" || ext == ".txt" || ext == ".xml") {
-            request_open_dataset(p.parent_path().string());
+            ext == ".bin" || ext == ".txt" || ext == ".xml" || ext == ".psx") {
+            const std::string dir = p.parent_path().string();
+            // A file from a COLMAP model folder names a reconstruction, not a
+            // dataset: `sparse/0` has no images beside it to train from.
+            if (!app::folder_looks_like_dataset(dir) &&
+                !spirula::resolve_sparse_dir(paths[0]).empty())
+                request_open_splat(paths[0]);
+            else
+                request_open_dataset(dir);
             return;
         }
     }
+    // Several files picked out of one model folder (cameras.bin, images.bin,
+    // points3D.bin, ...) stand for the folder.
+    if (const std::string dir = model_files_folder(paths); !dir.empty()) {
+        if (app::folder_looks_like_dataset(dir)) request_open_dataset(dir);
+        else request_open_splat(dir);
+        return;
+    }
 
     // Everything else is raw input: videos, and folders of photos.
-    std::vector<std::string> sources;
-    for (const std::string& path : paths) {
-        const fs::path p(path);
-        if (fs::is_directory(p, ec)) {
-            if (folder_has_images(path)) sources.push_back(path);
-            else log(i18n::format(dmsg::log_drop_no_images, {path}));
-        } else if (fs::is_regular_file(p, ec)) {
-            if (is_video_path(path)) sources.push_back(path);
-            else log(i18n::format(dmsg::log_drop_unsupported, {path}));
-        }
-    }
+    const std::vector<std::string> sources = raw_inputs(paths);
     if (sources.empty()) return;
     if (native_work_busy()) {
         if (training_busy()) log(dmsg::log_drop_while_training.get());
@@ -5456,12 +6195,12 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
 
 // Click sources that name an input the list no longer holds.
 static std::vector<std::string> dropped_click_sources(
-    const std::vector<PrepInput>& sources, const std::vector<MaskClick>& clicks) {
+    const std::vector<app::PrepInput>& sources, const std::vector<app::MaskClick>& clicks) {
     std::vector<std::string> gone;
-    for (const MaskClick& c : clicks) {
+    for (const app::MaskClick& c : clicks) {
         if (c.source.empty()) continue;
         bool here = false;
-        for (const PrepInput& s : sources) here = here || s.path == c.source;
+        for (const app::PrepInput& s : sources) here = here || s.path == c.source;
         if (!here && std::find(gone.begin(), gone.end(), c.source) == gone.end())
             gone.push_back(c.source);
     }
@@ -5470,12 +6209,12 @@ static std::vector<std::string> dropped_click_sources(
 
 // Inputs no click prompts, named as the picker names them. A clicks-only job
 // needs this empty; DatasetPrep::run refuses it otherwise.
-static std::string inputs_without_clicks(const std::vector<PrepInput>& sources,
-                                         const std::vector<MaskClick>& clicks) {
+static std::string inputs_without_clicks(const std::vector<app::PrepInput>& sources,
+                                         const std::vector<app::MaskClick>& clicks) {
     std::string out;
-    for (const PrepInput& s : sources) {
+    for (const app::PrepInput& s : sources) {
         bool prompted = false;
-        for (const MaskClick& c : clicks)
+        for (const app::MaskClick& c : clicks)
             prompted = prompted || c.source.empty() || c.source == s.path;
         if (prompted) continue;
         if (!out.empty()) out += ", ";
@@ -5495,7 +6234,7 @@ void GuiApp::refresh_sources() {
         log(i18n::format(dmsg::log_clicks_dropped_input_gone, {gone}));
         auto& v = _mask.clicks;
         v.erase(std::remove_if(v.begin(), v.end(),
-                               [&](const MaskClick& c) { return c.source == gone; }),
+                               [&](const app::MaskClick& c) { return c.source == gone; }),
                 v.end());
     }
     if (!gone_inputs.empty() && _mask.clicks.empty()) {
@@ -5504,18 +6243,33 @@ void GuiApp::refresh_sources() {
     }
 
     refresh_subcameras(_sources);
+    std::string rig_key;
+    for (const app::CameraGroup& g : app::camera_groups(_sources))
+        if (!_sources[g.input].is_video) rig_key += _sources[g.input].path + '\n' + g.rel + '\n';
+    if (rig_key != _rig_guess_key) {
+        _rig_guess_key = rig_key;
+        guess_source_rigs(_sources, /*force=*/false);
+    }
+    normalize_source_lenses(_sources, _sfm_job.camera_model);
     normalize_source_fps(_sources, _sfm_job.prep.selection.video_fps);
+    normalize_source_luts(_sources);
 
-    // The output folder follows the input until the user takes it over.
+    // The output folder follows the input until the user takes it over --
+    // and stays put while the inputs still name it: a run filling it does not
+    // make it somebody else's, and a fresh _2 would mean starting over.
     if (_workspace.empty() || _workspace == _workspace_auto) {
-        _workspace = default_workspace(_sources);
+        // A scan alone is a dataset of its photographs, written beside it.
+        if (_sources.empty() && !_lidar.empty())
+            _workspace = fs::path(_lidar[0].path).replace_extension("").string() + "_dataset";
+        else if (!workspace_named_by(_sources, _workspace))
+            _workspace = default_workspace(_sources);
         _workspace_auto = _workspace;
     }
 }
 void GuiApp::mark_source_metadata_dirty() {
     _source_probe.invalidate();
     _source_probes_ready = true;
-    for (const PrepInput& s : _sources) {
+    for (const app::PrepInput& s : _sources) {
         if (s.is_video && !s.path.empty()) {
             _source_probes_ready = false;
             return;
@@ -5525,9 +6279,9 @@ void GuiApp::mark_source_metadata_dirty() {
 void GuiApp::pump_source_probes() {
     if (native_work_busy()) return;
     bool pending = false;
-    bool pano_changed = false;
+    bool pano_changed = false, lut_changed = false;
     for (size_t i = 0; i < _sources.size(); i++) {
-        PrepInput& s = _sources[i];
+        app::PrepInput& s = _sources[i];
         if (!s.is_video || s.path.empty()) continue;
         const std::string path = s.path;
         const SourceProbeInfo info = _source_probe.get(path, _ffmpeg_exe);
@@ -5538,42 +6292,51 @@ void GuiApp::pump_source_probes() {
         if (_sources[i].path != path || !_sources[i].is_video) continue;
         if (info.width > 0 && info.height > 0)
             _input_size[path] = {info.width, info.height};
-        if (s.video_tracks == 0 && info.video_tracks > 0)
-            s.video_tracks = info.video_tracks;
+        s.pano360_unsupported = info.pano360_unsupported;
         if (!s.pano360.valid() && info.pano360.valid()) {
             s.pano360 = info.pano360;
             pano_changed = true;
         }
-        s.pano360_unsupported = info.pano360_unsupported;
-        if (s.rig == kRigNone && info.video_tracks >= 2)
-            s.rig = kRigOwn;
+        // A file with several lenses starts as a rig of its own, once; the row
+        // can still say otherwise.
+        if (s.video_tracks == 0 && info.video_tracks > 0) {
+            s.video_tracks = info.video_tracks;
+            if (s.pano360.valid() || s.video_tracks >= 2) s.rig = app::kRigOwn;
+        }
+        const int packed = s.packed_lenses;
+        set_packed_lenses(s, info.width, info.height, info.unstitched);
+        pano_changed = pano_changed || packed != s.packed_lenses;
+        if (info.unstitched && packed != s.packed_lenses) {
+            // What add_sources does for a fisheye file it knows by its name.
+            _border_enable = true;
+            if (s.stencil.empty()) s.stencil.detect_border = true;
+        }
+        if (s.lut_detected != info.lut) {
+            s.lut_detected = info.lut;
+            lut_changed = true;
+        }
+    }
+    if (lut_changed) {
+        normalize_source_luts(_sources);
+        close_native_previews();
     }
     if (native_work_busy()) return;
     _source_probes_ready = !pending;
     if (!pano_changed) return;
-
-    _sfm_job.pairs = 0;
-    _colmap_job.matcher = 2;
-    bool all_pano = true;
-    for (const PrepInput& s : _sources)
-        all_pano = all_pano && s.pano360.valid();
-    _sfm_job.camera_mode = all_pano ? 0 : 1;
-    _colmap_job.camera_mode = all_pano ? 0 : 1;
-    if (_sfm_job.prep.pano.mode == app::Pano360Mode::Off)
-        _sfm_job.prep.pano.mode = app::Pano360Mode::Faces;
-    reset_pano_size(_sources, _sfm_job.prep.pano);
-    apply_pano_lens(_sources, _sfm_job, _colmap_job);
+    apply_capture_defaults(_sources, _sfm_job, _colmap_job);
+    normalize_source_lenses(_sources, _sfm_job.camera_model);
+    reapply_dataset_builtin();
 }
 
 // Attach a picked `masks/` folder to the input whose images it describes --
 // the one it sits beside (`<root>/images` + `<root>/masks`) or the one it sits
 // under (photos at `<root>` with `<root>/masks`). Returns false when no input
 // on the list owns it, which is the only case worth a message.
-static bool attach_mask_folder(std::vector<PrepInput>& sources,
+static bool attach_mask_folder(std::vector<app::PrepInput>& sources,
                                const std::string& masks) {
     std::error_code ec;
     const fs::path parent = fs::absolute(masks, ec).parent_path();
-    for (PrepInput& s : sources) {
+    for (app::PrepInput& s : sources) {
         if (s.is_video) continue;
         const fs::path images = fs::absolute(s.path, ec);
         if (fs::equivalent(images.parent_path(), parent, ec) ||
@@ -5589,19 +6352,19 @@ static bool attach_mask_folder(std::vector<PrepInput>& sources,
 // Turning it off forgets them; turning it back on has to look again, because
 // the answer was thrown away rather than remembered.
 bool GuiApp::any_found_masks() const {
-    for (const PrepInput& s : _sources)
+    for (const app::PrepInput& s : _sources)
         if (!s.is_video && !s.mask_dir.empty()) return true;
     return false;
 }
 
 void GuiApp::rescan_found_masks() {
-    for (PrepInput& s : _sources) {
+    for (app::PrepInput& s : _sources) {
         if (s.is_video) continue;
         if (!_use_found_masks) {
             s.mask_dir.clear();
         } else {
             std::string images = s.path;
-            resolve_photo_folder(s.path, images, s.mask_dir);
+            app::resolve_photo_folder(s.path, images, s.mask_dir);
         }
     }
     refresh_sources();
@@ -5611,11 +6374,12 @@ void GuiApp::replace_source(size_t input, const std::string& path) {
     if (input >= _sources.size() || native_work_busy()) return;
     close_native_previews();
     close_splat();
-    _sources[input] = path.empty() ? PrepInput{}
+    _sources[input] = path.empty() ? app::PrepInput{}
                                    : make_source(path, _use_found_masks);
     if (input >= _source_path_edits.size())
         _source_path_edits.resize(input + 1);
     _source_path_edits[input] = _sources[input].path;
+    _restored_ws.clear();
     mark_source_metadata_dirty();
     apply_capture_defaults(_sources, _sfm_job, _colmap_job);
     reapply_dataset_builtin();
@@ -5623,7 +6387,7 @@ void GuiApp::replace_source(size_t input, const std::string& path) {
         _sfm_job.image_gamut.clear();
         _sfm_job.image_is_linear.reset();
     }
-    adopt_exr_color_space();
+    adopt_file_color_space();
     refresh_sources();
 }
 bool GuiApp::add_sources(const std::vector<std::string>& paths, bool replace) {
@@ -5634,7 +6398,7 @@ bool GuiApp::add_sources(const std::vector<std::string>& paths, bool replace) {
     std::vector<std::string> inputs, mask_folders;
     for (const std::string& path : paths) {
         std::error_code ec;
-        if (fs::is_directory(path, ec) && is_mask_folder(path))
+        if (fs::is_directory(path, ec) && app::is_mask_folder(path))
             mask_folders.push_back(path);
         else
             inputs.push_back(path);
@@ -5647,26 +6411,24 @@ bool GuiApp::add_sources(const std::vector<std::string>& paths, bool replace) {
     close_native_previews();
     close_splat();
     if (replace && !inputs.empty()) {
-        _sources.clear();
-        _source_path_edits.clear();
-        _mask_preview_input = 0;
-        // apply_capture_defaults() is about to move settings the stamp is made
-        // of, so it no longer describes anything this panel built.
-        _built_workspace.clear();
-        // A different capture is a different job, and the geometry options
-        // are remembered nowhere: a run must never quietly cost an hour of
-        // inference nobody asked for. (Not mid-run: that would disable it.)
-        if (!dataset_busy()) _geometry = GeometryJob{};
-        // ... and a different capture is a different colour space.
-        _sfm_job.image_gamut.clear();
-        _sfm_job.image_is_linear.reset();
-        _color_space_touched = false;
+        clear_sources();
+        // Started from elsewhere, it is a new dataset, scans and all.
+        if (_screen != Screen::NewDataset) clear_lidar_sources();
     }
+    const size_t first_new = _sources.size();
     for (const std::string& path : inputs) {
-        PrepInput source = make_source(path, _use_found_masks);
-        _sources.push_back(std::move(source));
+        _sources.push_back(make_source(path, _use_found_masks));
         _source_path_edits.push_back(_sources.back().path);
     }
+    // A 360 camera's own files always carry the lens border, so they tick the
+    // box themselves -- only on arrival, so unticking it sticks.
+    for (size_t i = first_new; i < _sources.size(); i++) {
+        app::PrepInput& in = _sources[i];
+        if (!app::has_fisheye_lens(in)) continue;
+        _border_enable = true;
+        if (in.stencil.empty()) in.stencil.detect_border = true;
+    }
+    apply_frame_shapes(_sources, _frame_shapes, first_new);
     for (const std::string& masks : mask_folders) {
         if (attach_mask_folder(_sources, masks))
             log(i18n::format(dmsg::log_masks_attached, {masks}));
@@ -5675,51 +6437,99 @@ bool GuiApp::add_sources(const std::vector<std::string>& paths, bool replace) {
     }
     if (!inputs.empty()) mark_source_metadata_dirty();
     if (_sources.empty()) return false;
+    // What was just added is what the user wants to look at.
+    if (first_new < _sources.size()) select_source(_sources[first_new].path, false);
     apply_capture_defaults(_sources, _sfm_job, _colmap_job);
     reapply_dataset_builtin();
     if (_mask_preview_input >= (int)_sources.size()) _mask_preview_input = 0;
-    adopt_exr_color_space();
+    adopt_file_color_space();
     refresh_sources();
     return true;
 }
 
+void GuiApp::clear_sources() {
+    _sources.clear();
+    _source_path_edits.clear();
+    _mask_preview_input = 0;
+    // A capture dropped again is restored from again (restore_from_record).
+    _restored_ws.clear();
+    // A different capture is a different job, and the geometry options
+    // are remembered nowhere: a run must never quietly cost an hour of
+    // inference nobody asked for. (Not mid-run: that would disable it.)
+    if (!dataset_busy()) _geometry = GeometryJob{};
+    // ... and a different capture is a different colour space.
+    _sfm_job.image_gamut.clear();
+    _sfm_job.image_is_linear.reset();
+    _color_space_touched = false;
+}
+
 void GuiApp::add_existing_dataset(const std::string& dir) {
-    if (dir.empty()) return;
+    if (dir.empty() || add_xgrids_export(dir)) return;
+    add_dataset_folder(dir);
+}
+
+void GuiApp::add_dataset_folder(const std::string& dir) {
     // The ordinary route already lands on the right pair for the usual
     // layout: resolve_photo_folder picks images/ out of the folder and
     // refresh_sources makes its parent -- this folder -- the output.
-    add_sources({dir}, /*replace=*/true);
-    if (_sources.empty()) return;
+    if (!add_sources({dir}, /*replace=*/true)) return;
     std::error_code ec;
-    if (!folder_looks_like_dataset(dir) ||
+    if (!app::folder_looks_like_dataset(dir) ||
         !fs::equivalent(_sources[0].path, dir, ec))
         return;
     // A dataset whose photographs sit at its root rather than under images/.
     // They are read where they are: gathering them into an images/ beside the
     // model would leave the folder holding the capture twice.
-    _photo_import = PhotoImport::InPlace;
+    _photo_import = app::PhotoImport::InPlace;
     _workspace = _workspace_auto = fs::absolute(dir, ec).string();
 }
 
-// A folder of EXRs declares its own colour space, and the picker for it is
-// under Advanced where nobody would think to look. Fill it in and say so.
-void GuiApp::adopt_exr_color_space() {
+// What this run draws on its inputs, kept in the output folder for next time.
+void GuiApp::save_run_stencils() {
+    if (!_border_enable || _workspace.empty()) return;
+    std::vector<std::pair<std::string, app::MaskSet>> inputs;
+    for (const app::PrepInput& in : _sources) inputs.push_back({in.path, app::mask_set_of(in.stencil)});
+    std::string err;
+    const std::vector<std::string> written = app::save_dataset_stencils(_workspace, inputs, err);
+    if (!err.empty()) log(i18n::format(dmsg::stencil_save_failed, {err}));
+    for (const std::string& f : written) log(i18n::format(dmsg::stencil_autosaved, {f}));
+}
+
+void GuiApp::apply_frame_shapes(std::vector<app::PrepInput>& inputs, std::string& preset,
+                                size_t first_input) {
+    if (preset.empty()) return;
+    app::MaskSet set;
+    std::string err;
+    if (!load_stencil_preset(preset, set, err)) {
+        log(i18n::format(dmsg::stencil_load_failed, {err}));
+        preset.clear();
+        return;
+    }
+    for (size_t i = first_input; i < inputs.size(); i++)
+        app::apply_mask_set(inputs[i].stencil, set);
+}
+
+// A folder of EXRs, or of TIFFs with an ICC profile, declares its own colour
+// space, and the picker for it is under Advanced where nobody would think to
+// look. Fill it in from the first such file and say so.
+void GuiApp::adopt_file_color_space() {
     if (_color_space_touched) return;
     std::error_code ec;
-    for (const PrepInput& s : _sources) {
+    for (const app::PrepInput& s : _sources) {
         if (s.is_video) continue;
         for (fs::recursive_directory_iterator it(s.path, ec), end;
              !ec && it != end; it.increment(ec)) {
             if (!it->is_regular_file(ec)) continue;
             std::string e = it->path().extension().string();
             for (char& c : e) c = (char)std::tolower((unsigned char)c);
-            if (e != ".exr") continue;
-            exr::Info info;
-            if (!exr::declared_color_space(it->path().string(), info)) return;
-            _sfm_job.image_gamut = info.gamut;
-            _sfm_job.image_is_linear = info.is_linear;
-            log(i18n::format(dmsg::log_exr_color_space,
-                             {info.gamut.empty() ? "Rec.709" : info.gamut}));
+            if (e != ".exr" && e != ".tif" && e != ".tiff") continue;
+            imagefile::DeclaredColor d;
+            if (!imagefile::declared_color_space(it->path().string(), d)) return;
+            _sfm_job.image_gamut = d.gamut;
+            _sfm_job.image_is_linear = d.is_linear;
+            log(i18n::format(d.is_linear ? dmsg::log_file_color_linear
+                                         : dmsg::log_file_color_display,
+                             {d.format, d.gamut.empty() ? "Rec.709" : d.gamut}));
             return;
         }
     }
@@ -5739,8 +6549,20 @@ const char* GuiApp::dir_key(PickAction a, FileDialog::Mode m) {
             return m == FileDialog::Mode::File ? "video" : "photos";
         case PickAction::SplatFile:
         case PickAction::AddSplatFile:
+        case PickAction::SplatFolder:
         case PickAction::BatchModel:
+        case PickAction::EditSaveFile:
+        case PickAction::EditSaveFolder:
+        case PickAction::RenderAddModel:
         case PickAction::MeshSource:        return "model";
+        case PickAction::StencilFile:       return "stencil";
+        case PickAction::SourceLut:         return "lut";
+        case PickAction::SeedPointcloud:    return "seed_pointcloud";
+        case PickAction::LidarSource:       return "lidar";
+        case PickAction::ResumeRun:         return "train.resume";   // shared with the field's own picker
+        case PickAction::RenderProjectSave:
+        case PickAction::RenderProjectOpen: return "render_project";
+        case PickAction::RenderOutput:      return "render_output";
         case PickAction::Workspace:
         case PickAction::OutputPrefix:
         case PickAction::BatchOutput:
@@ -5754,6 +6576,7 @@ const char* GuiApp::dir_key(PickAction a, FileDialog::Mode m) {
         case PickAction::BatchDatasetPresetFile:
         case PickAction::BatchMeshPresetFile: return "preset";
         case PickAction::MaskModelFile:
+        case PickAction::ConfigPath:
         case PickAction::None:              return "";
     }
     return "";
@@ -5768,15 +6591,19 @@ void GuiApp::remember_dir(const std::string& key, const std::string& path) {
 void GuiApp::open_pick(PickAction a, const std::string& title,
                        FileDialog::Mode mode,
                        const std::vector<std::string>& extensions,
-                       const std::string& start_dir, bool multi) {
+                       const std::string& start_dir, bool multi,
+                       const std::string& suggested_name) {
     _pick = a;
-    _pick_key = dir_key(a, mode);
+    // One remembered folder per flag: a run to resume and a region JSON do
+    // not live in the same place.
+    _pick_key = a == PickAction::ConfigPath ? "train." + _pick_field
+                                            : dir_key(a, mode);
     std::string dir = start_dir;
     if (dir.empty()) {
         auto it = _dialog_dirs.find(_pick_key);
         if (it != _dialog_dirs.end()) dir = it->second;
     }
-    _dialog.open(title, mode, extensions, dir, multi);
+    _dialog.open(title, mode, extensions, dir, multi, suggested_name);
 }
 
 void GuiApp::handle_dialog_result(const std::vector<std::string>& paths) {
@@ -5785,6 +6612,9 @@ void GuiApp::handle_dialog_result(const std::vector<std::string>& paths) {
     switch (_pick) {
         case PickAction::OpenDataset:
             request_open_dataset(path);
+            break;
+        case PickAction::ResumeRun:
+            open_resume(path);
             break;
         case PickAction::SourceImages:
         case PickAction::SourceVideo:
@@ -5816,11 +6646,66 @@ void GuiApp::handle_dialog_result(const std::vector<std::string>& paths) {
         case PickAction::AddSplatFile:
             add_splat(path);
             break;
+        case PickAction::SplatFolder:
+            request_open_splat(path);
+            break;
+        case PickAction::EditSaveFile:
+        case PickAction::EditSaveFolder:
+            _compare.edit().save_to(_edit_save_target, path);
+            break;
+        case PickAction::RenderProjectSave:
+        case PickAction::RenderProjectOpen: {
+            const bool save = _pick == PickAction::RenderProjectSave;
+            _compare.render().picked(save ? gui::render::RenderSession::Pick::SaveProject
+                                          : gui::render::RenderSession::Pick::OpenProject,
+                                     path);
+            // Only if it worked: the session holds the file it picked, or for
+            // a save of a bare name, that name plus the .json it was given.
+            fs::path want = fs::u8path(path);
+            if (save && want.extension().empty()) want += ".json";
+            const std::string& now = _compare.render().project_file();
+            if (!path.empty() && fs::u8path(now) == want) remember(RecentKind::Project, now);
+            break;
+        }
+        case PickAction::RenderOutput:
+            _compare.render().picked(gui::render::RenderSession::Pick::Output, path);
+            break;
+        case PickAction::RenderAddModel:
+            add_splat(path);
+            break;
         case PickAction::MeshSource:
             set_mesh_source(path);
             break;
+        case PickAction::SeedPointcloud:
+            _cfg.seed_pointcloud = path;
+            _cfg_ui.touched.insert("seed_pointcloud");
+            _parse_dirty = true;
+            break;
+        case PickAction::ConfigPath: {
+            const TrainConfig before = _cfg;
+            apply_path_pick(_cfg, _cfg_ui, _pick_field, path);
+            if (!parse_settings_equal(before, _cfg)) _parse_dirty = true;
+            break;
+        }
+        case PickAction::SourceLut:
+            if (!path.empty() && _pick_lut >= 0 && _pick_lut < (int)_sources.size()) {
+                _sources[(size_t)_pick_lut].lut = path;
+                close_native_previews();
+                refresh_sources();
+            }
+            _pick_lut = -1;
+            break;
+        case PickAction::StencilFile:
+            if (_segment.is_open() && _mask_preview_input < (int)_sources.size())
+                _segment.load_file(_sources[(size_t)_mask_preview_input].stencil, path);
+            break;
         case PickAction::MeshPhotos:
             _mesh_job.data_dir = path;
+            break;
+        case PickAction::LidarSource:
+            if (_pick_lidar < 0) add_lidar_sources(paths);
+            else if (!path.empty()) replace_lidar_source((size_t)_pick_lidar, path);
+            _pick_lidar = -1;
             break;
         case PickAction::MeshOutput:
             // Only the folder is picked; the file name keeps whatever
@@ -5928,7 +6813,15 @@ void GuiApp::handle_dialog_result(const std::vector<std::string>& paths) {
             _pick_row = -1;
             break;
         case PickAction::BatchPresetFile:
-            if (!path.empty() && _pick_row >= 0 &&
+            if (!path.empty() && (_pick_row == -2 || _pick_row == -3)) {
+                try {
+                    TrainPreset p = load_preset(path);
+                    BatchRun& run = _pick_row == -2 ? _pq.run : _dataset_training.run;
+                    run.preset = {p.path, p.name};
+                } catch (const std::exception& e) {
+                    log(e.what());
+                }
+            } else if (!path.empty() && _pick_row >= 0 &&
                 _pick_row < (int)_batch.size()) {
                 try {
                     TrainPreset p = load_preset(path);
@@ -5962,23 +6855,169 @@ void GuiApp::handle_dialog_result(const std::vector<std::string>& paths) {
 // Frame
 // ===========================================================================
 
+std::string GuiApp::state_json() {
+    auto quoted = [](const std::string& s) {
+        std::string q = "\"";
+        for (char c : s) {
+            if ((unsigned char)c < 0x20) continue;
+            if (c == '"' || c == '\\') q += '\\';
+            q += c;
+        }
+        return q + "\"";
+    };
+    // Index order is the declaration order of Screen and TrainRunner::Phase.
+    static const char* kScreens[] = {"home", "new_dataset", "train", "viewer",
+                                     "batch", "mesh"};
+    static const char* kPhases[] = {"idle", "loading", "ready", "load_error",
+                                    "preparing", "training", "evaluating", "done",
+                                    "train_error"};
+    std::string out = "\"screen\":\"";
+    out += kScreens[(int)_screen];
+    out += "\",\"train_phase\":\"";
+    out += kPhases[(int)_runner.phase()];
+    out += "\",\"step\":" + std::to_string(_runner.latest_progress().step);
+    out += ",\"busy\":";
+    out += native_work_busy() ? "true" : "false";
+    // A dataset run stopped for its frames to be looked at: `review_continue`
+    // is the widget that lets it go on.
+    out += ",\"reviewing_frames\":";
+    out += _sfm.reviewing() ? "true" : "false";
+    out += ",\"dialog_open\":";
+    out += _dialog.is_open() ? "true" : "false";
+    out += ",\"models_open\":" + std::to_string(_compare.count());
+    out += ",\"dataset\":" + quoted(_cfg.data);
+    out += ",\"mask_editor_open\":";
+    out += _mask_editor.is_open() ? "true" : "false";
+    out += ",\"partition_panel_open\":";
+    out += _partition_panel.is_open() ? "true" : "false";
+    out += ",\"roi_editor_open\":";
+    out += _roi_editor.is_open() ? "true" : "false";
+    // The app's one segmentation checkpoint, which both screens pick and fetch.
+    static const char* kDownload[] = {"idle", "running", "done", "failed", "cancelled"};
+    out += ",\"model_id\":" + quoted(_model_id);
+    out += ",\"detector_id\":" + quoted(_mask_detector_id);
+    out += ",\"model_path\":" + quoted(selected_mask_model().model);
+    out += ",\"model_download\":\"";
+    out += kDownload[(int)_download.state()];
+    out += "\",\"license_prompt\":" + quoted(_license_prompt);
+    out += ",\"license_tick\":";
+    out += _license_tick ? "true" : "false";
+    out += ",\"license_notice\":" + quoted(_license_notice);
+    out += ",\"batch_fetching\":";
+    out += _batch_fetching ? "true" : "false";
+    // Index order is the declaration order of mask::CanvasMode.
+    static const char* kCanvasModes[] = {"shape", "eraser", "path", "pen", "sam"};
+    static_assert(sizeof(kCanvasModes) / sizeof(kCanvasModes[0]) == (size_t)mask::CanvasMode::Sam + 1,
+                  "one name per mask::CanvasMode");
+    const mask::MaskDoc* mdoc = _mask_editor.doc();
+    out += ",\"mask_editor_mode\":\"";
+    out += kCanvasModes[(int)_mask_editor.mode()];
+    out += "\",\"mask_editor_frame\":" + std::to_string(_mask_editor.frame_index());
+    out += ",\"mask_editor_key\":" + quoted(mdoc ? mdoc->key() : std::string());
+    out += ",\"mask_editor_history\":" + std::to_string(mdoc ? mdoc->history_size() : -1);
+    out += ",\"mask_editor_kept\":" + std::to_string(mdoc ? mdoc->kept() : (int64_t)-1);
+    out += ",\"mask_editor_clicks\":" + std::to_string(_mask_editor.sam_click_count());
+    out += ",\"mask_editor_model\":" + quoted(_mask_editor.sam_model_path());
+    out += ",\"sam_model_changes\":" + std::to_string(_mask_editor.sam_model_changes());
+    out += ",\"sam_text_ok\":";
+    out += _mask_editor.sam_text_supported() ? "true" : "false";
+    out += ",\"sam_busy\":";
+    out += _mask_editor.sam_busy() ? "true" : "false";
+    out += ",\"sam_results\":" + std::to_string(_mask_editor.sam_results());
+    out += ",\"sam_dropped\":" + std::to_string(_mask_editor.sam_dropped());
+    out += ",\"sam_last_ms\":" + std::to_string(_mask_editor.sam_last_ms());
+    out += ",\"sam_last_job_ms\":" + std::to_string(_mask_editor.sam_last_job_ms());
+    out += ",\"sam_last_area\":" + std::to_string(_mask_editor.sam_last_area());
+    out += ",\"sam_last_detections\":" + std::to_string(_mask_editor.sam_last_detections());
+    out += ",\"sam_last_score\":" + std::to_string(_mask_editor.sam_last_score());
+    out += ",\"sam_status\":" + quoted(_mask_editor.sam_status());
+    out += ",\"sam_error\":" + quoted(_mask_editor.sam_error());
+    out += ",\"sam_vram_mib\":" + std::to_string(_mask_editor.sam_vram_mib());
+    out += ",\"sam_pool_mib\":" + std::to_string(mask::MaskSession::sam_pool_mib());
+    out += ",\"sam_close_ms\":" + std::to_string(_mask_editor.sam_close_ms());
+    out += ",\"sam_retiring\":";
+    out += _mask_editor.sam_retiring() ? "true" : "false";
+    out += ",\"sam_retire_ms\":" + std::to_string(_mask_editor.sam_retire_ms());
+    out += ",\"sam_loads\":" + std::to_string(mask::MaskSession::sam_loads());
+    out += ",\"sam_ui_ms\":" + std::to_string(_mask_editor.sam_ui_ms());
+    out += ",\"sam_click\":[" + std::to_string(_mask_editor.sam_click_x()) + "," +
+           std::to_string(_mask_editor.sam_click_y()) + "]";
+    out += ",\"mask_editor_canvas_h\":" + std::to_string(_mask_editor.canvas_height());
+    out += ",\"mask_editor_anchors\":" + std::to_string(_mask_editor.path_anchors());
+    out += ",\"mask_editor_pen_anchors\":" + std::to_string(_mask_editor.pen_anchors());
+    out += ",\"sam_margin\":" + std::to_string(_mask_editor.sam_margin());
+    out += ",\"mask_dilate_ratio\":" + std::to_string(_mask.dilate_ratio);
+    // The dataset screen's clicked objects, which no editor click may reach,
+    // beside the editor's own, which a widget wired to nothing leaves at zero.
+    out += ",\"mask_clicks\":" + std::to_string(_mask.clicks.size());
+    out += ",\"mask_object_count\":" + std::to_string(_mask.object_count);
+    out += ",\"mask_current_object\":" + std::to_string(_mask.current_object);
+    out += ",\"mask_prompt\":" + quoted(_mask.prompt);
+    out += ",\"mask_editor_objects\":" + std::to_string(_mask_editor.sam_object_count());
+    out += ",\"sam_reapply_ms\":" + std::to_string(_mask_editor.sam_reapply_ms());
+    out += ",\"sam_reapply_job_ms\":" + std::to_string(_mask_editor.sam_reapply_job_ms());
+    out += ",\"sam_margin_start_ms\":" + std::to_string(_mask_editor.sam_margin_start_ms());
+    out += ",\"sam_held_bytes\":" + std::to_string(_mask_editor.sam_held_bytes());
+    static const char* kPeek[] = {"none", "photo", "mask"};
+    out += ",\"mask_peek\":\"";
+    out += kPeek[(int)_mask_editor.peek()];
+    out += "\",\"mask_peek_total\":" + std::to_string(_mask_editor.peek_total());
+    out += ",\"nav_visible\":";
+    out += ImGui::GetIO().NavVisible ? "true" : "false";
+    static const char* kView[] = {"overlay", "mask", "side"};
+    out += ",\"mask_view\":\"";
+    out += kView[(int)_mask_editor.view_mode()];
+    out += "\",\"mask_slideshow\":";
+    out += _mask_editor.slideshow_playing() ? "true" : "false";
+    out += ",\"mask_slide_stop_ms\":" + std::to_string(_mask_editor.slide_stop_ms());
+    out += ",\"mask_slide_join_ms\":" + std::to_string(_mask_editor.slide_join_ms());
+    out += ",\"mask_slide_shown_fps\":" + std::to_string(_mask_editor.slide_shown_fps());
+    out += ",\"mask_slide_gap_ms\":" + std::to_string(_mask_editor.slide_max_gap_ms());
+    out += ",\"mask_slide_window\":" + std::to_string(_mask_editor.slide_window());
+    out += ",\"mask_slide_threads\":" + std::to_string(_mask_editor.slide_threads());
+    out += ",\"mask_slide_decoded\":" + std::to_string(_mask_editor.slide_decoded());
+    out += ",\"mask_slide_index\":" + std::to_string(_mask_editor.slide_index());
+    out += ",\"mask_scanned\":" + std::to_string(_mask_editor.scanned_count());
+    out += ",\"mask_missing\":" + std::to_string(_mask_editor.missing_count());
+    out += ",\"mask_scan_ms\":" + std::to_string(_mask_editor.scan_ms());
+    out += ",\"mask_editor_error\":" + quoted(_mask_editor.error());
+    return out;
+}
+
 void GuiApp::frame() {
     // Before the first widget: a style swap halfway through a frame would
     // measure half the window against one scale and half against the other.
     _scale.update(ImGui::GetIO().DisplaySize);
 
-    append_logs();
     advance_scheduler_jobs();
+    append_logs();
     update_scheduler_admission();
     run_pending_if_stopped();
+    if (!_edit_train_dataset.empty()) open_edited_dataset();
     // vit-giant2 is two files, and so is ALIKED with LightGlue: both fetches
     // are queues, stepped on from somewhere that runs whatever screen is up.
     _geom_download.pump();
     _feat_download.pump();
+    pump_batch_fetch();
+    if (!_download_model_id.empty() && _download.state() == FileDownload::State::Done) {
+        const ModelEntry* e = find_model(_download_model_id);
+        if (!e || !_download.start(*e, detector_for(*e, _download_detector_id)))
+            _download_model_id.clear();
+    }
     pump_source_probes();
+    advance_dataset_training();
     // Before the reload check below: between two batch rows the runner is
     // briefly idle, and a stale _parse_dirty would start a dataset parse right
     // where the next row wants the engine.
+
+    // A run that saved its model is one to come back to; a batch's too.
+    if (const TrainRunner::Phase ph = _runner.phase(); ph != _seen_phase) {
+        _seen_phase = ph;
+        if (ph == TrainRunner::Phase::Done && _runner.saved_on_stop() && _runner.session()) {
+            std::error_code ec;
+            remember(RecentKind::Run, fs::absolute(_runner.session()->out_dir, ec).u8string());
+        }
+    }
 
     // The queue survives a restart, so it is written back once the widget
     // being edited is idle -- the same deferral the dataset options use.
@@ -6013,16 +7052,21 @@ void GuiApp::frame() {
         _compare.poll();
         _images.detach();   // the files own the engine while they are open
     } else if (_runner.engine_ready()) {
-        if (!_viewport.attached() && _runner.session())
+        if (!_viewport.attached() && _runner.session()) {
             _viewport.attach(*_runner.session());
+            bind_session_views(_viewport, *_runner.session());
+        }
         // The photograph-vs-render mode needs the DataManager as well as the
         // splats, so it waits for engine setup exactly as the viewport does.
         if (!_images.attached() && _runner.session())
             _images.attach(*_runner.session());
     } else if (_runner.phase() == TrainRunner::Phase::Ready) {
-        if (!_viewport.preview_active() && _runner.session())
+        if (!_viewport.preview_active() && _runner.session()) {
             _viewport.attach_preview(*_runner.session());
+            bind_session_views(_viewport, *_runner.session());
+        }
     }
+    update_roi_overlay();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float strip_height = ImGui::GetFrameHeightWithSpacing() +
@@ -6047,6 +7091,25 @@ void GuiApp::frame() {
         case Screen::Batch:  draw_batch();  break;
         case Screen::Mesh:   draw_mesh();   break;
     }
+    if (_roi_editor.is_open()) _roi_editor.draw();
+
+    // A job cancelled by the editor's close finishes its stage off this thread.
+    _mask_editor.sam_poll_retiring();
+    if (_mask_editor.is_open()) {
+        // Read now, not at the top of the frame: a preview opened above has
+        // already taken the device.
+        _mask_editor.set_sam_blocker(mask::MaskSession::sam_blocker(
+            _segment.is_open(), _geometry_panel.is_open(), native_work_busy() || _batch_active));
+        // Every frame: a pick, or a finished download, lands now.
+        // The editor drives a SAM session itself and pairs no text detector,
+        // so SAM 2.1 there is clicks, no words.
+        const ModelEntry* me = find_model(_mask_editor_model_id);
+        _mask_editor.set_sam_model(cached_model_path(_mask_editor_model_id),
+                                   me && me->text_prompts && me->kind == MaskModelKind::Sam);
+        _mask_editor.draw();
+    }
+    // After every screen and the editor, so either can raise the one consent modal.
+    draw_license_modal();
 
     if (_dialog.draw()) handle_dialog_result(_dialog.results());
     // The save dialog steps aside while the folder picker is up; bring it
@@ -6055,9 +7118,18 @@ void GuiApp::frame() {
         _preset_save_reopen = false;
         _preset_save_open = true;
     }
+    // A camera move saved on the way out: once the picker is gone, out --
+    // unless it was cancelled and the move is still unsaved.
+    if (_quit_after_render_save && !_dialog.is_open()) {
+        _quit_after_render_save = false;
+        if (!_compare.render().dirty()) request_close();
+    }
     draw_preset_save_modal();
     draw_preset_delete_modal();
+    draw_edit_exit_modal();
+    draw_render_exit_modal();
     draw_confirm_modal();
+    draw_resume_error();
     draw_data_error_modal();
     draw_scheduler_recovery_modal();
     draw_force_stop_modal();
@@ -6076,6 +7148,82 @@ void GuiApp::frame() {
     ImGui::End();
 }
 
+// ---------------------------------------------------------------------------
+// The recent list's words and colours, shared by the home screen and the
+// File menu
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// What an entry is called. A file keeps its folder in front, as the viewer's
+// panes do: "splat.ply" alone would name every checkpoint there is.
+std::string recent_name(const RecentItem& it) {
+    const fs::path p = fs::u8path(it.path);
+    const std::string leaf = p.filename().u8string();
+    if (leaf.empty()) return it.path;
+    const bool file_kind = it.kind == RecentKind::Model || it.kind == RecentKind::Project;
+    const std::string parent = p.parent_path().filename().u8string();
+    if (!file_kind || !p.has_extension() || parent.empty()) return leaf;
+    return parent + "/" + leaf;
+}
+
+const Msg& recent_badge(const RecentItem& it) {
+    switch (it.kind) {
+        case RecentKind::Dataset:        return msg::home_kind_dataset;
+        case RecentKind::Reconstruction: return msg::home_kind_recon;
+        case RecentKind::Run:            return msg::home_kind_run;
+        case RecentKind::Project:        return msg::home_kind_project;
+        case RecentKind::Model:          break;
+    }
+    switch (it.content) {
+        case ModelContent::Splats:  return msg::home_kind_splats;
+        case ModelContent::Mesh:    return msg::home_kind_mesh;
+        case ModelContent::Points:  return msg::home_kind_points;
+        case ModelContent::Unknown: break;
+    }
+    return msg::home_kind_model;
+}
+
+ImVec4 recent_color(RecentKind k) {
+    switch (k) {
+        case RecentKind::Dataset:        return ImVec4(0.45f, 0.68f, 1.00f, 1.0f);
+        case RecentKind::Reconstruction: return ImVec4(0.38f, 0.82f, 0.76f, 1.0f);
+        case RecentKind::Model:          return ImVec4(0.96f, 0.68f, 0.36f, 1.0f);
+        case RecentKind::Run:            return ImVec4(0.58f, 0.84f, 0.44f, 1.0f);
+        case RecentKind::Project:        return ImVec4(0.80f, 0.62f, 0.98f, 1.0f);
+    }
+    return kDim;
+}
+
+// "Today 14:32", "Yesterday 09:10", or the date. Empty when the entry came
+// from a gui.conf that kept no times.
+std::string recent_when(int64_t t) {
+    if (t <= 0) return {};
+    const std::tm then = local_tm((std::time_t)t);
+    const std::tm now = local_tm(std::time(nullptr));
+    auto same_day = [](const std::tm& a, const std::tm& b) {
+        return a.tm_year == b.tm_year && a.tm_yday == b.tm_yday;
+    };
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%H:%M", &then);
+    if (same_day(then, now)) return i18n::format(msg::home_recent_today, {buf});
+    std::tm yesterday = now;
+    yesterday.tm_mday -= 1;
+    yesterday.tm_isdst = -1;
+    std::mktime(&yesterday);   // normalizes, and fills tm_yday
+    if (same_day(then, yesterday)) return i18n::format(msg::home_recent_yesterday, {buf});
+    std::strftime(buf, sizeof buf, "%Y-%m-%d", &then);
+    return buf;
+}
+
+}  // namespace
+
+bool GuiApp::recent_blocked(const RecentItem& it) const {
+    if (it.kind != RecentKind::Reconstruction || !native_work_busy()) return false;
+    auto norm = [](const std::string& s) { return fs::u8path(s).lexically_normal().make_preferred(); };
+    return !dataset_busy() || norm(it.path) != norm(_workspace);
+}
+
 void GuiApp::draw_menu_bar() {
     if (!ImGui::BeginMenuBar()) return;
     if (ui::BeginMenu(msg::menu_file)) {
@@ -6083,6 +7231,9 @@ void GuiApp::draw_menu_bar() {
             open_pick(PickAction::OpenDataset, msg::menu_open_dataset.get(),
                       FileDialog::Mode::Folder);
         }
+        if (ui::MenuItem(msg::resume_training, nullptr, false, !native_work_busy() && !training_busy()))
+            open_pick(PickAction::ResumeRun, msg::resume_training.get(), FileDialog::Mode::Folder);
+        ui::help_on_hover_disabled(msg::resume_training_help);
         if (ui::MenuItem(msg::menu_new_dataset) && !native_work_busy()) {
             close_splat();
             _screen = Screen::NewDataset;
@@ -6090,6 +7241,27 @@ void GuiApp::draw_menu_bar() {
         if (ui::MenuItem(msg::menu_open_splat)) {
             open_pick(PickAction::SplatFile, msg::viewer_pick_file.get(),
                       FileDialog::Mode::File, {".ply"});
+        }
+        if (ui::BeginMenu(msg::menu_open_recent, !_recent.items().empty())) {
+            probe_recent();
+            RecentItem go;
+            bool picked = false;
+            int shown = 0;
+            for (const RecentItem& it : _recent.items()) {
+                if (++shown > 15) break;
+                ImGui::PushID(shown);
+                const bool blocked = recent_blocked(it);
+                if (ui::MenuItemRaw(recent_name(it).c_str(), recent_badge(it).get(), false,
+                                    !blocked)) {
+                    go = it;
+                    picked = true;
+                }
+                if (blocked) ui::help_on_hover_disabled(msg::home_recon_busy);
+                else ui::help_on_hover_raw(it.path.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndMenu();
+            if (picked) open_recent(go);
         }
         ImGui::Separator();
         if (ui::MenuItem(msg::menu_batch) && !native_work_busy())
@@ -6106,6 +7278,7 @@ void GuiApp::draw_menu_bar() {
             _layout_dirty = true;
         if (ui::MenuItem(msg::menu_reset_layout)) {
             _panel_w = kDefaultPanelW;
+            _edit_panel_w = kEditPanelW;
             _log_h = kDefaultLogH;
             _show_log = _show_settings = true;
             _layout_dirty = true;
@@ -6155,6 +7328,7 @@ void GuiApp::draw_menu_bar() {
     if (ui::BeginMenu(msg::menu_help)) {
         if (ui::BeginMenu(msg::menu_about)) {
             ui::Text(spirula::i18n::msg::brand::product);
+            ui::Text(msg::about_version, {SS_VERSION});
             ui::TextDisabled(spirula::i18n::msg::brand::about_line);
             ui::TextDisabledRaw("github.com/harry7557558/spirulae-splat");
             ImGui::EndMenu();
@@ -6204,12 +7378,11 @@ void GuiApp::draw_language_menu() {
         if (!FontSet::fetch_enabled()) {
             ui::TextDisabled(msg::font_no_fetch);
         } else if (_font_download.state() == FileDownload::State::Running) {
-            ui::ProgressBar(std::max(_font_download.progress(), 0.0f),
-                            ImVec2(340, 0), msg::font_downloading);
+            download_bar(_font_download, msg::font_downloading.get());
         } else {
             if (ui::Button(msg::font_download, ImVec2(340, 0))) {
                 _font_fetching = f;
-                _font_download.start(f->url, cjk_face_download_path(*f), f->bytes);
+                _font_download.start(PendingDownload{f->url, cjk_face_download_path(*f), f->bytes});
             }
             if (_font_download.state() == FileDownload::State::Failed)
                 ui::TextColoredWrapped(kErr, msg::font_failed,
@@ -6311,13 +7484,17 @@ void GuiApp::draw_home_banner(float avail, float indent) {
 }
 
 void GuiApp::draw_home() {
-    // The column is centred and never wider than the window: at 480 px it is
-    // wide enough for the longest button label in any language, and on a
-    // narrow window it gives up width rather than running text off the edge.
+    // 480 px fits the longest button label in any language; a narrow window
+    // narrows the column instead. The recent list goes beside it when it has
+    // room for a path, under it otherwise.
     const float avail = ImGui::GetContentRegionAvail().x;
-    const float w = std::max(std::min(px(480.0f), avail - px(16.0f)), px(200.0f));
+    const float margin = px(16.0f);
+    const float w = std::max(std::min(px(480.0f), avail - margin), px(200.0f));
+    const float gap = px(40.0f);
+    const float list_w = std::min(px(760.0f), avail - 2.0f * margin - w - gap);
+    const bool beside = list_w >= px(420.0f);
     const float bh = px(42.0f);
-    const float indent = std::max(0.0f, (avail - w) * 0.5f);
+    const float indent = std::max(0.0f, (avail - (beside ? w + gap + list_w : w)) * 0.5f);
 
     draw_home_banner(avail, indent);
 
@@ -6339,6 +7516,14 @@ void GuiApp::draw_home() {
                   FileDialog::Mode::Folder);
     }
     ui::help_on_hover(msg::home_open_dataset_help);
+    // Only runs saved with full checkpoints can resume; File menu still has it.
+    if (_keep_full_ckpt) {
+        ImGui::BeginDisabled(native_work_busy() || training_busy());
+        if (ui::Button(msg::resume_training, ImVec2(-1, bh)))
+            open_pick(PickAction::ResumeRun, msg::resume_training.get(), FileDialog::Mode::Folder);
+        ImGui::EndDisabled();
+        ui::help_on_hover_disabled(msg::resume_training_help);
+    }
 
     // Photos and video are one screen and one input list: a capture can hold
     // both, so splitting the entry point in two only asked a question with no
@@ -6354,7 +7539,7 @@ void GuiApp::draw_home() {
 
     if (ui::Button(msg::home_open_splat, ImVec2(-1, bh))) {
         open_pick(PickAction::SplatFile, msg::viewer_pick_file.get(),
-                  FileDialog::Mode::File, kViewableExtensions);
+                  FileDialog::Mode::FileOrFolder, kOpenableExtensions);
     }
     ui::help_on_hover(msg::home_open_splat_help);
 
@@ -6367,20 +7552,9 @@ void GuiApp::draw_home() {
     ImGui::Spacing();
     ui::TextDisabledWrapped(msg::home_drop_hint);
 
-    if (!_recents.empty()) {
+    if (!beside) {
         ImGui::Dummy(ImVec2(0, px(18.0f)));
-        ui::SeparatorText(msg::home_recent);
-        const float row_w = ImGui::GetContentRegionAvail().x;
-        for (size_t i = 0; i < _recents.size(); i++) {
-            ImGui::PushID((int)i);
-            // A path is a path in every language. It is elided from the
-            // middle, where a dataset path repeats what the ones above it
-            // already said; the ends are what tells two of them apart.
-            if (ui::SelectableRaw(elide_middle(_recents[i], row_w)))
-                request_open_dataset(_recents[i]);
-            if (ImGui::IsItemHovered()) ui::SetTooltipRaw(_recents[i]);
-            ImGui::PopID();
-        }
+        draw_home_recent(/*scroll=*/false);
     }
 
     ImGui::Dummy(ImVec2(0, px(18.0f)));
@@ -6389,6 +7563,208 @@ void GuiApp::draw_home() {
         ui::TextColored(kDim, msg::home_no_engine);
 
     ImGui::EndChild();
+
+    if (beside) {
+        ImGui::SameLine(0.0f, gap);
+        ImGui::BeginChild("##homerecent", ImVec2(list_w, 0));
+        ImGui::Dummy(ImVec2(0, px(24.0f)));
+        draw_home_recent(/*scroll=*/true);
+        ImGui::EndChild();
+    }
+}
+
+void GuiApp::draw_home_recent(bool scroll) {
+    probe_recent();
+    struct Tab {
+        const Msg* label;
+        const Msg* about;
+        int kind;   // -1: every kind
+    };
+    static const Tab kTabs[] = {
+        {&msg::home_recent, &msg::home_recent_about, -1},
+        {&msg::home_tab_datasets, &msg::home_datasets_about, (int)RecentKind::Dataset},
+        {&msg::home_tab_recons, &msg::home_recons_about, (int)RecentKind::Reconstruction},
+        {&msg::home_tab_models, &msg::home_models_about, (int)RecentKind::Model},
+        {&msg::home_tab_runs, &msg::home_runs_about, (int)RecentKind::Run},
+        {&msg::home_tab_projects, &msg::home_projects_about, (int)RecentKind::Project},
+    };
+    // Its own tooltips say what each tab holds, which a truncated label's
+    // would only repeat.
+    if (!ImGui::BeginTabBar("##recenttabs", ImGuiTabBarFlags_NoTooltip |
+                                                ImGuiTabBarFlags_DrawSelectedOverline))
+        return;
+    for (const Tab& t : kTabs) {
+        const bool open = ui::BeginTabItem(*t.label);
+        ui::help_on_hover(*t.about);
+        if (!open) continue;
+
+        // A copy: opening, removing and clearing all reorder the list.
+        std::vector<RecentItem> rows;
+        for (const RecentItem& it : _recent.items())
+            if (t.kind < 0 || (int)it.kind == t.kind) rows.push_back(it);
+        if (scroll) ImGui::BeginChild("##rows", ImVec2(0, 0));
+        ImGui::Dummy(ImVec2(0, px(4.0f)));
+        if (rows.empty()) {
+            ui::TextDisabled(msg::home_recent_empty);
+            ui::TextDisabledWrapped(*t.about);
+        }
+        bool picked = false;
+        RecentItem go;
+        for (const RecentItem& it : rows) {
+            ImGui::PushID((int)it.kind);
+            ImGui::PushID(it.path.c_str());
+            // The Models tab keeps the badge: what a file holds is what tells
+            // its entries apart.
+            if (draw_recent_row(it, t.kind < 0 || it.kind == RecentKind::Model)) {
+                go = it;
+                picked = true;
+            }
+            draw_recent_menu(it, t.kind);
+            ImGui::PopID();
+            ImGui::PopID();
+        }
+        if (scroll) ImGui::EndChild();
+        ImGui::EndTabItem();
+        if (picked) open_recent(go);
+    }
+    ImGui::EndTabBar();
+}
+
+// The name over the path, a dot in the kind's colour before them; on the
+// right the kind, in that colour, over when it was last used. Drawn rather
+// than laid out so that both lines are one item to hover and click.
+bool GuiApp::draw_recent_row(const RecentItem& it, bool badge) {
+    const float line = ImGui::GetTextLineHeight();
+    const float lead = px(2.0f);
+    const float w = ImGui::GetContentRegionAvail().x;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool blocked = recent_blocked(it);
+    // Lit while its menu is open, so the menu says which entry it is for.
+    const bool clicked = ui::SelectableRaw("##row", ImGui::IsPopupOpen("##menu"),
+                                           ImGuiSelectableFlags_None,
+                                           ImVec2(w, 2.0f * line + lead)) &&
+                         !blocked;
+    if (blocked) ui::help_on_hover(msg::home_recon_busy);
+    if (!ImGui::IsItemVisible()) return clicked;
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec4 color = recent_color(it.kind);
+    const float r = px(3.5f);
+    const float x = p.x + px(6.0f) + 2.0f * r + px(8.0f);
+    const float right = p.x + w - px(6.0f);
+    const float sep = px(14.0f);
+    dl->AddCircleFilled(ImVec2(p.x + px(6.0f) + r, p.y + 0.5f * line), r,
+                        ImGui::GetColorU32(color));
+
+    const char* kind = badge ? recent_badge(it).get() : "";
+    const std::string when = recent_when(it.time);
+    const float kind_w = *kind ? ImGui::CalcTextSize(kind).x + sep : 0.0f;
+    const float when_w = when.empty() ? 0.0f : ImGui::CalcTextSize(when.c_str()).x + sep;
+    const float min_w = px(60.0f);
+    // A path is a path in every language. Cut from the middle: the ends are
+    // what tell two of them apart.
+    const std::string name = elide_middle(recent_name(it), std::max(min_w, right - x - kind_w));
+    const std::string path = elide_middle(it.path, std::max(min_w, right - x - when_w));
+    if (!blocked && path != it.path) ui::help_on_hover_raw(it.path.c_str());
+    const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    dl->AddText(ImVec2(x, p.y), blocked ? dim : ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
+    dl->AddText(ImVec2(x, p.y + line + lead), dim, path.c_str());
+    if (*kind)
+        dl->AddText(ImVec2(right - kind_w + sep, p.y), ImGui::GetColorU32(color), kind);
+    if (!when.empty())
+        dl->AddText(ImVec2(right - when_w + sep, p.y + line + lead), dim, when.c_str());
+    return clicked;
+}
+
+void GuiApp::draw_recent_menu(const RecentItem& it, int tab_kind) {
+    if (!ImGui::BeginPopupContextItem("##menu")) return;
+    if (ui::MenuItem(msg::home_recent_open, nullptr, false, !recent_blocked(it)))
+        open_recent(it);
+    const bool model = it.kind == RecentKind::Model || it.kind == RecentKind::Run;
+    const bool splats = it.kind == RecentKind::Run || it.content == ModelContent::Splats;
+    if (model) {
+        if (ui::MenuItem(rmsg::train_render)) {
+            _render_after_open = true;
+            request_open_splat(it.path);
+        }
+        if (ui::MenuItem(rmsg::train_edit)) {
+            _edit_after_open = true;
+            request_open_splat(it.path);
+        }
+    }
+    if (model && splats &&
+        ui::MenuItem(msg::home_make_mesh, nullptr, false, !_mesh.busy())) {
+        set_mesh_source(it.path);
+        _screen = Screen::Mesh;
+    }
+    ImGui::Separator();
+    if (ui::MenuItem(msg::home_recent_show)) {
+        std::error_code ec;
+        const fs::path p = fs::u8path(it.path);
+        app::proc::open_url((fs::is_directory(p, ec) ? p : p.parent_path()).u8string());
+    }
+    if (ui::MenuItem(msg::home_recent_copy)) ImGui::SetClipboardText(it.path.c_str());
+    ImGui::Separator();
+    if (ui::MenuItem(msg::home_recent_remove)) {
+        _recent.remove(it.kind, it.path);
+        save_settings();
+    }
+    if (ui::MenuItem(msg::home_recent_clear)) {
+        if (tab_kind < 0) _recent.clear();
+        else _recent.clear((RecentKind)tab_kind);
+        save_settings();
+    }
+    ImGui::EndPopup();
+}
+
+void GuiApp::open_recent(RecentItem it) {
+    switch (it.kind) {
+        case RecentKind::Dataset:        request_open_dataset(it.path); break;
+        case RecentKind::Reconstruction: open_reconstruction(it.path); break;
+        case RecentKind::Model:
+        case RecentKind::Run:            request_open_splat(it.path); break;
+        case RecentKind::Project:
+            if (!open_render_project(it.path))
+                log(i18n::format(rmsg::project_open_failed, {it.path}));
+            break;
+    }
+}
+
+void GuiApp::open_reconstruction(const std::string& workspace) {
+    if (recent_blocked({RecentKind::Reconstruction, workspace})) return;
+    if (dataset_busy()) {
+        _screen = Screen::NewDataset;
+        return;
+    }
+    std::error_code ec;
+    std::vector<std::string> inputs;
+    for (const app::PrepInput& in : app::decode_record_inputs(app::read_dataset_record(workspace).inputs).rows)
+        if (!in.path.empty() && fs::exists(fs::u8path(in.path), ec)) inputs.push_back(in.path);
+    forget_redo_requests();
+    clear_lidar_sources();
+    if (!inputs.empty()) {
+        add_sources(inputs, /*replace=*/true);
+        _workspace = workspace;
+    } else if (app::folder_looks_like_dataset(workspace)) {
+        // Its inputs are gone, but what they made is a dataset: add to it.
+        add_existing_dataset(workspace);
+    } else {
+        close_native_previews();
+        close_splat();
+        clear_sources();
+        refresh_sources();
+        _workspace = workspace;
+    }
+    remember(RecentKind::Reconstruction, workspace);
+    _screen = Screen::NewDataset;
+}
+
+void GuiApp::probe_recent() {
+    if (_recent.poll_probe()) save_settings();
+    const double now = ImGui::GetTime();
+    if (_recent.probing() || now - _recent_probed_at < 3.0) return;
+    _recent_probed_at = now;
+    _recent.start_probe(classify_recent_model);
 }
 
 
@@ -6407,7 +7783,7 @@ bool GuiApp::builtin_sfm_available() const {
 }
 
 bool GuiApp::colmap_available() const {
-    return command_exists(_colmap_exe);
+    return app::proc::command_exists(_colmap_exe);
 }
 
 GuiApp::Engine GuiApp::effective_engine() const {
@@ -6427,15 +7803,11 @@ bool GuiApp::dataset_busy() const {
 }
 bool GuiApp::native_work_busy() const {
     const TrainRunner::Phase phase = _runner.phase();
-    return _mesh.busy() || scheduled_dataset_pending()
-#ifdef SS_TOOL_SFM
-           || remote_reconstruction_pending()
-#endif
-           || _sfm.state() == SfmRunner::State::Running ||
-           _colmap.state() == ColmapRunner::State::Running ||
+    return _mesh.busy() || dataset_busy() ||
            phase == TrainRunner::Phase::Loading ||
            phase == TrainRunner::Phase::Preparing ||
-           phase == TrainRunner::Phase::Training;
+           phase == TrainRunner::Phase::Training ||
+           phase == TrainRunner::Phase::Evaluating;
 }
 
 RunProgress* GuiApp::dataset_steps() {
@@ -6463,6 +7835,7 @@ bool GuiApp::dataset_locked(Stage s) {
 }
 
 void GuiApp::cancel_dataset_job() {
+    _dataset_training.pending = false;
     if (!_feature_coordinators.empty()) {
         cancel_feature_shards();
         return;
@@ -6485,28 +7858,84 @@ void GuiApp::cancel_dataset_job() {
     _colmap.cancel();
 }
 
+// gui.conf is read once per frame, not per question: a screen may ask every frame.
 bool GuiApp::license_accepted(const std::string& family) const {
-    return std::find(_accepted_licenses.begin(), _accepted_licenses.end(),
-                     family) != _accepted_licenses.end();
+    const int frame = ImGui::GetCurrentContext() ? ImGui::GetFrameCount() : -1;
+    if (frame < 0 || frame != _accepted_frame) {
+        _accepted_cache = spirula::license::accepted_all();
+        _accepted_frame = frame;
+    }
+    return std::find(_accepted_cache.begin(), _accepted_cache.end(), family) != _accepted_cache.end();
 }
 
-std::string GuiApp::selected_model_path() const {
-    const ModelEntry* e = find_model(_model_id);
-    if (!e || !model_is_cached(*e)) return "";
-    return model_path(*e);
+void GuiApp::request_licenses(std::vector<std::string> families,
+                              std::function<void()> then,
+                              std::function<void()> declined) {
+    if (!_license_prompt.empty()) return;
+    _license_queue = std::move(families);
+    _license_then = std::move(then);
+    _license_declined = std::move(declined);
+    advance_license_queue();
+}
+
+void GuiApp::advance_license_queue() {
+    for (const std::string& f : _license_queue)
+        if (!license_accepted(f)) {
+            _license_prompt = f;
+            _license_model_id.clear();
+            _license_detector_id.clear();
+            _license_tick = false;
+            return;
+        }
+    _license_queue.clear();
+    // Taken out first: `then` may call request_licenses and set a new one.
+    std::function<void()> then = std::move(_license_then);
+    _license_then = nullptr;
+    _license_declined = nullptr;
+    if (then) then();
+}
+
+void GuiApp::note_license_declined(const Msg& what) {
+    _license_notice = what.get();
+    log(_license_notice);
+}
+
+void GuiApp::start_downloads_with_consent(DownloadQueue& queue,
+                                          std::vector<PendingDownload> files) {
+    std::vector<std::string> lists;
+    for (const PendingDownload& f : files) lists.push_back(f.license_family);
+    _license_notice.clear();
+    request_licenses(
+        spirula::license::unique_families(lists),
+        [&queue, files = std::move(files)]() mutable { queue.start(std::move(files)); },
+        [this] { note_license_declined(dmsg::license_declined_download); });
+}
+
+MaskModelFiles GuiApp::selected_mask_model() const {
+    return cached_mask_model(_model_id, _mask_detector_id);
 }
 
 // Fetch the selected checkpoint, from wherever the screen offers it. Consent
-// first, every time the family has not been agreed to (ModelCache.h says why).
-void GuiApp::request_model_download() {
-    const ModelEntry* e = find_model(_model_id);
-    if (!e || model_is_cached(*e)) return;
-    if (_download.state() == ModelDownload::State::Running) return;
-    if (license_accepted(e->family)) {
-        _download.start(*e);
-    } else {
-        _license_prompt = e->family;
-        _license_tick = false;
+// first, every time the family has not been agreed to (ModelCache.h says why):
+// the checkpoint's, then the detector's, one modal each, and then the files.
+void GuiApp::request_model_download(const std::string& id, const std::string& detector_id) {
+    const ModelEntry* e = find_model(id);
+    if (!e || _download.state() == ModelDownload::State::Running) return;
+    _license_notice.clear();
+    const TextDetector* d = detector_for(*e, detector_id);
+    const std::string families[] = {model_is_cached(*e) ? "" : e->family,
+                                    d && !detector_is_cached(*d) ? spirula::license::family::kGdino : ""};
+    for (const std::string& family : families)
+        if (!family.empty() && !license_accepted(family)) {
+            _license_prompt = family;
+            _license_model_id = id;
+            _license_detector_id = detector_id;
+            _license_tick = false;
+            return;
+        }
+    if (_download.start(*e, d)) {
+        _download_model_id = id;
+        _download_detector_id = detector_id;
     }
 }
 
@@ -6514,26 +7943,48 @@ void GuiApp::request_model_download() {
 // download, not something the run can do anything about, so it is asked before
 // starting rather than reported twenty minutes in.
 bool GuiApp::mask_model_missing() const {
-    if (!_mask_enable || _sfm_job.prep.force_external_masking) return false;
-    if (!backends().builtin_masking) return false;
-    // Inputs that arrived with their own masks are never segmented, so a job
-    // made only of those needs no model at all.
-    bool all_bring_masks = !_sources.empty();
-    for (const PrepInput& s : _sources)
-        all_bring_masks = all_bring_masks && !s.mask_dir.empty();
-    if (all_bring_masks) return false;
-    return selected_model_path().empty();
+    return mask_model_missing(_mask_enable, _sources);
 }
 
-const WorkspaceState& GuiApp::workspace_state() {
+bool GuiApp::mask_model_missing(bool enable, const std::vector<app::PrepInput>& inputs) const {
+    if (!enable) return false;
+    // Inputs that arrived with their own masks are never segmented, so a job
+    // made only of those needs no model at all.
+    bool all_bring_masks = !inputs.empty();
+    for (const app::PrepInput& s : inputs)
+        all_bring_masks = all_bring_masks && !s.mask_dir.empty();
+    if (all_bring_masks) return false;
+    return selected_mask_model().empty();
+}
+
+void GuiApp::draw_model_fetch(FileDownload& dl, const Msg& missing, const Msg& get,
+                              const std::function<void()>& request) {
+    ImGui::SameLine();
+    ui::TextDisabled(missing);
+    ImGui::SameLine();
+    if (dl.state() == FileDownload::State::Running)
+        download_bar(dl, dl.status());
+    else if (ui::Button(get))
+        request();
+    if (!_license_notice.empty()) {
+        ImGui::SameLine();
+        ui::TextDisabledRaw(_license_notice.c_str());
+    }
+}
+
+const app::WorkspaceState& GuiApp::workspace_state() {
     std::string key = _workspace;
-    for (const PrepInput& s : _sources) key += '\n' + s.path + '\n' + s.mask_dir;
+    for (const app::PrepInput& s : _sources) key += '\n' + s.path + '\n' + s.mask_dir;
     const double now = ImGui::GetTime();
     if (key != _ws_state_key || _ws_state_at < 0.0 || now - _ws_state_at > 1.0) {
         _ws_state_key = std::move(key);
         _ws_state_at = now;
-        _ws_state = probe_workspace(_workspace, _sources);
-        _ws_artifacts = workspace_artifacts(_workspace, _sources);
+        _ws_state = app::probe_workspace(_workspace, _sources);
+        _ws_artifacts = app::workspace_artifacts(_workspace, _sources);
+        app::PrepJob job = _sfm_job.prep;
+        job.inputs = _sources;
+        job.workspace = _workspace;
+        _ws_record = read_plan_record(_workspace, job);
     }
     return _ws_state;
 }
@@ -6541,43 +7992,46 @@ const WorkspaceState& GuiApp::workspace_state() {
 // The panel edits one set of fields; each runner gets its own struct because
 // their remaining options do not overlap. This is the one place they are
 // copied across, so a field cannot be set on the screen and silently not run.
+void GuiApp::fill_masking(app::PrepJob& prep) const {
+    configure_masking(prep, _mask, selected_mask_model());
+    prep.mask_memory = _mask_memory;
+    prep.mask_detect_every = _mask_detect_every;
+    prep.mask_memory_frames = _mask_memory_frames;
+    // The one frozen choice, re-applied here because a job is rebuilt from
+    // panel state and would otherwise drop it. Empty before the freeze, which
+    // is exactly what an unstarted job wants.
+    prep.device = _native_device_uuid;
+}
+
 void GuiApp::sync_dataset_jobs() {
-    PrepJob prep;
+    app::PrepJob prep;
     prep.inputs = _sources;
     // The checkbox decides whether the run is given the stencils; the drawings
     // stay on _sources either way, so switching it off does not lose them.
     if (!_border_enable)
-        for (PrepInput& in : prep.inputs) in.stencil = app::FrameStencil{};
+        for (app::PrepInput& in : prep.inputs) in.stencil = app::FrameStencil{};
     prep.workspace = _workspace;
     prep.resume = _resume;
     prep.selection = _sfm_job.prep.selection;
+    prep.skip_blurry = _sfm_job.prep.skip_blurry;
+    prep.blur_px = _sfm_job.prep.blur_px;
+    prep.blur_neighbour = _sfm_job.prep.blur_neighbour;
+    prep.similar_bits = _sfm_job.prep.similar_bits;
+    prep.blur_review = _sfm_job.prep.blur_review;
+    prep.keep_skipped = _sfm_job.prep.keep_skipped;
     prep.pano = _sfm_job.prep.pano;
+    prep.auto_rotate = _sfm_job.prep.auto_rotate;
     prep.force_external_decode = _sfm_job.prep.force_external_decode;
     prep.ffmpeg_exe = _ffmpeg_exe;
-    prep.python_exe = _python_exe;
     prep.mask_enable = _mask_enable;
     prep.flip_found_masks = _use_found_masks && _flip_found_masks;
     prep.photo_import = _photo_import;
-    prep.mask_prompt = _mask.prompt;
-    prep.mask_negative_prompt = _mask.negative_prompt;
-    prep.mask_keep_subject = _mask.keep_subject;
-    prep.mask_max_image_size = _mask.max_image_size;
-    prep.mask_dilate_ratio = _mask.boundary_ratio();
-    prep.mask_threshold = _mask.threshold;
-    prep.mask_nms = _mask.nms;
-    prep.mask_memory = _mask_memory;
-    prep.mask_detect_every = _mask_detect_every;
-    prep.mask_memory_frames = _mask_memory_frames;
-    prep.mask_clicks = _mask.clicks;
-    prep.mask_model_path = selected_model_path();
-    prep.force_external_masking = _sfm_job.prep.force_external_masking;
-    if (const ModelEntry* e = find_model(_model_id))
-        prep.mask_model_name = e->legacy_name;
-    // The one frozen choice, re-applied here because this function rebuilds
-    // prep from panel state and would otherwise drop it. Empty before the
-    // freeze, which is exactly what an unstarted job wants.
+    if (!_lidar.empty() && !_lidar_in_frame && prep.photo_import == app::PhotoImport::InPlace)
+        prep.photo_import = app::PhotoImport::ConvertJpeg;
+    fill_masking(prep);
     prep.device = _native_device_uuid;
     _sfm_job.prep = prep;
+    _sfm_job.lidar = lidar_job();
 
     _colmap_job.inputs = prep.inputs;
     _colmap_job.workspace = prep.workspace;
@@ -6586,16 +8040,21 @@ void GuiApp::sync_dataset_jobs() {
     // already committed to. Empty before the freeze.
     _colmap_job.device = _native_device_uuid;
     _colmap_job.selection = prep.selection;
+    _colmap_job.skip_blurry = prep.skip_blurry;
+    _colmap_job.blur_px = prep.blur_px;
+    _colmap_job.blur_neighbour = prep.blur_neighbour;
+    _colmap_job.similar_bits = prep.similar_bits;
+    _colmap_job.keep_skipped = prep.keep_skipped;
+    _colmap_job.auto_rotate = prep.auto_rotate;
     _colmap_job.pano = prep.pano;
     _colmap_job.force_external_decode = prep.force_external_decode;
     _colmap_job.photo_import = prep.photo_import;
-    _colmap_job.force_external_masking = prep.force_external_masking;
     _colmap_job.colmap_exe = _colmap_exe;
     _colmap_job.ffmpeg_exe = _ffmpeg_exe;
-    _colmap_job.python_exe = _python_exe;
     _colmap_job.mask_enable = prep.mask_enable;
     _colmap_job.mask_prompt = prep.mask_prompt;
     _colmap_job.mask_negative_prompt = prep.mask_negative_prompt;
+    _colmap_job.mask_feature_prompt = prep.mask_feature_prompt;
     _colmap_job.mask_keep_subject = prep.mask_keep_subject;
     _colmap_job.mask_max_image_size = prep.mask_max_image_size;
     _colmap_job.mask_dilate_ratio = prep.mask_dilate_ratio;
@@ -6606,18 +8065,30 @@ void GuiApp::sync_dataset_jobs() {
     _colmap_job.mask_memory_frames = prep.mask_memory_frames;
     _colmap_job.mask_clicks = prep.mask_clicks;
     _colmap_job.mask_model_path = prep.mask_model_path;
-    _colmap_job.mask_model = prep.mask_model_name;
+    _colmap_job.mask_detector_path = prep.mask_detector_path;
+    _colmap_job.mask_detector_threshold = prep.mask_detector_threshold;
 
-    _sfm_job.prep.redo_frames = _colmap_job.redo_frames = _redo_frames;
-    _sfm_job.prep.redo_masks = _colmap_job.redo_masks = _redo_masks;
-    _sfm_job.redo_model = _colmap_job.redo_model = _redo_model;
+    PlanRequest req;
+    req.redo_frames = _redo_frames;
+    req.redo_masks = _redo_masks;
+    req.redo_model = _redo_model;
+    req.redo_geometry = _redo_geometry;
+    req.redo_dense = _redo_dense;
+    req.keep_built = _keep_built && _keep_built_for == _workspace;
+    if (_part_choice_for == _workspace)
+        std::copy(std::begin(_part_choice), std::end(_part_choice), std::begin(req.parts));
+    _sfm_job.request = _colmap_job.request = req;
     _sfm_job.mask_features = _colmap_job.mask_features = _mask_features;
-    _sfm_job.settings_built_model = _colmap_job.settings_built_model =
-        !_workspace.empty() && _workspace == _built_workspace;
     // The same step either way: `spirula geometry` over the finished dataset.
     _sfm_job.geometry = _colmap_job.geometry = _geometry;
     _sfm_job.geometry.overwrite = _colmap_job.geometry.overwrite =
         _geometry.overwrite || _redo_geometry;
+    _sfm_job.dense = _colmap_job.dense = _dense;
+    if (_redo_dense || _dense_rebuild) _sfm_job.dense.config.rebuild = _colmap_job.dense.config.rebuild = true;
+    _sfm_job.dense.config.device = _colmap_job.dense.config.device = _native_device_uuid;
+    _sfm_job.dense.config.image_gamut = _colmap_job.dense.config.image_gamut = _sfm_job.image_gamut;
+    _sfm_job.dense.config.image_is_linear = _colmap_job.dense.config.image_is_linear = _sfm_job.image_is_linear;
+    _sfm_job.dense.config.image_exposure = _colmap_job.dense.config.image_exposure = _sfm_job.image_exposure;
     // The frozen choice survives the copy above, so a later panel edit cannot
     // drop the UUID a run already committed to.
     _sfm_job.geometry.device_uuid = _colmap_job.geometry.device_uuid =
@@ -6639,6 +8110,9 @@ void GuiApp::sync_dataset_jobs() {
         _sfm_job.image_is_linear;
     _sfm_job.prep.image_gamut = _sfm_job.image_gamut;
     _sfm_job.prep.image_is_linear = _sfm_job.image_is_linear;
+    _colmap_job.image_exposure = _sfm_job.geometry.image_exposure =
+        _colmap_job.geometry.image_exposure = _sfm_job.prep.image_exposure =
+            _sfm_job.image_exposure;
 }
 
 void GuiApp::update_dataset_job() {
@@ -6647,26 +8121,68 @@ void GuiApp::update_dataset_job() {
         || (remote_reconstruction_pending() &&
             _sfm.state() != SfmRunner::State::Running)
 #endif
-       )
+       ) {
+        _dense_rebuild = false;
         return;
+    }
+    sync_dataset_jobs();
     if (_sfm.state() == SfmRunner::State::Running) _sfm.update(_sfm_job);
     else                                           _colmap.update(_colmap_job);
 }
 
-// Masks the reconstruction being kept has never seen, with the panel asking
-// for masked feature points: the run can add them for training alone or spend
-// the reconstruction again on them, and only the user knows which.
-bool GuiApp::masks_miss_kept_model() {
-    if (!_mask_enable || !_mask_features || _redo_model) return false;
-    if (!workspace_state().model) return false;
-    // A model this panel built is one these settings built, masks included --
-    // and if they have moved since, the run replaces it anyway.
-    if (_workspace == _built_workspace) return false;
-    // An input that arrived with its own masks is not segmented, so the
-    // dataset gains nothing the model could have missed.
-    for (const PrepInput& s : _sources)
-        if (s.mask_dir.empty()) return true;
-    return false;
+void GuiApp::advance_dataset_training() {
+    if (!_dataset_training.pending || dataset_busy()) return;
+    _dataset_training.pending = false;
+    const bool builtin = _dataset_training.builtin;
+    const bool done = builtin ? _sfm.state() == SfmRunner::State::Done
+                              : _colmap.state() == ColmapRunner::State::Done;
+    if (!done || _batch_active || native_work_busy()) return;
+    start_dataset_training(builtin ? _sfm.dataset_dir() : _colmap.dataset_dir(),
+                           builtin ? _sfm.image_dir() : _colmap.image_dir(),
+                           builtin ? _sfm.mask_dir() : _colmap.mask_dir(),
+                           builtin ? _sfm.mask_flipped() : _colmap.mask_flipped());
+}
+
+void GuiApp::start_dataset_training(const std::string& dir, const std::string& images,
+                                    const std::string& masks, bool mask_flipped) {
+    TrainPreset& preset = _dataset_training.preset;
+    TrainConfig& cfg = preset.cfg;
+    cfg.data = dir;
+    if (!images.empty()) cfg.image_dir = images;
+    if (!masks.empty()) {
+        cfg.mask_dir = masks;
+        cfg.flip_mask = mask_flipped;
+    }
+    cfg.output_dir_prefix = (fs::path(cfg.data) / "outputs").string();
+    if (_dense.enable && !_dense.use_for_training && cfg.seed_pointcloud.empty())
+        cfg.seed_pointcloud = spirula::dense::kSparseSeed;
+
+    _cfg = cfg;
+    _defaults = cfg;
+    _cfg_ui.touched = preset.touched;
+    _preset = preset.base;
+    _train_presets.file = preset.path;
+    _train_presets.display = preset.name;
+    _train_presets.desc.clear();
+    _train_presets.msg.clear();
+    _parse_dirty = false;
+    remember_dir("dataset", cfg.data);
+    remember(RecentKind::Dataset, cfg.data);
+    reset_dataset_preview();
+    close_source_preview();
+    _screen = Screen::Train;
+    launch_training(_cfg, _preset);
+}
+
+const DatasetPlan& GuiApp::dataset_plan() {
+    sync_dataset_jobs();
+    const app::WorkspaceState& ws = workspace_state();
+    if (effective_engine() == Engine::BuiltIn)
+        _plan = plan_dataset(plan_job(_sfm_job), ws, _ws_record, _sfm_job.request);
+    else
+        _plan = plan_dataset(plan_job(_colmap_job, ColmapRunner::prep_job(_colmap_job)),
+                             ws, _ws_record, _colmap_job.request);
+    return _plan;
 }
 
 void GuiApp::start_dataset_job() {
@@ -6676,331 +8192,207 @@ void GuiApp::start_dataset_job() {
         log(dmsg::sensors_reading.get());
         return;
     }
-    if (masks_miss_kept_model()) {
-        _mask_recon_open = true;
+    _ws_state_at = -1.0;
+    const DatasetPlan& plan = dataset_plan();
+    if (plan.ask()) {
+        _rebuild_plan = plan;
+        _rebuild_open = true;
         return;
     }
     launch_dataset_job();
 }
 
-void GuiApp::launch_dataset_job() {
-    app::set_crash_note("building dataset " + _workspace);
-    if (_redo_model || !workspace_state().model) _built_workspace = _workspace;
-    sync_dataset_jobs();
-#ifdef SS_TOOL_SFM
-    const bool remote_selected = !_reconstruction_worker_id.empty();
-    if (remote_selected) {
-        if (effective_engine() != Engine::BuiltIn ||
-            _sfm_job.prep.force_external_masking ||
-            (_mask_enable && !backends().builtin_masking)) {
-            _native_device_error =
-                dmsg::remote_reconstruction_settings_unsupported.get();
-            log(_native_device_error);
-            return;
-        }
-        if (_sfm_job.feature_shards != 1) {
-            _native_device_error =
-                dmsg::remote_reconstruction_shards_unsupported.get();
-            log(_native_device_error);
-            return;
-        }
-        if (!_agent_panel.leader_running()) {
-            _native_device_error =
-                dmsg::remote_reconstruction_leader_unavailable.get();
-            log(_native_device_error);
-            return;
-        }
-        const auto workers =
-            eligible_reconstruction_workers(_agent_panel.workers());
-        if (std::none_of(workers.begin(), workers.end(),
-                         [&](const auto& worker) {
-                             return worker.id == _reconstruction_worker_id;
-                         })) {
-            _native_device_error =
-                dmsg::remote_reconstruction_unavailable.get();
-            log(_native_device_error);
-            return;
-        }
+bool GuiApp::launch_dataset_job() {
+    // Device choice must freeze before any preview, decode or child process starts.
+    if (native_work_busy() || _batch_active) return false;
+    _ws_state_at = -1.0;
+    if (!_redo_frames && !dataset_plan()[app::Step::Frames].can_keep) {
+        log(dmsg::rerun_section_help.get());
+        return false;
     }
-#else
-    const bool remote_selected = false;
-#endif
-
-    const bool schedule_native =
-        effective_engine() == Engine::BuiltIn &&
-        !_sfm_job.prep.force_external_masking &&
-        (!_mask_enable || backends().builtin_masking);
-    if (remote_selected && !schedule_native) {
-        _native_device_error =
-            dmsg::remote_reconstruction_settings_unsupported.get();
-        log(_native_device_error);
-        return;
+    _dataset_training.pending = false;
+    _dataset_training.error.clear();
+    if (_dataset_training.enabled) {
+        BatchRow row;
+        row.runs.push_back(_dataset_training.run);
+        TrainPreset& preset = _dataset_training.preset;
+        if (!batch_build_train_config(row, 0, _workspace, {}, {}, false,
+                                      preset.cfg, preset.base, _dataset_training.error,
+                                      &preset.touched)) {
+            log(_dataset_training.error);
+            return false;
+        }
+        _dataset_training.error = spirula::train_config_error(preset.cfg);
+        if (!_dataset_training.error.empty()) {
+            log(_dataset_training.error);
+            return false;
+        }
+        preset.path = _dataset_training.run.preset.path;
+        preset.name = _dataset_training.run.preset.name;
     }
-    if (!schedule_native && !remote_selected) {
-#ifdef SS_BACKEND_VULKAN
-        if (!freeze_native_device()) return;
-#else
-        if (!freeze_cuda_device()) return;
-#endif
+    try {
         sync_dataset_jobs();
-        if (effective_engine() == Engine::Colmap ||
-            _sfm_job.prep.force_external_masking ||
-            (_mask_enable && !backends().builtin_masking))
-            log(msg::scheduler_external_interactive.get());
-        if (!reserve_foreground_device()) return;
-        close_native_previews();
-        close_splat();
-        app::set_crash_note("building dataset " + _workspace);
-        const std::string stamp = run_log_stamp();
-        const fs::path prep_log_file =
-            open_run_log(_prep_log,
-                         fs::path(planned_image_dir(_sources, _workspace,
-                                                    _photo_import)).parent_path().string(),
-                         "prep", stamp);
-        set_ss_env("UNREG_LOG", prep_log_file.empty()
-                                    ? std::string()
-                                    : (prep_log_file.parent_path() /
-                                       ("unreg_" + stamp + ".log")).string());
-        write_run_settings(_prep_log);
-        _scheduled_dataset_id.clear();
-        reset_dataset_preview(effective_engine() != Engine::BuiltIn);
-        const RunFilms films{&_film_frames, &_film_masks, &_film_geometry};
-        if (effective_engine() == Engine::BuiltIn) _sfm.start(_sfm_job, films);
-        else                                      _colmap.start(_colmap_job, films);
-        _redo_frames = _redo_masks = _redo_model = _redo_geometry = false;
-        return;
-    }
-
-    std::string scheduled_device, scheduled_device_name, device_error;
-    if (!resolve_scheduled_device(_scheduled_device_request,
-                                  _scheduled_device_choice_set,
-                                  scheduled_device, scheduled_device_name,
-                                  device_error)) {
-        _native_device_error = device_error;
-        log(device_error);
-        return;
-    }
-
-    app::PrepJob frozen = _sfm_job.prep;
-    frozen.device = scheduled_device;
-    std::string error;
-    std::error_code ec;
-    if (!app::worker::freeze_prep_job(
-            frozen, fs::current_path(ec).u8string(), error)) {
-        _native_device_error = error;
-        log(error);
-        return;
-    }
-    if (app::worker::reject_external_masking(frozen, error)) {
-        log(msg::scheduler_external_interactive.get());
-        return;
-    }
-    SfmJob scheduled_sfm = _sfm_job;
-    scheduled_sfm.prep = frozen;
-    scheduled_sfm.device_selector = scheduled_device;
-    scheduled_sfm.geometry.device_uuid = scheduled_device;
-    const app::PrepResult planned = app::planned_prep(frozen);
-    const std::string image_dir = planned.image_dir;
-    const std::string mask_dir = planned.mask_dir;
-    const std::vector<std::string> feature_plan_args =
-        remote_selected ? std::vector<std::string>{}
-                        : _sfm.feature_plan_model_args(scheduled_sfm, planned);
-    const bool reuse_model = remote_selected
-        ? false : reuse_sfm_model(scheduled_sfm, feature_plan_args);
-
+        const std::string settings = dataset_settings_json(capture_dataset_settings());
 #ifdef SS_TOOL_SFM
-    if (remote_selected) {
-        if (!submit_remote_reconstruction_prep(
-                scheduled_sfm, frozen, fs::current_path(ec).u8string(),
-                scheduled_device, scheduled_device_name))
-            return;
-        return;
-    }
+        const bool remote_selected = !_reconstruction_worker_id.empty();
+        if (remote_selected) {
+            const char* unsupported = nullptr;
+            if (effective_engine() != Engine::BuiltIn ||
+                (_mask_enable && !app::backends().builtin_masking))
+                unsupported = dmsg::remote_reconstruction_settings_unsupported.get();
+            else if (_sfm_job.feature_shards != 1)
+                unsupported = dmsg::remote_reconstruction_shards_unsupported.get();
+            else if (!_agent_panel.leader_running())
+                unsupported = dmsg::remote_reconstruction_leader_unavailable.get();
+            else {
+                const auto workers = eligible_reconstruction_workers(_agent_panel.workers());
+                if (std::none_of(workers.begin(), workers.end(),
+                                 [&](const auto& worker) {
+                                     return worker.id == _reconstruction_worker_id;
+                                 }))
+                    unsupported = dmsg::remote_reconstruction_unavailable.get();
+            }
+            if (unsupported) {
+                _native_device_error = unsupported;
+                log(_native_device_error);
+                return false;
+            }
+        }
+#else
+        const bool remote_selected = false;
 #endif
-
-
-    if (_sfm_job.feature_shards > 1 && !reuse_model) {
-        cancel_feature_shards();
-        _feature_coordinators.clear();
-        FeatureShardCoordinator c;
-        const std::string run_id = std::to_string(
-            std::chrono::high_resolution_clock::now()
-                .time_since_epoch()
-                .count());
-        c.plan_dir =
-            (fs::u8path(frozen.workspace) / ".feature-plan" / run_id)
-                .u8string();
-        c.key = c.plan_dir;
-        c.workspace = frozen.workspace;
-        c.sfm = scheduled_sfm;
-        c.device = scheduled_device;
-        c.device_name = scheduled_device_name;
-        c.configured_shards = _sfm_job.feature_shards;
-        c.central_tail.clear();
-        if (scheduled_sfm.geometry.enable) {
-            app::sched::Phase geometry;
-            geometry.phase = "geometry";
-            geometry.optional = true;
-            geometry.output =
-                (fs::path(frozen.workspace) /
-                 (scheduled_sfm.geometry.want_normal ? "normals" : "depths"))
-                    .u8string();
-            geometry.planned_device = scheduled_device;
-            geometry.planned_device_name = scheduled_device_name;
-            geometry.args = {frozen.workspace, "--image-dir", image_dir,
-                             "--model", scheduled_sfm.geometry.model,
-                             "--max-size",
-                             std::to_string(scheduled_sfm.geometry.max_size),
-                             "--num-tokens",
-                             std::to_string(scheduled_sfm.geometry.num_tokens)};
-            if (scheduled_sfm.geometry.want_depth) geometry.args.push_back("--depth");
-            if (!scheduled_sfm.geometry.want_normal)
-                geometry.args.push_back("--no-normal");
-            geometry.args.insert(geometry.args.end(),
-                                 {"--normal-format",
-                                  scheduled_sfm.geometry.normal_jpg ? "jpg" : "png",
-                                  "--jpeg-quality",
-                                  std::to_string(scheduled_sfm.geometry.jpeg_quality),
-                                  "--depth-units",
-                                  scheduled_sfm.geometry.depth_mm ? "mm" : "relative"});
-            c.central_tail.push_back(std::move(geometry));
+        // Frozen unattended work uses the canonical workers. Review and scan
+        // alignment stay on the existing interactive runner, not a batch executor.
+        const bool schedule_native = effective_engine() == Engine::BuiltIn &&
+            (!_mask_enable || app::backends().builtin_masking) &&
+            !(_sfm_job.prep.skip_blurry && _sfm_job.prep.blur_review) &&
+            !_sfm_job.lidar.enabled();
+        if (remote_selected && !schedule_native) {
+            _native_device_error = dmsg::remote_reconstruction_settings_unsupported.get();
+            log(_native_device_error);
+            return false;
         }
-        c.plan_path =
-            (fs::absolute(fs::u8path(c.plan_dir)) / "plan.json").u8string();
-        c.plan_args = feature_plan_args;
-        c.central_args =
-            _sfm.scheduler_args(c.sfm, c.central_payload, c.plan_path);
-        if (!write_feature_central_args(
-                (fs::path(c.plan_dir) / "central.args").u8string(),
-                c.central_args, c.central_payload, c.plan_args, c.central_tail,
-                error)) {
-            log(error);
-            return;
+        if (_redo_model || !workspace_state().model) _built_workspace = _workspace;
+        if (schedule_native) {
+            std::string device, name, error;
+            if (!resolve_scheduled_device(_scheduled_device_request, _scheduled_device_choice_set,
+                                          device, name, error)) {
+                _native_device_error = error;
+                log(error);
+                return false;
+            }
+            SfmJob job = _sfm_job;
+            job.prep.device = device;
+            app::sched::WorkflowSubmitOpts submit;
+            submit.options_payload = "gui:native-dataset:v1";
+            DatasetWorkflowInfo info;
+            if (!dataset_workflow(job, name, settings, submit, error, &info)) {
+                log(error);
+                return false;
+            }
+            if (remote_selected) {
+                if (!submit_remote_reconstruction_prep(info.job, submit, device))
+                    return false;
+            } else if (info.shard_features) {
+                cancel_feature_shards();
+                _feature_coordinators.clear();
+                if (!submit_sharded_dataset(info, submit, -1, error)) {
+                    log(error);
+                    return false;
+                }
+                _scheduled_dataset_id = _feature_coordinators.back().prep_job_id;
+            } else {
+                const std::string id = _scheduler.submit(submit);
+                if (id.empty()) {
+                    log(_scheduler.state_error());
+                    return false;
+                }
+                _scheduled_dataset_id = id;
+            }
+            // No GUI device initialization while queueing: the worker obtains
+            // its frozen identity's lease before binding a backend.
+            stop_inference_users();
+            close_splat();
+            detach_session_views();
+            _runner.release_engine();
+            reset_dataset_preview(false);
+            _scheduler.pause_dispatch(false);
+            app::set_crash_note("building dataset " + submit.workspace);
+            _dense_rebuild = false;
+        } else {
+            stop_inference_users();
+            close_splat();
+            detach_session_views();
+            _runner.release_engine();
+            if (!freeze_native_device()) return false;
+#ifndef SS_BACKEND_VULKAN
+            if (!freeze_cuda_device()) return false;
+#endif
+            if (!reserve_foreground_device()) return false;
+            if (effective_engine() == Engine::Colmap ||
+                (_mask_enable && !app::backends().builtin_masking))
+                log(msg::scheduler_external_interactive.get());
+            sync_dataset_jobs();
+            save_run_stencils();
+            {
+                const DatasetPlan& plan = dataset_plan();
+                bool made[app::kNumSteps];
+                for (int k = 0; k < app::kNumSteps; k++)
+                    made[k] = makes(plan[(app::Step)k].act);
+                // Sorting leaves the frames as they were made but is what they are
+                // now: the rule's settings come back with the dataset.
+                made[(int)app::Step::Frames] =
+                    made[(int)app::Step::Frames] || plan[app::Step::Frames].sort;
+                app::write_record_settings(
+                    _workspace, settings,
+                    app::encode_record_inputs({_sources, _mask.clicks}), made);
+            }
+            app::set_crash_note("building dataset " + _workspace);
+            const std::string stamp = run_log_stamp();
+            const fs::path prep_log = open_run_log(_prep_log,
+                fs::u8path(app::planned_image_dir(_sources, _workspace, _photo_import)).parent_path().u8string(),
+                "prep", stamp);
+            set_ss_env("UNREG_LOG", prep_log.empty() ? std::string()
+                : (prep_log.parent_path() / ("unreg_" + stamp + ".log")).u8string());
+            write_run_settings(_prep_log);
+            _scheduled_dataset_id.clear();
+            reset_dataset_preview(effective_engine() != Engine::BuiltIn);
+            const RunFilms films{&_film_frames, &_film_masks, &_film_geometry, &_picks};
+            // An earlier run's picks would otherwise be the only view with anything in
+            // it for the first moments of this one, and the screen would open on them.
+            // A run that keeps this folder's frames keeps what was measured on them.
+            if (makes(dataset_plan()[app::Step::Frames].act) ||
+                dataset_plan()[app::Step::Frames].sort || _picks_workspace != _workspace) {
+                _picks.clear();
+                _picks_view.destroy_gl();
+                _picks_workspace = _workspace;
+            }
+            _sfm_job.prep.review_frames = effective_engine() == Engine::BuiltIn &&
+                                          _sfm_job.prep.skip_blurry && _sfm_job.prep.blur_review;
+            _dense_rebuild = _redo_dense;
+            if (effective_engine() == Engine::BuiltIn) _sfm.start(_sfm_job, films);
+            else                                      _colmap.start(_colmap_job, films);
         }
-        if (!submit_feature_shard_prep(
-                c, frozen, fs::current_path(ec).u8string(), scheduled_device,
-                scheduled_device_name)) {
-            log(c.error);
-            return;
+        if (!_workspace.empty()) {
+            std::error_code ec;
+            remember(RecentKind::Reconstruction, fs::absolute(fs::u8path(_workspace), ec).u8string());
         }
-        _scheduled_dataset_id = c.prep_job_id;
-        _feature_coordinators.push_back(std::move(c));
-        _scheduler.pause_dispatch(false);
-        close_native_previews();
-        close_splat();
-        reset_dataset_preview(false);
-        _redo_frames = _redo_masks = _redo_model = _redo_geometry = false;
-        return;
+        _restored_ws = _workspace;
+        _dataset_training.builtin = effective_engine() == Engine::BuiltIn;
+        _dataset_training.pending = _dataset_training.enabled;
+        // A run is what the column is for while it goes.
+        _right_input = false;
+        // One run each: a re-do that stayed armed would throw the same step away
+        // again the next time the button is pressed.
+        forget_redo_requests();
+        _ws_state_at = -1.0;
+        return true;
+    } catch (const std::exception& e) {
+        log(e.what());
+        return false;
     }
-
-    app::sched::WorkflowSubmitOpts submit;
-    submit.work_dir = fs::current_path(ec).u8string();
-    submit.workspace = frozen.workspace;
-    const std::vector<fs::path> source_roots = prep_source_roots(frozen.inputs);
-    for (const fs::path& source : source_roots)
-        submit.source_paths.push_back(source.u8string());
-    if (!bind_project_reference(
-            static_cast<app::worker::ProjectReference&>(submit),
-            frozen.workspace, source_roots,
-            project_consumed_artifacts(frozen.workspace, frozen.inputs),
-            error)) {
-        log(error);
-        return;
-    }
-    submit.options_payload = "gui:native-dataset:v1";
-    const app::sched::PathClaim workspace_claim{frozen.workspace, true};
-    submit.path_claims.push_back(workspace_claim);
-    for (const fs::path& source : source_roots) {
-        const app::sched::PathClaim source_claim{source.u8string(), false};
-        if (!app::sched::path_claims_conflict(source_claim, workspace_claim))
-            submit.path_claims.push_back(source_claim);
-    }
-
-    auto device = [&](app::sched::Phase& phase) {
-        phase.planned_device = scheduled_device;
-        phase.planned_device_name = scheduled_device_name;
-    };
-    app::sched::Phase prep;
-    prep.phase = "prep";
-    if (!app::reads_photos_in_place(frozen.inputs, frozen.photo_import))
-        prep.output = image_dir;
-    device(prep);
-    prep.payload = app::worker::serialize_prep_job(frozen);
-    submit.phases.push_back(std::move(prep));
-
-    if (!reuse_model) {
-        app::sched::Phase sfm;
-        sfm.phase = "sfm";
-        sfm.output =
-            (fs::path(frozen.workspace) / "sparse" / "0").u8string();
-        device(sfm);
-        sfm.args = _sfm.scheduler_args(scheduled_sfm, sfm.payload);
-        submit.phases.push_back(std::move(sfm));
-    }
-
-    if (_geometry.enable) {
-        app::sched::Phase geometry;
-        geometry.phase = "geometry";
-        geometry.optional = true;
-        geometry.output =
-            (fs::path(frozen.workspace) /
-             (_geometry.want_normal ? "normals" : "depths")).u8string();
-        device(geometry);
-        geometry.args.push_back(frozen.workspace);
-        const std::string image_arg =
-            image_dir == (fs::path(frozen.workspace) / "images").u8string()
-                ? "images" : image_dir;
-        geometry.args.push_back("--image-dir");
-        geometry.args.push_back(image_arg);
-        geometry.args.push_back("--model");
-        geometry.args.push_back(_geometry.model);
-        geometry.args.push_back("--max-size");
-        geometry.args.push_back(std::to_string(_geometry.max_size));
-        geometry.args.push_back("--num-tokens");
-        geometry.args.push_back(std::to_string(_geometry.num_tokens));
-        if (_geometry.want_depth) geometry.args.push_back("--depth");
-        if (!_geometry.want_normal) geometry.args.push_back("--no-normal");
-        geometry.args.push_back("--normal-format");
-        geometry.args.push_back(_geometry.normal_jpg ? "jpg" : "png");
-        geometry.args.push_back("--jpeg-quality");
-        geometry.args.push_back(std::to_string(_geometry.jpeg_quality));
-        geometry.args.push_back("--depth-units");
-        geometry.args.push_back(_geometry.depth_mm ? "mm" : "relative");
-        const char* ray[] = {"auto", "yes", "no"};
-        if (_geometry.ray_depth >= 0 && _geometry.ray_depth <= 2) {
-            geometry.args.push_back("--ray-depth");
-            geometry.args.push_back(ray[_geometry.ray_depth]);
-        }
-        if (_geometry.split >= 0 && _geometry.split <= 2) {
-            geometry.args.push_back("--split");
-            geometry.args.push_back(ray[_geometry.split]);
-        }
-        if (_geometry.overwrite || _redo_geometry)
-            geometry.args.push_back("--overwrite");
-        if (!_geometry.image_gamut.empty()) {
-            geometry.args.push_back("--image-gamut");
-            geometry.args.push_back(_geometry.image_gamut);
-        }
-        if (_geometry.image_is_linear.has_value())
-            geometry.args.push_back(*_geometry.image_is_linear
-                                        ? "--image-linear"
-                                        : "--no-image-linear");
-        submit.phases.push_back(std::move(geometry));
-    }
-
-    const std::string job_id = _scheduler.submit(submit);
-    if (job_id.empty()) {
-        log(msg::scheduler_external_interactive.get());
-        return;
-    }
-    _scheduled_dataset_id = job_id;
-    _scheduler.pause_dispatch(false);
-    close_native_previews();
-    close_splat();
-    app::set_crash_note("building dataset " + frozen.workspace);
-    reset_dataset_preview(false);
-    _redo_frames = _redo_masks = _redo_model = _redo_geometry = false;
 }
+
 
 // ---------------------------------------------------------------------------
 // Source, destination, resume
@@ -7011,7 +8403,7 @@ namespace {
 // Built by hand rather than with ui::Combo for the same reason as the lens
 // pickers: what each row costs is the whole of the question, and one tooltip
 // on the closed combo cannot answer it row by row.
-void photo_import_combo(PhotoImport* mode, bool several_inputs) {
+void photo_import_combo(app::PhotoImport* mode, bool no_in_place) {
     const std::vector<const Msg*> labels{
         &dmsg::photo_import_convert, &dmsg::photo_import_copy,
         &dmsg::photo_import_move, &dmsg::photo_import_inplace};
@@ -7021,12 +8413,12 @@ void photo_import_combo(PhotoImport* mode, bool several_inputs) {
     int idx = (int)*mode;
     ImGui::SetNextItemWidth(px(260.0f));
     if (ui::BeginCombo(dmsg::photo_import, labels[(size_t)idx]->get())) {
-        for (int i = 0; i < kNumPhotoImports; i++) {
+        for (int i = 0; i < app::kNumPhotoImports; i++) {
             const bool blocked =
-                several_inputs && (PhotoImport)i == PhotoImport::InPlace;
+                no_in_place && (app::PhotoImport)i == app::PhotoImport::InPlace;
             ImGui::BeginDisabled(blocked);
             if (ui::Selectable(*labels[(size_t)i], i == idx))
-                *mode = (PhotoImport)i;
+                *mode = (app::PhotoImport)i;
             ImGui::EndDisabled();
             ui::help_on_hover(*helps[(size_t)i]);
         }
@@ -7037,66 +8429,154 @@ void photo_import_combo(PhotoImport* mode, bool several_inputs) {
 
 }  // namespace
 
-// What the IMU and GPS of this input hold, beside the row that chose it. The
-// reconstruction uses them without being asked (SfM's sensor gauge), so what
-// is worth seeing here is whether there is anything for it to use.
-void GuiApp::draw_sensor_badge(const PrepInput& s) {
+// One switch per kind of sensor this input was found to carry, beside the row
+// that chose it: nothing found is nothing to switch. Greyed, with the reason,
+// where the engine or Advanced > Sensors reads none of it anyway.
+void GuiApp::draw_sensor_toggles(app::PrepInput& s) {
     std::error_code ec;
     if (s.path.empty() ||
         (s.is_video ? !fs::is_regular_file(s.path, ec)
                     : !fs::is_directory(s.path, ec)))
         return;
     const TelemetryInfo t = _telemetry.get(s.path, s.is_video);
-    ImGui::SameLine();
     if (!t.done) {
+        ImGui::SameLine();
         ui::TextDisabled(dmsg::sensors_reading);
         return;
     }
-    if (!s.is_video) {
-        if (t.photos == 0) return;
-        if (t.with_gps == 0) { ui::TextDisabled(dmsg::sensors_none); return; }
-        ui::TextDisabled(dmsg::sensors_photo_gps,
-                         {(long long)t.with_gps, (long long)t.photos});
+    const bool imu = s.is_video ? t.gyro || t.accel || t.attitude : t.with_attitude > 0;
+    const bool gps = s.is_video ? t.gps : t.with_gps > 0;
+    if (!imu && !gps) {
+        if (s.is_video || t.photos > 0) {
+            ImGui::SameLine();
+            ui::TextDisabled(dmsg::sensors_none);
+        }
         return;
     }
-    const bool imu = t.gyro || t.accel || t.attitude;
-    if (!imu && !t.gps) { ui::TextDisabled(dmsg::sensors_none); return; }
-    ui::TextDisabled(imu && t.gps ? dmsg::sensors_imu_gps
-                     : imu        ? dmsg::sensors_imu
-                                  : dmsg::sensors_gps);
-    if (!t.carrier.empty() && ImGui::IsItemHovered())
-        ui::SetTooltip(dmsg::sensors_carrier_tooltip, {t.carrier});
+    const bool colmap = effective_engine() != Engine::BuiltIn;
+    // Nothing under Advanced quiets photo GPS entirely: --metric-gps none still
+    // lets it propose pairs and admit an equirect capture's level prior. A
+    // video's GPS has no such use unless --sensor-pairs asks.
+    const Msg* imu_off = s.is_video ? (_sfm_job.sensor_gauge == 0 ? &dmsg::sfm_sensor_gauge : nullptr)
+                                    : (_sfm_job.exif_attitude == 0 ? &dmsg::sfm_exif_attitude : nullptr);
+    const Msg* gps_off =
+        s.is_video && _sfm_job.metric_gps == 0 ? &dmsg::sfm_metric_gps : nullptr;
+    auto explain = [&](const Msg& help, const Msg* off) {
+        if (colmap) {
+            ui::help_on_hover_disabled(dmsg::sensors_unused_colmap);
+        } else if (off) {
+            ui::help_on_hover_raw(i18n::format(dmsg::sensors_off_in_advanced, {off->get()}).c_str(),
+                                  ImGuiHoveredFlags_AllowWhenDisabled);
+        } else if (t.carrier.empty()) {
+            ui::help_on_hover(help);
+        } else {
+            const std::string text = std::string(help.get()) + "\n\n" +
+                                     i18n::format(dmsg::sensors_carrier_tooltip, {t.carrier});
+            ui::help_on_hover_raw(text.c_str());
+        }
+    };
+    const long long n = t.photos;
+    if (imu) {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(colmap || imu_off);
+        if (s.is_video) ui::ToggleButton(dmsg::sensors_imu, &s.use_imu);
+        else ui::ToggleButton(dmsg::sensors_photo_attitude, {(long long)t.with_attitude, n}, &s.use_imu);
+        ImGui::EndDisabled();
+        explain(s.is_video ? dmsg::sensors_video_imu_help : dmsg::sensors_photo_attitude_help, imu_off);
+    }
+    if (gps) {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(colmap || gps_off);
+        if (s.is_video) ui::ToggleButton(dmsg::sensors_gps, &s.use_gps);
+        else ui::ToggleButton(dmsg::sensors_photo_gps, {(long long)t.with_gps, n}, &s.use_gps);
+        ImGui::EndDisabled();
+        explain(s.is_video ? dmsg::sensors_video_gps_help : dmsg::sensors_photo_gps_help, gps_off);
+    }
 }
 
 namespace {
 
-// The rate box's text. The first video spells its rate out with the unit, since
-// it is the one the rest of the list is written against; every row below it
-// shows the caret the lens column uses for the same idea.
-std::string fps_label(float fps) {
-    if (!(fps > 0.0f)) return "^";
-    char b[32];
-    std::snprintf(b, sizeof b, "%g fps", (double)fps);
+// A clip's ends on an input row: "00:01:23.4", the hour always there.
+std::string clip_clock(double s) {
+    const long long ds = (long long)std::floor(std::max(s, 0.0) * 10.0 + 0.5);
+    char b[48];
+    std::snprintf(b, sizeof b, "%02lld:%02lld:%02lld.%lld", ds / 36000, (ds / 600) % 60,
+                  (ds / 10) % 60, ds % 10);
     return b;
 }
 
-// And back: a number is a rate (with or without the unit typed back), and
-// anything else -- or the rate the row above is already on -- means "^".
-float parse_fps(const std::string& text, float above) {
-    const double v = std::atof(text.c_str());
-    if (!(v > 0.0) || (float)v == above) return 0.0f;
+// The rate box's text, with the unit; "0 fps" is every frame. A row following
+// the one above shows the caret the lens column uses for the same idea.
+std::string fps_label(float fps) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%g fps", (double)std::max(fps, 0.0f));
+    return b;
+}
+
+// And back: a number is a rate, with or without the unit typed back, and 0 is
+// every frame. Nothing readable is nullopt.
+std::optional<float> parse_fps(const std::string& text) {
+    const char* first = text.c_str();
+    char* end = nullptr;
+    const double v = std::strtod(first, &end);
+    if (end == first || !(v >= 0.0)) return std::nullopt;
     return (float)v;
 }
 
 // The row whose box holds the dataset's own rate: it has nothing above it to
 // follow, so it is never a caret.
-size_t first_video_row(const std::vector<PrepInput>& sources) {
+size_t first_video_row(const std::vector<app::PrepInput>& sources) {
     for (size_t i = 0; i < sources.size(); i++)
         if (sources[i].is_video) return i;
     return sources.size();
 }
 
 }  // namespace
+
+// The LUT box of a video row. Automatic is what the file says it was shot
+// for, else the row above's choice; the rest are choices of its own.
+bool GuiApp::draw_source_lut(size_t i) {
+    app::PrepInput& s = _sources[i];
+    const std::string resolved = app::input_lut(_sources, i);
+    const std::string shown = !s.lut.empty()          ? (s.lut == app::kLutNone
+                                                             ? dmsg::video_lut_none.get()
+                                                             : app::lut_display_name(s.lut))
+                              : !s.lut_detected.empty() ? app::lut_display_name(s.lut_detected)
+                              : !resolved.empty()       ? dmsg::lens_same_as_above.get()
+                                                        : dmsg::video_lut_none.get();
+    const std::string before = s.lut;
+    ImGui::SetNextItemWidth(px(150.0f));
+    if (ui::BeginComboRaw("##lut", shown.c_str(), ImGuiComboFlags_HeightLarge)) {
+        if (ui::Selectable(dmsg::video_lut_auto, s.lut.empty())) s.lut.clear();
+        ui::help_on_hover(dmsg::video_lut_auto_help);
+        ImGui::Separator();
+        for (const app::BuiltinLut& b : app::builtin_luts()) {
+            const std::string spec = app::builtin_lut_spec(b.id);
+            if (ui::SelectableRaw(b.name, s.lut == spec)) s.lut = spec;
+        }
+        ImGui::Separator();
+        if (!s.lut.empty() && s.lut != app::kLutNone && !app::is_builtin_lut(s.lut))
+            ui::SelectableRaw(app::lut_display_name(s.lut).c_str(), true);
+        if (ui::Selectable(dmsg::video_lut_choose, false)) {
+            _pick_lut = (int)i;
+            open_pick(PickAction::SourceLut, dmsg::video_lut_pick_title.get(),
+                      FileDialog::Mode::File, {".cube"},
+                      resolved.empty() || app::is_builtin_lut(resolved)
+                          ? std::string()
+                          : fs::path(resolved).parent_path().string());
+        }
+        if (ui::Selectable(dmsg::video_lut_none, s.lut == app::kLutNone)) s.lut = app::kLutNone;
+        ImGui::EndCombo();
+    }
+    ui::help_on_hover(dmsg::video_lut_help,
+                      {resolved.empty() ? std::string(dmsg::video_lut_none.get())
+                                        : app::is_builtin_lut(resolved)
+                                              ? app::lut_display_name(resolved)
+                                              : resolved});
+    if (s.lut == before) return false;
+    close_native_previews();
+    return true;
+}
 
 void GuiApp::draw_dataset_source() {
     // One row per input. Several videos reconstruct as one scene -- each gets
@@ -7109,16 +8589,29 @@ void GuiApp::draw_dataset_source() {
         for (size_t i = old; i < _sources.size(); i++)
             _source_path_edits[i] = _sources[i].path;
     }
-    bool any_video = false;
-    for (const PrepInput& s : _sources) any_video = any_video || s.is_video;
+    // The path box takes what the rows leave, measured on the frame before: a
+    // translated label or a badge still being read has no width until drawn.
+    // Below a dozen characters, the label and badge get a line of their own.
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float min_path = ImGui::GetFontSize() * 12.0f;
+    const float controls_w = _source_controls_w > 0.0f ? _source_controls_w : px(250.0f);
+    const float info_w = _source_info_w > 0.0f ? _source_info_w : px(340.0f);
+    const bool one_line = avail - controls_w - info_w >= min_path;
+    const float path_w =
+        std::max(min_path, avail - controls_w - (one_line ? info_w : 0.0f));
+    float row_controls = 0.0f, row_info = 0.0f;
+    _source_row_h.resize(_sources.size(), 0.0f);
+    const int selected = _source_sel_scan ? -1 : selected_source();
     for (size_t i = 0; i < _sources.size(); i++) {
-        PrepInput& s = _sources[i];
+        app::PrepInput& s = _sources[i];
         ImGui::PushID((int)i);
-        // Room for Browse + Remove + where the frames go + what sensors it
-        // carries, which is longer than any other row on the screen.
-        ImGui::SetNextItemWidth(px(any_video ? -590.0f : -500.0f));
+        const float row_y = ImGui::GetCursorScreenPos().y;
+        if (row_select_begin(_source_row_h[i], (int)i == selected)) select_source(s.path, false);
+        ImGui::SetNextItemWidth(path_w);
         std::string& path_edit = _source_path_edits[i];
         ui::InputTextRaw("##in", &path_edit);
+        if (ImGui::IsItemActivated()) select_source(s.path, false);
+        const float path_right = ImGui::GetItemRectMax().x;
         // A typed path is only worth resolving once it is finished -- rewriting
         // `<folder>` to `<folder>/images` under the cursor is not helpful.
         if (ImGui::IsItemDeactivatedAfterEdit() && path_edit != s.path)
@@ -7136,7 +8629,10 @@ void GuiApp::draw_dataset_source() {
         }
         ImGui::SameLine();
         if (ui::Button(dmsg::remove)) remove = (int)i;
-        if (any_video) {
+        {
+            // The rate lives beside the video it describes rather than in the
+            // settings below, so a list of clips reads as the one decision it
+            // usually is.
             ImGui::SameLine();
             if (s.is_video) {
                 ImGui::BeginDisabled(dataset_locked(Stage::Frames));
@@ -7147,25 +8643,29 @@ void GuiApp::draw_dataset_source() {
                 const bool head = i == first_video_row(_sources);
                 const float above =
                     head ? 0.0f
-                         : input_fps(_sources, _sfm_job.prep.selection.video_fps, i - 1);
+                         : app::input_fps(_sources, _sfm_job.prep.selection.video_fps, i - 1);
                 if (_fps_text.size() != _sources.size()) {
                     _fps_text.assign(_sources.size(), std::string());
                     _fps_editing = -1;
                 }
                 std::string& text = _fps_text[i];
                 if (_fps_editing != (int)i)
-                    text = fps_label(head ? _sfm_job.prep.selection.video_fps : s.fps);
+                    text = head ? fps_label(_sfm_job.prep.selection.video_fps)
+                                : s.fps == 0.0f ? std::string("^") : fps_label(s.fps);
                 ui::InputTextRaw("##fps", &text);
                 if (ImGui::IsItemActive()) _fps_editing = (int)i;
                 else if (_fps_editing == (int)i) _fps_editing = -1;
                 if (ImGui::IsItemDeactivatedAfterEdit()) {
-                    const float v = parse_fps(text, above);
+                    const std::optional<float> v = parse_fps(text);
                     // A head row cannot be a caret: an unreadable answer there
                     // leaves the rate where it was rather than at nothing.
+                    // Below it, that answer or the rate above is the caret.
                     if (head) {
-                        if (v > 0.0f) _sfm_job.prep.selection.video_fps = v;
+                        if (v) _sfm_job.prep.selection.video_fps = *v;
                     } else {
-                        s.fps = v;
+                        s.fps = !v || *v == above ? 0.0f
+                                : *v > 0.0f       ? *v
+                                                  : app::kFpsEveryFrame;
                     }
                     edited = true;
                 }
@@ -7173,12 +8673,23 @@ void GuiApp::draw_dataset_source() {
                                               ? dmsg::frames_per_second_help_adaptive
                                               : dmsg::frames_per_second_help)
                                        : dmsg::video_fps_this_one_help);
+                if (_ds_advanced) {
+                    ImGui::SameLine();
+                    edited |= draw_source_lut(i);
+                }
                 ImGui::EndDisabled();
-            } else {
-                ImGui::Dummy(ImVec2(px(84.0f), 0.0f));
+                ImGui::SameLine();
             }
+            ImGui::BeginDisabled(dataset_locked(Stage::Features));
+            if (ui::ToggleButton(dmsg::source_sequential, &s.sequential))
+                apply_capture_order(_sources, _sfm_job, _colmap_job);
+            ImGui::EndDisabled();
+            ui::help_on_hover(dmsg::source_sequential_help);
         }
-        ImGui::SameLine();
+        row_controls = std::max(row_controls, ImGui::GetItemRectMax().x - path_right +
+                                                  ImGui::GetStyle().ItemSpacing.x);
+        if (one_line) ImGui::SameLine();
+        const float info_left = ImGui::GetCursorScreenPos().x;
         // What this input is, and -- the part worth seeing before pressing the
         // button -- whether masks were found for it. Four whole messages
         // rather than a kind + a "+ masks" tail: the two do not compose in
@@ -7203,8 +8714,34 @@ void GuiApp::draw_dataset_source() {
             ui::TextColored(kWarn, dmsg::pano360_unsupported);
             ui::help_on_hover(dmsg::pano360_unsupported_help);
         }
-        draw_sensor_badge(s);
+        ImGui::BeginDisabled(dataset_locked(Stage::Features));
+        draw_sensor_toggles(s);
+        ImGui::EndDisabled();
+        // Folded away under Advanced, a LUT still changes every frame.
+        if (const std::string lut = s.is_video && !_ds_advanced ? app::input_lut(_sources, i) : "";
+            !lut.empty()) {
+            ImGui::SameLine();
+            ui::TextDisabledRaw(app::lut_display_name(lut));
+            ui::help_on_hover(dmsg::video_lut_help, {app::is_builtin_lut(lut)
+                                                         ? app::lut_display_name(lut)
+                                                         : lut});
+        }
+        // Set on the preview's timeline, which is not always on screen.
+        if (s.clipped()) {
+            ImGui::SameLine();
+            ui::TextDisabled(svmsg::row_clip,
+                             {clip_clock(s.clip_start),
+                              s.clip_end > 0.0 ? clip_clock(s.clip_end)
+                                               : std::string(svmsg::row_clip_end.get())});
+            ui::help_on_hover(svmsg::row_clip_help);
+        }
+        row_info = std::max(row_info, ImGui::GetItemRectMax().x - info_left);
+        _source_row_h[i] = ImGui::GetCursorScreenPos().y - row_y - ImGui::GetStyle().ItemSpacing.y;
         ImGui::PopID();
+    }
+    if (!_sources.empty()) {
+        _source_controls_w = row_controls;
+        _source_info_w = row_info;
     }
     if (remove >= 0 && !native_work_busy()) {
         close_native_previews();
@@ -7215,37 +8752,53 @@ void GuiApp::draw_dataset_source() {
         edited = true;
     }
     if (edited) refresh_sources();
+    draw_lidar_rows(path_w, one_line);
 
+    // The ways in, on one line while they fit: four labels run off a narrow
+    // panel in several languages.
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    auto same_line_if_fits = [&](const Msg& next, bool button) {
+        const ImGuiStyle& st = ImGui::GetStyle();
+        const float w = ImGui::CalcTextSize(next.get()).x + (button ? st.FramePadding.x * 2 : 0);
+        if (ImGui::GetItemRectMax().x + st.ItemSpacing.x + w <= right) ImGui::SameLine();
+    };
     if (ui::Button(dmsg::add_video)) {
         open_pick(PickAction::SourceVideo, msg::pick_videos.get(),
                   FileDialog::Mode::File, video_dialog_filters(), "",
                   /*multi_select=*/true);
     }
     ui::help_on_hover(dmsg::add_video_help);
-    ImGui::SameLine();
+    same_line_if_fits(dmsg::add_photos, true);
     if (ui::Button(dmsg::add_photos)) {
         open_pick(PickAction::SourceImages, msg::pick_photo_folder.get(),
                   FileDialog::Mode::Folder);
     }
     ui::help_on_hover(dmsg::add_photos_help);
-    if (_sources.empty()) {
-        ImGui::SameLine();
-        ui::TextDisabled(dmsg::no_input_yet);
-    }
-    // A row of its own: a finished dataset is not raw input, and three button
-    // labels in a row run off the edge of a narrow panel in several languages.
+    same_line_if_fits(dmsg::add_dataset, true);
     if (ui::Button(dmsg::add_dataset)) {
         open_pick(PickAction::SourceDataset, msg::pick_existing_dataset.get(),
                   FileDialog::Mode::Folder);
     }
     ui::help_on_hover(dmsg::add_dataset_help);
+    same_line_if_fits(ldmsg::add_scan, true);
+    if (ui::Button(ldmsg::add_scan)) {
+        _pick_lidar = -1;
+        open_pick(PickAction::LidarSource, ldmsg::pick_scan.get(), FileDialog::Mode::File,
+                  {".e57", ".las", ".ply"}, "", /*multi_select=*/true);
+    }
+    ui::help_on_hover(ldmsg::add_scan_help);
+    if (_sources.empty() && _lidar.empty()) {
+        same_line_if_fits(dmsg::no_input_yet, false);
+        ui::TextDisabled(dmsg::no_input_yet);
+    }
+    draw_lidar_options();
 
     // Masks that came WITH the photos are adopted automatically, which is
     // right for a prepared capture and wrong for a folder whose masks/ happens
     // to describe something else. Only offered when there are photo inputs to
     // find masks for -- a video has none by definition.
     bool any_photos = false;
-    for (const PrepInput& s : _sources) any_photos = any_photos || !s.is_video;
+    for (const app::PrepInput& s : _sources) any_photos = any_photos || !s.is_video;
     if (any_photos) {
         if (ui::Checkbox(dmsg::use_found_masks, &_use_found_masks))
             rescan_found_masks();
@@ -7259,7 +8812,11 @@ void GuiApp::draw_dataset_source() {
             ui::help_on_hover(dmsg::flip_found_masks_help);
             ImGui::Unindent();
         }
-        photo_import_combo(&_photo_import, _sources.size() > 1);
+        // A scan's photographs or views join the images, so they cannot be
+        // read where they are.
+        photo_import_combo(&_photo_import,
+                           _sources.size() > 1 || (!_sources.empty() && _sources[0].heif) ||
+                               (!_lidar.empty() && !_lidar_in_frame));
     }
 
     ImGui::SetNextItemWidth(px(-220.0f));
@@ -7280,20 +8837,24 @@ void GuiApp::draw_dataset_source() {
     // would write over. The output folder is often the input folder -- that is
     // the point of the images/ + masks/ layout -- so the input's own images do
     // not count as either (probe_workspace).
-    const WorkspaceState& prior = workspace_state();
+    const app::WorkspaceState& prior = workspace_state();
     if (prior.resumable()) {
         ui::Checkbox(dmsg::resume_previous, &_resume);
         ui::help_on_hover(dmsg::resume_previous_help);
-        ImGui::SameLine();
-        ui::TextDisabled(dmsg::unfinished_run_detected);
+        // A finished run keeps features/ too; only its record can say the
+        // folder holds a step that never finished.
+        bool unfinished = !_ws_record.present;
+        for (const app::StepRecord& r : _ws_record.steps)
+            unfinished = unfinished || (r.present && !r.complete);
+        if (unfinished) {
+            ImGui::SameLine();
+            ui::TextDisabled(dmsg::unfinished_run_detected);
+        }
     }
-    // A finished dataset in the output folder is REUSED, which is what lets a
-    // capture somebody else reconstructed be given masks, depth and normals
-    // without an hour of rebuilding it.
+    // A finished dataset in the output folder is reused unless its settings
+    // differ, so a capture somebody else reconstructed can be given masks,
+    // depth and normals. draw_dataset_plan lists what a run will do with it.
     if (prior.model) {
-        ui::TextColoredWrapped(_redo_model ? kWarn : kOk,
-                               _redo_model ? dmsg::model_will_be_replaced
-                                           : dmsg::model_found_reuse);
         ui::Checkbox(dmsg::reconstruct_again, &_redo_model);
         ui::help_on_hover(dmsg::reconstruct_again_help);
     }
@@ -7374,12 +8935,11 @@ void GuiApp::draw_dataset_basics() {
     const bool builtin = effective_engine() == Engine::BuiltIn;
 
     // A model in the output folder is reused, so these settings reach it only
-    // through a rebuild -- which a mismatch against the stamp THIS panel wrote
-    // forces (ReconStamp.h). One it did not build is kept regardless.
-    const WorkspaceState& prior = workspace_state();
+    // through a rebuild -- which a difference from the record it was built
+    // with forces (DatasetPlan.h). One with no record is kept regardless.
+    const app::WorkspaceState& prior = workspace_state();
     const bool reusing = !dataset_busy() && prior.model && !_redo_model;
-    const bool inert =
-        reusing && !(prior.recon_stamp && _workspace == _built_workspace);
+    const bool inert = reusing && !_ws_record.step(app::Step::Model).present;
     if (reusing)
         ui::TextColoredWrapped(inert ? kWarn : kDim,
                                inert ? dmsg::recon_reuse_locked
@@ -7419,7 +8979,7 @@ void GuiApp::draw_dataset_basics() {
     // makes the choice meaningless, and one camera per image makes it a list
     // nobody wants to read.
     bool any_subcameras = false;
-    for (const PrepInput& s : _sources)
+    for (const app::PrepInput& s : _sources)
         any_subcameras = any_subcameras || !s.subcameras.empty();
     const bool per_folder = _sfm_job.camera_mode == 1;
     const bool per_input_lens =
@@ -7455,28 +9015,30 @@ void GuiApp::draw_dataset_basics() {
         draw_source_cameras();
     }
 
+    int matcher_idx = _colmap_job.matcher - 1;
+    if (!builtin && (matcher_idx < 0 || matcher_idx > 2)) {
+        matcher_idx = (!_sources.empty() && _sources[0].is_video) ? 1 : 0;
+        _colmap_job.matcher = matcher_idx + 1;
+    }
+
     ImGui::SetNextItemWidth(px(220.0f));
     ui::Combo(dmsg::camera_sharing,
-              builtin ? &_sfm_job.camera_mode : &_colmap_job.camera_mode,
-              {&dmsg::camera_sharing_one, &dmsg::camera_sharing_folder,
-               &dmsg::camera_sharing_image});
+                builtin ? &_sfm_job.camera_mode : &_colmap_job.camera_mode,
+                {&dmsg::camera_sharing_one, &dmsg::camera_sharing_folder,
+                &dmsg::camera_sharing_image});
     ui::help_on_hover(dmsg::camera_sharing_help);
 
+    ImGui::SetNextItemWidth(px(220.0f));
     if (builtin) {
-        ImGui::SetNextItemWidth(px(220.0f));
         ui::Combo(dmsg::image_matching, &_sfm_job.pairs,
-                  {&dmsg::matching_automatic, &dmsg::matching_every_pair,
-                   &dmsg::matching_neighbours, &dmsg::matching_gpu_preselect});
+                    {&dmsg::matching_automatic, &dmsg::matching_every_pair,
+                    &dmsg::matching_neighbours, &dmsg::matching_gpu_preselect});
         ui::help_on_hover(dmsg::matching_help_builtin);
     } else {
-        int matcher_idx = _colmap_job.matcher - 1;
-        if (matcher_idx < 0 || matcher_idx > 2)
-            matcher_idx = (!_sources.empty() && _sources[0].is_video) ? 1 : 0;
-        ImGui::SetNextItemWidth(px(220.0f));
-        ui::Combo(dmsg::image_matching, &matcher_idx,
-                  {&dmsg::matching_exhaustive, &dmsg::matching_sequential,
-                   &dmsg::matching_vocab_tree});
-        _colmap_job.matcher = matcher_idx + 1;
+        if (ui::Combo(dmsg::image_matching, &matcher_idx,
+                        {&dmsg::matching_exhaustive, &dmsg::matching_sequential,
+                        &dmsg::matching_vocab_tree}))
+            _colmap_job.matcher = matcher_idx + 1;
         ui::help_on_hover(dmsg::matching_help_colmap);
         if (_colmap_job.matcher == 2) {
             ImGui::Indent();
@@ -7488,14 +9050,57 @@ void GuiApp::draw_dataset_basics() {
 
     ImGui::EndDisabled();
 
+    // Which frames are left out, of photographs and video alike: a switch,
+    // and while it is on, its settings whatever Advanced says.
+    const auto draw_skip_blurry = [&] {
+        app::PrepJob& prep = _sfm_job.prep;
+        ui::Checkbox(dmsg::skip_blurry, &prep.skip_blurry);
+        ui::help_on_hover(dmsg::skip_blurry_help);
+        // Kept frames are not sorted, whatever this says: without the note
+        // "Keep them, run the rest" looks like a run that did nothing.
+        const StepPlan& frames = dataset_plan()[app::Step::Frames];
+        bool kept_unsorted = false;
+        for (const FieldChange& c : frames.changes)
+            kept_unsorted = kept_unsorted || c.key == "skip_blurry" || c.key == "blur_px" ||
+                            c.key == "blur_neighbour" || c.key == "similar_bits";
+        if (frames.act == Act::Keep && kept_unsorted)
+            ui::TextColoredWrapped(kWarn, dmsg::blur_kept_note);
+        if (!prep.skip_blurry) return;
+        ImGui::Indent();
+        // "Every frame" means it: extraction leaves the rule out there.
+        if (app::all_videos_every_frame(_sources, prep.selection.video_fps))
+            ui::TextColoredWrapped(kWarn, dmsg::blur_every_frame);
+        ImGui::SetNextItemWidth(px(220.0f));
+        // Whole pixels: a finer threshold than the measurement means nothing,
+        // and every other value is one more "made with other settings".
+        if (ui::SliderFloat(dmsg::blur_px, &prep.blur_px, 1.0f, 40.0f, "%.0f px"))
+            prep.blur_px = std::round(prep.blur_px);
+        ui::help_on_hover(dmsg::blur_px_help);
+        ui::Checkbox(dmsg::blur_neighbour, &prep.blur_neighbour);
+        ui::help_on_hover(dmsg::blur_neighbour_help);
+        ImGui::SetNextItemWidth(px(220.0f));
+        ui::SliderInt(dmsg::similar_bits, &prep.similar_bits, 0, 32);
+        ui::help_on_hover(dmsg::similar_bits_help);
+        ui::Checkbox(dmsg::blur_review, &prep.blur_review);
+        ui::help_on_hover(dmsg::blur_review_help);
+        if (prep.blur_review)
+            ui::TextDisabledWrapped(builtin ? dmsg::blur_review_note : dmsg::blur_review_no_pause);
+        ui::Checkbox(dmsg::keep_skipped, &prep.keep_skipped);
+        ui::help_on_hover(dmsg::keep_skipped_help);
+        ImGui::Unindent();
+    };
+
     bool any_video = false;
-    for (const PrepInput& s : _sources) any_video = any_video || s.is_video;
+    for (const app::PrepInput& s : _sources) any_video = any_video || s.is_video;
     if (any_video) {
         // The rate itself is a column of the input list, beside the video it
         // describes; what is left here is what it means for all of them.
         ImGui::BeginDisabled(dataset_locked(Stage::Frames));
         ui::Checkbox(dmsg::adaptive_fps, &_sfm_job.prep.selection.adaptive);
         ui::help_on_hover(dmsg::adaptive_fps_help);
+        if (_sfm_job.prep.selection.adaptive &&
+            app::all_videos_every_frame(_sources, _sfm_job.prep.selection.video_fps))
+            ui::TextColoredWrapped(kWarn, dmsg::adaptive_fps_every_frame);
         if (_sfm_job.prep.selection.adaptive) {
             ImGui::Indent();
             ImGui::SetNextItemWidth(px(220.0f));
@@ -7504,9 +9109,11 @@ void GuiApp::draw_dataset_basics() {
             ui::help_on_hover(dmsg::adaptive_range_help);
             ImGui::Unindent();
         }
-        ImGui::SetNextItemWidth(px(220.0f));
-        ui::SliderInt(dmsg::sharpness_window, &_sfm_job.prep.selection.sharp_window, 1, 8);
-        ui::help_on_hover(dmsg::sharpness_window_help);
+        if (_ds_advanced) {
+            ImGui::SetNextItemWidth(px(220.0f));
+            ui::SliderInt(dmsg::sharpness_window, &_sfm_job.prep.selection.sharp_window, 1, 30);
+            ui::help_on_hover(dmsg::sharpness_window_help);
+        }
         ImGui::SetNextItemWidth(px(220.0f));
         if (ui::InputFloat(dmsg::minimum_sharpness,
                            &_sfm_job.prep.selection.minimum_sharpness, 0, 0,
@@ -7521,22 +9128,27 @@ void GuiApp::draw_dataset_basics() {
                 _sfm_job.prep.selection.rescue_frames, 0,
                 app::FrameSelectionSettings::kMaxRescueFrames);
         ui::help_on_hover(dmsg::rescue_frames_help);
+        draw_skip_blurry();
         bool any_multi = false;
-        for (const PrepInput& s : _sources)
+        for (const app::PrepInput& s : _sources)
             any_multi = any_multi || (s.is_video && !s.pano360.valid() && s.video_tracks >= 2);
-        if (any_multi) {
+        if (any_multi && _ds_advanced) {
             ui::Checkbox(dmsg::sync_lenses, &_sfm_job.prep.selection.sync_tracks);
             ui::help_on_hover(dmsg::sync_lenses_help);
         }
         if (any_pano360(_sources)) draw_pano360_options();
-        if (!backends().builtin_video) {
+        if (!app::backends().builtin_video) {
             // What the note says is a build-configuration diagnostic and
             // stays English; the sentence around it does not.
             ImGui::PushTextWrapPos();
-            ui::TextDisabled(dmsg::build_note, {backends().video_note});
+            ui::TextDisabled(dmsg::build_note, {app::backends().video_note});
             ImGui::PopTextWrapPos();
-            ui::help_on_hover_raw(backends().video_reason.c_str());
+            ui::help_on_hover_raw(app::backends().video_reason.c_str());
         }
+        ImGui::EndDisabled();
+    } else if (!_sources.empty()) {
+        ImGui::BeginDisabled(dataset_locked(Stage::Frames));
+        draw_skip_blurry();
         ImGui::EndDisabled();
     }
     if (dataset_busy()) ui::help_on_hover_disabled(dmsg::step_locked);
@@ -7578,13 +9190,13 @@ void GuiApp::draw_pano360_size() {
 // The lens and starting focal an input's images are fitted with: its first
 // camera group's, once "same as above" has been followed down the list.
 void GuiApp::source_lens(size_t input, std::string& model, float& focal) const {
-    const std::vector<CameraGroup> groups = camera_groups(_sources);
+    const std::vector<app::CameraGroup> groups = app::camera_groups(_sources);
     const std::vector<std::string> models =
-        camera_group_models(_sources, groups, _sfm_job.camera_model);
+        app::camera_group_models(_sources, groups, _sfm_job.camera_model);
     for (size_t i = 0; i < groups.size(); i++) {
         if (groups[i].input != input) continue;
         model = models[i];
-        focal = group_focal(_sources, groups[i]);
+        focal = app::group_focal(_sources, groups[i]);
         return;
     }
 }
@@ -7596,9 +9208,9 @@ void GuiApp::draw_source_cameras() {
     ui::Text(dmsg::camera_lens_per_input);
     ui::help_on_hover(dmsg::camera_lens_per_input_help);
     ImGui::Indent();
-    const std::vector<CameraGroup> groups = camera_groups(_sources);
+    const std::vector<app::CameraGroup> groups = app::camera_groups(_sources);
     const std::vector<std::string> models =
-        camera_group_models(_sources, groups, _sfm_job.camera_model);
+        app::camera_group_models(_sources, groups, _sfm_job.camera_model);
     const auto labels = sfm_camera_model_labels();
     const auto helps = sfm_camera_model_helps();
 
@@ -7615,10 +9227,18 @@ void GuiApp::draw_source_cameras() {
     }
     col = std::min(col, px(420.0f));
 
+    // One letter per two rows, and never fewer than a row already holds.
+    int letters = std::max<int>(1, (int)groups.size() / 2);
+    for (const app::CameraGroup& g : groups)
+        letters = std::max(letters, app::group_rig(_sources, g) - app::kRigFirstShared + 1);
+    letters = std::min(letters, app::kRigShared);
+    std::vector<std::string> letter_names;
+    for (int l = 0; l < letters; l++) letter_names.push_back(app::rig_letter(l));
+
     bool edited = false;
     for (size_t i = 0; i < groups.size(); i++) {
-        const CameraGroup& g = groups[i];
-        const PrepInput& in = _sources[g.input];
+        const app::CameraGroup& g = groups[i];
+        const app::PrepInput& in = _sources[g.input];
         const std::string dir =
             g.sub < 0 ? in.path
                       : (fs::path(in.path) /
@@ -7633,7 +9253,7 @@ void GuiApp::draw_source_cameras() {
         if (ImGui::CalcTextSize(names[i].c_str()).x + px(8.0f) < col)
             ImGui::SameLine(col);
         ImGui::SetNextItemWidth(px(220.0f));
-        std::string& stored = group_model(_sources, g);
+        std::string& stored = app::group_model(_sources, g);
         int idx = stored.empty() ? -1 : 0;
         for (int m = 0; m < kNumSfmCameraModels; m++)
             if (stored == kSfmCameraModels[m]) idx = m;
@@ -7646,30 +9266,44 @@ void GuiApp::draw_source_cameras() {
             if (models[i] == kSfmCameraModels[m]) shown = m;
         lens_tooltip(*helps[(size_t)shown],
                      idx < 0 ? labels[(size_t)shown] : nullptr);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(px(90.0f));
-        ui::InputFloat(dmsg::focal_x_width, &group_focal(_sources, g), 0, 0,
-                       "%.4g");
-        ui::help_on_hover(dmsg::focal_x_width_help);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(px(150.0f));
+        // "This input's lenses" only means something for an input with
+        // several: a lone photo folder or a one-lens video has none to rig.
+        const bool multi = g.sub >= 0 || !app::lens_dirs(_sfm_job.prep, in).empty();
+        int& rig = app::group_rig(_sources, g);
+        if (!multi && rig == app::kRigOwn) rig = app::kRigNone;
+        if (_ds_advanced) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(px(90.0f));
+            ui::InputFloat(dmsg::focal_x_width, &app::group_focal(_sources, g), 0, 0,
+                           "%.4g");
+            ui::help_on_hover(dmsg::focal_x_width_help);
+        }
         {
-            // "This input's lenses" only means something for an input with
-            // several: a lone photo folder or a one-lens video has none to rig.
-            const bool multi = g.sub >= 0 || !lens_dirs(_sfm_job.prep, in).empty();
-            const char* const items[] = {ui::detail::label(dmsg::rig_none),
-                                         ui::detail::label(dmsg::rig_own), "A", "B", "C", "D"};
-            int& rig = group_rig(_sources, g);
-            if (!multi && rig == kRigOwn) rig = kRigNone;
-            const int first = multi ? 0 : 1;
-            int idx = rig - first;
-            if (idx < 0) idx = 0;
-            if (ui::ComboRaw("##rig", &idx, items + first, kRigFirstShared + kRigShared - first))
-                rig = idx + first;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(px(150.0f));
+            std::vector<const char*> items = {ui::detail::label(dmsg::rig_none)};
+            std::vector<int> ids = {app::kRigNone};
+            if (multi) {
+                items.push_back(ui::detail::label(dmsg::rig_own));
+                ids.push_back(app::kRigOwn);
+            }
+            for (int l = 0; l < letters; l++) {
+                items.push_back(letter_names[(size_t)l].c_str());
+                ids.push_back(app::kRigFirstShared + l);
+            }
+            int idx = (int)(std::find(ids.begin(), ids.end(), rig) - ids.begin());
+            if (idx >= (int)ids.size()) idx = 0;
+            if (ui::ComboRaw("##rig", &idx, items.data(), (int)items.size()))
+                rig = ids[(size_t)idx];
             ui::help_on_hover(dmsg::rig_help);
         }
         draw_lens_warning(dir, in.is_video, models[i], /*builtin=*/true);
         ImGui::PopID();
+    }
+    draw_rig_kinds(groups, names);
+    if (groups.size() >= 2) {
+        if (ui::SmallButton(dmsg::rig_guess)) guess_source_rigs(_sources, /*force=*/true);
+        ui::help_on_hover(dmsg::rig_guess_help);
     }
     ImGui::Unindent();
     // Only now: the edit is the row's own, and collapsing it into the row above
@@ -7677,6 +9311,42 @@ void GuiApp::draw_source_cameras() {
     if (edited) {
         normalize_source_lenses(_sources, _sfm_job.camera_model);
         normalize_source_fps(_sources, _sfm_job.prep.selection.video_fps);
+    }
+}
+
+// Two photo folders on one rig may be the two lenses of one dual-fisheye
+// camera, which a video's own file says for itself (SfmRunner::build_rigs).
+// Offered per rig of exactly two folders; any row of it holding the flag counts.
+void GuiApp::draw_rig_kinds(const std::vector<app::CameraGroup>& groups,
+                            const std::vector<std::string>& names) {
+    for (int id = app::kRigOwn; id < app::kRigFirstShared + app::kRigShared; id++) {
+        // "own" is a rig per input, so it is asked per input; a letter once.
+        const size_t n_inputs = id == app::kRigOwn ? _sources.size() : 1;
+        for (size_t input = 0; input < n_inputs; input++) {
+            std::vector<size_t> rows;
+            bool video = false;
+            for (size_t i = 0; i < groups.size(); i++) {
+                const app::CameraGroup& g = groups[i];
+                if (app::group_rig(_sources, g) != id) continue;
+                if (id == app::kRigOwn && (g.input != input || g.sub < 0)) continue;
+                video = video || _sources[g.input].is_video;
+                rows.push_back(i);
+            }
+            if (video || rows.size() != 2) continue;
+            bool dual = false;
+            for (size_t i : rows) dual = dual || app::group_rig_dual_fisheye(_sources, groups[i]);
+            fs::path own(_sources[input].path);
+            if (own.filename().empty()) own = own.parent_path();
+            const std::string rig_name =
+                id == app::kRigOwn ? own.filename().string()
+                              : app::rig_letter(id - app::kRigFirstShared);
+            const std::string label =
+                i18n::format(dmsg::rig_dual_fisheye, {rig_name, names[rows[0]], names[rows[1]]}) +
+                "###rig_dual_fisheye_" + std::to_string(id) + "_" + std::to_string(input);
+            if (ui::CheckboxRaw(label.c_str(), &dual))
+                for (size_t i : rows) app::group_rig_dual_fisheye(_sources, groups[i]) = dual;
+            ui::help_on_hover(dmsg::rig_dual_fisheye_help);
+        }
     }
 }
 
@@ -7691,7 +9361,7 @@ bool GuiApp::input_pixel_size(const std::string& path, bool is_video,
         std::error_code ec;
         if (fs::is_directory(path, ec)) {
             int iw = 0, ih = 0;
-            if (DatasetPrep::first_image_dims(path, iw, ih)) size = {iw, ih};
+            if (app::DatasetPrep::first_image_dims(path, iw, ih)) size = {iw, ih};
         }
         it = _input_size.emplace(path, size).first;
     }
@@ -7709,11 +9379,14 @@ void GuiApp::draw_lens_warning(const std::string& path, bool is_video,
     const bool pano = builtin && model == "equirectangular";
     // A 360 capture's lens describes the WARPED views, which are 2:1 (or square
     // faces) by construction; the frame this would measure is the packing.
-    for (const PrepInput& s : _sources)
+    for (const app::PrepInput& s : _sources)
         if (s.pano360.valid() && s.path == path) return;
     // A dual-lens file is two fisheye circles per frame whatever its pixel
     // dimensions are, so this one needs no measurement.
-    if (is_dual_fisheye_path(path)) {
+    bool known_fisheye = app::is_dual_fisheye_path(path);
+    for (const app::PrepInput& s : _sources)
+        if (s.path == path) known_fisheye = known_fisheye || app::has_fisheye_lens(s);
+    if (known_fisheye) {
         if (pano) ui::TextColoredWrapped(kWarn, dmsg::lens_warn_dual_fisheye);
         else if (!fisheye)
             ui::TextColoredWrapped(kWarn, dmsg::lens_warn_needs_fisheye);
@@ -7733,21 +9406,26 @@ void GuiApp::draw_lens_warning(const std::string& path, bool is_video,
 PreviewSource GuiApp::preview_source(size_t input) const {
     PreviewSource src;
     if (input >= _sources.size()) return src;
-    const PrepInput& in = _sources[input];
+    const app::PrepInput& in = _sources[input];
     src.input = in.path;
     src.is_video = in.is_video;
     src.ffmpeg_exe = _ffmpeg_exe;
     // In process where the driver can, ffmpeg where it cannot or where the job
     // said to -- the choice preparation itself makes.
     src.builtin_decode =
-        !_sfm_job.prep.force_external_decode && backends().builtin_video;
+        !_sfm_job.prep.force_external_decode && app::backends().builtin_video;
     src.tracks = std::max(in.video_tracks, 1);
+    src.look.packed_lenses = in.packed_lenses;
+    if (in.is_video) src.look.lut = app::input_lut(_sources, input);
     // The one frozen choice, so a preview decodes and segments on the GPU the
     // run will use; empty leaves the panel's own precedence in charge.
     src.device = _native_device_uuid;
     src.image_gamut = _sfm_job.image_gamut;
     src.image_is_linear = _sfm_job.image_is_linear;
+    src.image_exposure = _sfm_job.image_exposure;
     src.look.auto_rotate = _sfm_job.prep.auto_rotate;
+    src.clip_start = in.clip_start;
+    src.clip_end = in.clip_end;
     if (in.pano360.valid() && _sfm_job.prep.pano.mode != app::Pano360Mode::Off) {
         src.look.eac = in.pano360;
         src.look.views = app::pano360_views(in.pano360, _sfm_job.prep.pano);
@@ -7819,7 +9497,7 @@ void GuiApp::draw_device_picker(bool as_menu,
 
     auto row_label = [](const NativeDeviceRow& d, size_t index, bool with_id,
                          char* buf, size_t n) {
-        char suffix[32] = {};
+        char suffix[64] = {};
         if (with_id)
             std::snprintf(suffix, sizeof suffix, "##native_device_%zu", index);
         std::snprintf(buf, n, "%s [%zu]%s", d.name.c_str(), index, suffix);
@@ -8030,7 +9708,6 @@ bool GuiApp::freeze_native_device() {
         return false;
     }
 #endif
-
     _native_device_uuid = uuid;
     // The driver's name for the resolved device, for the display line and the
     // startup log. Falls back to the UUID when a listing is unavailable.
@@ -8107,103 +9784,120 @@ void GuiApp::open_mask_preview() {
     if (!freeze_cuda_device()) return;
 #endif
     if (!reserve_foreground_device()) return;
-    // A preview decodes and segments on the GPU, so it is a GPU-consuming
-    // operation like the run itself: it freezes the same one choice first.
-    // The other preview owns the same process-wide inference pool.
-    close_native_previews();
+    stop_inference_users();
     close_splat();
     _segment.open(preview_source((size_t)_mask_preview_input),
-                  _mask_enable ? selected_model_path() : "");
+                  _mask_enable ? selected_mask_model() : MaskModelFiles{});
 }
 
-void GuiApp::draw_masking_options() {
+GuiApp::MaskingPanel GuiApp::dataset_masking_panel() {
+    MaskingPanel p;
+    p.inputs = &_sources;
+    p.enable = &_mask_enable;
+    p.border = &_border_enable;
+    p.features = &_mask_features;
+    p.preview_input = &_mask_preview_input;
+    p.frame_shapes = &_frame_shapes;
+    p.preview_ready = _source_probes_ready;
+    p.preview_wait = &dmsg::sensors_reading;
+    p.open_preview = [this] { open_mask_preview(); };
+    return p;
+}
+
+void GuiApp::draw_masking_options(const MaskingPanel& p) {
+    std::vector<app::PrepInput>& inputs = *p.inputs;
     // Masks that came with an input need no checkbox and no model: they are
     // already the answer. Say so where the question is asked, because the
     // alternative is a user turning masking on to "make sure" and waiting
     // twenty minutes for masks they already had.
     int with_masks = 0;
-    for (const PrepInput& s : _sources)
+    for (const app::PrepInput& s : inputs)
         if (!s.mask_dir.empty()) with_masks++;
     if (with_masks > 0) {
-        if (with_masks == (int)_sources.size())
+        if (with_masks == (int)inputs.size())
             ui::TextColoredWrapped(kOk, dmsg::masks_found_all);
         else
             ui::TextColoredWrapped(kOk, dmsg::masks_found_some,
-                                   {with_masks, (int)_sources.size()});
+                                   {with_masks, (int)inputs.size()});
     }
 
-    ui::Checkbox(dmsg::mask_enable, &_mask_enable);
-    ui::help_on_hover(dmsg::mask_enable_help);
+    ImGui::BeginDisabled(!app::backends().builtin_masking);
+    ui::Checkbox(dmsg::mask_enable, p.enable);
+    ImGui::EndDisabled();
+    if (app::backends().builtin_masking) {
+        ui::help_on_hover(dmsg::mask_enable_help);
+    } else {
+        ui::TextDisabledWrapped(dmsg::mask_objects_need_segmentation);
+        ui::help_on_hover_raw(app::backends().masking_reason.c_str());
+    }
 
     // A sibling, not a child: the stencil is geometry, so it works with no
     // model downloaded and on a build with no segmentation in it at all.
-    if (ui::Checkbox(dmsg::mask_border_enable, &_border_enable) && _border_enable) {
+    if (ui::Checkbox(dmsg::mask_border_enable, p.border) && *p.border && p.fit_lens_border) {
         // Ticking it has to do something on its own. The fisheye border is
         // what it is for, so an input with nothing drawn on it yet gets the
-        // fit switched on; one that has been edited is left alone.
-        for (PrepInput& in : _sources)
-            if (in.stencil.empty()) in.stencil.detect_border = true;
+        // fit, unless it is a GoPro's sphere, whose views have no border.
+        for (app::PrepInput& in : inputs)
+            if (in.stencil.empty() && !in.pano360.valid() && !app::is_pano360_path(in.path))
+                in.stencil.detect_border = true;
     }
     ui::help_on_hover(dmsg::mask_border_enable_help);
+    std::string& frame_shapes = *p.frame_shapes;
+    if (*p.border) {
+        ImGui::Indent();
+        ImGui::SetNextItemWidth(px(240.0f));
+        const std::string shown =
+            frame_shapes.empty() ? dmsg::stencil_areas_per_input.get() : frame_shapes;
+        if (ui::BeginCombo(dmsg::stencil_areas_preset, shown.c_str())) {
+            if (ImGui::IsWindowAppearing()) _frame_shapes_list = list_stencil_presets();
+            if (ui::Selectable(dmsg::stencil_areas_per_input, frame_shapes.empty()))
+                frame_shapes.clear();
+            for (const app::StencilPreset& sp : _frame_shapes_list)
+                if (ui::SelectableRaw(stencil_preset_label(sp), sp.name == frame_shapes)) {
+                    frame_shapes = sp.name;
+                    apply_frame_shapes(inputs, frame_shapes);
+                }
+            ImGui::EndCombo();
+        }
+        ui::help_on_hover(dmsg::stencil_areas_preset_help);
+        ImGui::Unindent();
+    }
 
     // Asked wherever the dataset ends up with masks at all, including ones
     // that arrived with the photographs: what it decides is the reconstruction,
     // not whether they are written.
-    if (_mask_enable || _border_enable || with_masks > 0) {
-        ui::Checkbox(dmsg::mask_for_features, &_mask_features);
+    if (p.features && (*p.enable || *p.border || with_masks > 0)) {
+        ui::Checkbox(dmsg::mask_for_features, p.features);
         ui::help_on_hover(dmsg::mask_for_features_help);
     }
-    if (!_mask_enable && !_border_enable) return;
+    if (!*p.enable && !*p.border) return;
 
     ImGui::Indent();
 
     const ModelEntry* entry = find_model(_model_id);
-    const bool builtin_masking = backends().builtin_masking;
 
-    if (_mask_enable && builtin_masking) {
-        // ---- model selection + download ----
-        int model_idx = 0;
-        const auto& catalog = model_catalog();
-        for (size_t i = 0; i < catalog.size(); i++)
-            if (_model_id == catalog[i].id) model_idx = (int)i;
-        ImGui::SetNextItemWidth(px(260.0f));
-        if (ui::BeginCombo(dmsg::mask_model, catalog[model_idx].label->get())) {
-            for (size_t i = 0; i < catalog.size(); i++) {
-                const bool cached = model_is_cached(catalog[i]);
-                const std::string label =
-                    cached ? std::string(catalog[i].label->get())
-                           : i18n::format(dmsg::mask_model_needs_download,
-                                          {catalog[i].label->get()});
-                if (ui::SelectableRaw(label, (int)i == model_idx))
-                    _model_id = catalog[i].id;
-                if (ImGui::IsItemHovered()) ui::SetTooltip(*catalog[i].blurb);
-            }
-            ImGui::EndCombo();
-        }
+    if (*p.enable) {
+        const ModelEntry* before = entry;
+        draw_mask_model_picker(_model_id, &_mask_detector_id, _download, [this] {
+            request_model_download(_model_id, _mask_detector_id);
+        });
         entry = find_model(_model_id);
-        if (entry) ui::TextDisabled(*entry->blurb);
-
-        const bool downloading = _download.state() == ModelDownload::State::Running;
-        if (entry && !model_is_cached(*entry) && !downloading) {
-            if (ui::Button(dmsg::mask_get_model)) request_model_download();
-            ImGui::SameLine();
-            ui::TextDisabled(dmsg::mask_one_time_download);
-        } else if (downloading) {
-            // The overlay is a byte count from curl, not a sentence.
-            ui::ProgressBarRaw(std::max(_download.progress(), 0.0f),
-                               ImVec2(260, 0), _download.status().c_str());
-            ImGui::SameLine();
-            if (ui::Button(dmsg::stop)) _download.cancel();
-        } else if (entry) {
-            ui::TextColored(kOk, dmsg::mask_model_ready);
-        }
-        if (_download.state() == ModelDownload::State::Failed)
-            ui::TextColoredWrappedRaw(kErr, _download.status());
-        if (entry && !entry->text_prompts && _mask.clicks.empty())
+        const bool was_subject = before && before->kind == MaskModelKind::Subject;
+        const bool is_subject = entry && entry->kind == MaskModelKind::Subject;
+        // BiRefNet is for object captures, so picking it means keeping what it
+        // finds; leaving it for an empty SAM prompt goes back to removing.
+        if (is_subject && !was_subject) _mask.keep_subject = true;
+        if (was_subject && !is_subject && _mask.prompt.empty()) _mask.keep_subject = false;
+        if (is_subject) {
+            ImGui::PushTextWrapPos(px(560.0f));
+            ui::TextDisabled(dmsg::mask_subject_note);
+            ImGui::PopTextWrapPos();
+        } else if (!selected_mask_model().text && _mask.clicks.empty()) {
             ui::TextColored(kWarn, dmsg::mask_no_text_prompts);
-        if (!_mask.clicks.empty()) {
+        }
+        if (!is_subject && !_mask.clicks.empty()) {
             int objects = 0;
-            for (const MaskClick& c : _mask.clicks)
+            for (const app::MaskClick& c : _mask.clicks)
                 objects = std::max(objects, c.object + 1);
             ui::Text(dmsg::mask_clicked_objects, {objects});
             ImGui::SameLine();
@@ -8214,44 +9908,41 @@ void GuiApp::draw_masking_options() {
             }
             ui::help_on_hover(dmsg::mask_forget_clicks_help);
             const std::string unprompted =
-                inputs_without_clicks(_sources, _mask.clicks);
-            if (!unprompted.empty() && _mask.prompt.empty())
+                inputs_without_clicks(inputs, _mask.clicks);
+            if (!unprompted.empty() && (_mask.prompt.empty() || !selected_mask_model().text))
                 ui::TextColoredWrapped(kWarn, dmsg::mask_inputs_need_clicks,
                                        {unprompted});
         }
-    } else if (_mask_enable) {
-        ui::TextWrappedRaw(backends().masking_note);
-        ui::help_on_hover_raw(backends().masking_reason.c_str());
     }
 
     const bool mask_preview_busy = native_work_busy();
-    const bool mask_preview_blocked = mask_preview_busy || !_source_probes_ready;
+    const bool mask_preview_blocked = mask_preview_busy || !p.preview_ready;
     ImGui::BeginDisabled(mask_preview_blocked);
-    if (ui::Button(dmsg::mask_try)) open_mask_preview();
+    if (ui::Button(dmsg::mask_try)) p.open_preview();
     ImGui::EndDisabled();
     ui::help_on_hover_disabled(
         mask_preview_busy ? dmsg::step_locked
-        : !_source_probes_ready ? dmsg::sensors_reading : dmsg::mask_try_help);
+        : !p.preview_ready && p.preview_wait ? *p.preview_wait : dmsg::mask_try_help);
     // Which input it opens, and so which input a NEW click prompts; the ones
     // already made stay with their own (MaskClick::source).
-    if (_sources.size() > 1) {
+    if (inputs.size() > 1) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(px(220.0f));
         std::vector<const char*> names;
-        for (const PrepInput& s : _sources) names.push_back(s.subdir.c_str());
-        int pick = _mask_preview_input;
+        for (const app::PrepInput& s : inputs) names.push_back(s.subdir.c_str());
+        int pick = *p.preview_input;
         if (ui::ComboRaw(ui::detail::label(dmsg::mask_on_input), &pick,
                          names.data(), (int)names.size()) &&
-            pick != _mask_preview_input) {
-            _mask_preview_input = pick;
+            pick != *p.preview_input) {
+            *p.preview_input = pick;
             // An open panel is showing the old input's frames and editing its
             // stencil; point both at the new one.
-            if (_segment.is_open()) open_mask_preview();
+            if (_segment.is_open()) p.open_preview();
         }
         ui::help_on_hover(dmsg::mask_on_input_help);
     }
 
-    if (!_mask_enable) {
+    if (!*p.enable) {
         ImGui::Unindent();
         return;
     }
@@ -8259,67 +9950,101 @@ void GuiApp::draw_masking_options() {
     // Polarity above the two prompts, which are labelled by it -- the same
     // box means "take this out" or "this is the subject" depending on the
     // radio. Same order and same wording as the preview panel.
+    const MaskModelFiles picked = selected_mask_model();
+    const MaskModelKind kind = picked.kind;
+    const bool subject = kind == MaskModelKind::Subject;
     int polarity = _mask.keep_subject ? 1 : 0;
-    if (ui::RadioButton(dmsg::mask_remove_named, polarity == 0)) polarity = 0;
-    ImGui::SameLine();
-    if (ui::RadioButton(dmsg::mask_keep_named, polarity == 1)) polarity = 1;
-    _mask.keep_subject = polarity == 1;
-    ui::help_on_hover(dmsg::mask_polarity_help);
+    if (subject) {
+        // No prompt to label: the choice is about the one thing it finds.
+        if (ui::RadioButton(dmsg::mask_subject_keep, polarity == 1)) polarity = 1;
+        ImGui::SameLine();
+        if (ui::RadioButton(dmsg::mask_subject_remove, polarity == 0)) polarity = 0;
+        _mask.keep_subject = polarity == 1;
+        ui::help_on_hover(dmsg::mask_subject_polarity_help);
+    } else {
+        if (ui::RadioButton(dmsg::mask_remove_named, polarity == 0)) polarity = 0;
+        ImGui::SameLine();
+        if (ui::RadioButton(dmsg::mask_keep_named, polarity == 1)) polarity = 1;
+        _mask.keep_subject = polarity == 1;
+        ui::help_on_hover(dmsg::mask_polarity_help);
+    }
     const bool keep_subject = _mask.keep_subject;
+    if (subject) {
+        if (ui::CollapsingHeader(dmsg::mask_advanced)) {
+            ImGui::SetNextItemWidth(px(220.0f));
+            if (ui::InputInt(dmsg::mask_max_size, &_mask.max_image_size))
+                _mask.max_image_size = std::max(0, _mask.max_image_size);
+            ui::help_on_hover(dmsg::mask_max_size_help);
+            draw_margin_slider(_mask.dilate_ratio, _mask.shrink_ratio, keep_subject,
+                               px(220.0f), /*inline_label=*/true);
+        }
+        ImGui::Unindent();
+        return;
+    }
+    const bool grounded = kind == MaskModelKind::Grounded;
+    // Clicks only: no boxes to type into, and no scores to threshold.
+    const bool text = picked.text;
 
     // English, whatever the interface language is -- see MaskPrompt.h. The
     // placeholder examples are English for the same reason.
-    ImGui::SetNextItemWidth(px(320.0f));
-    ui::InputTextEnglish(
-        keep_subject ? dmsg::mask_what_to_keep : dmsg::mask_what_to_remove,
-        keep_subject ? "the statue; its pedestal" : "person; car; shadow of a person",
-        &_mask.prompt);
-    ui::help_on_hover(keep_subject ? dmsg::mask_prompt_help_keep
-                                   : dmsg::mask_prompt_help_remove);
-    ImGui::SetNextItemWidth(px(320.0f));
-    ui::InputTextEnglish(
-        keep_subject ? dmsg::mask_but_remove : dmsg::mask_but_keep,
-        keep_subject ? "the hand holding it" : "person in a painting",
-        &_mask.negative_prompt);
-    ui::help_on_hover(keep_subject ? dmsg::mask_negative_help_keep
-                                   : dmsg::mask_negative_help_remove);
+    if (text) {
+        ImGui::SetNextItemWidth(px(320.0f));
+        ui::InputTextEnglish(
+            keep_subject ? dmsg::mask_what_to_keep : dmsg::mask_what_to_remove,
+            keep_subject ? "the statue; its pedestal" : "tourist; pedestrian; child; person; car; shadow of a person",
+            &_mask.prompt);
+        ui::help_on_hover(keep_subject ? dmsg::mask_prompt_help_keep
+                                       : dmsg::mask_prompt_help_remove);
+        ImGui::SetNextItemWidth(px(320.0f));
+        ui::InputTextEnglish(
+            keep_subject ? dmsg::mask_but_remove : dmsg::mask_but_keep,
+            keep_subject ? "the hand holding it" : "person in a painting",
+            &_mask.negative_prompt);
+        ui::help_on_hover(keep_subject ? dmsg::mask_negative_help_keep
+                                       : dmsg::mask_negative_help_remove);
 
-    // Only worth saying when the interface is not already English: for an
-    // English user the box being English is not news.
-    if (i18n::current() != i18n::Lang::en) {
-        ImGui::PushTextWrapPos(px(560.0f));
-        ui::TextDisabled(dmsg::mask_english_only);
-        ImGui::PopTextWrapPos();
+        // Only worth saying when the interface is not already English: for an
+        // English user the box being English is not news.
+        if (i18n::current() != i18n::Lang::en) {
+            ImGui::PushTextWrapPos(px(560.0f));
+            ui::TextDisabled(dmsg::mask_english_only);
+            ImGui::PopTextWrapPos();
+        }
+        draw_subject_palette(_mask.prompt, _mask.negative_prompt, keep_subject);
     }
-    draw_subject_palette(_mask.prompt, _mask.negative_prompt, keep_subject);
 
     if (ui::CollapsingHeader(dmsg::mask_advanced)) {
-        // The preview reads these three off the same fields, so a prompt tried
-        // there is tried at the settings that will run.
-        ImGui::SetNextItemWidth(px(220.0f));
-        ui::SliderFloat(dmsg::mask_threshold, &_mask.threshold, 0.05f, 0.95f,
-                        "%.2f");
-        ui::help_on_hover(dmsg::mask_threshold_help);
-        ImGui::SetNextItemWidth(px(220.0f));
-        ui::SliderFloat(dmsg::mask_nms, &_mask.nms, 0.05f, 0.95f, "%.2f");
-        ui::help_on_hover(dmsg::mask_nms_help);
+        if (text) {
+            ImGui::SetNextItemWidth(px(320.0f));
+            ui::InputTextEnglish(dmsg::mask_features_only, "sky; cloud",
+                                 &_mask.feature_prompt);
+            ui::help_on_hover(dmsg::mask_features_only_help);
+        }
+        // The preview reads these off the same fields. Grounding DINO scores
+        // on its own scale, so the slider is its threshold there, and it keeps
+        // every box, so there is no NMS to set.
+        if (text) {
+            ImGui::SetNextItemWidth(px(220.0f));
+            ui::SliderFloat(dmsg::mask_threshold,
+                            grounded ? &_mask.box_threshold : &_mask.threshold, 0.05f, 0.95f,
+                            "%.2f");
+            ui::help_on_hover(dmsg::mask_threshold_help);
+        }
+        if (text && !grounded) {
+            ImGui::SetNextItemWidth(px(220.0f));
+            ui::SliderFloat(dmsg::mask_nms, &_mask.nms, 0.05f, 0.95f, "%.2f");
+            ui::help_on_hover(dmsg::mask_nms_help);
+        }
         ImGui::SetNextItemWidth(px(220.0f));
         if (ui::InputInt(dmsg::mask_max_size, &_mask.max_image_size))
             _mask.max_image_size = std::max(0, _mask.max_image_size);
         ui::help_on_hover(dmsg::mask_max_size_help);
-        ImGui::SetNextItemWidth(px(220.0f));
-        float& ratio = keep_subject ? _mask.shrink_ratio : _mask.dilate_ratio;
-        float margin_pct = ratio * 100.0f;
-        if (ui::SliderFloat(keep_subject ? dmsg::mask_dilate_keep
-                                         : dmsg::mask_dilate_remove,
-                            &margin_pct, 0.0f, 50.0f, "%.0f%%"))
-            ratio = margin_pct / 100.0f;
-        ui::help_on_hover(keep_subject ? dmsg::mask_shrink_help
-                                       : dmsg::mask_dilate_help);
+        draw_margin_slider(_mask.dilate_ratio, _mask.shrink_ratio, keep_subject, px(220.0f),
+                           /*inline_label=*/true);
 
         // The rest is the memory bank, which photos never get.
         bool any_video = false;
-        for (const PrepInput& s : _sources) any_video = any_video || s.is_video;
+        for (const app::PrepInput& s : inputs) any_video = any_video || s.is_video;
         if (any_video) {
             // A clicked object means nothing on any frame but its own without
             // the bank, so it forces the option on and the box shows what will
@@ -8333,10 +10058,13 @@ void GuiApp::draw_masking_options() {
 
             ImGui::Indent();
             ImGui::BeginDisabled(!memory);
-            ImGui::SetNextItemWidth(px(200.0f));
-            if (ui::InputInt(dmsg::mask_detect_every, &_mask_detect_every))
-                _mask_detect_every = std::clamp(_mask_detect_every, 1, 1000);
-            ui::help_on_hover_disabled(dmsg::mask_detect_every_help);
+            // Grounding DINO searches every frame; only clicks are tracked.
+            if (!grounded) {
+                ImGui::SetNextItemWidth(px(200.0f));
+                if (ui::InputInt(dmsg::mask_detect_every, &_mask_detect_every))
+                    _mask_detect_every = std::clamp(_mask_detect_every, 1, 1000);
+                ui::help_on_hover_disabled(dmsg::mask_detect_every_help);
+            }
             ImGui::SetNextItemWidth(px(200.0f));
             if (ui::InputInt(dmsg::mask_memory_frames, &_mask_memory_frames))
                 _mask_memory_frames = std::clamp(_mask_memory_frames, 0, 7);
@@ -8360,7 +10088,7 @@ bool GuiApp::geometry_model_missing() const {
 }
 
 void GuiApp::request_geometry_download() {
-    _geom_download.start(geometry_model_downloads(_geometry.model));
+    start_downloads_with_consent(_geom_download, geometry_model_downloads(_geometry.model));
 }
 
 void GuiApp::open_geometry_preview() {
@@ -8378,9 +10106,7 @@ void GuiApp::open_geometry_preview() {
     if (!freeze_cuda_device()) return;
 #endif
     if (!reserve_foreground_device()) return;
-    // One multi-gigabyte backbone at a time: the mask preview holds SAM and
-    // this one holds Metric3D, and the inference layer's pool is process-wide.
-    close_native_previews();
+    stop_inference_users();
     close_splat();
     const size_t idx =
         _sources.empty() ? 0
@@ -8390,7 +10116,7 @@ void GuiApp::open_geometry_preview() {
     float focal = 0.0f;
     if (!_sources.empty()) source_lens(idx, lens, focal);
     _geometry_panel.open(preview_source(idx), _workspace,
-                         planned_image_dir(_sources, _workspace, _photo_import),
+                         app::planned_image_dir(_sources, _workspace, _photo_import),
                          lens, focal);
 }
 
@@ -8429,13 +10155,12 @@ void GuiApp::draw_geometry_options() {
         }
         ImGui::EndCombo();
     }
-    ui::TextDisabled(*catalog[(size_t)model_idx].blurb);
+    ui::TextDisabledWrapped(*catalog[(size_t)model_idx].blurb);
 
     FileDownload& geom_dl = _geom_download.current();
     if (_geom_download.running()) {
         // The overlay is a byte count from curl, not a sentence.
-        ui::ProgressBarRaw(std::max(geom_dl.progress(), 0.0f),
-                           ImVec2(px(260.0f), 0), geom_dl.status().c_str());
+        download_bar(geom_dl, geom_dl.status());
         ImGui::SameLine();
         // The mask download's Stop button carries the same message; two of
         // them can be on screen at once, so this one needs its own ID.
@@ -8443,9 +10168,20 @@ void GuiApp::draw_geometry_options() {
         if (ui::Button(dmsg::stop)) _geom_download.cancel();
         ImGui::PopID();
     } else if (geometry_model_missing()) {
+        // Checked before a 45 GB stream starts, not discovered at 80%.
+        const GeometryDisk disk = geometry_model_disk(_geometry.model);
+        ImGui::BeginDisabled(!disk.fits);
         if (ui::Button(dmsg::geom_get_model)) request_geometry_download();
+        ImGui::EndDisabled();
         ImGui::SameLine();
         ui::TextDisabledRaw(human_bytes(catalog[(size_t)model_idx].bytes));
+        if (disk.needed && disk.fits)
+            ui::TextDisabledWrapped(dmsg::geom_install_disk,
+                                    {human_bytes(disk.disk), disk.where, human_bytes(disk.free)});
+        if (!disk.fits)
+            ui::TextColoredWrapped(kErr, dmsg::geom_install_no_disk,
+                                   {human_bytes(disk.disk), disk.where, human_bytes(disk.spare),
+                                    human_bytes(disk.free)});
         if (geom_dl.state() == FileDownload::State::Failed)
             ui::TextColoredWrappedRaw(kErr, geom_dl.status());
     } else {
@@ -8518,6 +10254,11 @@ void GuiApp::draw_geometry_options() {
         ImGui::SetNextItemWidth(px(220.0f));
         ui::ComboRaw(ui::detail::label(dmsg::geom_split), &_geometry.split, kTri, 3);
         ui::help_on_hover(gmsg::opt_split);
+        static const char* kFaceRes[] = {"output", "source"};
+        ImGui::SetNextItemWidth(px(220.0f));
+        ui::ComboRaw(ui::detail::label(dmsg::geom_face_res), &_geometry.face_res,
+                     kFaceRes, 2);
+        ui::help_on_hover(gmsg::opt_face_res);
         ImGui::SetNextItemWidth(px(220.0f));
         ui::ComboRaw(ui::detail::label(dmsg::geom_ray_depth), &_geometry.ray_depth,
                      kTri, 3);
@@ -8543,7 +10284,9 @@ const Msg& step_name(Stage s) {
         case Stage::Features:  return dmsg::step_features;
         case Stage::Matching:  return dmsg::step_matching;
         case Stage::Mapping:   return dmsg::step_mapping;
+        case Stage::Align:     return spirula::i18n::msg::lidar::step_align;
         case Stage::Geometry:  return dmsg::step_geometry;
+        case Stage::Dense:     return spirula::i18n::msg::dense::title;
         case Stage::Finishing: return dmsg::step_finishing;
     }
     return dmsg::step_frames;
@@ -8558,39 +10301,260 @@ ImVec4 step_color(StageStatus st) {
     }
 }
 
-}  // namespace
+// A run's steps as a row, in the order it takes them, the running one with its
+// own bar under it. This is what the log used to be the only view of.
+struct RunStep {
+    Stage stage;
+    const Msg* name;
+};
 
-// The six steps as a row, the running one with its own bar under it. This is
-// what the log used to be the only view of.
-void GuiApp::draw_dataset_steps() {
-    RunProgress* prog = dataset_steps();
+void draw_run_steps(const RunProgress& prog, const std::vector<RunStep>& steps) {
     Stage running = Stage::Frames;
     bool any = false;
-    for (int i = 0; i < kNumStages; i++) {
-        const Stage s = (Stage)i;
-        const StageProgress p = prog->stage(s);
+    for (size_t i = 0; i < steps.size(); i++) {
+        const StageProgress p = prog.stage(steps[i].stage);
         if (i) {
             ImGui::SameLine(0.0f, px(6.0f));
             ui::TextDisabledRaw(">");
             ImGui::SameLine(0.0f, px(6.0f));
         }
-        ui::TextColored(step_color(p.status), step_name(s));
+        ui::TextColored(step_color(p.status), *steps[i].name);
         if (p.status == StageStatus::Running) {
-            running = s;
+            running = steps[i].stage;
             any = true;
         }
     }
 
     // A step that can say how far through it is gets a bar; one that cannot
-    // (the mapper counts registrations, not a total) gets its own sentence.
+    // gets its own sentence. Either way the time it has taken is shown.
     if (any) {
-        const StageProgress p = prog->stage(running);
-        if (p.fraction >= 0.0f)
-            ui::ProgressBarRaw(p.fraction, ImVec2(-1, 0),
-                               p.detail.empty() ? nullptr : p.detail.c_str());
-        else if (!p.detail.empty())
-            ui::TextDisabledRaw(p.detail);
+        const StageProgress p = prog.stage(running);
+        if (p.fraction >= 0.0f) {
+            timed_progress_bar(p.clock, p.detail.empty() ? nullptr : p.detail.c_str());
+        } else {
+            if (!p.detail.empty()) ui::TextDisabledRaw(p.detail);
+            progress_time_line(p.clock);
+        }
     }
+}
+
+// The views that have something to show, as a row of choices; the one drawn
+// follows `implied`, the running step's, until the user picks one. -1 when
+// none has anything.
+int draw_view_tabs(const Msg* const* names, const bool* avail, const int* order, int n,
+                   int implied, int& pinned) {
+    int tab = pinned >= 0 ? pinned : (implied >= 0 ? implied : 0);
+    if (!avail[tab]) {
+        tab = -1;
+        for (int k = 0; k < n && tab < 0; k++)
+            if (avail[order[k]]) tab = order[k];
+    }
+    bool first = true;
+    for (int k = 0; k < n; k++) {
+        const int i = order[k];
+        if (!avail[i]) continue;
+        if (!first) ImGui::SameLine();
+        first = false;
+        if (ui::RadioButton(*names[i], tab == i)) {
+            tab = i;
+            // Picking one pins it: following the run is the default, not the
+            // rule, and a user who opened the match map to look at a seam
+            // should not lose it the moment mapping starts.
+            pinned = i;
+        }
+    }
+    return tab;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// The input preview (SourcePreview.h)
+// ---------------------------------------------------------------------------
+
+void GuiApp::select_source(const std::string& path, bool scan) {
+    _source_sel = path;
+    _source_sel_scan = scan;
+    _right_input = true;
+}
+
+int GuiApp::selected_source() const {
+    if (_source_sel_scan) return -1;
+    for (size_t i = 0; i < _sources.size(); i++)
+        if (_sources[i].path == _source_sel) return (int)i;
+    return -1;
+}
+
+int GuiApp::selected_scan() const {
+    if (!_source_sel_scan) return -1;
+    for (size_t i = 0; i < _lidar.size(); i++)
+        if (_lidar[i].path == _source_sel) return (int)i;
+    return -1;
+}
+
+bool GuiApp::source_preview_available() const {
+    return selected_source() >= 0 || selected_scan() >= 0;
+}
+
+bool GuiApp::run_preview_available() {
+    return preview_has_content() || !dataset_steps()->scan().empty() ||
+           !_dense_preview_error.empty() || _dense_live;
+}
+
+PreviewInput GuiApp::source_preview_input() const {
+    PreviewInput in;
+    if (const int k = selected_scan(); k >= 0) {
+        in.kind = PreviewInput::Kind::Scan;
+        in.path = _lidar[(size_t)k].path;
+        return in;
+    }
+    const int i = selected_source();
+    if (i < 0) return in;
+    const app::PrepInput& s = _sources[(size_t)i];
+    std::error_code ec;
+    if (s.path.empty() || (s.is_video ? !fs::is_regular_file(s.path, ec)
+                                      : !fs::is_directory(s.path, ec)))
+        return in;
+    in.kind = s.is_video ? PreviewInput::Kind::Video : PreviewInput::Kind::Photos;
+    in.path = s.path;
+    in.src = preview_source((size_t)i);
+    in.src.clip_start = in.src.clip_end = 0.0;
+    in.pano = s.pano360;
+    in.pano_orient = _sfm_job.prep.pano;
+    in.mask_dir = s.mask_dir;
+    in.mask_flipped = _use_found_masks && _flip_found_masks;
+    in.kept_fps = app::input_fps(_sources, _sfm_job.prep.selection.video_fps, (size_t)i);
+    in.clip_locked = dataset_busy();
+    if (s.is_video)
+        if (const std::string lut = app::input_lut(_sources, (size_t)i); !lut.empty())
+            in.lut = app::is_builtin_lut(lut) ? app::lut_display_name(lut) : lut;
+    return in;
+}
+
+void GuiApp::update_source_preview_gpu() {
+    if (_ffmpeg_checked != _ffmpeg_exe) {
+        _ffmpeg_checked = _ffmpeg_exe;
+        _ffmpeg_found = app::proc::command_exists(_ffmpeg_exe);
+    }
+    // The inference device is one set of queues: nothing else may be on it,
+    // and the choice of device must already be made, which a preview never
+    // makes on its own (the button under the frame does, on request).
+    const bool gpu = _native_device_frozen && !native_work_busy() && !_batch_active &&
+                     !_segment.is_open() && !_geometry_panel.is_open() &&
+                     !_mask_editor.is_open() && _source_view.active();
+    if (!gpu && _source_gpu_held) _source_view.yield_gpu();
+    if (gpu && !_source_gpu_held) {
+        const std::string device = desktop_device_selector();
+        _source_gpu_held = device.empty() || _scheduler.try_reserve_foreground_device(device);
+    } else if (!gpu) {
+        _source_gpu_held = false;
+    }
+    _source_view.set_gpu(_source_gpu_held, _ffmpeg_found);
+}
+
+void GuiApp::close_source_preview() {
+    _source_view.destroy_gl();
+    _source_view.clear();
+    _source_gpu_held = false;
+}
+
+void GuiApp::draw_dataset_right(float height) {
+    const bool run = run_preview_available();
+    const bool input = source_preview_available();
+    if (run && input) {
+        if (ui::RadioButton(svmsg::pane_input, _right_input)) _right_input = true;
+        ui::help_on_hover(svmsg::pane_input_help);
+        ImGui::SameLine();
+        if (ui::RadioButton(svmsg::pane_run, !_right_input)) _right_input = false;
+        ui::help_on_hover(svmsg::pane_run_help);
+    }
+    if (input && (!run || _right_input)) {
+        draw_source_preview(height);
+        return;
+    }
+    _source_view.pause();
+    draw_dataset_preview(height);
+}
+
+void GuiApp::draw_source_preview(float height) {
+    // On the GPU a video seeks in tens of milliseconds and plays; through
+    // ffmpeg a 4K frame takes over a second. So the first video shown makes
+    // the device choice, as opening a mask preview does.
+    if (!_native_device_frozen && !_source_gpu_asked && !native_work_busy()) {
+        const int i = selected_source();
+        if (selected_scan() < 0 && i >= 0 && _sources[(size_t)i].is_video &&
+            preview_source((size_t)i).builtin_decode) {
+            _source_gpu_asked = true;
+            if (freeze_native_device()) update_source_preview_gpu();
+        }
+    }
+    _source_view.show(source_preview_input());
+    if (!_source_view.active()) return;
+    float h = height;
+    if (h <= 0.0f) {
+        // Under the form, as the run's preview is: a splitter sets its share.
+        h = px(_source_preview_h);
+        float want = h;
+        if (splitter_h("##sourcepreviewsplit", &want, px(160.0f), px(900.0f),
+                       ImGui::GetContentRegionAvail().x)) {
+            _source_preview_h = want / ui_scale();
+            _layout_dirty = true;
+            h = want;
+        }
+    } else {
+        h = std::max(px(80.0f), h - ImGui::GetCursorPosY() + ImGui::GetCursorStartPos().y);
+    }
+    const int i = selected_source();
+    app::PrepInput* video = i >= 0 && _sources[(size_t)i].is_video ? &_sources[(size_t)i] : nullptr;
+    ImGui::BeginChild("##sourcepreview", ImVec2(0, h));
+    const SourcePreview::Result r =
+        _source_view.draw(ImGui::GetContentRegionAvail().y, video ? &video->clip_start : nullptr,
+                          video ? &video->clip_end : nullptr);
+    ImGui::EndChild();
+    if (r.want_gpu) freeze_native_device();
+    if (r.clip_changed && video) {
+        // Frames offered by an open mask preview, and clicks drawn on them,
+        // were placed in the old clip.
+        if (_segment.is_open() || _geometry_panel.is_open()) close_native_previews();
+        auto& clicks = _mask.clicks;
+        const size_t before = clicks.size();
+        clicks.erase(std::remove_if(clicks.begin(), clicks.end(),
+                                    [&](const app::MaskClick& c) {
+                                        return c.source == video->path ||
+                                               (c.source.empty() && _sources.size() == 1);
+                                    }),
+                     clicks.end());
+        if (clicks.size() != before) {
+            log(i18n::format(svmsg::log_clicks_dropped_clip, {video->path}));
+            if (clicks.empty()) {
+                _mask.object_count = 1;
+                _mask.current_object = 0;
+            }
+        }
+    }
+}
+
+bool GuiApp::row_select_begin(float last_h, bool selected) {
+    // Behind the row's own widgets, which take the clicks they cover; the
+    // rest of the row selects it.
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    ImGui::SetNextItemAllowOverlap();
+    const bool hit = ui::SelectableRaw("##row", selected, ImGuiSelectableFlags_AllowOverlap,
+                                       ImVec2(0.0f, last_h > 0.0f ? last_h : ImGui::GetFrameHeight()));
+    ImGui::SetCursorScreenPos(at);
+    return hit;
+}
+
+void GuiApp::draw_dataset_steps() {
+    std::vector<RunStep> all;
+    for (int i = 0; i < kNumStages; i++) {
+        // Only a run with a laser scan has the step at all.
+        if ((Stage)i == Stage::Align && _lidar.empty() &&
+            dataset_steps()->stage(Stage::Align).status == StageStatus::Pending)
+            continue;
+        all.push_back({(Stage)i, &step_name((Stage)i)});
+    }
+    draw_run_steps(*dataset_steps(), all);
     decltype(_agent_panel.feature_jobs()) remote_jobs;
     for (const FeatureShardCoordinator& c : _feature_coordinators) {
         if (std::any_of(c.remote_job_ids.begin(), c.remote_job_ids.end(),
@@ -8804,6 +10768,223 @@ void GuiApp::draw_scan_view(float h) {
     ImGui::EndChild();
 }
 
+// The frames are the ones wanted. The record is told first: the thresholds
+// may have moved since the run started, and a workspace that restored the
+// older ones would find its own frames "made with other settings".
+void GuiApp::continue_frame_review() {
+    bool made[app::kNumSteps] = {};
+    made[(int)app::Step::Frames] = true;
+    app::write_record_settings(_workspace, dataset_settings_json(capture_dataset_settings()),
+                          app::encode_record_inputs({_sources, _mask.clicks}), made);
+    _sfm.continue_review();
+}
+
+namespace {
+
+// A threshold set against the distribution it cuts: one bar a bin of `values`,
+// dimmed where the threshold leaves them out, and a line a drag moves.
+bool histogram_slider(const char* id, const std::vector<float>& values, float lo,
+                      float hi, float* v, float v_min, float v_max, ImVec2 size,
+                      bool cut_above, const std::function<ImU32(float)>& ink) {
+    constexpr int kBins = 48;
+    int count[kBins] = {};
+    int top = 0;
+    for (float x : values) {
+        const int b = std::clamp((int)((x - lo) / (hi - lo) * kBins), 0, kBins - 1);
+        top = std::max(top, ++count[b]);
+    }
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    ui::InvisibleButtonRaw(id, size);
+    bool changed = false;
+    if (ImGui::IsItemActive()) {
+        const float x = (ImGui::GetIO().MousePos.x - at.x) / size.x;
+        const float to = std::clamp(lo + x * (hi - lo), v_min, v_max);
+        changed = to != *v;
+        *v = to;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y),
+                      ImGui::GetColorU32(ImGuiCol_FrameBg), ImGui::GetStyle().FrameRounding);
+    const float step = size.x / (float)kBins;
+    for (int b = 0; b < kBins && top > 0; b++) {
+        if (count[b] == 0) continue;
+        const float mid = lo + ((float)b + 0.5f) / kBins * (hi - lo);
+        const float tall = std::max(px(2.0f), size.y * (float)count[b] / (float)top);
+        const ImU32 c = ink(mid);
+        dl->AddRectFilled(ImVec2(at.x + step * (float)b, at.y + size.y - tall),
+                          ImVec2(at.x + step * (float)b + std::max(step - 1.0f, 1.0f),
+                                 at.y + size.y),
+                          (mid < *v) != cut_above ? (c & 0x00FFFFFF) | 0x50000000 : c);
+    }
+    const float x = at.x + (*v - lo) / (hi - lo) * size.x;
+    dl->AddLine(ImVec2(x, at.y), ImVec2(x, at.y + size.y),
+                ImGui::GetColorU32(ImGuiCol_Text), px(2.0f));
+    return changed;
+}
+
+}  // namespace
+
+// Every frame the run chose, input by input, under the settings that decide
+// which are left out. The picture follows the settings as they are moved: each
+// pick's measurements are held, so another threshold is a recount, not a run.
+void GuiApp::draw_sharpness_view(float h) {
+    const float y0 = ImGui::GetCursorPosY();
+    app::PrepJob& prep = _sfm_job.prep;
+    const PickStyle style{kErr, kWarn, kOk, prep.blur_px};
+    const std::vector<std::string> names = _picks.names();
+    // What is shown is what pressing Update would leave: the run's own
+    // verdicts when it would change nothing, the frames the dataset has
+    // sorted again when it would sort, every frame when it makes them again.
+    const bool reviewing = _sfm.reviewing();
+    const StepPlan& frames = dataset_plan()[app::Step::Frames];
+    const bool settled = !reviewing && !dataset_busy() && frames.act == Act::Reuse;
+    const app::PickRule rule = app::pick_rule(prep);
+    // Walked again only when the sheet or something the walk reads moves.
+    char key[160];
+    std::snprintf(key, sizeof key, "%llu %d %d %d %g %d %d",
+                  (unsigned long long)_picks.version(), settled, frames.sort, reviewing,
+                  rule.max_blur, rule.neighbour, rule.similar_bits);
+    if (_pick_walk.key != key) {
+        _pick_walk = PickWalk{};
+        _pick_walk.key = key;
+        _pick_walk.rows.resize(names.size());
+        for (size_t ri = 0; ri < names.size(); ri++) {
+            std::vector<app::Pick>& row = _pick_walk.rows[ri] = _picks.picks(ri);
+            // Left out as the frames were made: it has no camera, so a sort
+            // neither judges it nor brings it back.
+            const bool in_place = _picks.in_place(ri);
+            const auto as_run = [&](const app::Pick& p) {
+                return settled && (!frames.sort || (!in_place && p.verdict != app::PickVerdict::Kept));
+            };
+            std::vector<app::Pick> walked;
+            for (const app::Pick& p : row)
+                if (!as_run(p)) walked.push_back(p);
+            app::PickRule r = app::whole_capture(rule, walked);
+            for (size_t i = 0; i < row.size(); i++) {
+                app::Pick& p = row[i];
+                const app::PickVerdict ran = p.verdict;
+                if (as_run(p)) {
+                    p.as_run = true;
+                } else {
+                    p.dist = r.distance(p.hash);
+                    p.as_run = r.judge(p) == ran;
+                }
+                _pick_walk.differs = _pick_walk.differs || !p.as_run;
+                if (p.blur >= 0.0f) _pick_walk.blurs.push_back(p.blur);
+                if (i == 0) continue;
+                // Against the frame before it, whatever was kept: what the
+                // histogram shows must not move when its own threshold does.
+                int bits = 0;
+                for (uint64_t x = row[i].hash ^ row[i - 1].hash; x; x &= x - 1) bits++;
+                _pick_walk.steps.push_back((float)bits);
+            }
+        }
+    }
+    const std::vector<std::vector<app::Pick>>& rows = _pick_walk.rows;
+    const std::vector<float>& moved = _pick_walk.blurs;
+    const std::vector<float>& steps = _pick_walk.steps;
+    const bool differs = _pick_walk.differs;
+
+    // ---- the settings, which stay put while the frames scroll under them
+    const bool locked = dataset_locked(Stage::Frames) && !reviewing;
+    if (reviewing) {
+        if (ui::Button(dmsg::review_continue)) continue_frame_review();
+        ImGui::SameLine();
+        ui::TextColoredWrapped(kWarn, dmsg::review_hint);
+    }
+    ImGui::BeginDisabled(locked);
+    ui::Checkbox(dmsg::skip_blurry, &prep.skip_blurry);
+    ui::help_on_hover(dmsg::skip_blurry_help);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!prep.skip_blurry);
+    ui::Checkbox(dmsg::blur_neighbour, &prep.blur_neighbour);
+    ui::help_on_hover(dmsg::blur_neighbour_help);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::EndDisabled();
+    ui::Checkbox(dmsg::scan_show_pictures, &_picks_pictures);
+    if (_picks_pictures) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(px(140.0f));
+        ui::SliderFloat(dmsg::scan_picture_size, &_picks_size, 24.0f, 256.0f, "%.0f");
+    }
+    ImGui::BeginDisabled(locked);
+    const float half =
+        (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    const ImVec2 bars(std::max(px(120.0f), half), px(44.0f));
+    char value[32];
+    ImGui::BeginGroup();
+    ImGui::BeginDisabled(!prep.skip_blurry);
+    ui::Text(dmsg::blur_px);
+    ui::help_on_hover(dmsg::blur_px_help);
+    ImGui::SameLine();
+    std::snprintf(value, sizeof value, "%.0f px", prep.blur_px);
+    ui::TextDisabledRaw(value);
+    histogram_slider("##blurhist", moved, 0.0f, 40.0f, &prep.blur_px, 1.0f, 40.0f, bars,
+                     /*cut_above=*/true,
+                     [&](float blur) { return PickSheetView::colour(style, blur); });
+    // Whole pixels: a finer threshold than the measurement means nothing, and
+    // every other value is one more "made with other settings" in the plan.
+    prep.blur_px = std::round(prep.blur_px);
+    ImGui::EndDisabled();
+    ImGui::EndGroup();
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    ImGui::BeginDisabled(!prep.skip_blurry);
+    ui::Text(dmsg::similar_bits);
+    ui::help_on_hover(dmsg::similar_bits_help);
+    ImGui::SameLine();
+    std::snprintf(value, sizeof value, "%d", prep.similar_bits);
+    ui::TextDisabledRaw(value);
+    float similar = (float)prep.similar_bits;
+    const ImU32 plain = ImGui::GetColorU32(ImGuiCol_PlotHistogram);
+    if (histogram_slider("##similarhist", steps, 0.0f, 40.0f, &similar, 0.0f, 32.0f, bars,
+                         /*cut_above=*/false, [plain](float) { return plain; }))
+        prep.similar_bits = (int)std::lround(similar);
+    ImGui::EndDisabled();
+    ImGui::EndGroup();
+    ImGui::EndDisabled();
+
+    if (!prep.skip_blurry || moved.empty()) ui::TextDisabledWrapped(dmsg::blur_off_hint);
+    if (differs && !dataset_busy()) {
+        // The same button as the form's, where the settings were moved.
+        ImGui::BeginDisabled(native_work_busy() || _batch_active);
+        if (ui::Button(dmsg::sharpness_apply)) start_dataset_job();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ui::TextColoredWrapped(kWarn, dmsg::sharpness_preview);
+    }
+
+    const float rest = std::max(px(60.0f), h - (ImGui::GetCursorPosY() - y0));
+    if (_picks_view.viewing() && _picks_view.open_row() < rows.size()) {
+        _picks_view.draw_viewer(_picks, rows[_picks_view.open_row()],
+                                ImVec2(ImGui::GetContentRegionAvail().x, rest), style);
+        return;
+    }
+    ImGui::BeginChild("##sharpview", ImVec2(0, rest));
+    const float wheel = ImGui::GetIO().MouseWheel;
+    if (ImGui::IsWindowHovered() && ImGui::GetIO().KeyCtrl && wheel != 0.0f) {
+        _picks_pictures = true;
+        _picks_size = std::clamp(_picks_size * std::pow(1.15f, wheel), 24.0f, 256.0f);
+    }
+    for (size_t ri = 0; ri < names.size(); ri++) {
+        if (rows[ri].empty()) continue;
+        long long kept = 0, blurry = 0;
+        for (const app::Pick& p : rows[ri]) {
+            kept += p.verdict == app::PickVerdict::Kept ? 1 : 0;
+            blurry += p.verdict == app::PickVerdict::Blurry ? 1 : 0;
+        }
+        ui::Text(dmsg::sharpness_counts,
+                 {names[ri], kept, blurry, (long long)rows[ri].size() - kept - blurry});
+        const float w = ImGui::GetContentRegionAvail().x;
+        if (w < px(48.0f)) break;
+        _picks_view.draw(_picks, ri, rows[ri], w,
+                         _picks_pictures ? px(_picks_size) : 0.0f, style);
+        ImGui::Spacing();
+    }
+    ImGui::EndChild();
+}
+
 // Which of the three previews the running step implies. Frames, masks and
 // feature extraction all show pictures, so they share one.
 int GuiApp::preview_for_stage() {
@@ -8815,11 +10996,15 @@ int GuiApp::preview_for_stage() {
     switch (dataset_steps()->current()) {
         // Nothing is written while the motion is being measured, so the reel
         // has nothing to show and the curves have everything.
-        case Stage::Frames:    return dataset_steps()->scanning() ? 6 : 0;
+        case Stage::Frames:
+            if (_sfm.reviewing()) return 7;
+            return dataset_steps()->scanning() ? 6 : 0;
         case Stage::Masks:     return 1;
         case Stage::Features:  return 2;
         case Stage::Matching:  return 3;
+        case Stage::Align:
         case Stage::Geometry:  return 5;
+        case Stage::Dense:     return 4;
         case Stage::Mapping:
         case Stage::Finishing: return 4;
     }
@@ -8897,9 +11082,6 @@ void GuiApp::poll_sfm_progress() {
         progress_dir = _sfm.progress_dir();
         thumbs_dir = _sfm.thumbs_dir();
     }
-    const bool scheduled_sfm = scheduled_dataset_pending() && scheduled &&
-                               scheduled->phase == "sfm" &&
-                               scheduled_prep_ready;
     if (scheduled) {
         const bool sfm_completed = std::any_of(
             scheduled->phases.begin(), scheduled->phases.end(),
@@ -8935,10 +11117,10 @@ void GuiApp::poll_sfm_progress() {
                                         ? StageStatus::Done : StageStatus::Failed);
     }
 
-    // The frames of the extraction step are shown by whoever writes them; the
-    // features are read off disk, which is what this watcher is for.
-    if (scheduled_sfm ||
-        (dataset_busy() && dataset_steps()->current() == Stage::Features))
+    // Reused features still populate the reel when a run skips extraction.
+    const Stage stage = dataset_steps()->current();
+    const bool preparing = dataset_busy() && (stage == Stage::Frames || stage == Stage::Masks);
+    if (!preparing)
         _features.start(image_dir, mask_dir, features_dir, &_film_features,
                         thumbs_dir, mask_flipped);
     _pairs_view.configure(image_dir, mask_dir, features_dir, matches_path,
@@ -8950,13 +11132,21 @@ void GuiApp::poll_sfm_progress() {
     if (read_pair_matrix(progress_dir, _pairs_mtime, pm)) _matrix.set(pm);
     // matches.bin is the whole truth and outlives the live file, which the run
     // deletes with the rest of the intermediates.
-    if (!dataset_busy() &&
+    const bool mapping = !preparing && stage != Stage::Features && stage != Stage::Matching;
+    if ((!dataset_busy() || mapping) &&
         read_pair_matrix_from_matches(matches_path, _matches_mtime, pm))
         _matrix.set(pm);
 
     LiveModel lm;
     if (read_live_model(progress_dir, _model_mtime, lm)) {
         _live_model = std::move(lm);
+    #if 1
+        // The mapper's frame is the seed pair's, upside down as often as not:
+        // navigate about the cameras' up until the model is levelled.
+        float up[3] = {0, 0, 1};
+        if (!_live_model.ds.gauge_oriented) snapshot_up(_live_model, up);
+        _model_view.set_nav_up(up);
+    #endif
         // The mapper's own output is a wall of per-registration detail, so the
         // default log used to go quiet for the longest step. These are the
         // model in hand, not the bar -- a seed retry starts one over.
@@ -8990,6 +11180,9 @@ void GuiApp::reset_dataset_preview(bool sweep) {
     _live_model = LiveModel{};
     _matrix.clear();
     _matrix.destroy_gl();
+    // _picks stays: a run that keeps the frames keeps what was measured on
+    // them (launch_dataset_job drops it when it is another folder's).
+    _picks_view.destroy_gl();
     _pairs_view.clear();
     _pairs_view.destroy_gl();
     for (FilmReel* f : {&_film_frames, &_film_masks, &_film_features,
@@ -8997,12 +11190,17 @@ void GuiApp::reset_dataset_preview(bool sweep) {
         f->clear();
         f->destroy_gl();
     }
-    _model_mtime = _pairs_mtime = _matches_mtime = _scheduled_status_mtime = 0;
+    _model_mtime = _pairs_mtime = _matches_mtime = _scheduled_status_mtime = _dense_model_mtime = 0;
     _scheduled_mask_job_id.clear();
     _scheduled_mask_flipped = false;
     _scheduled_steps.reset();
     _scheduled_preview_attempt.clear();
     _scheduled_preview_ready = false;
+    _dense_model_read = {};
+    _dense_preview_error.clear();
+    _dense_polled_at = -1.0;
+    _dense_refresh_seconds = 0.5;
+    _dense_live = false;
     _preview_tab = -1;
     _preview_last_stage = -1;
 }
@@ -9010,7 +11208,7 @@ void GuiApp::reset_dataset_preview(bool sweep) {
 bool GuiApp::preview_has_content() const {
     return _film_frames.has_frames() || _film_masks.has_frames() ||
            _film_features.has_frames() || !_matrix.empty() || _model_attached ||
-           _film_geometry.has_frames();
+           _film_geometry.has_frames() || (_picks.any() && _picks_workspace == _workspace);
 }
 
 // The frames / match map / model area. Which one it shows follows the running
@@ -9021,47 +11219,53 @@ bool GuiApp::preview_has_content() const {
 // needs; a column of its own hands its own height down instead.
 void GuiApp::draw_dataset_preview(float height) {
     // Null where the view is not a reel: the match map, the model, the motion.
-    FilmReel* reels[7] = {&_film_frames, &_film_masks, &_film_features,
-                          nullptr, nullptr, &_film_geometry, nullptr};
-    const bool avail[7] = {_film_frames.has_frames(), _film_masks.has_frames(),
+    FilmReel* reels[8] = {&_film_frames, &_film_masks, &_film_features,
+                          nullptr, nullptr, &_film_geometry, nullptr, nullptr};
+    const bool avail[8] = {_film_frames.has_frames(), _film_masks.has_frames(),
                            _film_features.has_frames(), !_matrix.empty(),
                            _model_attached, _film_geometry.has_frames(),
-                           !dataset_steps()->scan().empty()};
+                           !dataset_steps()->scan().empty(),
+                           _picks.any() && _picks_workspace == _workspace};
     bool any_avail = false;
     for (bool v : avail) any_avail = any_avail || v;
-    if (!any_avail) return;
+    if (!any_avail && _dense_preview_error.empty() && !_dense_live) return;
 
-    if (ui::Checkbox(dmsg::show_run_preview, &_show_preview)) save_settings();
+    ImGui::SameLine();
+    if (ui::Checkbox(dmsg::show_run_preview, &_show_preview)) {
+        _dense_polled_at = -1.0;
+        _dense_refresh_seconds = 0.5;
+        _dense_preview_error.clear();
+        if (!_show_preview && (_dense_live || _dense_model_mtime != 0)) {
+            _dense_live = true;
+            _model_view.detach(); _model_view.destroy_gl();
+            _live_model = LiveModel{}; _model_attached = false;
+            _dense_model_mtime = 0;
+        }
+        save_settings();
+    }
     ui::help_on_hover(dmsg::show_run_preview_help);
     if (!_show_preview) return;
+    if (!_dense_preview_error.empty()) {
+        ui::TextWrapped(spirula::i18n::msg::dense::preview_paused, {_dense_preview_error});
+        ui::help_on_hover(spirula::i18n::msg::dense::live_phase_help);
+    }
 
+    // The run has stopped to be looked at: a view pinned earlier gives way.
+    if (_sfm.reviewing() && !_was_reviewing) _preview_tab = -1;
+    _was_reviewing = _sfm.reviewing();
     const int implied = preview_for_stage();
     if (dataset_busy() && implied >= 0) _preview_last_stage = implied;
-    int tab = _preview_tab >= 0 ? _preview_tab : (implied >= 0 ? implied : 0);
-    if (!avail[tab]) {
-        for (int i = 0; i < 7; i++)
-            if (avail[i]) { tab = i; break; }
-    }
-
-    const Msg* names[7] = {&dmsg::view_frames, &dmsg::view_masks,
+    const Msg* names[8] = {&dmsg::view_frames, &dmsg::view_masks,
                            &dmsg::view_features, &dmsg::view_matrix,
                            &dmsg::view_model, &dmsg::view_geometry,
-                           &dmsg::view_motion};
-    bool first = true;
-    for (int i = 0; i < 7; i++) {
-        if (!avail[i]) continue;
-        if (!first) ImGui::SameLine();
-        first = false;
-        if (ui::RadioButton(*names[i], tab == i)) {
-            tab = i;
-            // Picking one pins it: following the run is the default, not the
-            // rule, and a user who opened the match map to look at a seam
-            // should not lose it the moment mapping starts.
-            _preview_tab = i;
-        }
-    }
-    if (tab == 3) ui::help_on_hover(dmsg::matrix_help);
+                           &dmsg::view_motion, &dmsg::view_sharpness};
+    // In the order a run reaches them: the frames are sorted before anything
+    // is made from them.
+    const int order[8] = {0, 7, 6, 1, 2, 3, 4, 5};
+    const int tab = draw_view_tabs(names, avail, order, 8, implied, _preview_tab);
+    if (tab == 3) ui::help_on_hover(dmsg::matrix_help_edit, {dmsg::matrix_help.get()});
     if (tab == 6) ui::help_on_hover(dmsg::frame_spacing_help);
+    if (tab == 7) ui::help_on_hover(dmsg::sharpness_view_help);
 
     // In a column of its own the height is the column's; otherwise a splitter,
     // as the log has -- what any of these views is worth depends entirely on
@@ -9082,12 +11286,17 @@ void GuiApp::draw_dataset_preview(float height) {
                                     ImGui::GetCursorStartPos().y);
     }
 
-    if (reels[tab]) {
+    // -1 when only the dense live view is up and no tab has content yet.
+    if (tab >= 0 && reels[tab]) {
         reels[tab]->draw(h - px(8.0f));
         return;
     }
     if (tab == 6) {
         draw_scan_view(h - px(8.0f));
+        return;
+    }
+    if (tab == 7) {
+        draw_sharpness_view(h - px(8.0f));
         return;
     }
     if (tab == 3) {
@@ -9099,11 +11308,28 @@ void GuiApp::draw_dataset_preview(float height) {
         const float side =
             std::min(h - px(8.0f) - ImGui::GetTextLineHeightWithSpacing(),
                      avail > px(520.0f) ? avail * 0.5f : avail);
-        uint32_t a = 0, b = 0;
+        PairBlock block;
         // Grouped so the pair view sits beside the map rather than beside the
         // legend under it.
         ImGui::BeginGroup();
-        if (_matrix.draw(side, a, b)) _pairs_view.show(a, b);
+        const bool over = _matrix.draw(side, block);
+        if (over) _pairs_view.show(block);
+        // Editing the matches is for the rare capture that needs it, so it
+        // is on the map's context menu rather than a button under it.
+        if (over && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
+            ImGui::OpenPopup("##matrixmenu");
+        if (ImGui::BeginPopup("##matrixmenu")) {
+            std::error_code ec;
+            const std::string matches = _sfm.matches_path();
+            const bool can = !dataset_busy() && !matches.empty() &&
+                             fs::exists(fs::u8path(matches), ec);
+            if (ui::MenuItem(dmsg::matrix_edit_matches, nullptr, false, can)) {
+                _matrix_editor.configure(_sfm.sfm_image_dir(), _sfm.sfm_mask_dir(),
+                                         _sfm.features_dir(), matches);
+                _matrix_editor.open();
+            }
+            ImGui::EndPopup();
+        }
         ImGui::EndGroup();
         const float rest = avail - side - ImGui::GetStyle().ItemSpacing.x;
         if (rest > px(160.0f)) {
@@ -9118,6 +11344,14 @@ void GuiApp::draw_dataset_preview(float height) {
     ui::Text(dmsg::model_live_counts,
              {(long long)_live_model.n_registered, (long long)_live_model.n_images,
               (long long)_live_model.n_points});
+    if (_live_model.provisional) {
+        ui::TextDisabledWrapped(spirula::i18n::msg::dense::provisional_preview);
+        ui::help_on_hover(spirula::i18n::msg::dense::live_phase_help);
+    }
+    if (_live_model.filtered) {
+        ui::TextDisabledWrapped(spirula::i18n::msg::dense::filtered_preview);
+        ui::help_on_hover(spirula::i18n::msg::dense::live_phase_help);
+    }
     if (_live_model.empty()) {
         ui::TextDisabledWrapped(dmsg::model_waiting);
         return;
@@ -9133,8 +11367,8 @@ void GuiApp::draw_dataset_preview(float height) {
 
 // Re-doing one step of what is already in the output folder, instead of the
 // whole run. The rules are probe_workspace's; this only names them.
-void GuiApp::draw_dataset_rerun(const WorkspaceState& prior) {
-    if (!prior.resumable() && !prior.model && !prior.geometry) return;
+void GuiApp::draw_dataset_rerun(const app::WorkspaceState& prior) {
+    if (!prior.resumable() && !prior.model && !prior.geometry && !prior.dense) return;
     if (!ui::CollapsingHeader(dmsg::rerun_section)) return;
     ImGui::Indent();
     ui::TextDisabledWrapped(dmsg::rerun_section_help);
@@ -9187,11 +11421,339 @@ void GuiApp::draw_dataset_rerun(const WorkspaceState& prior) {
         ui::help_on_hover_disabled(need_geom_model ? dmsg::geom_model_first
                                                    : dmsg::rerun_geometry_help);
     }
+    if (prior.dense) {
+        ImGui::SameLine();
+        const bool need_dense_model = dense_model_missing();
+        ImGui::BeginDisabled(!_dense.enable || need_dense_model);
+        if (ui::Button(spirula::i18n::msg::dense::rerun)) _redo_dense = go = true;
+        ImGui::EndDisabled();
+        ui::help_on_hover_disabled(need_dense_model ? spirula::i18n::msg::dense::model_first
+                                                    : spirula::i18n::msg::dense::rerun_help);
+    }
     ImGui::NewLine();
     ImGui::Unindent();
     // Every route but the last re-reconstructs: a model built from frames or
     // masks that have just been replaced describes neither.
     if (go) start_dataset_job();
+}
+
+GuiApp::DatasetFolders GuiApp::workspace_folders(const app::WorkspaceState& prior) const {
+    DatasetFolders f;
+    f.dir = _workspace;
+    f.image_dir = app::planned_image_dir(_sources, _workspace, _photo_import);
+    std::error_code ec;
+    if (prior.masks) {
+        // The run's own masks/, which every branch of DatasetPrep writes in
+        // the app's convention -- only a bundled folder is ever left flipped.
+        f.mask_dir = (fs::path(_workspace) / "masks").string();
+    } else if (prior.input_masks && _sources.size() == 1 && !_sources[0].is_video &&
+               _sources[0].packed_lenses == 0 && !_sources[0].heif) {
+        // Masks that came with the photos pair with them where they lie.
+        f.image_dir = fs::absolute(_sources[0].path, ec).string();
+        f.mask_dir = fs::absolute(_sources[0].mask_dir, ec).string();
+        f.mask_flipped = _flip_found_masks;
+    }
+    return f;
+}
+
+// The starting point count the automatic budget spreads from: the seed cloud's
+// PLY header when one is set, else the parsed dataset's points; -1 when unknown.
+int64_t GuiApp::starting_points() {
+    std::error_code ec;
+    const std::string seed = _cfg.seed_pointcloud.empty() && dense_cloud_present()
+        ? spirula::dense::artifact_files(_cfg.data).cloud.string()
+        : _cfg.seed_pointcloud == spirula::dense::kSparseSeed ? std::string() : _cfg.seed_pointcloud;
+    if (!seed.empty()) {
+        fs::path p = seed;
+        if (p.is_relative()) p = fs::path(_cfg.data) / p;
+        const auto time = fs::last_write_time(p, ec);
+        if (ec) return -1;
+        if (p.string() != _seed_count_path || time != _seed_count_time) {
+            _seed_count_path = p.string();
+            _seed_count_time = time;
+            _seed_count = -1;
+            std::ifstream in(p, std::ios::binary);
+            for (std::string line; std::getline(in, line) && line.rfind("end_header", 0) != 0;)
+                if (line.rfind("element vertex ", 0) == 0) _seed_count = std::atoll(line.c_str() + 15);
+        }
+        return _seed_count;
+    }
+    const auto ph = _runner.phase();
+    if (const auto* s = _runner.session();
+        s && (ph == TrainRunner::Phase::Ready || ph == TrainRunner::Phase::Training ||
+              ph == TrainRunner::Phase::Evaluating || ph == TrainRunner::Phase::Done))
+        return s->ds.points.num();
+    return -1;
+}
+
+void GuiApp::draw_splat_budget(float w) {
+    std::string& text = _cfg.progressive_splat_budget_schedule;
+    progressive::Setpoints stages;
+    try {
+        stages = _cfg.progressive_resolution_schedule.empty()
+            ? progressive::automatic_setpoints(_cfg.progressive_resolution_start,
+                                               _cfg.progressive_resolution_full_at, _cfg.num_iterations)
+            : progressive::parse_setpoints(_cfg.progressive_resolution_schedule);
+    } catch (const std::exception&) { return; }   // the resolution fields above show the error
+    const int64_t seed = starting_points();
+    const int64_t cap = std::max(1, _cfg.cap_max);
+
+    int mode = text.empty() ? 0 : 1;
+    ImGui::SetNextItemWidth(w);
+    if (ui::Combo(fld::progressive_splat_budget_mode, &mode,
+                  {&fld::progressive_splat_budget_auto, &fld::progressive_splat_budget_manual})) {
+        // Manual starts from the automatic values, so switching changes nothing yet.
+        text.clear();
+        if (mode == 1)
+            for (const auto& [step, splats] : progressive::automatic_budget(stages, std::max<int64_t>(seed, 0), cap))
+                text += (text.empty() ? "" : ", ") + std::to_string(splats);
+        _cfg_ui.touched.insert("progressive_splat_budget_schedule");
+    }
+    ui::help_on_hover(fld::progressive_splat_budget_help);
+
+    if (mode == 1 && text.find(':') != std::string::npos) {
+        // A step:splats schedule from the command line or an older config.
+        ImGui::SetNextItemWidth(w);
+        if (ui::InputText(fld::progressive_splat_budget_schedule, &text))
+            _cfg_ui.touched.insert("progressive_splat_budget_schedule");
+        ui::help_on_hover(fld::progressive_splat_budget_schedule_help);
+    } else if (mode == 1) {
+        std::vector<std::string> boxes(1);
+        for (char c : text) {
+            if (c == ',') boxes.emplace_back();
+            else boxes.back() += c;
+        }
+        boxes.resize(stages.size());
+        bool changed = false;
+        for (size_t k = 0; k < boxes.size(); ++k) {
+            const std::string label = stages[k].second > 1
+                ? i18n::format(fld::progressive_splat_budget_stage, {(long long)stages[k].second})
+                : fld::progressive_splat_budget_stage_full.get();
+            std::string box = boxes[k];
+            while (!box.empty() && box.front() == ' ') box.erase(box.begin());
+            ImGui::SetNextItemWidth(w);
+            if (ui::InputTextWithHintRaw((label + "##splat_budget" + std::to_string(k)).c_str(),
+                                         fld::progressive_splat_budget_hint, &box)) {
+                boxes[k] = box;
+                changed = true;
+            }
+            ui::help_on_hover(fld::progressive_splat_budget_schedule_help);
+        }
+        if (changed) {
+            std::string joined;
+            for (size_t k = 0; k < boxes.size(); ++k) {
+                std::string b = boxes[k];
+                while (!b.empty() && b.front() == ' ') b.erase(b.begin());
+                joined += (k ? ", " : "") + b;
+            }
+            // Never empty, or the mode would read as automatic.
+            text = joined.find_first_not_of(" ,") == std::string::npos && boxes.size() == 1 ? " " : joined;
+            _cfg_ui.touched.insert("progressive_splat_budget_schedule");
+        }
+    }
+
+    // What the run will follow, before it starts.
+    std::string plan;
+    try {
+        for (const auto& [step, splats] : progressive::resolve_budget(stages, text, std::max<int64_t>(seed, 0), cap))
+            plan += (plan.empty() ? "" : "  >  ") + format_count((double)splats);
+        plan = i18n::format(fld::progressive_splat_budget_plan, {plan});
+    } catch (const std::exception& e) {
+        plan = e.what();
+    }
+    ui::TextColoredWrappedRaw(kDim, plan);
+    if (mode == 0) {
+        if (seed >= 0)
+            ui::TextColoredWrappedRaw(kDim, i18n::format(fld::progressive_splat_budget_seed,
+                                                         {format_count((double)seed), format_count((double)cap)}));
+        else
+            ui::TextColoredWrappedRaw(kDim, fld::progressive_splat_budget_seed_unknown.get());
+    }
+}
+
+void GuiApp::draw_dataset_open_buttons(const DatasetFolders& f, bool model) {
+    if (model) {
+        if (ui::Button(dmsg::open_in_trainer)) {
+            if (training_busy()) {
+                _pending = Pending::OpenDataset;
+                _pending_path = f.dir;
+                _open_confirm = true;
+            } else {
+                open_dataset(f.dir, f.image_dir, f.mask_dir, f.mask_flipped,
+                             /*keep_log=*/true);
+            }
+        }
+        // Cleaning the seed cloud belongs here rather than after training: a
+        // floater removed now is one the run never fits to.
+        ImGui::SameLine();
+        if (ui::Button(emsg::sparse_edit)) {
+            _edit_after_open = true;
+            _sparse_edit_src = f;
+            request_open_splat(f.dir);
+        }
+        ui::help_on_hover(emsg::sparse_edit_help);
+        if (f.dir == _workspace && workspace_state().dense) {
+            ImGui::SameLine();
+            if (ui::Button(spirula::i18n::msg::dense::edit_cloud)) {
+                _edit_after_open = true;
+                _sparse_edit_src = f;
+                try { request_open_splat(spirula::dense::artifact_files(f.dir).cloud.string()); }
+                catch (const std::exception& e) { log(e.what()); }
+            }
+            ui::help_on_hover(spirula::i18n::msg::dense::edit_cloud_help);
+        }
+        ImGui::SameLine();
+        if (ui::Button(spirula::i18n::msg::partition::open_button)) open_partition_panel(f);
+        ui::help_on_hover(spirula::i18n::msg::partition::open_button_help);
+        ImGui::SameLine();
+        if (ui::Button(spirula::i18n::msg::roi::editor_button)) open_roi_editor(f.dir);
+        ui::help_on_hover(spirula::i18n::msg::roi::editor_button_help);
+    }
+    if (!f.mask_dir.empty()) {
+        if (model) ImGui::SameLine();
+        ImGui::BeginDisabled(dataset_busy() || native_work_busy());
+        if (ui::Button(mmsg::correct_masks)) {
+            // A run reports its folders as the config spells them: relative to
+            // the dataset, and empty for the parser's default.
+            TrainConfig stock;
+            auto under = [&](const std::string& d, const std::string& fallback) {
+                return (fs::path(f.dir) / (d.empty() ? fallback : d)).lexically_normal().string();
+            };
+            open_mask_editor(f.dir, under(f.image_dir, stock.image_dir),
+                             under(f.mask_dir, stock.mask_dir), f.mask_flipped);
+        }
+        ImGui::EndDisabled();
+        ui::help_on_hover(mmsg::correct_masks_help);
+    }
+}
+
+void GuiApp::open_partition_panel(const DatasetFolders& f) {
+    if (dataset_busy() || native_work_busy()) return;
+    PartitionPanel::Hooks hooks;
+    hooks.log = [this](const std::string& s) { log(s); };
+    hooks.open_splat = [this](const std::string& path) { request_open_splat(path); };
+    hooks.queue_batch = [this, f](const std::string& partition, int n) {
+        open_partition_queue(f, partition, n);
+        return 0;
+    };
+    hooks.open_batch = [this] {
+        if (!native_work_busy()) _screen = Screen::Batch;
+    };
+    _partition_panel.open(f.dir, std::move(hooks));
+}
+
+void GuiApp::open_roi_editor(const std::string& dataset, const std::string& file) {
+    // A reconstruction in flight is rewriting the model the editor would read.
+    if (dataset_busy()) return;
+    RoiEditor::Hooks hooks;
+    hooks.log = [this](const std::string& s) { log(s); };
+    // The training screen's preview shows the region the run would use, so a
+    // save re-reads it -- unless a run owns the session.
+    hooks.changed = [this](const std::string& ds) {
+        _roi_files_for.clear();
+        std::error_code ec;
+        const TrainRunner::Phase ph = _runner.phase();
+        if (!_cfg.data.empty() && fs::equivalent(ds, _cfg.data, ec) &&
+            (ph == TrainRunner::Phase::Ready || ph == TrainRunner::Phase::LoadError))
+            _parse_dirty = true;
+    };
+    _roi_editor.open(dataset, std::move(hooks), file);
+}
+
+// Which saved region the run trains in: the first by default, any other, or
+// none. What it writes is --roi-region's own spelling, so a batch row and the
+// command line read it the same way. Hidden until there is a region to choose.
+void GuiApp::draw_roi_row(bool busy) {
+    namespace roimsg = spirula::i18n::msg::roi;
+    if (_cfg.data.empty()) return;
+    if (_roi_files_for != _cfg.data) {
+        _roi_files_for = _cfg.data;
+        _roi_files = spirula::list_roi_files(_cfg.data);
+    }
+    const spirula::RoiChoice now = spirula::resolve_roi_setting(_cfg.roi_region, _cfg.data);
+    // A region given by path still shows, so it can be turned off.
+    if (_roi_files.empty() && now.path.empty()) return;
+    auto stem = [](const std::string& p) { return fs::path(p).stem().string(); };
+    const std::string shown = now.off ? std::string(roimsg::train_none.get()) : stem(now.path);
+    ui::Text(roimsg::train_label);
+    ui::help_on_hover(roimsg::train_help);
+    ImGui::BeginDisabled(busy);
+    const float edit_w = ImGui::CalcTextSize(roimsg::train_edit_region.get()).x +
+                         2 * ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(std::max(px(120.0f), ImGui::GetContentRegionAvail().x - edit_w - px(8.0f)));
+    std::string pick;
+    bool picked = false;
+    if (ui::BeginComboRaw("##roirow", shown.c_str())) {
+        _roi_files = spirula::list_roi_files(_cfg.data);
+        for (size_t i = 0; i < _roi_files.size(); i++) {
+            ImGui::PushID((int)i);
+            std::error_code ec;
+            const bool on = !now.off && fs::equivalent(now.path, _roi_files[i], ec);
+            if (ui::SelectableRaw(stem(_roi_files[i]), on) && !on) {
+                pick = "roi/" + fs::path(_roi_files[i]).filename().generic_string();
+                picked = true;
+            }
+            ImGui::PopID();
+        }
+        if (ui::Selectable(roimsg::train_none, now.off)) {
+            pick = "off";
+            picked = true;
+        }
+        ImGui::EndCombo();
+    }
+    if (picked && pick != _cfg.roi_region) {
+        _cfg.roi_region = pick;
+        _cfg_ui.touched.insert("roi_region");
+        _parse_dirty = true;
+    }
+    ImGui::SameLine();
+    if (ui::Button(roimsg::train_edit_region))
+        open_roi_editor(_cfg.data, !now.off && !now.path.empty() ? now.path : std::string());
+    ImGui::EndDisabled();
+}
+
+int GuiApp::add_batch_partition_rows(const DatasetFolders& f, const std::string& partition,
+                                     int num_parts) {
+    for (int k = 0; k < num_parts; k++) {
+        BatchRow r;
+        r.dataset = f.dir;
+        r.image_dir = f.image_dir;
+        r.mask_dir = f.mask_dir;
+        r.mask_flipped = f.mask_flipped;
+        r.partition = partition;
+        r.partition_part = k;
+        r.does(BatchStage::Train) = true;
+        r.runs.push_back(_pq.run);
+        _batch.push_back(std::move(r));
+    }
+    _batch_open_row = -1;
+    batch_edited();
+    return num_parts;
+}
+
+void GuiApp::open_mask_editor(const std::string& workspace, const std::string& image_dir,
+                              const std::string& mask_dir, bool mask_flipped) {
+    if (dataset_busy() || native_work_busy()) return;
+    close_native_previews();
+    _mask_editor.set_log([this](const std::string& s) { log(s); });
+    // The editor's own checkpoint, over the app's one download.
+    _mask_editor.set_model_picker([this] {
+        draw_mask_model_picker(_mask_editor_model_id, nullptr, _download,
+                               [this] { request_model_download(_mask_editor_model_id, ""); });
+    });
+    // SAM loads on the device every other inference user freezes, never nn's
+    // default; a failed freeze refuses the prompt with the same sentence.
+    _mask_editor.set_sam_device_gate([this](std::string& device, std::string& error) {
+        if (!freeze_native_device() || !reserve_foreground_device()) {
+            error = _native_device_error.empty() ? msg::no_device_found.get()
+                                                 : _native_device_error;
+            return false;
+        }
+        device = _native_device_uuid;
+        return true;
+    });
+    std::string err;
+    if (!_mask_editor.open(workspace, image_dir, mask_dir, mask_flipped, err)) log(err);
 }
 
 // ---------------------------------------------------------------------------
@@ -9208,20 +11770,23 @@ void GuiApp::reset_recon_options() {
     _sfm_job = SfmJob{};
     _colmap_job = ColmapJob{};
     _geometry = GeometryJob{};
+    _dense = DenseJob{};
+    _dense_config_error.clear();
     _sfm_job.image_gamut = gamut;
     _sfm_job.image_is_linear = linear;
     _sfm_job.keep_intermediate = keep;
-    for (PrepInput& s : _sources) {
-        s.camera_model = default_lens(s.path);
+    for (app::PrepInput& s : _sources) {
+        s.camera_model = default_lens(s);
         s.focal_factor = 0.0f;
-        for (SubCamera& sc : s.subcameras) {
+        for (app::SubCamera& sc : s.subcameras) {
             sc.camera_model = s.camera_model;
             sc.focal_factor = 0.0f;
         }
     }
     apply_capture_defaults(_sources, _sfm_job, _colmap_job);
     normalize_source_lenses(_sources, _sfm_job.camera_model);
-    _redo_frames = _redo_masks = _redo_model = _redo_geometry = false;
+    forget_redo_requests();
+    _keep_built = false;
     _resume = true;
     log(dmsg::reset_options_done.get());
 }
@@ -9276,7 +11841,7 @@ void GuiApp::draw_clear_project_modal() {
         reset_dataset_preview();
         for (const std::string& path : _clear_targets) {
             std::error_code ec;
-            fs::remove_all(path, ec);
+            fs::remove_all(spirula::long_path(path), ec);
             if (ec) log(i18n::format(dmsg::clear_project_failed,
                                      {path, ec.message()}));
         }
@@ -9328,49 +11893,362 @@ void GuiApp::draw_drop_intermediate_modal() {
     ImGui::EndPopup();
 }
 
-// Masks the reconstruction being kept has never seen. Adding them is minutes
-// and rebuilding with the masked feature points is the whole hour again; both
-// are what somebody means by the button, so it asks rather than choosing.
-void GuiApp::draw_mask_recon_modal() {
-    if (_mask_recon_open) {
-        ui::OpenPopup(dmsg::mask_recon_title);
-        _mask_recon_open = false;
-        _mask_recon_shown = true;
+// ---------------------------------------------------------------------------
+// What the run will reuse and redo
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const Msg& plan_step_name(app::Step s) {
+    switch (s) {
+        case app::Step::Frames:   return dmsg::step_frames;
+        case app::Step::Masks:    return dmsg::step_masks;
+        case app::Step::Model:    return dmsg::plan_step_model;
+        case app::Step::Geometry: return dmsg::view_geometry;
+        case app::Step::Dense: return spirula::i18n::msg::dense::title;
     }
-    if (!_mask_recon_shown) return;
-    if (!ui::BeginPopupModal(dmsg::mask_recon_title, nullptr,
+    return dmsg::step_frames;
+}
+
+const Msg& plan_state(const StepPlan& s) {
+    switch (s.act) {
+        case Act::None:  break;
+        case Act::Run:
+            if (s.why == Why::Resume) return dmsg::plan_finish;
+            return s.adds || s.why == Why::Unrecorded ? dmsg::plan_add : dmsg::plan_run;
+        case Act::Reuse:
+            if (s.sort) return dmsg::plan_sort;
+            if (s.why == Why::InDataset) return dmsg::plan_in_dataset;
+            if (s.why == Why::Unrecorded) return dmsg::plan_unrecorded;
+            return s.masks_changed ? dmsg::plan_reuse_masks_changed : dmsg::plan_reuse;
+        case Act::Keep:  return dmsg::plan_keep;
+        case Act::Redo:
+            switch (s.why) {
+                case Why::Requested: return dmsg::plan_redo_requested;
+                case Why::Frames:    return dmsg::plan_redo_frames;
+                case Why::Model:     return dmsg::plan_redo_model;
+                case Why::Features:  return dmsg::plan_redo_features;
+                case Why::Matches:   return dmsg::plan_redo_matches;
+                case Why::Masks:     return dmsg::plan_redo_masked;
+                case Why::Moved:     return dmsg::plan_redo_moved;
+                case Why::Stale:     return dmsg::plan_redo_stale;
+                default:             return dmsg::plan_redo_settings;
+            }
+    }
+    return dmsg::plan_reuse;
+}
+
+const Msg& plan_part_name(ModelPart p) {
+    switch (p) {
+        case ModelPart::Features: return dmsg::plan_part_features;
+        case ModelPart::Matching: return dmsg::step_matching;
+        case ModelPart::Mapping:  return dmsg::plan_part_mapping;
+        case ModelPart::Align:    return dmsg::plan_part_align;
+    }
+    return dmsg::plan_part_features;
+}
+
+// A stage `spirula sfm` decides by its own signature, with no record of ours
+// to predict it from.
+const Msg& plan_part_state(const StepPlan& s) {
+    if (s.act == Act::Reuse && s.why == Why::Unrecorded) return dmsg::plan_reuse_if_same;
+    return plan_state(s);
+}
+
+const Msg& plan_lock_text(Lock l) {
+    switch (l) {
+        case Lock::None:
+        case Lock::Nothing:  break;
+        case Lock::Frames:   return dmsg::plan_lock_frames;
+        case Lock::Frontend: return dmsg::plan_lock_frontend;
+        case Lock::Before:   return dmsg::plan_lock_before;
+        case Lock::Lens:     return dmsg::plan_lock_lens;
+        case Lock::Always:   return dmsg::plan_lock_mapping;
+    }
+    return dmsg::plan_lock_nothing;
+}
+
+// Worth a line each only when they do not all just run.
+bool plan_parts_shown(const DatasetPlan& plan) {
+    for (const StepPlan& s : plan.parts)
+        if (s.act != Act::None && !(s.act == Act::Run && s.why == Why::None)) return true;
+    return false;
+}
+
+ImVec4 plan_color(const StepPlan& s) {
+    if (s.act == Act::Redo || s.act == Act::Keep || s.sort) return kWarn;
+    if (s.act == Act::Run) return kOk;
+    return kDim;
+}
+
+// The panel's own label for a setting where it has one; the identifier
+// otherwise, which is what the record spells.
+std::string plan_key_label(const std::string& key) {
+    static const std::pair<const char*, const Msg*> labels[] = {
+        {"quality", &dmsg::quality}, {"lens", &dmsg::camera_lens},
+        {"camera_mode", &dmsg::camera_sharing}, {"pairs", &dmsg::image_matching},
+        {"data_type", &dmsg::capture_type}, {"features", &dmsg::features},
+        {"mapper", &dmsg::mapper_schedule}, {"loop_closure", &dmsg::loop_closure},
+        {"prefilter_sequential", &dmsg::prefilter_sequential},
+        {"overlap", &dmsg::sequential_overlap}, {"focal_px", &dmsg::initial_focal_px},
+        {"distortion_refine", &dmsg::sfm_distortion_refinement},
+        {"final_free_rig", &dmsg::sfm_final_free_rig},
+        {"max_features", &dmsg::max_features_auto},
+        {"max_image_size", &dmsg::max_image_size_auto},
+        {"sensor_gauge", &dmsg::sfm_sensor_gauge}, {"metric_gps", &dmsg::sfm_metric_gps},
+        {"exif_attitude", &dmsg::sfm_exif_attitude},
+        {"masks_for_features", &dmsg::mask_for_features},
+        {"decoder", &dmsg::use_ffmpeg}, {"adaptive_fps", &dmsg::adaptive_fps},
+        {"adaptive_range", &dmsg::adaptive_range},
+        {"sharp_window", &dmsg::sharpness_window}, {"sync_tracks", &dmsg::sync_lenses},
+        {"skip_blurry", &dmsg::skip_blurry}, {"blur_px", &dmsg::blur_px},
+        {"blur_neighbour", &dmsg::blur_neighbour},
+        {"similar_bits", &dmsg::similar_bits},
+        {"pano_size", &dmsg::pano360_size}, {"mask_max_size", &dmsg::mask_max_size},
+        {"mask_nms", &dmsg::mask_nms}, {"mask_detect_every", &dmsg::mask_detect_every},
+        {"mask_memory_frames", &dmsg::mask_memory_frames},
+        {"mask_prompt", &dmsg::mask_what_to_remove},
+        {"mask_negative_prompt", &dmsg::mask_but_keep},
+        {"feature_prompt", &dmsg::mask_features_only},
+        {"mask_threshold", &dmsg::mask_threshold}, {"geometry_model", &dmsg::geom_model},
+        {"geometry_max_size", &dmsg::geom_max_size},
+        {"geometry_tokens", &dmsg::geom_num_tokens},
+        {"jpeg_quality", &dmsg::geom_jpeg_quality}, {"clip", &svmsg::plan_clip},
+    };
+    for (const auto& [k, m] : labels)
+        if (key == k) return m->get();
+    return key;
+}
+
+std::string plan_change_text(const FieldChange& c) {
+    auto shown = [](const std::string& v) {
+        if (v.empty()) return std::string("-");
+        return v[0] == '#' ? std::string("#") : v;
+    };
+    std::string out = plan_key_label(c.key);
+    if (!c.scope.empty() && c.scope != ".") out += " (" + c.scope + ")";
+    return out + ": " + shown(c.was) + " → " + shown(c.now);
+}
+
+void plan_changes_tooltip(const StepPlan& s) {
+    if (s.changes.empty() || !ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) ||
+        !ImGui::BeginTooltip())
+        return;
+    for (const FieldChange& c : s.changes) ui::TextRaw(plan_change_text(c));
+    ImGui::EndTooltip();
+}
+
+}  // namespace
+
+void GuiApp::draw_dataset_plan(const DatasetPlan& plan) {
+    // Its own ground, or it reads as the end of the form scrolled above it.
+    ImVec4 bg = ImGui::GetStyleColorVec4(ImGuiCol_FrameBg);
+    bg.w *= 0.5f;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(10.0f), px(6.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, px(4.0f));
+    ImGui::BeginChild("##dsplan", ImVec2(0, 0),
+                      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
+
+    const bool parts = plan_parts_shown(plan);
+    const float indent = ImGui::GetStyle().IndentSpacing;
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    // A stage's checkbox, frameless so its row keeps the height of the others.
+    const float box = ImGui::GetFontSize() + spacing;
+    float label_w = 0.0f;
+    for (int k = 0; k < app::kNumSteps; k++)
+        label_w = std::max(label_w, ImGui::CalcTextSize(plan_step_name((app::Step)k).get()).x);
+    for (int k = 0; parts && k < kNumModelParts; k++)
+        label_w = std::max(label_w, indent + box + ImGui::CalcTextSize(
+                                                       plan_part_name((ModelPart)k).get()).x);
+    const float state_x = ImGui::GetCursorPosX() + label_w + spacing * 2.0f;
+    bool differs = false;
+    auto state = [&](const Msg& text, const StepPlan& sp, bool first_change) {
+        ImGui::SameLine(state_x);
+        ui::TextColored(plan_color(sp), text);
+        plan_changes_tooltip(sp);
+        differs = differs || !sp.changes.empty();
+        if (!first_change || sp.changes.empty()) return;
+        std::string first = plan_change_text(sp.changes[0]);
+        if (sp.changes.size() > 1)
+            first += "  (+" + std::to_string(sp.changes.size() - 1) + ")";
+        ImGui::SameLine();
+        ui::TextDisabledRaw(first);
+        plan_changes_tooltip(sp);
+    };
+    // Ticked, the stage runs; what the plan would do, until the user says.
+    auto stage = [&](ModelPart part, const StepPlan& sp) {
+        ImGui::PushID((int)part);
+        ImGui::Indent(indent);
+        bool run = makes(sp.act);
+        ImGui::BeginDisabled(sp.lock != Lock::None);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+        if (ui::CheckboxRaw("##run", &run)) {
+            if (_part_choice_for != _workspace) {
+                std::fill(std::begin(_part_choice), std::end(_part_choice), PartChoice::Auto);
+                _part_choice_for = _workspace;
+            }
+            _part_choice[(int)part] = run ? PartChoice::Run : PartChoice::Keep;
+        }
+        ImGui::PopStyleVar();
+        ImGui::EndDisabled();
+        if (sp.lock == Lock::None) ui::help_on_hover(dmsg::plan_part_toggle_help);
+        else ui::help_on_hover_disabled(plan_lock_text(sp.lock));
+        ImGui::SameLine();
+        ui::TextDisabled(plan_part_name(part));
+        ImGui::Unindent(indent);
+        state(plan_part_state(sp), sp, true);
+        ImGui::PopID();
+    };
+    for (int k = 0; k < app::kNumSteps; k++) {
+        const app::Step step = (app::Step)k;
+        const StepPlan& sp = plan[step];
+        if (sp.act == Act::None) continue;
+        // Split, each stage names the settings that reach it instead.
+        const bool split = step == app::Step::Model && parts;
+        ui::TextDisabled(plan_step_name(step));
+        state(plan_state(sp), sp, !split || !makes(sp.act));
+        for (int q = 0; split && q < kNumModelParts; q++)
+            if (plan[(ModelPart)q].act != Act::None) stage((ModelPart)q, plan[(ModelPart)q]);
+    }
+    const bool keeping = _keep_built && _keep_built_for == _workspace;
+    if (plan.ask() || keeping) {
+        bool keep = keeping;
+        ImGui::BeginDisabled(!plan[app::Step::Frames].can_keep);
+        if (ui::Checkbox(dmsg::plan_keep_built, &keep)) {
+            _keep_built = keep;
+            _keep_built_for = _workspace;
+        }
+        ImGui::EndDisabled();
+        if (plan[app::Step::Frames].can_keep) ui::help_on_hover(dmsg::plan_keep_built_help);
+        else ui::help_on_hover_disabled(dmsg::rerun_frames);
+    }
+    if (differs && _ws_record.settings.is_object()) {
+        if (ui::SmallButton(dmsg::plan_use_record)) restore_from_record(true);
+        ui::help_on_hover(dmsg::plan_use_record_help);
+    }
+    ImGui::EndChild();
+}
+
+// Making again what the user did not ask to: the frames, or the hour the
+// reconstruction took. Named step by step, with what changed, before it starts.
+void GuiApp::draw_rebuild_confirm_modal() {
+    if (_rebuild_open) {
+        ui::OpenPopup(dmsg::rebuild_title);
+        _rebuild_open = false;
+        _rebuild_shown = true;
+    }
+    if (!_rebuild_shown) return;
+    if (!ui::BeginPopupModal(dmsg::rebuild_title, nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize)) {
-        _mask_recon_shown = false;
+        _rebuild_shown = false;
         return;
     }
-    ImGui::PushTextWrapPos(px(460.0f));
-    ui::Text(dmsg::mask_recon_confirm, {_workspace});
+    ImGui::PushTextWrapPos(px(520.0f));
+    ui::Text(dmsg::rebuild_confirm, {_workspace});
+    ImGui::Spacing();
+    for (int k = 0; k < app::kNumSteps; k++) {
+        const StepPlan& sp = _rebuild_plan[(app::Step)k];
+        if (!sp.ask) continue;
+        ui::TextColored(kWarn, plan_step_name((app::Step)k));
+        ImGui::Indent();
+        ui::Text(plan_state(sp));
+        for (size_t c = 0; c < sp.changes.size() && c < 12; c++)
+            ui::TextDisabledRaw(plan_change_text(sp.changes[c]));
+        if (sp.changes.size() > 12) ui::TextDisabledRaw("...");
+        ImGui::Unindent();
+    }
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
 
     bool go = false;
-    if (ui::Button(dmsg::mask_recon_rebuild, ImVec2(px(220.0f), 0))) {
-        _redo_model = go = true;
-    }
-    ImGui::SameLine();
-    if (ui::Button(dmsg::mask_recon_masks_only, ImVec2(px(220.0f), 0))) {
-        // Answered for good rather than per run: the checkbox now shows what
-        // was decided here, and the question does not come back.
-        _mask_features = false;
+    if (ui::Button(dmsg::rebuild_go, ImVec2(px(170.0f), 0))) {
+        _keep_built = false;
+        _keep_built_for.clear();
+        if (!_rebuild_plan[app::Step::Frames].can_keep) _redo_frames = true;
         go = true;
     }
-    ui::help_on_hover(dmsg::mask_recon_masks_only_help);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!_rebuild_plan[app::Step::Frames].can_keep);
+    if (ui::Button(dmsg::rebuild_keep, ImVec2(px(240.0f), 0))) {
+        _keep_built = true;
+        _keep_built_for = _workspace;
+        go = true;
+    }
+    ImGui::EndDisabled();
+    if (_rebuild_plan[app::Step::Frames].can_keep) ui::help_on_hover(dmsg::plan_keep_built_help);
+    else ui::help_on_hover_disabled(dmsg::rerun_frames);
     ImGui::SameLine();
     if (ui::Button(dmsg::cancel, ImVec2(px(120.0f), 0))) {
-        _mask_recon_shown = false;
+        _rebuild_shown = false;
         ImGui::CloseCurrentPopup();
     }
     if (go) {
-        _mask_recon_shown = false;
+        _rebuild_shown = false;
         ImGui::CloseCurrentPopup();
         launch_dataset_job();
     }
     ImGui::EndPopup();
+}
+
+void GuiApp::restore_from_record(bool announce) {
+    if (_workspace.empty() || native_work_busy()) return;
+    app::DatasetRecord rec = app::read_dataset_record(_workspace);
+    DatasetSettings s = capture_dataset_settings();
+    if (rec.settings.is_object()) {
+        // A record is written by whichever build ran last; one it cannot
+        // read is reported, never a reason to close the application.
+        try {
+            read_dataset_settings_json(rec.settings, s);
+        } catch (const std::exception& e) {
+            log(i18n::format(dmsg::log_settings_unreadable, {_workspace, e.what()}));
+            return;
+        }
+    } else {
+        // A folder from before the record: what its stamps still say.
+        rec = read_legacy_settings(_workspace, s.sfm, s.colmap_engine);
+        if (!rec.present) return;
+    }
+    apply_dataset_settings(s);
+    restore_record_rows(rec);
+    // What the picker last applied no longer describes the panel, and a
+    // built-in left armed would be put back over it by the next probe.
+    _ds_presets.file.clear();
+    _ds_presets.builtin.clear();
+    _ds_presets.display.clear();
+    _ds_presets.desc.clear();
+    _ds_presets.msg_err = false;
+    _ds_presets.msg = i18n::format(dmsg::log_settings_restored, {_workspace});
+    _keep_built = false;
+    _ws_state_at = -1.0;
+    if (announce) log(_ds_presets.msg);
+}
+
+void GuiApp::forget_redo_requests() {
+    _redo_frames = _redo_masks = _redo_model = _redo_geometry = _redo_dense = false;
+    std::fill(std::begin(_part_choice), std::end(_part_choice), PartChoice::Auto);
+}
+
+void GuiApp::restore_record_rows(const app::DatasetRecord& rec) {
+    app::PrepJob job = _sfm_job.prep;
+    job.inputs = _sources;
+    job.workspace = _workspace;
+    job.photo_import = _photo_import;
+    job.mask_clicks = _mask.clicks;
+    restore_record_inputs(rec, job, _sfm_job.camera_model);
+    _sources = job.inputs;
+    if (!job.mask_clicks.empty()) {
+        _mask.clicks = job.mask_clicks;
+        int objects = 1;
+        for (const app::MaskClick& c : _mask.clicks) objects = std::max(objects, c.object + 1);
+        _mask.object_count = objects;
+        _mask.current_object = 0;
+    }
+    normalize_source_lenses(_sources, _sfm_job.camera_model);
+    normalize_source_fps(_sources, _sfm_job.prep.selection.video_fps);
 }
 
 // ---------------------------------------------------------------------------
@@ -9413,6 +12291,30 @@ void GuiApp::draw_color_space_options(bool with_point_color) {
     ui::help_on_hover(dmsg::input_is_linear_help);
     if (source_changed) close_native_previews();
 
+    // "" / "auto" / a number of stops: item 2 keeps a number even at zero.
+    std::string& ex = _sfm_job.image_exposure;
+    int exposure = ex.empty() ? 0 : ex == "auto" ? 1 : 2;
+    ImGui::SetNextItemWidth(px(260.0f));
+    if (ui::Combo(dmsg::input_exposure, &exposure,
+                  {&dmsg::exposure_as_stored, &dmsg::exposure_auto, &dmsg::exposure_fixed})) {
+        ex = exposure == 0 ? "" : exposure == 1 ? "auto" : "+2.0";
+        source_changed = true;
+    }
+    ui::help_on_hover(dmsg::input_exposure_help);
+    if (exposure == 2) {
+        colorspace::Exposure e;
+        colorspace::parse_exposure(ex, e);
+        float stops = e.stops;
+        ImGui::SetNextItemWidth(px(260.0f));
+        if (ui::SliderFloat(dmsg::input_exposure_stops, &stops, -4.0f, 10.0f, "%+.1f EV")) {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, "%+.1f", stops);
+            ex = buf;
+            source_changed = true;
+        }
+    }
+    if (source_changed) close_native_previews();
+
     // COLMAP writes its own point cloud, so the choice is the built-in SfM's.
     if (!with_point_color) return;
     ImGui::BeginDisabled(colorspace::is_identity(
@@ -9435,8 +12337,8 @@ bool GuiApp::feature_model_missing() const {
 }
 
 void GuiApp::request_feature_download() {
-    _feat_download.start(
-        sfm_feature_downloads(_sfm_job.features, _sfm_job.matcher));
+    start_downloads_with_consent(
+        _feat_download, sfm_feature_downloads(_sfm_job.features, _sfm_job.matcher));
 }
 
 // The detector and, with LightGlue, the matcher: what they cost and a button
@@ -9444,8 +12346,7 @@ void GuiApp::request_feature_download() {
 void GuiApp::draw_feature_download() {
     FileDownload& dl = _feat_download.current();
     if (_feat_download.running()) {
-        ui::ProgressBarRaw(std::max(dl.progress(), 0.0f), ImVec2(px(260.0f), 0),
-                           dl.status().c_str());
+        download_bar(dl, dl.status());
         ImGui::SameLine();
         ImGui::PushID("featdl");
         if (ui::Button(dmsg::stop)) _feat_download.cancel();
@@ -9468,7 +12369,8 @@ void GuiApp::draw_feature_download() {
 }
 
 void GuiApp::draw_sfm_advanced() {
-    if (!ui::CollapsingHeader(dmsg::section_advanced)) return;
+    _ds_advanced = ui::CollapsingHeader(dmsg::section_advanced);
+    if (!_ds_advanced) return;
 
     ImGui::SetNextItemWidth(px(260.0f));
     ui::Combo(dmsg::capture_type, &_sfm_job.data_type,
@@ -9509,16 +12411,20 @@ void GuiApp::draw_sfm_advanced() {
               {&dmsg::mapper_flat, &dmsg::mapper_bottom_up});
     ui::help_on_hover(dmsg::mapper_schedule_help);
 
-    if (_sfm_job.pairs == 2) {
-        ImGui::SetNextItemWidth(px(260.0f));
-        ui::InputInt(dmsg::sequential_overlap, &_sfm_job.overlap);
-        ui::help_on_hover(dmsg::sequential_overlap_help);
-    }
-    // "Automatic" resolves to sequential for a short video, so offer this
-    // whenever sequential can be what runs, not only when it was named.
+    // "Automatic" resolves to sequential for a short video and to pair
+    // selection at 100 images, so each is offered whenever it can be what runs.
     if (_sfm_job.pairs == 2 || (_sfm_job.pairs == 0 && _sfm_job.data_type == 1)) {
         ui::Checkbox(dmsg::loop_closure, &_sfm_job.loop_closure);
         ui::help_on_hover(dmsg::loop_closure_help_builtin);
+    }
+    if (_sfm_job.pairs == 0 || _sfm_job.pairs == 3) {
+        ui::Checkbox(dmsg::prefilter_sequential, &_sfm_job.prefilter_sequential);
+        ui::help_on_hover(dmsg::prefilter_sequential_help);
+    }
+    if (sequential_window_applies(_sfm_job)) {
+        ImGui::SetNextItemWidth(px(260.0f));
+        ui::InputInt(dmsg::sequential_overlap, &_sfm_job.overlap);
+        ui::help_on_hover(dmsg::sequential_overlap_help);
     }
 
     ImGui::SetNextItemWidth(px(260.0f));
@@ -9559,10 +12465,17 @@ void GuiApp::draw_sfm_advanced() {
     ui::help_on_hover(dmsg::max_image_size_auto_help);
 
     // ---- what the sensors are allowed to settle ----
-    // Two sources, two controls: a video's own IMU and GPS track, and the
-    // per-photograph EXIF position. Either can be the only one an input has.
+    // GPS from a video's track or a photo's EXIF, a video's IMU, and a
+    // drone's recorded attitude. Any one can be all an input has.
     ImGui::Spacing();
     ui::SeparatorText(dmsg::section_sensors);
+    ui::TextDisabledWrapped(dmsg::sensors_section_caption);
+    ImGui::SetNextItemWidth(px(260.0f));
+    ui::Combo(dmsg::sfm_metric_gps, &_sfm_job.metric_gps,
+              {&dmsg::sfm_metric_gps_off, &dmsg::sfm_metric_gps_horizontal,
+               &dmsg::sfm_metric_gps_full, &dmsg::sfm_metric_gps_auto});
+    ui::help_on_hover(dmsg::sfm_metric_gps_help);
+
     ImGui::SetNextItemWidth(px(260.0f));
     ui::Combo(dmsg::sfm_sensor_gauge, &_sfm_job.sensor_gauge,
               {&dmsg::sfm_sensor_gauge_off, &dmsg::sfm_sensor_gauge_up,
@@ -9570,10 +12483,10 @@ void GuiApp::draw_sfm_advanced() {
     ui::help_on_hover(dmsg::sfm_sensor_gauge_help);
 
     ImGui::SetNextItemWidth(px(260.0f));
-    ui::Combo(dmsg::sfm_metric_gps, &_sfm_job.metric_gps,
-              {&dmsg::sfm_metric_gps_off, &dmsg::sfm_metric_gps_horizontal,
-               &dmsg::sfm_metric_gps_full});
-    ui::help_on_hover(dmsg::sfm_metric_gps_help);
+    ui::Combo(dmsg::sfm_exif_attitude, &_sfm_job.exif_attitude,
+              {&dmsg::sfm_sensor_gauge_off, &dmsg::sfm_sensor_gauge_up,
+               &dmsg::sfm_exif_attitude_auto});
+    ui::help_on_hover(dmsg::sfm_exif_attitude_help);
     ImGui::Spacing();
 
     // Unticking it is what throws the resumable state away, so it asks first
@@ -9592,15 +12505,11 @@ void GuiApp::draw_sfm_advanced() {
     draw_color_space_options(/*with_point_color=*/true);
 
     ui::SeparatorText(dmsg::section_fallbacks);
-    ImGui::BeginDisabled(!backends().builtin_video);
+    ImGui::BeginDisabled(!app::backends().builtin_video);
     ui::Checkbox(dmsg::use_ffmpeg, &_sfm_job.prep.force_external_decode);
     ImGui::EndDisabled();
-    ui::help_on_hover(backends().builtin_video ? dmsg::use_ffmpeg_help
+    ui::help_on_hover(app::backends().builtin_video ? dmsg::use_ffmpeg_help
                                                : dmsg::use_ffmpeg_always);
-    ImGui::BeginDisabled(!backends().builtin_masking);
-    ui::Checkbox(dmsg::use_python_masking, &_sfm_job.prep.force_external_masking);
-    ImGui::EndDisabled();
-    ui::help_on_hover(dmsg::use_python_masking_help);
 
     ui::Checkbox(dmsg::sfm_ba_cpu, &_sfm_job.ba_cpu);
     ui::help_on_hover(dmsg::sfm_ba_cpu_help);
@@ -9614,7 +12523,8 @@ void GuiApp::draw_sfm_advanced() {
 // ---------------------------------------------------------------------------
 
 void GuiApp::draw_colmap_options() {
-    if (ui::CollapsingHeader(dmsg::section_advanced)) {
+    _ds_advanced = ui::CollapsingHeader(dmsg::section_advanced);
+    if (_ds_advanced) {
         bool fisheye = _colmap_job.camera_model.find("FISHEYE") != std::string::npos;
         ImGui::SetNextItemWidth(px(180.0f));
         ui::InputFloat(dmsg::colmap_initial_focal,
@@ -9744,20 +12654,26 @@ void GuiApp::draw_colmap_options() {
 void GuiApp::draw_tool_locations() {
     if (ui::CollapsingHeader(dmsg::section_tool_locations)) {
         bool ch = false;
+        // A folder is resolved once the field is left, not under the cursor.
+        auto resolve = [](std::string& exe, const char* name) {
+            if (!ImGui::IsItemDeactivatedAfterEdit()) return false;
+            const std::string found = tool_in_folder(exe, name);
+            if (found == exe) return false;
+            exe = found;
+            return true;
+        };
         if (effective_engine() == Engine::Colmap) {
             ImGui::SetNextItemWidth(px(300.0f));
             ch |= ui::InputText(dmsg::colmap_executable, &_colmap_exe);
+            ch |= resolve(_colmap_exe, "colmap");
         }
         ImGui::SetNextItemWidth(px(300.0f));
-        const bool ffmpeg_changed =
-            ui::InputText(dmsg::ffmpeg_executable, &_ffmpeg_exe);
+        bool ffmpeg_changed = ui::InputText(dmsg::ffmpeg_executable, &_ffmpeg_exe);
+        ffmpeg_changed |= resolve(_ffmpeg_exe, "ffmpeg");
         ch |= ffmpeg_changed;
-        ui::help_on_hover(backends().builtin_video
+        ui::help_on_hover(app::backends().builtin_video
                               ? dmsg::ffmpeg_executable_help_fallback
                               : dmsg::ffmpeg_executable_help_always);
-        ImGui::SetNextItemWidth(px(300.0f));
-        ch |= ui::InputText(dmsg::python_executable, &_python_exe);
-        ui::help_on_hover(dmsg::python_executable_help);
         if (ffmpeg_changed) mark_source_metadata_dirty();
         if (ch) save_settings();
     }
@@ -9770,17 +12686,19 @@ void GuiApp::draw_tool_locations() {
 // The form, and under it the button that acts on it. One column of the screen
 // when a run has something to show beside it, the whole of it otherwise.
 void GuiApp::draw_dataset_form(float height, bool running) {
+    // The panel arrives at an output folder -- dropped, picked or typed -- and
+    // takes the settings that folder's record says built it, once.
+    if (!running && _workspace != _restored_ws && _source_probes_ready) {
+        _restored_ws = _workspace;
+        restore_from_record(/*announce=*/true);
+    }
+    if (_keep_built && _keep_built_for != _workspace) _keep_built = false;
+
     // The action band's height is measured from the last frame, because how
     // tall it is depends on what it is saying.
     ImGui::BeginChild("##dsform", ImVec2(0, height - _ds_action_h));
 
-    // What is greyed out is decided per section, by whether the step that
-    // reads it has started -- see dataset_locked. The whole form used to grey
-    // the instant a run began, which left nothing to do for the twenty minutes
-    // a capture takes to extract, and nothing to look at but the log.
-    //
-    // The inputs and the engine define the run and are the exception: they are
-    // fixed the moment it starts.
+    // Step settings stay editable until the runner consumes them; inputs and engine stay fixed.
     ImGui::BeginDisabled(native_work_busy());
     draw_dataset_source();
 
@@ -9819,8 +12737,7 @@ void GuiApp::draw_dataset_form(float height, bool running) {
     draw_device_picker(false, &dmsg::desktop_gpu);
     ui::help_on_hover(dmsg::desktop_gpu_help);
     if (effective_engine() == Engine::BuiltIn &&
-        !_sfm_job.prep.force_external_masking &&
-        (!_mask_enable || backends().builtin_masking)) {
+        (!_mask_enable || app::backends().builtin_masking)) {
         ImGui::SetNextItemWidth(px(220.0f));
         draw_scheduled_device_picker(dmsg::queued_job_gpu_help);
         ImGui::SameLine();
@@ -9884,14 +12801,34 @@ void GuiApp::draw_dataset_form(float height, bool running) {
     draw_dataset_basics();
     ImGui::Spacing();
     ImGui::BeginDisabled(dataset_locked(Stage::Masks));
-    draw_masking_options();
+    draw_masking_options(dataset_masking_panel());
     ImGui::EndDisabled();
     ImGui::Spacing();
 
-    ImGui::BeginDisabled(dataset_locked(Stage::Geometry));
+    // A laser scan gives the run its depth and normals.
+    ImGui::BeginDisabled(dataset_locked(Stage::Geometry) || !_lidar.empty());
     draw_geometry_options();
     ImGui::EndDisabled();
+    ImGui::BeginDisabled(dataset_locked(Stage::Dense));
+    draw_dense_options();
+    ImGui::EndDisabled();
     ImGui::Spacing();
+
+    if (!_batch_active) {
+        ImGui::PushID("dataset_training");
+        ImGui::BeginDisabled(running || native_work_busy());
+        if (ui::Checkbox(dmsg::train_after_creation, &_dataset_training.enabled))
+            _dataset_training.error.clear();
+        if (_dataset_training.enabled) {
+            ui::Text(msg::batch_stage_train);
+            draw_batch_run(_dataset_training.run, -3, 0, false);
+            if (!_dataset_training.error.empty())
+                ui::TextColoredWrappedRaw(kErr, _dataset_training.error.c_str());
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        ImGui::Spacing();
+    }
 
     ImGui::BeginDisabled(dataset_locked(Stage::Features));
     if (effective_engine() == Engine::BuiltIn) draw_sfm_advanced();
@@ -9908,11 +12845,11 @@ void GuiApp::draw_dataset_form(float height, bool running) {
     // ---- run / status ----
     const float action_y0 = ImGui::GetCursorPosY();
     ImGui::Spacing();
+    bool input_missing = (_sources.empty() && _lidar.empty()) || _workspace.empty();
+    for (const app::PrepInput& s : _sources)
+        input_missing = input_missing || s.path.empty();
+    const bool ready = !running && !input_missing && _source_probes_ready;
     if (!running) {
-        bool input_missing = _sources.empty() || _workspace.empty();
-        for (const PrepInput& s : _sources)
-            input_missing = input_missing || s.path.empty();
-        const bool ready = !input_missing && _source_probes_ready;
         const bool need_mask_model = mask_model_missing();
         bool remote_selected = false;
 #ifdef SS_TOOL_SFM
@@ -9921,14 +12858,14 @@ void GuiApp::draw_dataset_form(float height, bool running) {
         const bool need_feat_model =
             !remote_selected && feature_model_missing();
         const bool need_geom_model = geometry_model_missing();
-        const bool need_model =
-            need_mask_model || need_feat_model || need_geom_model;
+        const bool need_dense_model = dense_model_missing();
+        const bool need_model = need_mask_model || need_feat_model || need_geom_model || need_dense_model;
+        if (ready) draw_dataset_plan(dataset_plan());
         const Msg* remote_issue = nullptr;
 #ifdef SS_TOOL_SFM
         if (remote_selected) {
             if (effective_engine() != Engine::BuiltIn ||
-                _sfm_job.prep.force_external_masking ||
-                (_mask_enable && !backends().builtin_masking))
+                (_mask_enable && !app::backends().builtin_masking))
                 remote_issue = &dmsg::remote_reconstruction_settings_unsupported;
             else if (_sfm_job.feature_shards != 1)
                 remote_issue = &dmsg::remote_reconstruction_shards_unsupported;
@@ -9949,7 +12886,7 @@ void GuiApp::draw_dataset_form(float height, bool running) {
         // a reconstruction is added to, not built.
         const bool adding = workspace_state().model && !_redo_model;
         ImGui::BeginDisabled(!ready || need_model || native_work_busy() ||
-                             remote_issue);
+                             _batch_active || remote_issue);
         if (ui::Button(adding ? dmsg::update_dataset : dmsg::create_dataset,
                        ImVec2(px(200.0f), px(34.0f))))
             start_dataset_job();
@@ -9968,29 +12905,35 @@ void GuiApp::draw_dataset_form(float height, bool running) {
             // checkpoint at a time; the next takes its place once this lands.
             FileDownload& dl = need_mask_model ? _download
                                : need_feat_model ? _feat_download.current()
-                                                 : _geom_download.current();
-            ImGui::SameLine();
-            ui::TextDisabled(need_mask_model   ? dmsg::mask_model_first
+                               : need_geom_model ? _geom_download.current() : _dense_download;
+            draw_model_fetch(dl,
+                             need_mask_model   ? dmsg::mask_model_first
                              : need_feat_model ? dmsg::feat_model_first
-                                               : dmsg::geom_model_first);
-            ImGui::SameLine();
-            if (dl.state() == FileDownload::State::Running)
-                ui::ProgressBarRaw(std::max(dl.progress(), 0.0f),
-                                   ImVec2(px(200.0f), 0), dl.status().c_str());
-            else if (ui::Button(need_mask_model   ? dmsg::mask_get_model
-                                : need_feat_model ? dmsg::feat_get_model
-                                                  : dmsg::geom_get_model)) {
-                if (need_mask_model)      request_model_download();
-                else if (need_feat_model) request_feature_download();
-                else                      request_geometry_download();
-            }
+                             : need_geom_model ? dmsg::geom_model_first
+                                               : spirula::i18n::msg::dense::model_first,
+                             need_mask_model   ? dmsg::mask_get_model
+                             : need_feat_model ? dmsg::feat_get_model
+                             : need_geom_model ? dmsg::geom_get_model
+                                               : spirula::i18n::msg::dense::get_model,
+                             [&] {
+                                 if (need_mask_model)      request_model_download(_model_id, _mask_detector_id);
+                                 else if (need_feat_model) request_feature_download();
+                                 else if (need_geom_model) request_geometry_download();
+                                 else                      request_dense_download();
+                             });
         }
         if (ready) {
             draw_dataset_rerun(workspace_state());
             draw_dataset_reset();
         }
-    } else if (ui::Button(dmsg::cancel, ImVec2(px(200.0f), px(34.0f)))) {
-        cancel_dataset_job();
+    } else {
+        if (_sfm.reviewing()) {
+            if (ui::Button(dmsg::review_continue, ImVec2(px(200.0f), px(34.0f))))
+                continue_frame_review();
+            ui::help_on_hover(dmsg::review_hint);
+            ImGui::SameLine();
+        }
+        if (ui::Button(dmsg::cancel, ImVec2(px(200.0f), px(34.0f)))) cancel_dataset_job();
     }
 
     if (!_feature_coordinators.empty()) {
@@ -10138,10 +13081,26 @@ void GuiApp::draw_dataset_form(float height, bool running) {
     } else if (st.cancelled) {
         ui::TextColored(kDim, dmsg::cancelled);
     }
+    // A dataset loaded from disk offers the same buttons as one just built.
+    if (st.done) {
+        DatasetFolders f{st.dir, st.image_dir, st.mask_dir, st.mask_flipped};
+        const fs::path masks = fs::path(st.dir) / st.mask_dir;
+        std::error_code ec;
+        if (st.mask_dir.empty() || !fs::is_directory(masks, ec) || fs::is_empty(masks, ec))
+            f.mask_dir.clear();
+        draw_dataset_open_buttons(f, /*model=*/true);
+    } else if (ready) {
+        const app::WorkspaceState& prior = workspace_state();
+        draw_dataset_open_buttons(workspace_folders(prior), prior.model);
+    }
     _ds_action_h = ImGui::GetCursorPosY() - action_y0;
 }
 
 void GuiApp::draw_new_dataset() {
+    if (_batch_active) {
+        draw_batch_progress();
+        draw_scheduler_queue();
+    }
     const bool running = dataset_busy();
 
     ImGui::BeginDisabled(native_work_busy());
@@ -10150,6 +13109,7 @@ void GuiApp::draw_new_dataset() {
         // The preview holds GL buffers and a decoding thread for a screen that
         // is no longer up.
         if (!native_work_busy()) reset_dataset_preview();
+        close_source_preview();
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -10163,19 +13123,44 @@ void GuiApp::draw_new_dataset() {
     // whether there is anything to show is what decides whether the screen is
     // one column or two.
     poll_sfm_progress();
+    poll_dense_progress();
+    // The memory of the steps that can run out of it -- mapping and dense --
+    // sits in a strip above the log, where training keeps its status.
+    const Stage step = dataset_steps()->current();
+    const bool builtin = effective_engine() == Engine::BuiltIn;
+    const Stage memory_step = !running ? Stage::Frames
+                            : step == Stage::Dense && !_workspace.empty() ? Stage::Dense
+                            : step == Stage::Mapping && builtin ? Stage::Mapping
+                                                                : Stage::Frames;
+    if (memory_step != _run_memory_step) _run_memory.reset();
+    _run_memory_step = memory_step;
+    if (memory_step == Stage::Dense) {
+        _run_memory.poll_report(spirula::dense::progress_dir(_workspace).string());
+    } else if (memory_step == Stage::Mapping) {
+        const double work = std::max(0.0f, dataset_steps()->stage(Stage::Mapping).fraction);
+        if (_sfm_job.subprocess)
+            _run_memory.poll_report(_sfm.progress_dir(), work);
+        else
+            _run_memory.poll_self(work, [](spirula::RunReporter::Device& d) {
+                return sfm_device_memory(d.ours, d.others, d.capacity);
+            });
+    }
+    const bool memory_strip = memory_step != Stage::Frames;
+    const float strip_h = memory_strip ? ImGui::GetTextLineHeightWithSpacing() + px(6.0f) : 0.0f;
 
     // The log spans the bottom whatever the body does above it: it is the one
     // panel that is read across everything, and it is what a run used to be
     // watched entirely through.
-    const float log_h = log_height(ImGui::GetContentRegionAvail().y);
+    const float log_h = log_height(ImGui::GetContentRegionAvail().y - strip_h);
 
     // Side by side only when there is a preview AND room for both. On a narrow
     // window the preview goes under the form instead, which is worth less but
     // costs the form nothing it cannot scroll.
     const bool wide = ImGui::GetContentRegionAvail().x >= px(1000.0f);
-    const bool two_col = preview_has_content() && wide;
+    update_source_preview_gpu();
+    const bool two_col = (preview_has_content() || source_preview_available()) && wide;
 
-    ImGui::BeginChild("##dsbody", ImVec2(0, body_height(log_h)));
+    ImGui::BeginChild("##dsbody", ImVec2(0, body_height(log_h) - strip_h));
     if (two_col) {
         const float w = std::clamp(_ds_panel_w * ui_scale(), px(320.0f),
                                    std::max(px(320.0f),
@@ -10191,8 +13176,8 @@ void GuiApp::draw_new_dataset() {
             _layout_dirty = true;
         }
         ImGui::BeginGroup();
-        draw_dataset_steps();
-        draw_dataset_preview(ImGui::GetContentRegionAvail().y);
+        if (running || preview_has_content()) draw_dataset_steps();
+        draw_dataset_right(ImGui::GetContentRegionAvail().y);
         ImGui::EndGroup();
     } else {
         const float avail = ImGui::GetContentRegionAvail().y;
@@ -10201,11 +13186,18 @@ void GuiApp::draw_new_dataset() {
         draw_dataset_form(avail - _ds_preview_h_used, running);
         const float y0 = ImGui::GetCursorPosY();
         if (running) draw_dataset_steps();
-        draw_dataset_preview(0.0f);
+        draw_dataset_right(0.0f);
         _ds_preview_h_used = ImGui::GetCursorPosY() - y0;
     }
     ImGui::EndChild();
 
+    if (memory_strip) {
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + px(3.0f));
+        const float x0 = ImGui::GetCursorPosX(), avail = ImGui::GetContentRegionAvail().x;
+        _run_memory.draw(memory_step == Stage::Dense ? spirula::i18n::msg::dense::memory_help
+                                                     : msg::sfm_memory_help,
+                         x0, avail);
+    }
     draw_log_panel(log_h);
 
     if (_segment.is_open()) {
@@ -10215,33 +13207,51 @@ void GuiApp::draw_new_dataset() {
             _segment.close();
         } else {
             if (_mask_preview_input >= (int)_sources.size()) _mask_preview_input = 0;
+            _segment.set_workspace(_workspace);
             _segment.draw(_mask, _sources[(size_t)_mask_preview_input].stencil);
+            if (_segment.take_shapes_edited()) _frame_shapes.clear();
+            if (_segment.take_browse_request())
+                open_pick(PickAction::StencilFile, dmsg::stencil_pick_file.get(),
+                          FileDialog::Mode::File, {".svg"});
         }
     }
     if (_geometry_panel.is_open()) _geometry_panel.draw(_geometry);
+    if (_partition_panel.is_open()) _partition_panel.draw();
+    draw_partition_queue_modal();
     draw_clear_project_modal();
     draw_drop_intermediate_modal();
-    draw_mask_recon_modal();
-    draw_license_modal();
+    draw_rebuild_confirm_modal();
+    // The model on disk was mapped from the matches before the edit.
+    if (_matrix_editor.is_open() && _matrix_editor.draw(dataset_busy())) {
+        _matches_mtime = 0;
+        _pairs_view.reload();
+        _redo_model = true;
+        _sfm.keep_intermediates();
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Licence consent
 //
-// Shown once per model family, before the first download. Deliberately short:
-// what it is, whose it is, whether anything unusual is being agreed to, and a
-// link. A wall of text here would be read by nobody, which is the outcome the
-// requirement exists to avoid.
+// Shown once per model family, before the first download: a plain-language
+// summary, then the licence in full, which the tick below is acceptance of.
 // ---------------------------------------------------------------------------
 
 void GuiApp::draw_license_modal() {
     if (_license_prompt.empty()) return;
-    const LicenseInfo& li = license_for(_license_prompt);
+    const LicenseInfo* family = license_for(_license_prompt);
+    if (!family) {
+        // A family nothing gave wording to cannot be accepted here; ask no more.
+        _license_prompt.clear();
+        _license_queue.clear();
+        return;
+    }
+    const LicenseInfo& li = *family;
 
     ui::OpenPopup(dmsg::license_modal_title);
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(540, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(720.0f, 0), ImGuiCond_Always);
     if (!ui::BeginPopupModal(dmsg::license_modal_title, nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize))
         return;
@@ -10255,11 +13265,21 @@ void GuiApp::draw_license_modal() {
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
 
+    // The terms in full, not a summary of them: the tick below is acceptance of
+    // THIS text, for every family alike. Embedded, so it is on screen with no network.
+    ui::TextDisabled(dmsg::license_full_text);
+    // ImGui keeps a child's scroll by id, and every family shares this one.
+    if (ImGui::IsWindowAppearing()) ImGui::SetNextWindowScroll(ImVec2(0.0f, 0.0f));
+    ImGui::BeginChild("##license_text", ImVec2(0, 260), ImGuiChildFlags_Borders);
+    ui::TextWrappedRaw(std::string(li.full_text));
+    ImGui::EndChild();
+    ImGui::Spacing();
+
     // The link is a button, not decoration: the tick below says the user has
     // read the terms, so getting to them has to be one obvious click. Copying
     // the address is the fallback for a session with no browser to launch.
     if (ui::Button(dmsg::license_read, ImVec2(180, 0))) {
-        if (!open_url(li.url)) {
+        if (!app::proc::open_url(li.url)) {
             ImGui::SetClipboardText(li.url);
             log(i18n::format(dmsg::license_no_browser, {li.url}));
         }
@@ -10272,26 +13292,48 @@ void GuiApp::draw_license_modal() {
     ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
     ui::TextDisabledRaw(li.url);
     ImGui::PopTextWrapPos();
-    if (const ModelEntry* e = find_model(_model_id))
-        ui::TextDisabled(dmsg::license_download_size, {human_bytes(e->bytes)});
+    if (_license_prompt == "roma") {
+        if (ui::ButtonRaw("RoMa v2 (MIT)")) {
+            if (!app::proc::open_url(spirula::roma::kRomaTerms)) ImGui::SetClipboardText(spirula::roma::kRomaTerms);
+        }
+        ui::help_on_hover_raw(spirula::roma::kRomaTerms);
+    }
+    if (const ModelEntry* e = find_model(_license_model_id))
+        ui::TextDisabled(dmsg::license_download_size,
+                         {human_bytes(missing_download_bytes(
+                             *e, detector_for(*e, _license_detector_id)))});
     ImGui::Spacing();
 
-    if (li.needs_tick)
-        ui::Checkbox(dmsg::license_accept_tick, &_license_tick);
+    // Every family, none exempt: Accept stays off until the user says they have read it.
+    ui::Checkbox(dmsg::license_accept_tick, {li.title->get()}, &_license_tick);
     ImGui::Spacing();
 
-    ImGui::BeginDisabled(li.needs_tick && !_license_tick);
-    if (ui::Button(dmsg::license_download, ImVec2(150, 0))) {
-        _accepted_licenses.push_back(_license_prompt);
-        save_settings();
-        if (const ModelEntry* e = find_model(_model_id)) _download.start(*e);
+    ImGui::BeginDisabled(!spirula::license::accept_enabled(_license_prompt, _license_tick));
+    const bool downloads = find_model(_license_model_id) != nullptr;
+    if (ui::Button(downloads ? dmsg::license_download : dmsg::license_accept,
+                   ImVec2(150, 0))) {
+        if (!accept_license(_license_prompt))
+            log(i18n::format(dmsg::license_not_saved, {spirula::license::settings_path()}));
+        _accepted_frame = -1;
         _license_prompt.clear();
         ImGui::CloseCurrentPopup();
+        if (downloads)
+            // Raises the detector's modal next if that one is still to agree to.
+            request_model_download(_license_model_id, _license_detector_id);
+        else
+            advance_license_queue();
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ui::Button(dmsg::cancel, ImVec2(120, 0))) {
+        const bool model_flow = find_model(_license_model_id) != nullptr;
         _license_prompt.clear();
+        _license_queue.clear();
+        _license_then = nullptr;
+        if (std::function<void()> declined = std::exchange(_license_declined, nullptr))
+            declined();
+        else if (model_flow)
+            note_license_declined(dmsg::license_declined_download);
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -10303,6 +13345,10 @@ void GuiApp::draw_license_modal() {
 // ===========================================================================
 
 void GuiApp::draw_train() {
+    if (_batch_active) {
+        draw_batch_progress();
+        draw_scheduler_queue();
+    }
     bool preparing = _runner.phase() == TrainRunner::Phase::Preparing;
     ImGui::BeginDisabled(preparing);   // no clean interruption point
     if (ui::Button(msg::back_home)) request_go_home();
@@ -10312,7 +13358,34 @@ void GuiApp::draw_train() {
     if (_batch_active) {
         if (ui::Button(msg::batch_show_list)) _screen = Screen::Batch;
         ImGui::SameLine();
-
+        const BatchRow* row = batch_running_row();
+        ui::TextDisabledRaw(row ? row->dataset : std::string());
+    } else {
+        ui::TextDisabledRaw(_cfg.data);
+        // Offered when the dataset's mask folder exists; probed at most once
+        // a second, as workspace_state() does.
+        const std::string key = _cfg.data + "\n" + _cfg.mask_dir;
+        const double now = ImGui::GetTime();
+        if (key != _train_masks_key || now - _train_masks_at > 1.0) {
+            std::error_code ec;
+            fs::path md(_cfg.mask_dir);
+            if (md.is_relative()) md = fs::path(_cfg.data) / md;
+            _train_masks_key = key;
+            _train_masks_at = now;
+            _train_has_masks = !_cfg.data.empty() && fs::is_directory(md, ec) && !fs::is_empty(md, ec);
+        }
+        if (_train_has_masks) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(training_busy() || native_work_busy());
+            if (ui::Button(mmsg::correct_masks)) {
+                fs::path id(_cfg.image_dir), md(_cfg.mask_dir);
+                if (id.is_relative()) id = fs::path(_cfg.data) / id;
+                if (md.is_relative()) md = fs::path(_cfg.data) / md;
+                open_mask_editor(_cfg.data, id.string(), md.string(), _cfg.flip_mask);
+            }
+            ImGui::EndDisabled();
+            ui::help_on_hover(mmsg::correct_masks_help);
+        }
     }
     ui::TextDisabledRaw(_cfg.data);
     // Two ways to watch a run: the scene in 3D, or one training photograph
@@ -10320,6 +13393,7 @@ void GuiApp::draw_train() {
     // it costs the preview below no height.
     {
         const float w = px(160.0f);
+        draw_screenshot_controls(w);
         ImGui::SameLine(std::max(0.0f, ImGui::GetContentRegionMax().x - w));
         ImGui::SetNextItemWidth(w);
         int mode = _preview_images ? 1 : 0;
@@ -10328,6 +13402,8 @@ void GuiApp::draw_train() {
             _preview_images = mode == 1;
         ui::help_on_hover(msg::preview_mode_help);
     }
+
+    draw_device_issue_banner();
 
     const float body_avail = ImGui::GetContentRegionAvail().y;
     if (_show_settings) {
@@ -10358,8 +13434,9 @@ void GuiApp::draw_train() {
     const bool stepping = _runner.phase() == TrainRunner::Phase::Training;
     // The step both previews pace their refresh by while nobody is steering.
     const int step = stepping ? _runner.latest_progress().step : -1;
+    // The images view's textures are ~0.7 GB at 60 MP; hidden, training can have them.
     if (_preview_images) _images.draw(stepping, step);
-    else                 _viewport.draw(stepping, step);
+    else                 { _images.destroy_gl(); _viewport.draw(stepping, step); }
     ImGui::EndChild();
     draw_status_strip();
     draw_log_panel(log_h);
@@ -10378,21 +13455,69 @@ void GuiApp::draw_train() {
 // ===========================================================================
 
 void GuiApp::draw_viewer() {
-    if (ui::Button(msg::back_home)) request_go_home();
+    // Every route off this screen throws the open document away, so each one
+    // goes past the same question first.
+    if (ui::Button(msg::back_home))
+        _compare.confirm_discard_edits([this] { request_go_home(); });
     ImGui::SameLine();
     if (ui::Button(msg::viewer_open_another)) {
-        open_pick(PickAction::SplatFile, msg::viewer_pick_file.get(),
-                  FileDialog::Mode::File, kViewableExtensions);
+        _compare.confirm_discard_edits([this] {
+            open_pick(PickAction::SplatFile, msg::viewer_pick_file.get(),
+                      FileDialog::Mode::FileOrFolder, kOpenableExtensions);
+        });
+    }
+    ui::help_on_hover(msg::home_open_splat_help);
+    // The way into render mode for someone who has not found it on the pane.
+    if (_compare.rendering() < 0 && _compare.count() > 0) {
+        ImGui::SameLine();
+        if (ui::Button(rmsg::train_render)) _compare.begin_render(std::max(0, _compare.editing()));
+        ui::help_on_hover(rmsg::enter_render_help);
     }
     ImGui::SameLine();
-    _compare.set_recents(_model_recents);
+    draw_viewer_screenshot_controls();
+    ImGui::SameLine();
+    _compare.set_recents(recent_models(_recent));
     _compare.draw_toolbar();
 
     const float log_h = log_height(ImGui::GetContentRegionAvail().y);
     ImGui::BeginChild("##viewer", ImVec2(0, body_height(log_h)));
-    _compare.draw(0.0f);
+    draw_compare_panes();
     ImGui::EndChild();
     draw_log_panel(log_h);
+}
+
+void GuiApp::draw_compare_panes() {
+    // Rendering is the viewer screen's; the meshing preview shows a result.
+    _compare.set_render_allowed(_screen == Screen::Viewer);
+    _compare.render().set_ffmpeg(_ffmpeg_exe);
+    const CompareView::Sidebar side = _compare.sidebar();
+    if (side != CompareView::Sidebar::None) {
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const float h = ImGui::GetContentRegionAvail().y;
+        const float w = std::clamp(_edit_panel_w * ui_scale(), px(220.0f),
+                                   std::max(px(220.0f), avail * 0.6f));
+        ImGui::BeginChild("##editpanel", ImVec2(w, 0), ImGuiChildFlags_Borders);
+        if (side == CompareView::Sidebar::Render) _compare.render().draw_panel();
+        else _compare.edit().draw_panel();
+        ImGui::EndChild();
+        float dragged = w;
+        if (splitter_v("##editpanelsplit", &dragged, px(220.0f), avail * 0.7f, h)) {
+            _edit_panel_w = dragged / ui_scale();
+            _layout_dirty = true;
+        }
+        ImGui::BeginChild("##editpanes", ImVec2(0, 0));
+        if (side == CompareView::Sidebar::Render) {
+            // The timeline runs under the panes, the width of all of them.
+            const float tl = _compare.render().timeline_height();
+            _compare.draw(std::max(px(120.0f), ImGui::GetContentRegionAvail().y - tl));
+            _compare.render().draw_timeline();
+        } else {
+            _compare.draw(0.0f);
+        }
+        ImGui::EndChild();
+        return;
+    }
+    _compare.draw(0.0f);
 }
 
 
@@ -10457,14 +13582,18 @@ bool GuiApp::mesh_dataset_found() {
 
 void GuiApp::start_meshing() {
     if (_mesh_job.checkpoint.empty() || native_work_busy()) return;
+
 #ifdef SS_BACKEND_VULKAN
     if (!freeze_native_device()) return;
 #else
     if (!freeze_cuda_device()) return;
 #endif
     if (!reserve_foreground_device()) return;
-    close_native_previews();
+    stop_inference_users();
     close_splat();
+    detach_session_views();
+    _runner.release_engine();
+    _mesh_job.device_uuid = _native_device_uuid;
 #ifndef SS_BACKEND_VULKAN
     _mesh_job.cuda_device = _cuda_device_index;
 #endif
@@ -10481,6 +13610,7 @@ void GuiApp::close_mesh_preview() {
 void GuiApp::open_mesh_preview() {
     const std::string out = _mesh.output_path();
     if (out.empty()) return;
+
 #ifdef SS_BACKEND_VULKAN
     if (!freeze_native_device()) return;
 #else
@@ -10498,6 +13628,7 @@ void GuiApp::open_mesh_preview() {
     }
     _compare.add(out, &msg::mesh_side_mesh);
     _mesh_preview_open = true;
+    remember(RecentKind::Model, out);
 }
 
 void GuiApp::draw_mesh_options() {
@@ -10658,6 +13789,10 @@ void GuiApp::draw_mesh_options() {
 }
 
 void GuiApp::draw_mesh() {
+    if (_batch_active) {
+        draw_batch_progress();
+        draw_scheduler_queue();
+    }
     // The run finished while this screen was up: show what it made, ONCE.
     // Doing this here rather than in frame() keeps the engine take-over on the
     // one screen that asked for it; keying on the run id rather than on
@@ -10674,9 +13809,13 @@ void GuiApp::draw_mesh() {
     ui::Text(msg::mesh_title);
 
     const bool running = _mesh.busy();
-    const float log_h = log_height(ImGui::GetContentRegionAvail().y);
+    _mesh.poll();
+    // The run's memory sits in a strip above the log, as on the dataset screen.
+    const bool memory_strip = running && _mesh.memory().visible();
+    const float strip_h = memory_strip ? ImGui::GetTextLineHeightWithSpacing() + px(6.0f) : 0.0f;
+    const float log_h = log_height(ImGui::GetContentRegionAvail().y - strip_h);
 
-    ImGui::BeginChild("##meshbody", ImVec2(0, body_height(log_h)));
+    ImGui::BeginChild("##meshbody", ImVec2(0, body_height(log_h) - strip_h));
 
     if (_mesh_preview_open) {
         // ---- results ----
@@ -10697,9 +13836,27 @@ void GuiApp::draw_mesh() {
         ImGui::PushID("again");
         if (ui::Button(msg::mesh_start)) close_mesh_preview();
         ImGui::PopID();
-        _compare.set_recents(_model_recents);
+        // Which of them is on screen. One run writes several formats of one
+        // surface, and four panes of the same mesh is not a comparison.
+        ui::TextDisabled(emsg::mesh_shown);
+        if (!training_busy() && !_mesh_job.checkpoint.empty()) {
+            ImGui::SameLine();
+            bool on = _compare.index_of(_mesh_job.checkpoint) >= 0;
+            if (ui::Checkbox(emsg::mesh_side_splats_pane, &on))
+                _compare.set_shown(_mesh_job.checkpoint, on,
+                                   &msg::mesh_side_splats);
+        }
+        for (const std::string& out : _mesh.output_paths()) {
+            ImGui::SameLine();
+            ImGui::PushID(out.c_str());
+            bool on = _compare.index_of(out) >= 0;
+            if (ui::CheckboxRaw(fs::path(out).filename().string().c_str(), &on))
+                _compare.set_shown(out, on, &msg::mesh_side_mesh);
+            ImGui::PopID();
+        }
+        _compare.set_recents(recent_models(_recent));
         _compare.draw_toolbar();
-        _compare.draw(0.0f);
+        draw_compare_panes();
     } else {
         ImGui::BeginDisabled(running);
         draw_mesh_options();
@@ -10707,10 +13864,8 @@ void GuiApp::draw_mesh() {
 
         ImGui::Spacing();
         if (running) {
-            const float p = _mesh.progress();
-            ui::ProgressBar(p >= 0 ? p : 0.0f, ImVec2(-1, 0), msg::mesh_running);
             const std::string st = _mesh.stage();
-            if (!st.empty()) ui::TextDisabledRaw(st);
+            timed_progress_bar(_mesh.clock(), st.empty() ? msg::mesh_running.get() : st.c_str());
             if (ui::Button(msg::mesh_cancel)) {
                 _mesh.cancel();
             }
@@ -10732,6 +13887,11 @@ void GuiApp::draw_mesh() {
         }
     }
     ImGui::EndChild();
+    if (memory_strip) {
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + px(3.0f));
+        const float x0 = ImGui::GetCursorPosX(), avail = ImGui::GetContentRegionAvail().x;
+        _mesh.memory().draw(msg::mesh_memory_help, x0, avail);
+    }
     draw_log_panel(log_h);
 }
 
@@ -11313,6 +14473,7 @@ const Msg& GuiApp::batch_stage_name(BatchStage s) const {
     switch (s) {
         case BatchStage::Dataset: return msg::batch_stage_dataset;
         case BatchStage::Mesh:    return msg::batch_stage_mesh;
+        case BatchStage::Merge:   return spirula::i18n::msg::partition::stage_merge;
         default:                  return msg::batch_stage_train;
     }
 }
@@ -11326,12 +14487,16 @@ std::string GuiApp::batch_row_summary(const BatchRow& row) const {
             s += " (+" + std::to_string(row.sources.size() - 1) + ")";
         return s;
     }
+    if (row.does(BatchStage::Merge) && !row.partition.empty()) return row.partition;
     if (!row.dataset.empty()) return row.dataset;
     if (!row.model.empty()) return row.model;
     return {};
 }
 
 void GuiApp::draw_batch() {
+    if (_batch_active) {
+        draw_batch_progress();
+    }
     // Keeps each kind's saved presets warm for the rows' pickers and their
     // tooltips (rate-limited inside, so this is a no-op most frames).
     refresh_presets();
@@ -11355,7 +14520,10 @@ void GuiApp::draw_batch() {
     if (_batch_active) {
         ImGui::SameLine();
         if (_scheduler.dispatch_paused()) {
-            if (ui::Button(msg::resume)) _scheduler.pause_dispatch(false);
+            if (ui::Button(msg::resume)) {
+                _batch_stop_after.clear();
+                _scheduler.pause_dispatch(false);
+            }
         } else {
             if (ui::Button(msg::pause)) _scheduler.pause_dispatch(true);
         }
@@ -11375,8 +14543,8 @@ void GuiApp::draw_batch() {
         _pick_row = -1;
         open_pick(PickAction::BatchSourceVideo, msg::batch_pick_source.get(),
                   FileDialog::Mode::File,
-                  std::vector<std::string>(kVideoExtensions,
-                                           kVideoExtensions + kNumVideoExtensions),
+                  std::vector<std::string>(app::kVideoExtensions,
+                                           app::kVideoExtensions + app::kNumVideoExtensions),
                   "", /*multi=*/true);
     }
     ui::help_on_hover(msg::batch_add_create_help);
@@ -11403,13 +14571,14 @@ void GuiApp::draw_batch() {
     // usually assembled from -- they are the ones already known to parse.
     if (ui::Button(msg::batch_add_recent)) ImGui::OpenPopup("##batchrecent");
     if (ImGui::BeginPopup("##batchrecent")) {
-        if (_recents.empty()) {
+        const std::vector<std::string> datasets = _recent.paths(RecentKind::Dataset);
+        if (datasets.empty()) {
             ui::TextDisabled(msg::batch_no_recent);
         } else {
-            for (size_t i = 0; i < _recents.size(); i++) {
+            for (size_t i = 0; i < datasets.size(); i++) {
                 ImGui::PushID((int)i);
                 // A path is a path in every language.
-                if (ui::SelectableRaw(_recents[i])) add_batch_row(_recents[i]);
+                if (ui::SelectableRaw(datasets[i])) add_batch_row(datasets[i]);
                 ImGui::PopID();
             }
         }
@@ -11420,12 +14589,23 @@ void GuiApp::draw_batch() {
     // A batch's own dataset or meshing task is not something else.
     const bool busy_elsewhere =
         !_batch_active && (dataset_busy() || _mesh.busy());
-    ImGui::BeginDisabled(_batch.empty() || _batch_active);
-    if (ui::Button(msg::batch_clear)) {
-        _batch.clear();
-        _batch_open_row = -1;
-        _batch_msg.clear();
-        batch_edited();
+    ImGui::BeginDisabled(_batch.empty());
+    if (ui::Button(msg::batch_clear)) _batch_confirm = BatchConfirm::ClearList;
+    ImGui::SameLine();
+    {
+        int done = 0;
+        for (int i = 0; i < (int)_batch.size(); i++) done += batch_row_done(i);
+        ImGui::BeginDisabled(done == 0);
+        if (ui::Button(msg::batch_clear_done)) _batch_confirm = BatchConfirm::ClearDone;
+        ui::help_on_hover(msg::batch_clear_done_help);
+        ImGui::EndDisabled();
+        int unchecked = 0;
+        for (const BatchRow& r : _batch) unchecked += !r.enabled;
+        ImGui::SameLine();
+        ImGui::BeginDisabled(unchecked == 0);
+        if (ui::Button(msg::batch_clear_unchecked)) _batch_confirm = BatchConfirm::ClearUnchecked;
+        ui::help_on_hover(msg::batch_clear_unchecked_help);
+        ImGui::EndDisabled();
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(busy_elsewhere);
@@ -11459,9 +14639,246 @@ void GuiApp::draw_batch() {
     draw_batch_issues();
     draw_batch_command();
     draw_batch_plan();
+    draw_batch_confirm_modal();
     ImGui::EndChild();
 
     draw_log_panel(log_h);
+}
+
+bool GuiApp::batch_row_done(int index) const {
+    // The flag outlives the task list, which a row edit or a restart clears.
+    if (index >= 0 && index < (int)_batch.size() && _batch[(size_t)index].done) return true;
+    bool any = false;
+    for (const BatchTask& t : batch_tasks()) {
+        if (t.row != index) continue;
+        if (t.status != BatchStatus::Done) return false;
+        any = true;
+    }
+    return any;
+}
+
+void GuiApp::draw_batch_confirm_modal() {
+    if (_batch_confirm != BatchConfirm::None && !_batch_confirm_shown) {
+        ui::OpenPopup(msg::batch_confirm_title);
+        _batch_confirm_shown = true;
+    }
+    if (!_batch_confirm_shown) return;
+    if (!ui::BeginPopupModal(msg::batch_confirm_title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        _batch_confirm_shown = false;
+        _batch_confirm = BatchConfirm::None;
+        return;
+    }
+    const BatchConfirm what = _batch_confirm;
+    const bool all = what == BatchConfirm::ClearList;
+    const bool unchecked = what == BatchConfirm::ClearUnchecked;
+    ImGui::PushTextWrapPos(px(420.0f));
+    ui::Text(all ? msg::batch_clear_confirm
+             : unchecked ? msg::batch_clear_unchecked_confirm : msg::batch_clear_done_confirm);
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    if (ui::Button(all ? msg::batch_clear : unchecked ? msg::batch_clear_unchecked : msg::batch_clear_done,
+                   ImVec2(px(170.0f), 0))) {
+        if (all) {
+            _batch.clear();
+        } else {
+            std::vector<BatchRow> kept;
+            for (int i = 0; i < (int)_batch.size(); i++)
+                if (unchecked ? _batch[(size_t)i].enabled : !batch_row_done(i))
+                    kept.push_back(_batch[(size_t)i]);
+            _batch.swap(kept);
+        }
+        _batch_open_row = -1;
+        _batch_msg.clear();
+        batch_edited();
+        _batch_confirm_shown = false;
+        _batch_confirm = BatchConfirm::None;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ui::Button(msg::cancel, ImVec2(px(170.0f), 0))) {
+        _batch_confirm_shown = false;
+        _batch_confirm = BatchConfirm::None;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void GuiApp::draw_batch_row_merge(BatchRow& row, int index) {
+    namespace pmsg = spirula::i18n::msg::partition;
+    ui::SeparatorText(pmsg::stage_merge);
+    ui::Text(pmsg::lbl_file);
+    ImGui::SetNextItemWidth(px(-8.0f));
+    if (ui::InputTextRaw("##mergepart", &row.partition)) batch_edited();
+    ui::TextDisabledWrapped(pmsg::merge_row_help);
+    ui::Text(pmsg::lbl_runs);
+    const float bw = ImGui::GetFrameHeight() + 6.0f;
+    ImGui::SetNextItemWidth(-bw);
+    if (ui::InputTextWithHintRaw("##mergeout", msg::batch_output_hint, &row.output_dir))
+        batch_edited();
+    ImGui::SameLine(0, 2);
+    if (ui::ButtonRaw("...##mergeout")) {
+        _pick_row = index;
+        open_pick(PickAction::BatchOutput, msg::batch_pick_output.get(),
+                  FileDialog::Mode::Folder, {}, row.output_dir);
+    }
+}
+
+
+// The session's region as a boundary mesh, the same one the editor draws. The
+// engine renders in the dataset frame less its centre; the preview draws the
+// points, which carry the relative scale as well.
+void GuiApp::update_roi_overlay() {
+    const TrainRunner::Phase ph = _runner.phase();
+    spirula::TrainerSession* s = _runner.session();
+    const bool settled = ph == TrainRunner::Phase::Ready || _runner.engine_ready();
+    const void* key = settled && s && s->roi ? s->roi.get() : nullptr;
+    if (!settled && key == nullptr && _roi_key != nullptr && s) return;
+    if (key != _roi_key) {
+        _roi_key = key;
+        _viewport.set_region_overlay(nullptr, nullptr);
+        if (_roi_job.valid()) _roi_job.wait();
+        _roi_job = {};
+        if (!key) return;
+        std::shared_ptr<const spirula::Region> roi = s->roi;
+        const double rs = s->cfg.relative_scale.value_or(1.0f);
+        const std::array<double, 3> c = s->ds.center;
+        const int64_t n = s->ds.points.num();
+        std::vector<float> world((size_t)n * 3);
+        for (int64_t i = 0; i < n; i++)
+            for (int r = 0; r < 3; r++) world[(size_t)i * 3 + r] = (float)(s->ds.points.xyz[(size_t)i * 3 + r] / rs + c[r]);
+        float rgb[3] = {1.0f, 0.55f, 0.1f};
+        if (!s->cfg.partition.empty() && s->cfg.partition_part >= 0)
+            spirula::part_color(s->cfg.partition_part, rgb);
+        _roi_job = std::async(std::launch::async, [roi, world, rs, c, rgb]() {
+            const spirula::Aabb box = spirula::region_mesh_box(
+                *roi, spirula::robust_bounds(world.data(), (int64_t)world.size() / 3));
+            const spirula::RegionMesh m = spirula::region_boundary_mesh(*roi, box, 128);
+            const float to_engine[12] = {1, 0, 0, (float)-c[0], 0, 1, 0, (float)-c[1], 0, 0, 1, (float)-c[2]};
+            const float to_preview[12] = {(float)rs, 0, 0, (float)(-rs * c[0]), 0, (float)rs, 0, (float)(-rs * c[1]),
+                                          0, 0, (float)rs, (float)(-rs * c[2])};
+            auto engine = std::make_shared<spirula::RegionOverlay>();
+            auto preview = std::make_shared<spirula::RegionOverlay>();
+            engine->add(m, rgb, to_engine);
+            engine->region = roi;
+            for (int r = 0; r < 3; r++) engine->shift[r] = c[r];
+            preview->add(m, rgb, to_preview);
+            auto inside = std::make_shared<std::vector<uint8_t>>(world.size() / 3);
+            roi->contains_many(world.data(), (int64_t)inside->size(), inside->data());
+            return RoiOverlays{engine, preview, inside};
+        });
+        return;
+    }
+    if (_roi_job.valid() && _roi_job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        const RoiOverlays o = _roi_job.get();
+        _viewport.set_region_overlay(o.engine, o.preview, o.points_inside);
+    }
+}
+
+// ---- queueing a partition's parts ----
+
+void GuiApp::open_partition_queue(const DatasetFolders& f, const std::string& partition,
+                                  int num_parts) {
+    _pq = PartitionQueue{};
+    _pq.folders = f;
+    _pq.partition = partition;
+    _pq.num_parts = num_parts;
+    _pq.run = batch_run_on_screen();
+    _pq.open = true;
+}
+
+int GuiApp::queue_partition_rows(bool clear_pending) {
+    if (clear_pending) {
+        std::vector<BatchRow> kept;
+        for (int i = 0; i < (int)_batch.size(); i++)
+            if (!_batch[(size_t)i].enabled || batch_row_done(i)) kept.push_back(_batch[(size_t)i]);
+        _batch.swap(kept);
+    }
+    const int n = add_batch_partition_rows(_pq.folders, _pq.partition, _pq.num_parts);
+    if (_pq.merge) {
+        BatchRow m;
+        m.dataset = _pq.folders.dir;
+        m.partition = _pq.partition;
+        m.partition_part = -1;
+        for (int i = 0; i < kNumBatchStages; i++) m.stages[i] = false;
+        m.does(BatchStage::Merge) = true;
+        _batch.push_back(std::move(m));
+        batch_edited();
+    }
+    log(i18n::format(spirula::i18n::msg::partition::batch_added, {n}));
+    return n;
+}
+
+void GuiApp::draw_partition_queue_modal() {
+    namespace pmsg = spirula::i18n::msg::partition;
+    if (_pq.open) {
+        ui::OpenPopup(pmsg::pq_title);
+        _pq.open = false;
+        _pq.shown = true;
+    }
+    if (!_pq.shown) return;
+    if (!ui::BeginPopupModal(pmsg::pq_title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        _pq.shown = false;
+        return;
+    }
+    ImGui::PushTextWrapPos(px(520.0f));
+    ui::Text(pmsg::pq_runs, {_pq.num_parts, fs::path(_pq.folders.dir).filename().string()});
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    if (!_pq.ask_clear) {
+        ImGui::SetNextItemWidth(px(520.0f));
+        draw_batch_run(_pq.run, -2, 0, false);
+        ui::Checkbox(pmsg::pq_merge, &_pq.merge);
+        ui::help_on_hover(pmsg::pq_merge_help);
+        ImGui::Spacing();
+        int pending = 0;
+        for (int i = 0; i < (int)_batch.size(); i++)
+            pending += _batch[(size_t)i].enabled && !batch_row_done(i);
+        ImGui::BeginDisabled(_batch_active);
+        if (ui::Button(pmsg::pq_queue, ImVec2(px(170.0f), 0))) {
+            if (pending > 0) {
+                _pq.ask_clear = true;
+            } else {
+                queue_partition_rows(false);
+                _pq.shown = false;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndDisabled();
+        if (_batch_active) {
+            ImGui::SameLine();
+            ui::TextColored(kDim, msg::batch_busy_elsewhere);
+        }
+        ImGui::SameLine();
+        if (ui::Button(msg::cancel, ImVec2(px(170.0f), 0))) {
+            _pq.shown = false;
+            ImGui::CloseCurrentPopup();
+        }
+    } else {
+        int pending = 0;
+        for (int i = 0; i < (int)_batch.size(); i++)
+            pending += _batch[(size_t)i].enabled && !batch_row_done(i);
+        ImGui::PushTextWrapPos(px(520.0f));
+        ui::Text(pmsg::pq_pending, {pending});
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ui::Button(pmsg::pq_clear, ImVec2(px(170.0f), 0))) {
+            queue_partition_rows(true);
+            _pq.shown = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ui::Button(pmsg::pq_keep, ImVec2(px(170.0f), 0))) {
+            queue_partition_rows(false);
+            _pq.shown = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ui::Button(msg::cancel, ImVec2(px(170.0f), 0))) {
+            _pq.shown = false;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndPopup();
 }
 
 
@@ -11507,7 +14924,10 @@ void GuiApp::draw_batch_row(BatchRow& row, int index, int& remove, int& move) {
     ui::help_on_hover(msg::batch_row_expand_help);
     ImGui::SameLine();
     ImGui::BeginDisabled(_batch_active);
-    if (ui::CheckboxRaw("##en", &row.enabled)) batch_edited();
+    if (ui::CheckboxRaw("##en", &row.enabled)) {
+        if (row.enabled) row.done = false;
+        batch_edited();
+    }
     ui::help_on_hover(msg::batch_row_enabled_help);
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -11524,6 +14944,12 @@ void GuiApp::draw_batch_row(BatchRow& row, int index, int& remove, int& move) {
     if (row.does(BatchStage::Train) && batch_num_runs(row) > 1) {
         ImGui::SameLine();
         ui::TextDisabled(msg::batch_runs_count, {(long long)batch_num_runs(row)});
+    }
+    if (!row.partition.empty() && row.partition_part >= 0) {
+        ImGui::SameLine();
+        ui::TextColored(row.enabled ? kOk : kDim, spirula::i18n::msg::partition::chip_part,
+                        {row.partition_part});
+        ui::help_on_hover_raw(row.partition.c_str());
     }
     if (const std::string what = batch_row_summary(row); !what.empty()) {
         ImGui::SameLine();
@@ -11575,6 +15001,7 @@ void GuiApp::draw_batch_row(BatchRow& row, int index, int& remove, int& move) {
         if (row.does(BatchStage::Dataset)) draw_batch_row_dataset(row, index);
         if (row.does(BatchStage::Train)) draw_batch_row_train(row, index);
         if (row.does(BatchStage::Mesh)) draw_batch_row_mesh(row, index);
+        if (row.does(BatchStage::Merge)) draw_batch_row_merge(row, index);
         ImGui::EndDisabled();
         ImGui::Unindent();
     }
@@ -11604,8 +15031,8 @@ void GuiApp::draw_batch_row_dataset(BatchRow& row, int index) {
         _pick_row = index;
         open_pick(PickAction::BatchSourceVideo, msg::batch_pick_source.get(),
                   FileDialog::Mode::File,
-                  std::vector<std::string>(kVideoExtensions,
-                                           kVideoExtensions + kNumVideoExtensions),
+                  std::vector<std::string>(app::kVideoExtensions,
+                                           app::kVideoExtensions + app::kNumVideoExtensions),
                   "", /*multi=*/true);
     }
     ImGui::SameLine();
@@ -11645,8 +15072,9 @@ void GuiApp::draw_batch_row_train(BatchRow& row, int index) {
         ImGui::PushID((int)i);
         if (draw_batch_run(row.runs[i], index, (int)i, row.does(BatchStage::Mesh)))
             batch_edited();
-        ImGui::SameLine(0, 2);
-        if (ui::ButtonRaw("x##rmrun")) drop = (int)i;
+        ImGui::SameLine();
+        if (ui::ButtonRaw("x##rmrun", ImVec2(bw, 0))) drop = (int)i;
+        ui::help_on_hover(dmsg::remove);
         ImGui::PopID();
     }
     if (drop >= 0) {
@@ -11674,22 +15102,30 @@ void GuiApp::draw_batch_row_train(BatchRow& row, int index) {
 }
 
 
-// One training run on one line: which preset, the three numbers worth
-// changing without a preset for each combination, and -- when the row meshes
-// -- whether this is one of the runs it meshes.
 bool GuiApp::draw_batch_run(BatchRun& run, int row, int slot, bool meshing) {
     bool moved = false;
     const float num_w = px(84.0f);
     const float sp = ImGui::GetStyle().ItemSpacing.x;
     const float bw = ImGui::GetFrameHeight() + 6.0f;
-    const float boxes = 3.0f * (num_w + sp) + (meshing ? bw + sp : 0.0f);
+    const bool inline_floater = row >= 0;
+    const char* values[] = {"", "off", "mild", "strong"};
+    const Msg* choices[] = {&msg::floater_per_preset, &msg::floater_off,
+                            &msg::floater_mild, &msg::floater_strong};
+    int selected = 0;
+    float floater_w = 0.0f;
+    for (int k = 0; k < 4; k++) {
+        if (run.floater_suppression == values[k]) selected = k;
+        floater_w = std::max(floater_w, ImGui::CalcTextSize(choices[k]->get()).x);
+    }
+    floater_w += ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f;
+    const float boxes = 3.0f * (num_w + sp) +
+                        (meshing ? ImGui::GetFrameHeight() + sp : 0.0f) +
+                        (inline_floater ? floater_w + sp + bw + sp : 0.0f);
     ImGui::SetNextItemWidth(std::max(px(120.0f),
-                                     ImGui::GetContentRegionAvail().x - bw - boxes));
+                                     ImGui::GetContentRegionAvail().x - boxes));
     moved |= draw_batch_train_preset(run.preset, "##trpreset", row, slot);
 
-    // Text boxes rather than spinners because empty means "whatever the preset
-    // says", and 0 is a legal SH degree. The hint is the column name, which is
-    // shown exactly when the box is empty and there is nothing else to say.
+    // Empty means inherit; SH degree 0 is an explicit override.
     const Msg* labels[] = {&msg::batch_col_splats, &msg::batch_col_sh,
                            &msg::batch_col_steps};
     std::string* fields[] = {&run.cap_max, &run.sh_degree, &run.iterations};
@@ -11703,6 +15139,19 @@ bool GuiApp::draw_batch_run(BatchRun& run, int row, int slot, bool meshing) {
         ui::help_on_hover(msg::batch_override_help);
         ImGui::PopID();
     }
+    if (inline_floater) ImGui::SameLine(0, sp);
+    ImGui::SetNextItemWidth(floater_w);
+    if (ui::BeginComboRaw("##floater_suppression", choices[selected]->get())) {
+        for (int k = 0; k < 4; k++) {
+            if (ui::Selectable(*choices[k], selected == k)) {
+                run.floater_suppression = values[k];
+                moved = true;
+            }
+            if (selected == k) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ui::help_on_hover(fld::floater_suppression_help);
     if (meshing) {
         ImGui::SameLine(0, sp);
         if (ui::CheckboxRaw("##runmesh", &run.mesh)) moved = true;
@@ -11925,7 +15374,7 @@ void GuiApp::draw_batch_command() {
     // Split rather than empty: a field holding only spaces names no program,
     // and a Test button that does nothing at all is worse than a greyed one.
     const bool can_test =
-        !split_args(_batch_cmd).empty() && !_batch_cmd_run.busy();
+        !app::proc::split_args(_batch_cmd).empty() && !_batch_cmd_run.busy();
     const float button_w =
         ImGui::CalcTextSize(msg::batch_cmd_test.get()).x +
         ImGui::GetStyle().FramePadding.x * 2.0f;
@@ -11953,7 +15402,7 @@ void GuiApp::draw_batch_command() {
 void GuiApp::draw_batch_plan() {
     if (_batch.empty()) return;
     if (!ui::CollapsingHeader(msg::batch_plan_title)) return;
-    const std::vector<BatchTask> plan = batch_plan(_batch);
+    const std::vector<BatchTask> plan = _batch_active ? batch_tasks() : batch_plan(_batch);
     if (plan.empty()) {
         ui::TextDisabled(msg::batch_plan_empty);
         return;
@@ -11993,6 +15442,10 @@ void GuiApp::draw_batch_plan() {
                 }
                 break;
             }
+            case BatchStage::Merge:
+                line = i18n::format(spirula::i18n::msg::partition::plan_merge,
+                                    {n, fs::path(row.partition).parent_path().filename().string()});
+                break;
         }
         const ImVec4 color = kDim;
         ui::TextColoredWrappedRaw(color, line);
@@ -12000,13 +15453,222 @@ void GuiApp::draw_batch_plan() {
 }
 
 
+std::vector<BatchTask> GuiApp::batch_tasks() const {
+    std::vector<BatchTask> tasks;
+    for (size_t row = 0; row < _batch.size(); ++row) {
+        for (const std::string& id : _batch[row].scheduler_ids) {
+            const app::sched::Job* job = scheduler_job(id);
+            if (!job) continue;
+            int variant = -1;
+            for (size_t i = 0; i < job->phases.size();) {
+                const std::string& kind = job->phases[i].phase;
+                if (kind == "publish") { ++i; continue; }
+                BatchTask task;
+                task.row = (int)row;
+                task.job = (int)(job - _scheduler_jobs.data());
+                task.first_phase = i;
+                if (kind == "train") {
+                    task.stage = BatchStage::Train;
+                    task.variant = ++variant;
+                } else if (kind == "mesh") {
+                    task.stage = BatchStage::Mesh;
+                    task.variant = std::max(variant, 0);
+                } else if (kind == "merge") {
+                    task.stage = BatchStage::Merge;
+                } else {
+                    task.stage = BatchStage::Dataset;
+                    while (i + 1 < job->phases.size()) {
+                        const auto& next = job->phases[i + 1].phase;
+                        if (next != "prep" && next != "sfm" && next != "dense" && next != "geometry") break;
+                        ++i;
+                    }
+                }
+                task.last_phase = i++;
+                bool complete = true, failed = false;
+                for (size_t p = task.first_phase; p <= task.last_phase; ++p) {
+                    complete = complete && job->phases[p].completed;
+                    failed = failed || (job->phases[p].completed &&
+                        (job->phases[p].outcome != "success" && job->phases[p].outcome != "partial" && job->phases[p].outcome != "nonmetric") && !job->phases[p].optional);
+                }
+                const bool current = job->current_phase >= task.first_phase &&
+                                     job->current_phase <= task.last_phase;
+                if (complete) task.status = failed ? BatchStatus::Failed : BatchStatus::Done;
+                else if (current && (job->state == app::sched::JobState::Running ||
+                         job->state == app::sched::JobState::Starting || job->state == app::sched::JobState::Stopping))
+                    task.status = BatchStatus::Running;
+                else if (job->state == app::sched::JobState::Stopped)
+                    task.status = current ? BatchStatus::Stopped : BatchStatus::Skipped;
+                else if (job->state == app::sched::JobState::Failed || job->state == app::sched::JobState::Interrupted ||
+                         job->state == app::sched::JobState::Blocked)
+                    task.status = current ? BatchStatus::Failed : BatchStatus::Skipped;
+                task.seconds = batch_task_elapsed(task);
+                tasks.push_back(std::move(task));
+            }
+        }
+    }
+    return tasks;
+}
 
+double GuiApp::batch_task_fraction(const BatchTask& task) const {
+    if (task.job < 0 || task.job >= (int)_scheduler_jobs.size()) return -1.0;
+    const auto& job = _scheduler_jobs[(size_t)task.job];
+    const auto times = _batch_phase_times.find(job.job_id);
+    double done = 0.0;
+    bool observed = false;
+    for (size_t p = task.first_phase; p <= task.last_phase; ++p) {
+        if (job.phases[p].completed) { done += 1.0; observed = true; }
+        else if (times != _batch_phase_times.end() && p < times->second.size() && times->second[p].fraction >= 0.0) {
+            done += times->second[p].fraction;
+            observed = true;
+        }
+    }
+    return observed ? done / (double)(task.last_phase - task.first_phase + 1) : -1.0;
+}
+
+double GuiApp::batch_task_elapsed(const BatchTask& task) const {
+    if (task.job < 0 || task.job >= (int)_scheduler_jobs.size()) return 0.0;
+    const auto found = _batch_phase_times.find(_scheduler_jobs[(size_t)task.job].job_id);
+    if (found == _batch_phase_times.end()) return 0.0;
+    double elapsed = 0.0;
+    for (size_t p = task.first_phase; p <= task.last_phase && p < found->second.size(); ++p) {
+        const auto& time = found->second[p];
+        elapsed += time.seconds;
+        if (time.entered >= 0.0) elapsed += std::max(0.0, ImGui::GetTime() - time.entered);
+    }
+    return elapsed;
+}
+
+const BatchRow* GuiApp::batch_running_row() const {
+    if (!_batch_active) return nullptr;
+    for (const auto& task : batch_tasks())
+        if (task.status == BatchStatus::Running) return &_batch[(size_t)task.row];
+    return nullptr;
+}
+
+void GuiApp::draw_batch_stop_buttons() {
+    ImGui::BeginDisabled(!_batch_stop_after.empty());
+    if (ui::Button(msg::batch_stop_after, ImVec2(-8, 0))) {
+        _scheduler.pause_dispatch(true);
+        const auto jobs = _scheduler.list();
+        for (const auto& row : _batch) for (const auto& id : row.scheduler_ids) {
+            const auto job = std::find_if(jobs.begin(), jobs.end(), [&](const auto& j) { return j.job_id == id; });
+            if (job == jobs.end()) continue;
+            if (job->state == app::sched::JobState::Queued) _scheduler.cancel(id);
+            else if (job->state == app::sched::JobState::Running || job->state == app::sched::JobState::Starting ||
+                     job->state == app::sched::JobState::Stopping)
+                _batch_stop_after[id] = job->current_phase;
+        }
+    }
+    ui::help_on_hover(msg::batch_stop_after_help);
+    ImGui::EndDisabled();
+    if (ui::Button(msg::batch_stop_now, ImVec2(-8, 0))) cancel_batch(false);
+    ui::help_on_hover(msg::batch_stop_now_help);
+}
+
+void GuiApp::draw_batch_progress() {
+    const auto tasks = batch_tasks();
+    int current = -1;
+    for (size_t i = 0; i < tasks.size(); ++i)
+        if (tasks[i].status == BatchStatus::Running) { current = (int)i; break; }
+    const double fraction = current >= 0 ? batch_task_fraction(tasks[(size_t)current]) : -1.0;
+    const double elapsed = current >= 0 ? batch_task_elapsed(tasks[(size_t)current]) : 0.0;
+    BatchProgress p = batch_progress(tasks, current, fraction, elapsed);
+    // The upstream estimate is sequential. Concurrent workers' remaining wall
+    // time cannot be obtained by adding their durations.
+    if (p.running > 1) p.remaining = -1.0;
+    ui::SeparatorText(msg::batch_title);
+    const double now = progress_now();
+    if (!_batch_queue_clock.started()) _batch_queue_clock.start(now);
+    _batch_queue_clock.work(now, p.total > 0 ? (double)p.done / (double)p.total : 0.0,
+                            p.remaining);
+    if (_batch_clock_task != current) {
+        _batch_task_clock.start(now - elapsed);
+        _batch_clock_task = current;
+    }
+    if (fraction >= 0.0) _batch_task_clock.work(now, fraction, p.task_remaining);
+
+    ui::Text(msg::batch_running_banner, {(long long)(current + 1), (long long)tasks.size()});
+    timed_progress_bar(_batch_queue_clock, nullptr, -8);
+
+    if (current >= 0) {
+        const BatchTask& t = tasks[(size_t)current];
+        ImGui::PushTextWrapPos();
+        ui::TextDisabled(batch_stage_name(t.stage));
+        if (t.row >= 0 && t.row < (int)_batch.size()) {
+            const std::string what = batch_row_summary(_batch[(size_t)t.row]);
+            if (!what.empty()) ui::TextDisabledRaw(what);
+        }
+        ImGui::PopTextWrapPos();
+        timed_progress_bar(_batch_task_clock, nullptr, -8);
+    }
+    if (!_batch_stop_after.empty()) ui::TextColored(kWarn, msg::batch_stopping);
+
+    // One button, whichever way round the two screens are: the list from a
+    // work screen, the running step from the list.
+    if (_screen == Screen::Batch) {
+        if (ui::Button(msg::batch_show_training, ImVec2(-8, 0)) && current >= 0) {
+            switch (tasks[(size_t)current].stage) {
+                case BatchStage::Dataset: _screen = Screen::NewDataset; break;
+                case BatchStage::Mesh: _screen = Screen::Mesh; break;
+                case BatchStage::Train: _screen = Screen::Train; break;
+                case BatchStage::Merge: break;
+            }
+        }
+    } else if (ui::Button(msg::batch_show_list, ImVec2(-8, 0))) _screen = Screen::Batch;
+    draw_batch_stop_buttons();
+}
+
+
+
+// For the GPU the picker names, or the one Auto would take: the same request
+// freeze_native_device() resolves when training starts.
+void GuiApp::draw_device_issue_banner() {
+#ifdef SS_BACKEND_VULKAN
+    const bool frozen = _native_device_frozen;
+    const int index = backend::device_resolve(
+        frozen ? _native_device_uuid : _native_device_request,
+        frozen || _native_device_choice_set);
+    if (index < 0) return;
+    const backend::DeviceInfo d = backend::device_info(index);
+    const app::DeviceIssueText t = app::device_issue_text(d.issue);
+    if (!t.title) return;
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.96f, 0.58f, 0.14f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.11f, 0.06f, 0.0f, 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(12.0f), px(8.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, px(4.0f));
+    ImGui::BeginChild("##device_issue", ImVec2(0, 0),
+                      ImGuiChildFlags_AutoResizeY |
+                          ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::SetWindowFontScale(1.15f);
+    ui::TextWrapped(*t.title);
+    ImGui::SetWindowFontScale(1.0f);
+    ui::TextWrapped(*t.body, {d.name});
+
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.13f, 0.02f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.34f, 0.19f, 0.04f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.08f, 0.01f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.91f, 0.78f, 1.0f));
+    if (ui::Button(msg::device_issue_details) && !app::proc::open_url(t.url)) {
+        ImGui::SetClipboardText(t.url);
+        log(i18n::format(msg::link_no_browser, {t.url}));
+    }
+    ui::help_on_hover_raw(t.url);
+    ImGui::PopStyleColor(4);
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+#endif
+}
 
 void GuiApp::draw_train_settings() {
     TrainRunner::Phase ph = _runner.phase();
     bool busy = ph == TrainRunner::Phase::Loading ||
                 ph == TrainRunner::Phase::Preparing ||
-                ph == TrainRunner::Phase::Training;
+                ph == TrainRunner::Phase::Training ||
+                ph == TrainRunner::Phase::Evaluating;
 
     // ---- dataset ----
     ui::SeparatorText(msg::section_dataset);
@@ -12023,6 +15685,7 @@ void GuiApp::draw_train_settings() {
             if (auto* s = _runner.session()) {
                 if (ph == TrainRunner::Phase::Ready ||
                     ph == TrainRunner::Phase::Training ||
+                    ph == TrainRunner::Phase::Evaluating ||
                     ph == TrainRunner::Phase::Done) {
                     ui::Text(msg::dataset_summary,
                              {(long long)s->ds.num_cameras,
@@ -12040,6 +15703,7 @@ void GuiApp::draw_train_settings() {
                   FileDialog::Mode::Folder);
     }
     ImGui::EndDisabled();
+    if (!_batch_active) draw_roi_row(busy);
 
     // Vulkan builds share the native picker with every built-in workflow.
 #ifdef SS_BACKEND_VULKAN
@@ -12087,16 +15751,35 @@ void GuiApp::draw_train_settings() {
     ui::SeparatorText(msg::section_basic_options);
     draw_basic_options();
 
-    ImGui::Spacing();
-    if (ui::CollapsingHeader(msg::section_all_options))
-        draw_config_editor(_cfg, _defaults, _cfg_ui);
-    ImGui::EndDisabled();
+        // Without a dense cloud the only choice is the dataset's own points,
+        // so the section stays out of the way; Advanced still has the flag.
+        if (dense_cloud_present() ||
+            (!_cfg.seed_pointcloud.empty() && _cfg.seed_pointcloud != spirula::dense::kSparseSeed))
+            draw_seed_cloud(ph);
 
-    // Macro expansion only writes non-parser flags, so it cannot make
-    // parse_settings_equal report a stale dataset.
-    train_resolve_macros(_cfg, _cfg_ui.touched);
+        ImGui::Spacing();
+        if (ui::CollapsingHeader(msg::section_all_options))
+            draw_config_editor(_cfg, _defaults, _cfg_ui);
+        if (!_cfg_ui.pick.field.empty()) {
+            const PathPick p = std::exchange(_cfg_ui.pick, {});
+            _pick_field = p.field;
+            open_pick(PickAction::ConfigPath, p.title,
+                      p.folder ? FileDialog::Mode::Folder : FileDialog::Mode::File,
+                      p.extensions, p.start_dir);
+        }
+        ImGui::EndDisabled();
 
-    if (!parse_settings_equal(parse_before, _cfg)) _parse_dirty = true;
+        // Macro expansion preserves hand-edited flags and does not change dataset-parsing
+        // fields, so it must not invalidate the dataset snapshot below.
+        TrainConfig macro_base;   // not _defaults: a saved preset bakes in macros
+        train_apply_preset(macro_base, _preset);
+        train_resolve_macros(_cfg, _cfg_ui.touched, nullptr, &macro_base);
+
+        if (_cfg.save_full_checkpoint != parse_before.save_full_checkpoint) {
+            _keep_full_ckpt = _cfg.save_full_checkpoint;
+            save_settings();
+        }
+        if (!parse_settings_equal(parse_before, _cfg)) _parse_dirty = true;
 
     // ---- controls + metrics ----
     ui::SeparatorText(msg::section_training);
@@ -12495,6 +16178,142 @@ void GuiApp::draw_preset_save_modal() {
 // Every edit here records itself in _cfg_ui.touched, the same way the
 // generated editor does: a flag the user set by hand is off limits to the
 // macro options (see train_resolve_macros()).
+void GuiApp::draw_train_mask_mode(float width) {
+    bool cut_out = _cfg.apply_loss_for_mask.value_or(false);
+    const TrainRunner::Phase ph = _runner.phase();
+    if (!_cfg.apply_loss_for_mask.has_value() &&
+        (ph == TrainRunner::Phase::Ready || ph == TrainRunner::Phase::Training ||
+         ph == TrainRunner::Phase::Evaluating ||
+         ph == TrainRunner::Phase::Done))
+        if (auto* s = _runner.session())
+            cut_out = s->cfg.apply_loss_for_mask.value_or(false);
+    int mi = !_cfg.load_masks ? 2 : cut_out ? 1 : 0;
+    ImGui::SetNextItemWidth(width);
+    if (ui::Combo(msg::opt_mask_mode, &mi,
+                  {&msg::opt_mask_mode_exclude,
+                   &msg::opt_mask_mode_cut_out,
+                   &msg::opt_mask_mode_off})) {
+        _cfg.load_masks = mi != 2;
+        _cfg_ui.touched.insert("load_masks");
+        if (mi != 2) {
+            _cfg.apply_loss_for_mask = mi == 1;
+            _cfg_ui.touched.insert("apply_loss_for_mask");
+        }
+    }
+    ui::help_on_hover_disabled(msg::opt_mask_mode_help);
+}
+
+bool GuiApp::dense_cloud_present() {
+    // Polled, not cached for good: a dense run in another window can land.
+    const double now = ImGui::GetTime();
+    if (_cfg.data != _dense_probe_data || now - _dense_probe_time > 1.0) {
+        _dense_probe_data = _cfg.data;
+        _dense_probe_time = now;
+        _dense_probe_found = !_cfg.data.empty() && dense_completed(_cfg.data);
+    }
+    return _dense_probe_found;
+}
+
+void GuiApp::draw_seed_cloud(TrainRunner::Phase ph) {
+    enum { Dense, Sparse, Other };
+    const bool dense = dense_cloud_present();
+    std::vector<int> ids;
+    std::vector<const Msg*> items;
+    if (dense) { ids.push_back(Dense); items.push_back(&msg::seed_choice_dense); }
+    ids.push_back(Sparse); items.push_back(&msg::seed_choice_sparse);
+    ids.push_back(Other); items.push_back(&msg::seed_choice_other);
+    const std::string& seed = _cfg.seed_pointcloud;
+    const int choice = _seed_other && seed.empty() ? Other
+        : seed.empty() ? (dense ? Dense : Sparse)
+        : seed == spirula::dense::kSparseSeed ? Sparse
+        : spirula::dense::is_dense_seed(_cfg.data, seed) ? Dense : Other;
+    int at = (int)(std::find(ids.begin(), ids.end(), choice) - ids.begin());
+    if (at == (int)ids.size()) at = (int)ids.size() - 1;
+    ImGui::SetNextItemWidth(px(170.0f));
+    if (ui::ComboRaw(ui::detail::label(msg::seed_choice), &at, items)) {
+        _seed_other = ids[at] == Other;
+        if (ids[at] == Sparse) _cfg.seed_pointcloud = spirula::dense::kSparseSeed;
+        else if (ids[at] == Dense || choice != Other) _cfg.seed_pointcloud.clear();
+        _cfg_ui.touched.insert("seed_pointcloud");
+    }
+    ui::help_on_hover(msg::seed_choice_help);
+    if (ids[at] == Other) {
+        ImGui::Indent();
+        ImGui::SetNextItemWidth(px(-70.0f));
+        if (ui::InputTextRaw("##seed_pointcloud", &_cfg.seed_pointcloud))
+            _cfg_ui.touched.insert("seed_pointcloud");
+        ui::help_on_hover(fld::seed_pointcloud_help);
+        ImGui::SameLine();
+        if (ui::ButtonRaw("...##seed_pointcloud_pick", ImVec2(60, 0))) {
+            _seed_other = true;
+            open_pick(PickAction::SeedPointcloud, fld::seed_pointcloud.get(),
+                      FileDialog::Mode::File, {".ply"});
+        }
+        ImGui::Unindent();
+    }
+
+    // Only the cases where the choice above is not what initializes.
+    auto* session = _runner.session();
+    const bool parsed = session && ph != TrainRunner::Phase::Loading &&
+        ph != TrainRunner::Phase::Preparing && ph != TrainRunner::Phase::LoadError &&
+        parse_settings_equal(session->cfg, _cfg);
+    const bool random = _cfg.random_init == "always" ||
+        (_cfg.random_init == "auto" && parsed && session->random_seeded);
+    const bool splat_only = !_cfg.init_ply.empty() && !_cfg.init_ply_add_points;
+    if (!_cfg.resume.empty())
+        ui::TextWrapped(msg::seed_source_resume);
+    else if (!_cfg.init_ply.empty())
+        ui::TextWrapped(_cfg.init_ply_add_points ? msg::seed_source_splat_add : msg::seed_source_splat);
+    if (_cfg.resume.empty() && !splat_only && random)
+        ui::TextWrapped(msg::seed_source_random);
+    if (!seed.empty() && seed != spirula::dense::kSparseSeed && (!_cfg.resume.empty() || random || splat_only))
+        ui::TextColoredWrapped(kWarn, msg::seed_cloud_unused);
+}
+
+// Masks, depths and normals, each offered only once the parse has found it.
+// Ticking a map sets the preset's weight back (or a fallback where the preset
+// has none); unticking zeroes it, which is also what keeps the maps unloaded.
+void GuiApp::draw_dataset_aux(float width) {
+    // Unmeasured: the Pearson term is per image and stays well under 1, so it
+    // gets five times the per-pixel normal default.
+    constexpr float kDatasetDepthWeight = 0.05f;
+    const TrainRunner::Phase ph = _runner.phase();
+    auto* s = _runner.session();
+    if (!s || ph == TrainRunner::Phase::Loading || ph == TrainRunner::Phase::LoadError ||
+        s->cfg.data != _cfg.data)
+        return;
+    ImGui::Spacing();
+    if (!s->ds.mask_filenames.empty() || !s->alpha_images.empty())
+        draw_train_mask_mode(width);
+    if (!s->ds.depth_filenames.empty()) {
+        bool on = _cfg.load_depths && _cfg.depth_supervision_weight > 0.0f;
+        if (ui::Checkbox(msg::opt_dataset_depths, &on)) {
+            _cfg.load_depths = _cfg.load_depths || on;
+            _cfg.depth_supervision_weight = !on ? 0.0f
+                : _defaults.depth_supervision_weight > 0.0f ? _defaults.depth_supervision_weight
+                                                           : kDatasetDepthWeight;
+            _cfg_ui.touched.insert("load_depths");
+            _cfg_ui.touched.insert("depth_supervision_weight");
+        }
+        ui::help_on_hover(msg::opt_dataset_depths_help);
+    }
+    if (!s->ds.normal_filenames.empty()) {
+        bool on = _cfg.load_normals && (_cfg.normal_supervision_weight > 0.0f ||
+                                        _cfg.median_normal_supervision_weight > 0.0f);
+        if (ui::Checkbox(msg::opt_dataset_normals, &on)) {
+            _cfg.load_normals = _cfg.load_normals || on;
+            _cfg.normal_supervision_weight = !on ? 0.0f
+                : _defaults.normal_supervision_weight > 0.0f ? _defaults.normal_supervision_weight
+                                                            : TrainConfig{}.normal_supervision_weight;
+            _cfg.median_normal_supervision_weight = on ? _defaults.median_normal_supervision_weight : 0.0f;
+            _cfg_ui.touched.insert("load_normals");
+            _cfg_ui.touched.insert("normal_supervision_weight");
+            _cfg_ui.touched.insert("median_normal_supervision_weight");
+        }
+        ui::help_on_hover(msg::opt_dataset_normals_help);
+    }
+}
+
 void GuiApp::draw_basic_options() {
     // Wide enough for the longest value any of these dropdowns offers, and
     // scaled: at 200% the labels are twice the size and the box is not.
@@ -12547,10 +16366,12 @@ void GuiApp::draw_basic_options() {
     }
     ImGui::Spacing();
 
+#if 0
     // Ahead of the two flags it sets, so the usual path is to pick a quality
     // and move on, and the numbers below are what that choice came to.
     macro_option("quality", _cfg.quality, fld::quality, fld::quality_help,
                  {"low", "medium", "high", "ultra"});
+#endif
 
     ImGui::SetNextItemWidth(w);
     if (ui::InputInt(msg::opt_steps, &_cfg.num_iterations))
@@ -12592,25 +16413,58 @@ void GuiApp::draw_basic_options() {
     }
     ui::help_on_hover(msg::opt_resolution_help);
 
-    {
-        int mi = !_cfg.load_masks ? 2 : _cfg.apply_loss_for_mask ? 1 : 0;
+#if 0
+    if (ui::Checkbox(fld::progressive_resolution, &_cfg.progressive_resolution))
+        _cfg_ui.touched.insert("progressive_resolution");
+    ui::help_on_hover(fld::progressive_resolution_help);
+    if (_cfg.progressive_resolution) {
+        ImGui::Indent();
+        // A manual schedule replaces the automatic stages these two shape.
+        ImGui::BeginDisabled(!_cfg.progressive_resolution_schedule.empty());
+        int start = _cfg.progressive_resolution_start == 2 ? 0 : _cfg.progressive_resolution_start == 8 ? 2 : 1;
+        const char* starts[] = {"1/2", "1/4", "1/8"};
         ImGui::SetNextItemWidth(w);
-        if (ui::Combo(msg::opt_mask_mode, &mi,
-                      {&msg::opt_mask_mode_exclude,
-                       &msg::opt_mask_mode_cut_out,
-                       &msg::opt_mask_mode_off})) {
-            _cfg.load_masks = mi != 2;
-            _cfg.apply_loss_for_mask = mi == 1;
-            _cfg_ui.touched.insert("load_masks");
-            _cfg_ui.touched.insert("apply_loss_for_mask");
+        if (ui::ComboRaw(ui::detail::label(fld::progressive_resolution_start), &start, starts, 3)) {
+            _cfg.progressive_resolution_start = 2 << start;
+            _cfg_ui.touched.insert("progressive_resolution_start");
         }
-        ui::help_on_hover(msg::opt_mask_mode_help);
+        ui::help_on_hover_disabled(fld::progressive_resolution_start_help);
+        ImGui::SetNextItemWidth(w);
+        if (ui::SliderFloat(fld::progressive_resolution_full_at, &_cfg.progressive_resolution_full_at, 0.05f, 1.0f, "%.2f"))
+            _cfg_ui.touched.insert("progressive_resolution_full_at");
+        ui::help_on_hover_disabled(fld::progressive_resolution_full_at_help);
+        ImGui::EndDisabled();
+        ImGui::SetNextItemWidth(w);
+        if (ui::InputText(fld::progressive_resolution_schedule, &_cfg.progressive_resolution_schedule))
+            _cfg_ui.touched.insert("progressive_resolution_schedule");
+        ui::help_on_hover(fld::progressive_resolution_schedule_help);
+
+        if (ui::Checkbox(fld::progressive_splat_budget, &_cfg.progressive_splat_budget))
+            _cfg_ui.touched.insert("progressive_splat_budget");
+        ui::help_on_hover(fld::progressive_splat_budget_help);
+        if (_cfg.progressive_splat_budget) draw_splat_budget(w);
+        ImGui::Unindent();
     }
+#endif
 
     ImGui::SetNextItemWidth(w);
     if (ui::SliderInt(msg::opt_sh_degree, &_cfg.sh_degree, 0, 4))
         _cfg_ui.touched.insert("sh_degree");
     ui::help_on_hover(msg::opt_sh_degree_help);
+
+// #ifdef SS_BACKEND_VULKAN
+#if 0
+    // Shows the SH degree the lobes leave (train_resolve_macros), rather
+    // than the one the run would quietly replace.
+    ImGui::SetNextItemWidth(w);
+    if (ui::SliderInt(fld::sb_lobes, &_cfg.sb_lobes, 0,
+                      ColorBasis::kMaxSbLobes)) {
+        _cfg_ui.touched.insert("sb_lobes");
+        if (!_cfg_ui.touched.count("sh_degree"))
+            _cfg.sh_degree = _cfg.sb_lobes > 0 ? 0 : _defaults.sh_degree;
+    }
+    ui::help_on_hover(fld::sb_lobes_help);
+#endif
 
     if (ui::Checkbox(msg::opt_bilateral_grid, &_cfg.use_bilateral_grid))
         _cfg_ui.touched.insert("use_bilateral_grid");
@@ -12633,6 +16487,8 @@ void GuiApp::draw_basic_options() {
                  {"off", "mild", "strong"});
     if (_cfg.distraction_robustness != "off")
         ui::TextColoredWrapped(kWarn, msg::opt_distraction_warn);
+
+    draw_dataset_aux(w);
 }
 
 void GuiApp::draw_train_controls() {
@@ -12682,14 +16538,48 @@ void GuiApp::draw_train_controls() {
             if (ui::Button(start_label, ImVec2(-8, 36)))
                 start_training();
             ImGui::EndDisabled();
+            // What a finished run is for: a picture of it, or a cleaned copy.
+            if (ph == TrainRunner::Phase::Done && _runner.saved_on_stop() &&
+                _runner.session() && !_batch_active) {
+                const std::string out = _runner.session()->out_dir.string();
+                const float half = (ImGui::GetContentRegionAvail().x - 8.0f -
+                                    ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                if (ui::Button(rmsg::train_render, ImVec2(half, 30))) {
+                    _render_after_open = true;
+                    request_open_splat(out);
+                }
+                ui::help_on_hover(rmsg::train_render_help);
+                ImGui::SameLine();
+                if (ui::Button(rmsg::train_edit, ImVec2(half, 30))) {
+                    _edit_after_open = true;
+                    request_open_splat(out);
+                }
+                ui::help_on_hover(rmsg::train_edit_help);
+            }
             break;
         }
         case TrainRunner::Phase::Loading:
             ui::TextColored(kDim, msg::parsing_dataset);
             break;
-        case TrainRunner::Phase::Preparing:
-            ui::TextColored(kDim, msg::preparing_engine);
+        case TrainRunner::Phase::Preparing: {
+            const std::string fetching = _runner.fetch_line();
+            if (fetching.empty()) ui::TextColored(kDim, msg::preparing_engine);
+            else ui::TextColoredWrappedRaw(kDim, fetching);
             break;
+        }
+        case TrainRunner::Phase::Evaluating: {
+            ui::TextColored(kDim, msg::status_evaluating);
+            const bool stopping = _runner.session() &&
+                                  _runner.session()->stop_requested.load();
+            ImGui::BeginDisabled(stopping);
+            if (ui::Button(stopping ? msg::stopping : msg::stop, ImVec2(-8, 32))) {
+                _pending = Pending::StopHere;
+                _open_confirm = true;
+            }
+            ImGui::EndDisabled();
+            ui::help_on_hover(msg::stop_help);
+            break;
+        }
         case TrainRunner::Phase::Training: {
             bool paused = _runner.paused();
             // While a batch runs, stopping is the batch panel's business --
@@ -12725,16 +16615,21 @@ void GuiApp::draw_metrics() {
     if (pts.empty()) return;
 
     ui::SeparatorText(msg::section_metrics);
-    // Downsample to <= 240 plot points.
     int stride = std::max<size_t>(1, pts.size() / 240);
-    static std::vector<float> steps, psnr, splats;
+    static std::vector<float> steps, values;
     steps.clear();
-    psnr.clear();
-    splats.clear();
+    values.clear();
+    auto value = [&](const TrainRunner::MetricPoint& p) {
+        switch (_plot_metric) {
+            case PlotMetric::Ssim: return p.ssim;
+            case PlotMetric::Loss: return p.rgb_loss;
+            case PlotMetric::LogLoss: return p.rgb_loss;
+            default: return p.psnr;
+        }
+    };
     auto take = [&](size_t i) {
         steps.push_back((float)pts[i].step);
-        psnr.push_back(pts[i].psnr);
-        splats.push_back(pts[i].num_splats);
+        values.push_back(value(pts[i]));
     };
     size_t last_i = 0;
     for (size_t i = 0; i < pts.size(); i += stride) { take(i); last_i = i; }
@@ -12742,32 +16637,61 @@ void GuiApp::draw_metrics() {
     // leaves the curve ending before the score printed beside it.
     if (last_i != pts.size() - 1) take(pts.size() - 1);
     const auto& last = pts.back();
-    // PSNR / SSIM / loss are the metric names the literature and the logs use;
-    // they are not translated, only the numbers change.
-    ui::PlotLinesRaw(steps.data(), psnr.data(), (int)psnr.size(),
-                     ImVec2(-8, px(64.0f)));
-    // The score, placed in the plot's own rectangle rather than handed to
-    // PlotLines as its overlay: that one is drawn against the TOP of the
-    // frame, and the leading blank lines that used to push it down vanished
-    // whenever a larger interface size made them taller than the frame.
+    ui::PlotLinesRaw(steps.data(), values.data(), (int)values.size(),
+                     ImVec2(-8, px(64.0f)), _plot_metric == PlotMetric::LogLoss);
     {
-        char v[32];
-        std::snprintf(v, sizeof v, "PSNR %.2f", last.psnr);
+        char v[128];
+        const char* label = _plot_metric == PlotMetric::Psnr ? "PSNR"
+                          : _plot_metric == PlotMetric::Ssim ? "SSIM"
+                          : msg::metric_loss.get();
+        std::snprintf(v, sizeof v, "%s %.*f", label,
+                      _plot_metric == PlotMetric::Psnr ? 2 : 4, value(last));
         const ImVec2 lo = ImGui::GetItemRectMin();
         const ImVec2 hi = ImGui::GetItemRectMax();
         const ImVec2 sz = ImGui::CalcTextSize(v);
         const float pad = ImGui::GetStyle().FramePadding.y;
         const ImVec2 at(std::max(lo.x, (lo.x + hi.x - sz.x) * 0.5f),
-                        std::max(lo.y, hi.y - sz.y - pad));
+            _plot_metric == PlotMetric::Loss || _plot_metric == PlotMetric::LogLoss ?
+                lo.y : std::max(lo.y, hi.y - sz.y - pad));
         ImGui::GetWindowDrawList()->AddText(
             at, ImGui::GetColorU32(ImGuiCol_Text), v);
     }
-    char line[96];
-    std::snprintf(line, sizeof line, "%.3f", last.ssim);
+    if (ImGui::BeginPopupContextItem("##training_metric")) {
+        if (ui::MenuItemRaw("PSNR", _plot_metric == PlotMetric::Psnr))
+            _plot_metric = PlotMetric::Psnr;
+        if (ui::MenuItemRaw("SSIM", _plot_metric == PlotMetric::Ssim))
+            _plot_metric = PlotMetric::Ssim;
+        if (ui::MenuItem(msg::metric_loss, nullptr, _plot_metric == PlotMetric::Loss))
+            _plot_metric = PlotMetric::Loss;
+        if (ui::MenuItem(msg::metric_loss_log, nullptr, _plot_metric == PlotMetric::LogLoss))
+            _plot_metric = PlotMetric::LogLoss;
+        ImGui::EndPopup();
+    }
+    char psnr[96];
+    std::snprintf(psnr, sizeof psnr, "%.2f", last.psnr);
+    char ssim[96];
+    std::snprintf(ssim, sizeof ssim, "%.3f", last.ssim);
     char loss[96];
     std::snprintf(loss, sizeof loss, "%.4f", last.rgb_loss);
     ui::TextWrapped(msg::status_metrics,
-                    {format_count(last.num_splats), line, loss});
+                    {format_count(last.num_splats), psnr, ssim, loss});
+}
+
+// The bar is the trainer's own time forecast, so a run whose steps get dearer
+// as the model grows does not crawl through its last half.
+void GuiApp::tick_train_clock() {
+    const TrainRunner::Phase ph = _runner.phase();
+    const spirula::TrainerProgress p = _runner.latest_progress();
+    const double now = progress_now();
+    if (ph == TrainRunner::Phase::Training && p.total_steps > 0) {
+        const double elapsed = _runner.elapsed_seconds();
+        if (!_train_clock.started() || elapsed + 1.0 < _train_clock.elapsed(now))
+            _train_clock.start(now - elapsed);
+        _train_clock.work(now, (double)(p.step + 1) / (double)p.total_steps,
+                          _runner.eta_seconds());
+    } else if (ph == TrainRunner::Phase::Done && _train_clock.started()) {
+        _train_clock.finish(now);
+    }
 }
 
 void GuiApp::draw_status_strip() {
@@ -12778,6 +16702,9 @@ void GuiApp::draw_status_strip() {
 
     TrainRunner::Phase ph = _runner.phase();
     spirula::TrainerProgress p = _runner.latest_progress();
+    const double now = progress_now();
+    if (ph != TrainRunner::Phase::Evaluating) _eval_clock = ProgressClock{};
+    tick_train_clock();
     const auto remote = std::find_if(
         _remote_training_assignments.begin(),
         _remote_training_assignments.end(),
@@ -12804,25 +16731,41 @@ void GuiApp::draw_status_strip() {
         ui::TextDisabled(amsg::remote_training_assignment,
                          {remote->worker_id, remote->job_id});
     } else if (ph == TrainRunner::Phase::Training && p.total_steps > 0) {
-        float frac = (float)(p.step + 1) / (float)p.total_steps;
-        ui::ProgressBar(frac, ImVec2(-8, 0), msg::status_step,
-                        {p.step + 1, p.total_steps, (int)(frac * 100.0f)});
+        ui::ProgressBar(_train_clock.fraction(), ImVec2(-8, 0), msg::status_step,
+                        {p.step + 1, p.total_steps, (int)(_train_clock.fraction() * 100.0f)});
         const double avg = _runner.avg_step_latency();
         char ms[32];
         std::snprintf(ms, sizeof ms, "%.0f",
                       (avg >= 0.0 ? avg : p.step_latency) * 1000.0);
         ui::Text(_runner.paused() ? msg::status_rate_paused : msg::status_rate,
-                 {ms, format_duration(_runner.elapsed_seconds()),
-                  format_duration(_runner.eta_seconds()),
+                 {ms, format_duration_coarse(_train_clock.elapsed(now)),
+                  format_duration_coarse(_train_clock.remaining(now)),
                   format_count((double)p.num_splats)});
     } else if (ph == TrainRunner::Phase::Done && p.total_steps > 0) {
         ui::ProgressBar(1.0f, ImVec2(-8, 0), msg::status_done_steps,
-                        {p.step + 1, format_duration(_runner.elapsed_seconds())});
+                        {p.step + 1, format_duration_coarse(_runner.elapsed_seconds())});
         ui::TextDisabled(msg::status_explore);
     } else if (ph == TrainRunner::Phase::Preparing) {
-        ui::ProgressBar(-(float)ImGui::GetTime(), ImVec2(-8, 0),
-                        msg::status_preparing);
+        const std::string fetching = _runner.fetch_line();
+        const float frac = _runner.fetch_progress();
+        if (fetching.empty())
+            ui::ProgressBar(-(float)ImGui::GetTime(), ImVec2(-8, 0), msg::status_preparing);
+        else
+            ui::ProgressBarRaw(frac >= 0.0f ? frac : -(float)ImGui::GetTime(), ImVec2(-8, 0),
+                               fetching.c_str());
         ui::TextDisabledRaw(" ");
+    } else if (ph == TrainRunner::Phase::Evaluating) {
+        const spirula::EvalProgress p = _runner.latest_eval_progress();
+        if (!_eval_clock.started()) _eval_clock.start(now);
+        if (p.total > 0) {
+            _eval_clock.work(now, std::clamp((double)p.completed / (double)p.total, 0.0, 1.0));
+            ui::ProgressBar(_eval_clock.fraction(), ImVec2(-8, 0), msg::status_eval_views,
+                            {p.completed, p.total, (int)(_eval_clock.fraction() * 100.0f)});
+        } else {
+            ui::ProgressBar(-(float)ImGui::GetTime(), ImVec2(-8, 0),
+                            msg::status_evaluating);
+        }
+        progress_time_line(_eval_clock);
     } else if (ph == TrainRunner::Phase::Ready) {
         ui::ProgressBar(0.0f, ImVec2(-8, 0), msg::status_ready);
         ui::TextDisabled(msg::status_ready_hint);
@@ -12877,8 +16820,36 @@ void GuiApp::draw_vram_readout(float x0, float avail) {
                     format_gib(m.total_bytes) + " GiB"
               : "VRAM " + part(m.has_process, m.process_bytes) + " GiB";
 
+    // A run in progress (or just finished) has a forecast: its risk goes in
+    // front of the bar, and hovering either shows the projection behind it.
+    spirula::TrainerSession* session = nullptr;
+    {
+        const TrainRunner::Phase ph = _runner.phase();
+        if ((ph == TrainRunner::Phase::Training || ph == TrainRunner::Phase::Evaluating ||
+             ph == TrainRunner::Phase::Done) &&
+            _runner.engine_ready())
+            session = _runner.session();
+    }
+    const spirula::VramForecast brief =
+        session ? session->forecast().vram(false) : spirula::VramForecast{};
+    const spirula::i18n::Msg* risk = session ? oom_risk_label(brief.risk) : nullptr;
+    auto hover = [&] {
+        if (!session) { ui::help_on_hover(msg::vram_help); return; }
+        if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort |
+                                  ImGuiHoveredFlags_NoSharedDelay) ||
+            !ImGui::BeginTooltip())
+            return;
+        ImGui::PushTextWrapPos(px(480.0f));
+        ui::TextDisabled(msg::vram_help);
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+        vram_forecast_card(session->forecast().vram(), session->cfg.num_iterations);
+        ImGui::EndTooltip();
+    };
+
     const ImGuiStyle& st = ImGui::GetStyle();
-    const float text_w = ImGui::CalcTextSize(label.c_str()).x;
+    float text_w = ImGui::CalcTextSize(label.c_str()).x;
+    if (risk) text_w += ImGui::CalcTextSize(risk->get()).x + st.ItemSpacing.x;
     ImGui::SameLine();
     // The bar is the first thing to give when the row is short -- the numbers
     // beside it say everything it does. Without this the readout ran off the
@@ -12892,6 +16863,11 @@ void GuiApp::draw_vram_readout(float x0, float avail) {
     }
     if (target > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(target);
 
+    if (risk) {
+        ui::TextColored(oom_risk_color(brief.risk), *risk);
+        hover();
+        ImGui::SameLine();
+    }
     if (bar_w > 0.0f) {
         const float h = ImGui::GetTextLineHeight();
         const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -12911,11 +16887,11 @@ void GuiApp::draw_vram_readout(float x0, float avail) {
         dl->AddRect(p, ImVec2(p.x + bar_w, p.y + h),
                     ImGui::GetColorU32(ImGuiCol_Border), r);
         ui::InvisibleButtonRaw("##vram", ImVec2(bar_w, h));
-        ui::help_on_hover(msg::vram_help);
+        hover();
         ImGui::SameLine(0.0f, gap);
     }
     ui::TextColoredRaw(sized ? kDim : color, label);
-    ui::help_on_hover(msg::vram_help);
+    hover();
 }
 
 // ---------------------------------------------------------------------------
@@ -13075,6 +17051,121 @@ void GuiApp::draw_data_error_modal() {
     ImGui::EndPopup();
 }
 
+// Unsaved edits at quit: the file is the only place they are recorded, so
+// this is the last chance to write them.
+void GuiApp::draw_edit_exit_modal() {
+    if (_edit_exit_confirm) {
+        ui::OpenPopup(emsg::exit_title);
+        _edit_exit_confirm = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(px(440.0f), 0.0f), ImGuiCond_Appearing);
+    if (!ui::BeginPopupModal(emsg::exit_title)) return;
+    EditSession& e = _compare.edit();
+    EditDoc* doc = e.doc();
+    ui::TextWrapped(emsg::exit_body,
+                    {doc ? fs::path(doc->source_path()).filename().string()
+                         : std::string()});
+    ImGui::BeginDisabled(!e.can_save_in_place());
+    if (ui::Button(emsg::save_over)) {
+        e.save_in_place();
+        ImGui::CloseCurrentPopup();
+        request_close();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!e.can_save_copy());
+    if (ui::Button(emsg::save_copy)) {
+        e.ask_save_copy();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ui::Button(emsg::discard_yes)) {
+        _compare.end_edit();
+        ImGui::CloseCurrentPopup();
+        request_close();
+    }
+    ImGui::SameLine();
+    if (ui::Button(emsg::discard_no)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+// An unsaved camera move at quit: saved over its project, saved somewhere
+// new, or let go.
+void GuiApp::draw_render_exit_modal() {
+    if (_render_exit_confirm) {
+        ui::OpenPopup(rmsg::quit_title);
+        _render_exit_confirm = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(px(440.0f), 0.0f), ImGuiCond_Appearing);
+    if (!ui::BeginPopupModal(rmsg::quit_title)) return;
+    gui::render::RenderSession& r = _compare.render();
+    const std::string& file = r.project_file();
+    if (file.empty()) ui::TextWrapped(rmsg::quit_body_new);
+    else ui::TextWrapped(rmsg::quit_body, {fs::u8path(file).filename().string()});
+    ImGui::BeginDisabled(file.empty());
+    if (ui::Button(rmsg::project_save)) {
+        ImGui::CloseCurrentPopup();
+        if (r.save_in_place()) request_close();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ui::Button(rmsg::project_save_as)) {
+        ImGui::CloseCurrentPopup();
+        r.ask_save_as();
+        _quit_after_render_save = true;
+    }
+    ImGui::SameLine();
+    if (ui::Button(rmsg::quit_discard)) {
+        ImGui::CloseCurrentPopup();
+        _render_discarded = true;
+        request_close();
+    }
+    ImGui::SameLine();
+    if (ui::Button(rmsg::render_cancel)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+void GuiApp::open_resume(const std::string& path) {
+    if (path.empty() || native_work_busy() || training_busy()) return;
+    TrainConfig cfg;
+    std::string preset = _preset;
+    try {
+        TrainConfig request;
+        request.resume = path;
+        cfg = ckpt::build_resume_config(request, "", {});
+        if (!fs::is_directory(fs::u8path(cfg.data)))
+            throw std::runtime_error("the run's dataset folder no longer exists: " + cfg.data);
+        const auto run = ckpt::resolve_checkpoint(path).run_dir;
+        if (const auto* name = json_parse_file((run / "config.json").string()).find("preset"))
+            if (!name->as_string().empty()) preset = name->as_string();
+    } catch (const std::exception& e) {
+        _resume_error = i18n::format(msg::resume_failed, {e.what()});
+        _open_resume_error = true;
+        log(_resume_error);
+        return;
+    }
+    cfg.disable_viewer = true;   // as apply_preset: the native viewport
+    _preset = preset;
+    _cfg = cfg;
+    open_dataset(cfg.data, cfg.image_dir, cfg.mask_dir, cfg.flip_mask);
+    // open_dataset re-defaults the output beside the dataset; a resume writes into its own run.
+    _cfg.output_dir_prefix = cfg.output_dir_prefix;
+    _cfg.output_dir_name = cfg.output_dir_name;
+    _cfg.resume = cfg.resume;
+}
+
+void GuiApp::draw_resume_error() {
+    if (_open_resume_error) { ui::OpenPopup(msg::resume_failed_title); _open_resume_error = false; }
+    if (!ui::BeginPopupModal(msg::resume_failed_title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::PushTextWrapPos(px(520.0f));
+    ui::TextRaw(_resume_error);
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    if (ui::Button(msg::resume_failed_close, ImVec2(px(120.0f), 0))) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void GuiApp::draw_confirm_modal() {
     if (_open_confirm) {
         ui::OpenPopup(msg::confirm_title);
@@ -13124,6 +17215,7 @@ void GuiApp::draw_confirm_modal() {
         if (ui::Button(msg::keep_training, ImVec2(bw, 0))) {
             _pending = Pending::None;
             _pending_path.clear();
+            _edit_after_open = false;
             _confirm_shown = false;
             resume();
             ImGui::CloseCurrentPopup();
@@ -13134,6 +17226,7 @@ void GuiApp::draw_confirm_modal() {
         // Dismissed (Esc / click-away): treat as "keep training".
         _pending = Pending::None;
         _pending_path.clear();
+        _edit_after_open = false;
         _confirm_shown = false;
         resume();
     }

@@ -33,11 +33,18 @@ struct FrameLook {
     // source pixels and the plan turns the sphere itself.
     Pano360Layout eac;
     std::vector<Pano360View> views;
+    // Fisheye circles packed into one frame (packed_lens_count); two or
+    // more are cut apart into cam0/, cam1/ ... as a multi-track file's are.
+    int packed_lenses = 0;
+    // A .cube colour LUT (app/CubeLut.h) mapped over every decoded picture
+    // before anything else touches it; empty = the colours as decoded.
+    std::string lut;
     bool pano() const { return eac.valid() && !views.empty(); }
 };
 
 // The folders a video's frames land in under its image directory: a 360 plan's
-// views, a multi-lens file's cam0/cam1..., or one empty name for one camera.
+// views, a multi-lens file's or a packed frame's cam0/cam1..., or one empty
+// name for one camera.
 std::vector<std::string> frame_folders(const FrameLook& look, int tracks);
 
 // The turn a photo's EXIF Orientation asks for; identity where there is none.
@@ -78,9 +85,10 @@ void turn_normals(const sfm::ExifTransform& t, std::vector<float>& xyz,
 // this header, and only SS_BUILD_SAM ones link ss_nn.
 inline nn::Image load_upright(const std::string& file, const std::string& gamut,
                               std::optional<bool> is_linear,
+                              const colorspace::Exposure& exposure,
                               sfm::ExifTransform& turn) {
     turn = photo_turn(file);
-    nn::Image img = nn::load_image(file, gamut, is_linear);
+    nn::Image img = nn::load_image(file, gamut, is_linear, exposure);
     if (!img.empty())
         turn_pixels(turn, img.channels, img.data, img.width, img.height);
     return img;

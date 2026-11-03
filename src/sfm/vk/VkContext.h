@@ -8,6 +8,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include "core/Env.h"
 #include "core/SourcePath.h"
 #include "core/VulkanDeviceSelection.h"
+#include "core/VulkanMemoryBudget.h"
 
 #include "sfm/core/Log.h"
 #include "i18n/catalog/Sfm.h"
@@ -56,6 +58,25 @@ inline bool hasDeviceExtension(VkPhysicalDevice phys, const char* name) {
     for (const auto& e : exts)
         if (std::strcmp(e.extensionName, name) == 0) return true;
     return false;
+}
+
+// Width for the kernels whose two RDNA widths differ, GPU time at that width over
+// the other on a Ryzen 7000 iGPU (RADV RDNA2, 2026-10-08); 0 leaves it to the
+// driver. Nothing here uses subgroup operations, so any width is correct.
+inline uint32_t rdnaSubgroupWidth(const std::string& entry) {
+    static const std::pair<const char*, uint32_t> kWidths[] = {
+        {"blur_dog", 32},     // 0.91
+        {"descriptor", 32},   // 0.88
+        {"orient", 32},       // 0.98
+        {"extrema", 64},      // 0.67
+        {"upsample", 64},     // 0.83
+        {"downsample", 64},   // 0.73
+        {"match_pair", 64},   // 0.99
+        {"reduce_cols", 64},  // 0.66
+    };
+    for (const auto& w : kWidths)
+        if (entry == w.first) return w.second;
+    return 0;
 }
 
 // A driver implementing only a subset of Vulkan (MoltenVK, the sole driver on
@@ -115,6 +136,20 @@ struct Push {
     // a smaller range than the pipeline layout provides.
     uint32_t u4 = 0, u5 = 0, u6 = 0, u7 = 0;
 };
+
+// Device memory every SfM context in this process holds, for a front end that
+// runs the module in its own process: no one outside the module sees its devices.
+// `others` is the device less this process's budget; 0 when the driver will not say.
+namespace sfm {
+struct DeviceMemoryTally {
+    std::atomic<uint64_t> bytes{0}, capacity{0}, others{0};
+    std::atomic<int64_t> refreshed_ms{0};
+    static DeviceMemoryTally& get() {
+        static DeviceMemoryTally t;
+        return t;
+    }
+};
+}  // namespace sfm
 
 struct GpuBuffer {
     VkBuffer buf = VK_NULL_HANDLE;
@@ -204,6 +239,7 @@ public:
             vkDestroyBuffer(device_, a.first, nullptr);
             vkFreeMemory(device_, a.second, nullptr);
         }
+        tally(totalAllocated_, false);
         if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
         if (cmdPool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, cmdPool_, nullptr);
         vkDestroyDevice(device_, nullptr);
@@ -320,9 +356,20 @@ public:
         std::vector<const char*> instExts;
         vkEnablePortability(ici, instExts);
         const char* layers[] = {"VK_LAYER_KHRONOS_validation"};
-        if (opt.validate) {
-            ici.enabledLayerCount = 1;
-            ici.ppEnabledLayerNames = layers;
+        if (opt.validate || spirula::env_on("VK_VALIDATION")) {
+            uint32_t n = 0;
+            vkEnumerateInstanceLayerProperties(&n, nullptr);
+            std::vector<VkLayerProperties> props(n);
+            vkEnumerateInstanceLayerProperties(&n, props.data());
+            const bool present = std::any_of(props.begin(), props.end(), [&](const VkLayerProperties& p) {
+                return std::strcmp(p.layerName, layers[0]) == 0;
+            });
+            if (present) {
+                ici.enabledLayerCount = 1;
+                ici.ppEnabledLayerNames = layers;
+            } else {
+                std::fprintf(stderr, "[vk_ba] validation requested but %s is not installed\n", layers[0]);
+            }
         }
         VK_CHECK(vkCreateInstance(&ici, nullptr, &instance_));
 
@@ -341,6 +388,15 @@ public:
         caps_ = queryCaps(phys_);
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(phys_, &props);
+        {
+            VkPhysicalDeviceMaintenance3Properties m3{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &m3;
+            vkGetPhysicalDeviceProperties2(phys_, &p2);
+            maxBufferBytes_ = std::min<VkDeviceSize>(props.limits.maxStorageBufferRange,
+                                                     m3.maxMemoryAllocationSize);
+        }
         sfm::slog::out(
             sfm::slog::Tag::Device, spirula::i18n::msg::sfm::device_using,
             {deviceName_ + " [" + selector_ + "]"});
@@ -424,6 +480,31 @@ public:
             exts.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
         }
 
+        // Only where the range holds both 32 and 64 (RDNA): Intel's compiler
+        // picks its own width per kernel, and pinning it would overrule that.
+        VkPhysicalDeviceSubgroupSizeControlFeaturesEXT fSgc{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+        if (hasDeviceExtension(phys_, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 sf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            sf2.pNext = &fSgc;
+            vkGetPhysicalDeviceFeatures2(phys_, &sf2);
+            VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sp{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 sp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            sp2.pNext = &sp;
+            vkGetPhysicalDeviceProperties2(phys_, &sp2);
+            pinWidths_ = fSgc.subgroupSizeControl &&
+                         (sp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                         sp.minSubgroupSize <= 32 && sp.maxSubgroupSize >= 64;
+        }
+        if (pinWidths_) {
+            fSgc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+            fSgc.subgroupSizeControl = VK_TRUE;
+            fSgc.pNext = feat2.pNext;
+            feat2.pNext = &fSgc;
+            exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        }
+
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.pNext = &feat2;
         dci.queueCreateInfoCount = 1;
@@ -477,6 +558,7 @@ public:
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         totalAllocated_ += size;
+        tally(size, true);
         return b;
     }
 
@@ -494,13 +576,24 @@ public:
                 break;
             }
         totalAllocated_ -= b.size;
+        tally(b.size, false);
         b = GpuBuffer{};
     }
 
     bool initialized() const { return device_ != VK_NULL_HANDLE; }
-    bool hasPipeline(const std::string& name) const { return pipelines_.count(name) != 0; }
+    bool hasPipeline(const std::string& name) const { return pipelines_.count(key(name)) != 0; }
+
+    // Specialization constants 0, 1, ... of every pipeline loaded or dispatched
+    // from here on; each set of values keeps pipelines of its own. Empty is the
+    // module's defaults.
+    void setSpecialization(std::vector<uint32_t> v) {
+        spec_ = std::move(v);
+        specKey_.clear();
+        for (uint32_t x : spec_) specKey_ += "#" + std::to_string(x);
+    }
 
     void upload(const GpuBuffer& dst, const void* src, VkDeviceSize size, VkDeviceSize dstOff = 0) {
+        if (pendingReadsStaging_) waitPending();
         const uint8_t* p = (const uint8_t*)src;
         for (VkDeviceSize off = 0; off < size; off += kStagingSize) {
             VkDeviceSize chunk = std::min<VkDeviceSize>(kStagingSize, size - off);
@@ -551,7 +644,10 @@ public:
                 continue;
             }
             if (used + it.size > kStagingSize) flush();
-            if (cb == VK_NULL_HANDLE) cb = begin();
+            if (cb == VK_NULL_HANDLE) {
+                if (pendingReadsStaging_) waitPending();
+                cb = begin();
+            }
             memcpy((uint8_t*)stagingPtr_ + used, it.src, it.size);
             copies.push_back(VkBufferCopy{used, 0, it.size});
             dsts.push_back(it.dst->buf);
@@ -586,6 +682,17 @@ public:
     }
     const void* stagingDownloadPtr() const { return stagingDlPtr_; }
     static constexpr VkDeviceSize stagingCapacity() { return kStagingSize; }
+
+    // The same for an upload: stage `src` now, copy when `cb` runs. Nothing else
+    // may stage until `cb` is submitted. `size` must not exceed stagingCapacity().
+    void recordUpload(VkCommandBuffer cb, const GpuBuffer& dst, const void* src,
+                      VkDeviceSize size) {
+        if (pendingReadsStaging_) waitPending();
+        recordedUpload_ = true;
+        memcpy(stagingPtr_, src, size);
+        VkBufferCopy c{0, 0, size};
+        vkCmdCopyBuffer(cb, staging_.buf, dst.buf, 1, &c);
+    }
 
     // ---- descriptor set (one set of N storage buffers shared by all pipelines) ----
     // Idempotent: the first call builds layout/pool/set, later calls (same
@@ -678,18 +785,28 @@ public:
         // entry points that cost more than 100 ms, which is how you find out
         // that one kernel is carrying the whole bill.
         const bool prof = spirula::env("SFM_MAP_PROF") != nullptr;
+        std::vector<VkSpecializationMapEntry> specEntries;
+        for (uint32_t i = 0; i < spec_.size(); i++)
+            specEntries.push_back({i, i * (uint32_t)sizeof(uint32_t), sizeof(uint32_t)});
+        const VkSpecializationInfo specInfo{(uint32_t)specEntries.size(), specEntries.data(),
+                                            spec_.size() * sizeof(uint32_t), spec_.data()};
         for (const auto& e : entries) {
-            if (pipelines_.count(e)) continue;
+            if (pipelines_.count(key(e))) continue;
             auto t0 = std::chrono::steady_clock::now();
             VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
             cpi.stage.module = shaderModule_;
             cpi.stage.pName = e.c_str();
+            cpi.stage.pSpecializationInfo = spec_.empty() ? nullptr : &specInfo;
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss{
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
+            if (pinWidths_) rss.requiredSubgroupSize = rdnaSubgroupWidth(e);
+            if (rss.requiredSubgroupSize) cpi.stage.pNext = &rss;
             cpi.layout = pipeLayout_;
             VkPipeline p;
             VK_CHECK(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpi, nullptr, &p));
-            pipelines_[e] = p;
+            pipelines_[key(e)] = p;
             if (prof) {
                 double dt = std::chrono::duration<double>(
                                 std::chrono::steady_clock::now() - t0).count();
@@ -723,7 +840,7 @@ public:
 
     void dispatch(VkCommandBuffer cb, const std::string& name, uint32_t gx, const Push& push,
                   uint32_t gy = 1) {
-        auto it = pipelines_.find(name);
+        auto it = pipelines_.find(key(name));
         if (it == pipelines_.end()) throw std::runtime_error("unknown pipeline " + name);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, it->second);
         vkCmdPushConstants(cb, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
@@ -765,11 +882,31 @@ public:
     }
 
     void submit(VkCommandBuffer cb) {
+        submitAsync(cb);
+        waitPending();
+    }
+
+    // Submit without waiting, so the host can get on with something else.
+    // Every other submit waits for it first: at most one is ever in flight.
+    // With profiling on it waits at once, since begin() resets the queries.
+    void submitAsync(VkCommandBuffer cb) {
+        waitPending();
         VK_CHECK(vkEndCommandBuffer(cb));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         VK_CHECK(vkQueueSubmit(queue_, 1, &si, fence_));
+        pending_ = cb;
+        pendingReadsStaging_ = recordedUpload_;
+        recordedUpload_ = false;
+        if (profiling_) waitPending();
+    }
+
+    void waitPending() {
+        if (pending_ == VK_NULL_HANDLE) return;
+        VkCommandBuffer cb = pending_;
+        pending_ = VK_NULL_HANDLE;
+        pendingReadsStaging_ = false;
         VK_CHECK(vkWaitForFences(device_, 1, &fence_, VK_TRUE, ~0ull));
         VK_CHECK(vkResetFences(device_, 1, &fence_));
         vkFreeCommandBuffers(device_, cmdPool_, 1, &cb);
@@ -804,6 +941,10 @@ public:
 
     VkDevice device() const { return device_; }
     double totalAllocatedMB() const { return totalAllocated_ / (1024.0 * 1024.0); }
+    // The largest buffer a kernel may bind: maxStorageBufferRange (4 GB on
+    // NVIDIA, which wraps an access past it rather than failing) and the
+    // allocation limit (4 GB on RADV), whatever VRAM is free.
+    VkDeviceSize maxBufferBytes() const { return maxBufferBytes_; }
     double deviceLocalHeapMB() const {
         VkDeviceSize best = 0;
         for (uint32_t i = 0; i < memProps_.memoryHeapCount; i++)
@@ -974,15 +1115,38 @@ private:
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = typeIdx;
-        VK_CHECK(vkAllocateMemory(device_, &mai, nullptr, &b.mem));
+        if (const VkResult r = vkAllocateMemory(device_, &mai, nullptr, &b.mem); r != VK_SUCCESS) {
+            vkDestroyBuffer(device_, b.buf, nullptr);
+            throw VkError(r, vkErrorText(r, SS_FILE, __LINE__));
+        }
         VK_CHECK(vkBindBufferMemory(device_, b.buf, b.mem, 0));
         allocations_.emplace_back(b.buf, b.mem);
         return b;
     }
 
+    // DeviceMemoryTally's bytes follow every device-local buffer; capacity and
+    // others are read off the budget at most twice a second.
+    void tally(VkDeviceSize size, bool add) {
+        sfm::DeviceMemoryTally& t = sfm::DeviceMemoryTally::get();
+        if (add) t.bytes += size;
+        else t.bytes -= std::min<uint64_t>(size, t.bytes.load());
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now - t.refreshed_ms.load() < 500 || phys_ == VK_NULL_HANDLE) return;
+        t.refreshed_ms = now;
+        uint64_t capacity = 0;
+        for (uint32_t i = 0; i < memProps_.memoryHeapCount; i++)
+            if (memProps_.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                capacity += memProps_.memoryHeaps[i].size;
+        const spirula::vkmemory::Budget b = spirula::vkmemory::queryBudget(phys_);
+        t.capacity = capacity;
+        t.others = b.budget_bytes && capacity > b.budget_bytes ? capacity - b.budget_bytes : 0;
+    }
+
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
     VkDeviceCaps caps_{};
+    bool pinWidths_ = false;  // rdnaSubgroupWidth() applies
     std::string selector_;   // canonical uuid:<hex> of phys_, empty before init
     std::string deviceName_;
     uint8_t deviceUUID_[VK_UUID_SIZE] = {};
@@ -992,13 +1156,21 @@ private:
     VkPhysicalDeviceMemoryProperties memProps_{};
     VkCommandPool cmdPool_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
+    VkCommandBuffer pending_ = VK_NULL_HANDLE;  // submitAsync()'s, until waited for
+    // Whether the command buffer being recorded, and the one in flight, copy
+    // out of the upload staging buffer; the next upload must wait for the latter.
+    bool recordedUpload_ = false, pendingReadsStaging_ = false;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descPool_ = VK_NULL_HANDLE;
     VkDescriptorSet descSet_ = VK_NULL_HANDLE;
     uint32_t descBindingCount_ = 0;
     VkShaderModule shaderModule_ = VK_NULL_HANDLE;
-    std::map<std::string, VkPipeline> pipelines_;
+    std::map<std::string, VkPipeline> pipelines_;   // by key(): entry name + specKey_
+    std::vector<uint32_t> spec_;
+    std::string specKey_;
+    VkDeviceSize maxBufferBytes_ = ~VkDeviceSize(0);
+    std::string key(const std::string& name) const { return name + specKey_; }
     GpuBuffer staging_, stagingDl_;
     void* stagingPtr_ = nullptr;
     void* stagingDlPtr_ = nullptr;

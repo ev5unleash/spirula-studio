@@ -3,6 +3,7 @@
 
 #include "app/WorkerRequest.h"
 
+#include "app/CubeLut.h"
 #include "data/Json.h"
 #include "data/ProjectManifest.h"
 
@@ -357,6 +358,8 @@ void validate_project_reference_impl(const ProjectReference& reference) {
 }
 
 void add_string(std::string& out, const char* key, const std::string& value, bool& first) {
+    if (has_nul(value))
+        throw std::runtime_error(std::string("payload: \"") + key + "\" contains an embedded NUL");
     if (!first) out += ',';
     first = false;
     out += quote(key) + ':' + quote(value);
@@ -396,40 +399,67 @@ void add_strings(std::string& out, const char* key, const std::vector<std::strin
     out += ']';
 }
 
+void add_floats(std::string& out, const char* key, const std::vector<float>& values, bool& first) {
+    if (!first) out += ',';
+    first = false;
+    out += quote(key) + ":[";
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (!std::isfinite(values[i])) throw std::runtime_error("payload: non-finite number");
+        if (i) out += ',';
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%.9g", (double)values[i]);
+        out += buf;
+    }
+    out += ']';
+}
+
 std::string mask_shape_json(const app::MaskShape& s) {
     std::string out = "{";
     bool first = true;
-    add_int(out, "kind", s.kind == app::MaskShape::Kind::Rect ? 1 : 0, first);
+    add_int(out, "kind", (int)s.kind, first);
     add_bool(out, "remove", s.remove, first);
     add_num(out, "cx", s.cx, first); add_num(out, "cy", s.cy, first);
     add_num(out, "rx", s.rx, first); add_num(out, "ry", s.ry, first);
+    add_floats(out, "pts", s.pts, first);
     out += '}';
     return out;
 }
 
 std::string frame_mask_json(const app::FrameMask& m) {
-    std::string out = "{";
-    bool first = true;
-    if (!first) out += ',';
-    first = false;
-    out += "\"shapes\":[";
+    std::string out = "{\"shapes\":[";
     for (size_t i = 0; i < m.shapes.size(); ++i) {
         if (i) out += ',';
         out += mask_shape_json(m.shapes[i]);
     }
     out += ']';
+    bool first = false;
     add_string(out, "image", m.image, first);
     out += '}';
     return out;
 }
 
-std::string stencil_json(const app::FrameStencil& s) {
-    std::string out = "{";
+std::string camera_stencil_fields(const app::CameraStencil& s) {
+    std::string out;
     bool first = true;
     add_json(out, "mask", frame_mask_json(s.mask), first);
     add_bool(out, "detect_border", s.detect_border, first);
     add_num(out, "shrink", s.shrink, first);
-    out += '}';
+    return out;
+}
+
+std::string stencil_json(const app::FrameStencil& s) {
+    std::string out = "{" + camera_stencil_fields(s) + ",\"cameras\":[";
+    bool first_camera = true;
+    for (const auto& [name, camera] : s.cameras) {
+        if (!first_camera) out += ',';
+        first_camera = false;
+        out += '{';
+        bool first = true;
+        add_string(out, "camera", name, first);
+        add_json(out, "stencil", "{" + camera_stencil_fields(camera) + "}", first);
+        out += '}';
+    }
+    out += "]}";
     return out;
 }
 
@@ -440,6 +470,7 @@ std::string subcamera_json(const app::SubCamera& s) {
     add_string(out, "camera_model", s.camera_model, first);
     add_num(out, "focal_factor", s.focal_factor, first);
     add_int(out, "rig", s.rig, first);
+    add_bool(out, "rig_dual_fisheye", s.rig_dual_fisheye, first);
     out += '}';
     return out;
 }
@@ -455,6 +486,16 @@ std::string click_json(const app::MaskClick& c) {
     return out;
 }
 
+std::string capture_json(const app::PrepCapture& c) {
+    std::string out = "{";
+    bool first = true;
+    add_string(out, "subdir", c.subdir, first); add_string(out, "path", c.path, first);
+    add_num(out, "fps", c.fps, first); add_bool(out, "lockstep", c.lockstep, first);
+    add_num(out, "time_offset", c.time_offset, first);
+    out += '}';
+    return out;
+}
+
 std::string input_json(const app::PrepInput& in) {
     std::string out = "{";
     bool first = true;
@@ -462,10 +503,14 @@ std::string input_json(const app::PrepInput& in) {
     add_string(out, "subdir", in.subdir, first); add_string(out, "mask_dir", in.mask_dir, first);
     add_string(out, "camera_model", in.camera_model, first);
     add_num(out, "focal_factor", in.focal_factor, first); add_int(out, "rig", in.rig, first);
+    add_bool(out, "rig_dual_fisheye", in.rig_dual_fisheye, first);
     add_num(out, "fps", in.fps, first);
+    add_num(out, "clip_start", in.clip_start, first); add_num(out, "clip_end", in.clip_end, first);
+    add_string(out, "lut", in.lut, first); add_string(out, "lut_detected", in.lut_detected, first);
+    add_bool(out, "sequential", in.sequential, first);
+    add_bool(out, "use_imu", in.use_imu, first); add_bool(out, "use_gps", in.use_gps, first);
     add_int(out, "video_tracks", in.video_tracks, first);
-    if (!first) out += ',';
-    first = false; out += "\"subcameras\":[";
+    out += ",\"subcameras\":[";
     for (size_t i = 0; i < in.subcameras.size(); ++i) {
         if (i) out += ',';
         out += subcamera_json(in.subcameras[i]);
@@ -482,16 +527,16 @@ std::string input_json(const app::PrepInput& in) {
     pano += '}';
     add_json(out, "pano360", pano, first);
     add_bool(out, "pano360_unsupported", in.pano360_unsupported, first);
+    add_int(out, "packed_lenses", in.packed_lenses, first);
+    add_bool(out, "heif", in.heif, first);
     add_json(out, "stencil", stencil_json(in.stencil), first);
     out += '}';
     return out;
 }
 
 std::string prep_json(const app::PrepJob& job) {
-    std::string out = "{";
-    bool first = true;
-    if (!first) out += ',';
-    first = false; out += "\"inputs\":[";
+    std::string out = "{\"inputs\":[";
+    bool first = false;
     for (size_t i = 0; i < job.inputs.size(); ++i) {
         if (i) out += ',';
         out += input_json(job.inputs[i]);
@@ -501,6 +546,7 @@ std::string prep_json(const app::PrepJob& job) {
     add_bool(out, "resume", job.resume, first);
     add_bool(out, "redo_frames", job.redo_frames, first);
     add_bool(out, "redo_masks", job.redo_masks, first);
+    add_bool(out, "keep_masks", job.keep_masks, first);
     add_bool(out, "flip_found_masks", job.flip_found_masks, first);
     add_int(out, "photo_import", (int)job.photo_import, first);
     add_string(out, "device", job.device, first);
@@ -510,26 +556,40 @@ std::string prep_json(const app::PrepJob& job) {
     add_num(pano, "yaw", job.pano.yaw, pf); add_num(pano, "pitch", job.pano.pitch, pf);
     add_num(pano, "roll", job.pano.roll, pf); pano += '}';
     add_json(out, "pano", pano, first);
-    add_int(out, "selection_schema_version",
-            app::FrameSelectionSettings::kSchemaVersion, first);
     add_num(out, "video_fps", job.selection.video_fps, first);
     add_bool(out, "adaptive_fps", job.selection.adaptive, first);
     add_num(out, "adaptive_range", job.selection.adaptive_range, first);
     add_int(out, "sharp_window", job.selection.sharp_window, first);
     add_num(out, "minimum_sharpness", job.selection.minimum_sharpness, first);
     add_int(out, "rescue_frames", job.selection.rescue_frames, first);
+    add_bool(out, "skip_blurry", job.skip_blurry, first);
+    add_num(out, "blur_px", job.blur_px, first);
+    add_bool(out, "blur_neighbour", job.blur_neighbour, first);
+    add_int(out, "similar_bits", job.similar_bits, first);
+    add_bool(out, "blur_review", job.blur_review, first);
+    add_bool(out, "keep_skipped", job.keep_skipped, first);
+    add_bool(out, "review_frames", job.review_frames, first);
+    add_bool(out, "make_frames", job.make_frames, first);
+    add_bool(out, "sort_frames", job.sort_frames, first);
     add_bool(out, "sync_tracks", job.selection.sync_tracks, first);
     add_int(out, "max_frames", job.selection.max_frames, first);
     add_bool(out, "auto_rotate", job.auto_rotate, first);
     add_bool(out, "force_external_decode", job.force_external_decode, first);
     add_string(out, "ffmpeg_exe", job.ffmpeg_exe, first);
+    out += ",\"recorded_captures\":[";
+    for (size_t i = 0; i < job.recorded_captures.size(); ++i) {
+        if (i) out += ',';
+        out += capture_json(job.recorded_captures[i]);
+    }
+    out += ']';
     add_string(out, "image_gamut", job.image_gamut, first);
-    if (!first) out += ',';
-    first = false; out += "\"image_is_linear\":";
+    out += ",\"image_is_linear\":";
     if (job.image_is_linear.has_value()) out += (*job.image_is_linear ? "true" : "false"); else out += "null";
+    add_string(out, "image_exposure", job.image_exposure, first);
     add_bool(out, "mask_enable", job.mask_enable, first);
     add_string(out, "mask_prompt", job.mask_prompt, first);
     add_string(out, "mask_negative_prompt", job.mask_negative_prompt, first);
+    add_string(out, "mask_feature_prompt", job.mask_feature_prompt, first);
     add_bool(out, "mask_keep_subject", job.mask_keep_subject, first);
     add_num(out, "mask_dilate_ratio", job.mask_dilate_ratio, first);
     add_int(out, "mask_max_image_size", job.mask_max_image_size, first);
@@ -538,29 +598,41 @@ std::string prep_json(const app::PrepJob& job) {
     add_bool(out, "mask_memory", job.mask_memory, first);
     add_int(out, "mask_detect_every", job.mask_detect_every, first);
     add_int(out, "mask_memory_frames", job.mask_memory_frames, first);
-    if (!first) out += ',';
-    first = false; out += "\"mask_clicks\":[";
+    out += ",\"mask_clicks\":[";
     for (size_t i = 0; i < job.mask_clicks.size(); ++i) {
         if (i) out += ',';
         out += click_json(job.mask_clicks[i]);
     }
     out += ']';
     add_string(out, "mask_model_path", job.mask_model_path, first);
-    add_string(out, "mask_model_name", job.mask_model_name, first);
-    add_bool(out, "force_external_masking", job.force_external_masking, first);
-    add_string(out, "python_exe", job.python_exe, first);
+    add_string(out, "mask_detector_path", job.mask_detector_path, first);
+    add_num(out, "mask_detector_threshold", job.mask_detector_threshold, first);
     out += '}';
     return out;
+}
+
+double double_value(const JsonValue& v, const char* key, double min, double max) {
+    const double n = number_value(v, key);
+    if (n < min || n > max)
+        throw std::runtime_error(std::string("payload: \"") + key + "\" is out of range");
+    return n;
 }
 
 app::MaskShape decode_shape(const JsonValue& v) {
     if (v.type != JsonValue::Type::Object) throw std::runtime_error("payload: invalid mask shape");
     app::MaskShape s;
-    const int kind = int_value(v, "kind", 0, 1);
-    s.kind = kind ? app::MaskShape::Kind::Rect : app::MaskShape::Kind::Ellipse;
+    s.kind = (app::MaskShape::Kind)int_value(v, "kind", (int)app::MaskShape::Kind::Ellipse,
+                                             (int)app::MaskShape::Kind::Bezier);
     s.remove = bool_value(v, "remove");
     s.cx = float_value(v, "cx", -1e6f, 1e6f); s.cy = float_value(v, "cy", -1e6f, 1e6f);
     s.rx = float_value(v, "rx", -1e6f, 1e6f); s.ry = float_value(v, "ry", -1e6f, 1e6f);
+    const JsonValue& pts = array_value(v, "pts");
+    s.pts.reserve(pts.arr.size());
+    for (const JsonValue& p : pts.arr) {
+        if (p.type != JsonValue::Type::Number || !std::isfinite(p.num) || p.num < -1e6 || p.num > 1e6)
+            throw std::runtime_error("payload: invalid mask shape point");
+        s.pts.push_back((float)p.num);
+    }
     return s;
 }
 
@@ -574,12 +646,23 @@ app::FrameMask decode_mask(const JsonValue& v) {
     return m;
 }
 
-app::FrameStencil decode_stencil(const JsonValue& v) {
+void decode_camera_stencil(const JsonValue& v, app::CameraStencil& s) {
     if (v.type != JsonValue::Type::Object) throw std::runtime_error("payload: invalid stencil");
-    app::FrameStencil s;
     s.mask = decode_mask(object_value(v, "mask"));
     s.detect_border = bool_value(v, "detect_border");
     s.shrink = float_value(v, "shrink", 0.0f, 1.0f);
+}
+
+app::FrameStencil decode_stencil(const JsonValue& v) {
+    app::FrameStencil s;
+    decode_camera_stencil(v, s);
+    for (const JsonValue& entry : array_value(v, "cameras").arr) {
+        if (entry.type != JsonValue::Type::Object) throw std::runtime_error("payload: invalid camera stencil");
+        app::CameraStencil camera;
+        decode_camera_stencil(object_value(entry, "stencil"), camera);
+        if (!s.cameras.emplace(string_value(entry, "camera"), std::move(camera)).second)
+            throw std::runtime_error("payload: duplicate camera stencil");
+    }
     return s;
 }
 
@@ -589,6 +672,7 @@ app::SubCamera decode_subcamera(const JsonValue& v) {
     s.rel = string_value(v, "rel"); s.camera_model = string_value(v, "camera_model");
     s.focal_factor = float_value(v, "focal_factor", 0.0f, 100.0f);
     s.rig = int_value(v, "rig", -100, 100);
+    s.rig_dual_fisheye = bool_value(v, "rig_dual_fisheye");
     return s;
 }
 
@@ -607,6 +691,16 @@ app::MaskClick decode_click(const JsonValue& v) {
     return c;
 }
 
+app::PrepCapture decode_capture(const JsonValue& v) {
+    if (v.type != JsonValue::Type::Object) throw std::runtime_error("payload: invalid recorded capture");
+    app::PrepCapture c;
+    c.subdir = string_value(v, "subdir"); c.path = string_value(v, "path");
+    c.fps = double_value(v, "fps", 0.0, 1e6);
+    c.lockstep = bool_value(v, "lockstep");
+    c.time_offset = double_value(v, "time_offset", -1e9, 1e9);
+    return c;
+}
+
 app::PrepInput decode_input(const JsonValue& v) {
     if (v.type != JsonValue::Type::Object) throw std::runtime_error("payload: invalid prep input");
     app::PrepInput in;
@@ -614,8 +708,15 @@ app::PrepInput decode_input(const JsonValue& v) {
     in.subdir = string_value(v, "subdir"); in.mask_dir = string_value(v, "mask_dir");
     in.camera_model = string_value(v, "camera_model");
     in.focal_factor = float_value(v, "focal_factor", 0.0f, 100.0f);
-    in.fps = optional_float(v, "fps", 0.0f, 0.0f, 100000.0f);
-    in.rig = int_value(v, "rig", -100, 100); in.video_tracks = int_value(v, "video_tracks", 0, 1024);
+    in.rig = int_value(v, "rig", -100, 100);
+    in.rig_dual_fisheye = bool_value(v, "rig_dual_fisheye");
+    in.fps = optional_float(v, "fps", 0.0f, app::kFpsEveryFrame, 100000.0f);
+    in.clip_start = double_value(v, "clip_start", 0.0, 1e9);
+    in.clip_end = double_value(v, "clip_end", 0.0, 1e9);
+    in.lut = string_value(v, "lut"); in.lut_detected = string_value(v, "lut_detected");
+    in.sequential = bool_value(v, "sequential");
+    in.use_imu = bool_value(v, "use_imu"); in.use_gps = bool_value(v, "use_gps");
+    in.video_tracks = int_value(v, "video_tracks", 0, 1024);
     const JsonValue& subs = array_value(v, "subcameras");
     in.subcameras.reserve(subs.arr.size());
     for (const JsonValue& sub : subs.arr) in.subcameras.push_back(decode_subcamera(sub));
@@ -631,16 +732,14 @@ app::PrepInput decode_input(const JsonValue& v) {
     in.pano360.strip = int_value(*pano, "strip", 0, 1 << 20);
     in.pano360.margin = optional_int(*pano, "margin", 0, 0, 1 << 20);
     in.pano360_unsupported = optional_bool(v, "pano360_unsupported");
+    in.packed_lenses = int_value(v, "packed_lenses", 0, 64);
+    in.heif = bool_value(v, "heif");
     in.stencil = decode_stencil(object_value(v, "stencil"));
     return in;
 }
 
 app::PrepJob decode_prep(const JsonValue& root) {
     if (root.type != JsonValue::Type::Object) throw std::runtime_error("payload: prep root must be an object");
-    (void)optional_int(root, "selection_schema_version",
-                       app::FrameSelectionSettings::kSchemaVersion,
-                       app::FrameSelectionSettings::kSchemaVersion,
-                       app::FrameSelectionSettings::kSchemaVersion);
     app::PrepJob job;
     const JsonValue& inputs = array_value(root, "inputs");
     if (inputs.arr.empty() || inputs.arr.size() > 65536) throw std::runtime_error("payload: invalid inputs");
@@ -648,7 +747,8 @@ app::PrepJob decode_prep(const JsonValue& root) {
     for (const JsonValue& input : inputs.arr) job.inputs.push_back(decode_input(input));
     job.workspace = string_value(root, "workspace");
     job.resume = bool_value(root, "resume"); job.redo_frames = bool_value(root, "redo_frames");
-    job.redo_masks = bool_value(root, "redo_masks"); job.flip_found_masks = bool_value(root, "flip_found_masks");
+    job.redo_masks = bool_value(root, "redo_masks"); job.keep_masks = bool_value(root, "keep_masks");
+    job.flip_found_masks = bool_value(root, "flip_found_masks");
     job.photo_import = (app::PhotoImport)int_value(root, "photo_import", 0, app::kNumPhotoImports - 1);
     job.device = string_value(root, "device");
     const JsonValue& pano = object_value(root, "pano");
@@ -661,26 +761,38 @@ app::PrepJob decode_prep(const JsonValue& root) {
     job.selection.adaptive = bool_value(root, "adaptive_fps");
     job.selection.adaptive_range = float_value(root, "adaptive_range", 1.0f, 16.0f);
     job.selection.sharp_window = int_value(root, "sharp_window", 1, 100000);
-    // These fields were added after the original flat payload. Missing values
-    // retain the ordinary policy so requests without a marker remain readable.
     job.selection.minimum_sharpness =
         optional_float(root, "minimum_sharpness", 0.0f, 0.0f, 1e9f);
     job.selection.rescue_frames = optional_int(
-        root, "rescue_frames", 0, 0,
-        app::FrameSelectionSettings::kMaxRescueFrames);
+        root, "rescue_frames", 0, 0, app::FrameSelectionSettings::kMaxRescueFrames);
+    job.skip_blurry = bool_value(root, "skip_blurry");
+    job.blur_px = float_value(root, "blur_px", 0.0f, 1e6f);
+    job.blur_neighbour = bool_value(root, "blur_neighbour");
+    job.similar_bits = int_value(root, "similar_bits", 0, 4096);
+    job.blur_review = bool_value(root, "blur_review");
+    job.keep_skipped = bool_value(root, "keep_skipped");
+    job.review_frames = bool_value(root, "review_frames");
+    job.make_frames = bool_value(root, "make_frames");
+    job.sort_frames = bool_value(root, "sort_frames");
     job.selection.sync_tracks = bool_value(root, "sync_tracks");
     job.selection.max_frames = int_value(root, "max_frames", 1, 1000000000);
     job.auto_rotate = bool_value(root, "auto_rotate"); job.force_external_decode = bool_value(root, "force_external_decode");
-    job.ffmpeg_exe = string_value(root, "ffmpeg_exe"); job.image_gamut = string_value(root, "image_gamut");
+    job.ffmpeg_exe = string_value(root, "ffmpeg_exe");
+    const JsonValue& captures = array_value(root, "recorded_captures");
+    job.recorded_captures.reserve(captures.arr.size());
+    for (const JsonValue& capture : captures.arr) job.recorded_captures.push_back(decode_capture(capture));
+    job.image_gamut = string_value(root, "image_gamut");
     if (const JsonValue* linear = optional(root, "image_is_linear")) {
         if (linear->type == JsonValue::Type::Null) job.image_is_linear.reset();
         else if (linear->type == JsonValue::Type::Bool) job.image_is_linear = linear->b;
         else throw std::runtime_error("payload: image_is_linear must be bool or null");
     }
+    job.image_exposure = string_value(root, "image_exposure");
     job.mask_enable = bool_value(root, "mask_enable");
     job.mask_prompt = string_value(root, "mask_prompt"); job.mask_negative_prompt = string_value(root, "mask_negative_prompt");
+    job.mask_feature_prompt = string_value(root, "mask_feature_prompt");
     job.mask_keep_subject = bool_value(root, "mask_keep_subject");
-    job.mask_dilate_ratio = float_value(root, "mask_dilate_ratio", 0.0f, 100.0f);
+    job.mask_dilate_ratio = float_value(root, "mask_dilate_ratio", -100.0f, 100.0f);
     job.mask_max_image_size = int_value(root, "mask_max_image_size", 1, 1 << 24);
     job.mask_threshold = float_value(root, "mask_threshold", 0.0f, 1.0f);
     job.mask_nms = float_value(root, "mask_nms", 0.0f, 1.0f);
@@ -689,25 +801,10 @@ app::PrepJob decode_prep(const JsonValue& root) {
     const JsonValue& clicks = array_value(root, "mask_clicks");
     job.mask_clicks.reserve(clicks.arr.size());
     for (const JsonValue& click : clicks.arr) job.mask_clicks.push_back(decode_click(click));
-    job.mask_model_path = string_value(root, "mask_model_path"); job.mask_model_name = string_value(root, "mask_model_name");
-    job.force_external_masking = bool_value(root, "force_external_masking"); job.python_exe = string_value(root, "python_exe");
+    job.mask_model_path = string_value(root, "mask_model_path");
+    job.mask_detector_path = string_value(root, "mask_detector_path");
+    job.mask_detector_threshold = float_value(root, "mask_detector_threshold", 0.0f, 1.0f);
     return job;
-}
-
-void reject_payload_nuls(const app::PrepJob& job) {
-    auto check = [](const std::string& s, const char* key) {
-        if (has_nul(s)) throw std::runtime_error(std::string("payload: \"") + key + " contains an embedded NUL");
-    };
-    check(job.workspace, "workspace"); check(job.device, "device"); check(job.ffmpeg_exe, "ffmpeg_exe");
-    check(job.image_gamut, "image_gamut"); check(job.mask_prompt, "mask_prompt");
-    check(job.mask_negative_prompt, "mask_negative_prompt"); check(job.mask_model_path, "mask_model_path");
-    check(job.mask_model_name, "mask_model_name"); check(job.python_exe, "python_exe");
-    for (const auto& in : job.inputs) {
-        check(in.path, "input.path"); check(in.subdir, "input.subdir"); check(in.mask_dir, "input.mask_dir");
-        check(in.camera_model, "input.camera_model"); check(in.stencil.mask.image, "stencil.image");
-        for (const auto& sub : in.subcameras) { check(sub.rel, "subcamera.rel"); check(sub.camera_model, "subcamera.camera_model"); }
-    }
-    for (const auto& c : job.mask_clicks) { check(c.source, "mask_click.source"); check(c.camera, "mask_click.camera"); }
 }
 
 void require_absolute(const std::string& value, const char* key) {
@@ -769,6 +866,8 @@ Request parse_request(const std::string& path) {
         if (payload->type != JsonValue::Type::String) throw std::runtime_error("request: payload must be a JSON string");
         r.payload = payload->str;
     }
+    if (optional(root, "expected_outputs")) r.expected_outputs = strings_value(root, "expected_outputs");
+    r.dataset_record = optional_string(root, "dataset_record");
     return r;
 }
 
@@ -793,13 +892,42 @@ void validate_request(const Request& r) {
     if (!generated_id(r.job_id, "job-")) throw std::runtime_error("request: invalid job_id");
     if (!generated_id(r.attempt_id, "att-")) throw std::runtime_error("request: invalid attempt_id");
     if (r.phase != "prep" && r.phase != "train" && r.phase != "sfm" &&
-        r.phase != "sfm-extract" && r.phase != "geometry")
+        r.phase != "sfm-extract" && r.phase != "geometry" && r.phase != "dense" &&
+        r.phase != "mesh" && r.phase != "merge")
         throw std::runtime_error("request: unsupported phase " + r.phase);
-    if (r.schema_version == 1 && r.phase == "prep")
-        throw std::runtime_error("request: prep requires schema_version 2");
-    if (r.device.empty() || is_auto_device(r.device)) throw std::runtime_error("request: device must be resolved");
+    if (r.schema_version == 1 && r.phase != "train" && r.phase != "sfm" &&
+        r.phase != "sfm-extract" && r.phase != "geometry")
+        throw std::runtime_error("request: " + r.phase + " requires schema_version 2");
+    if (r.phase == "merge") {
+        if (!r.device.empty()) throw std::runtime_error("request: merge runs on the CPU and takes no device");
+    } else if (r.device.empty() || is_auto_device(r.device)) {
+        throw std::runtime_error("request: device must be resolved");
+    }
     if (r.result_path.empty() || r.request_path.empty()) throw std::runtime_error("request: path is empty");
     if (r.payload.size() > kMaxPayload) throw std::runtime_error("request: payload is too large");
+    if ((r.phase == "mesh" || r.phase == "merge" || r.phase == "dense") &&
+        (r.args.empty() || r.args.front().empty() || r.args.front()[0] == '-'))
+        throw std::runtime_error("request: " + r.phase + " needs its input as the first argument");
+    if ((r.phase == "mesh" || r.phase == "merge") && r.expected_outputs.empty())
+        throw std::runtime_error("request: " + r.phase + " must name its expected outputs");
+    std::vector<std::string> seen;
+    for (const std::string& output : r.expected_outputs) {
+        reject_nul(output, "expected_outputs");
+        const fs::path path = fs::u8path(output);
+        if (!path.is_absolute()) throw std::runtime_error("request: expected output must be absolute");
+        std::string normal = path.lexically_normal().u8string();
+        if (std::find(seen.begin(), seen.end(), normal) != seen.end())
+            throw std::runtime_error("request: duplicate expected output " + output);
+        seen.push_back(std::move(normal));
+    }
+    reject_nul(r.dataset_record, "dataset_record");
+    if (r.dataset_record.size() > kMaxPayload) throw std::runtime_error("request: dataset record is too large");
+    if (!r.dataset_record.empty()) {
+        if (r.phase != "prep" && r.phase != "sfm" && r.phase != "dense" && r.phase != "geometry")
+            throw std::runtime_error("request: " + r.phase + " records no dataset steps");
+        if (r.workspace.empty() || !fs::u8path(r.workspace).is_absolute())
+            throw std::runtime_error("request: a dataset record needs the frozen absolute workspace");
+    }
     if (r.phase == "prep") {
         const JsonValue payload = json_parse(r.payload);
         if (payload.type != JsonValue::Type::Object) throw std::runtime_error("request: prep payload must be an object");
@@ -860,7 +988,9 @@ Result parse_result(const std::string& path) {
 
 bool publish_result(const Request& r, const Result& res) {
     const fs::path target = fs::u8path(r.result_path);
-    const fs::path tmp = target.parent_path() / (target.filename().u8string() + ".tmp-" + r.attempt_id);
+    // The target already carries the attempt ID; repeating it can push an
+    // otherwise valid result path past Windows' path-length limit.
+    const fs::path tmp = target.parent_path() / (target.filename().u8string() + ".tmp");
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return false;
@@ -896,17 +1026,38 @@ bool publish_result(const Request& r, const Result& res) {
     return true;
 }
 
+bool validate_artifact(const std::string& path, std::string& error) {
+    std::error_code ec;
+    const fs::path p = fs::u8path(path);
+    const fs::file_status st = fs::symlink_status(p, ec);
+    if (ec || !fs::exists(st)) {
+        error = "expected output does not exist: " + path;
+        return false;
+    }
+    if (fs::is_regular_file(st)) {
+        const auto size = fs::file_size(p, ec);
+        if (!ec && size > 0) return true;
+        error = "expected output is empty: " + path;
+        return false;
+    }
+    if (fs::is_directory(st)) {
+        const bool empty = fs::is_empty(p, ec);
+        if (!ec && !empty) return true;
+        error = "expected output directory is empty: " + path;
+        return false;
+    }
+    error = "expected output is not a regular file or directory: " + path;
+    return false;
+}
+
 std::string serialize_prep_job(const app::PrepJob& job) {
-    reject_payload_nuls(job);
     if (job.inputs.empty()) throw std::runtime_error("prep: at least one input is required");
     return prep_json(job);
 }
 
 app::PrepJob deserialize_prep_job(const std::string& payload) {
     if (payload.size() > kMaxPayload || has_nul(payload)) throw std::runtime_error("prep: invalid payload");
-    app::PrepJob job = decode_prep(json_parse(payload));
-    reject_payload_nuls(job);
-    return job;
+    return decode_prep(json_parse(payload));
 }
 
 bool freeze_prep_job(app::PrepJob& job, const std::string& base_dir, std::string& error) {
@@ -922,27 +1073,24 @@ bool freeze_prep_job(app::PrepJob& job, const std::string& base_dir, std::string
             value = fs::absolute(base / fs::u8path(value)).lexically_normal().u8string();
         };
         freeze(job.workspace, "workspace", true);
-        if (job.workspace == base.u8string()) {
-            // The workspace may be the submission directory; it is still frozen.
-        }
         for (auto& in : job.inputs) {
             freeze(in.path, "input path", true);
             freeze(in.mask_dir, "mask directory", false);
             freeze(in.stencil.mask.image, "stencil image", false);
+            for (auto& [camera, stencil] : in.stencil.cameras)
+                freeze(stencil.mask.image, "camera stencil image", false);
+            if (in.lut != app::kLutNone && in.lut.rfind(app::kBuiltinLutPrefix, 0) != 0)
+                freeze(in.lut, "LUT file", false);
         }
+        for (auto& capture : job.recorded_captures) freeze(capture.path, "recorded capture", true);
         freeze(job.mask_model_path, "mask model", false);
-        reject_payload_nuls(job);
+        freeze(job.mask_detector_path, "mask detector", false);
+        (void)prep_json(job);
         return true;
     } catch (const std::exception& e) {
         error = e.what();
         return false;
     }
-}
-
-bool reject_external_masking(const app::PrepJob& job, std::string& error) {
-    if (!job.force_external_masking) return false;
-    error = "scheduled prep rejects external Python masking; use built-in native masking (ffmpeg CPU decoding remains allowed)";
-    return true;
 }
 
 }  // namespace app::worker

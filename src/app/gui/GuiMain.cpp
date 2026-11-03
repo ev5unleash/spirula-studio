@@ -5,11 +5,15 @@
 #include "app/Tools.h"
 #include "i18n/catalog/Log.h"
 #include "app/AppPaths.h"
+#include "core/Env.h"
 #include "app/CrashLog.h"
+#include "app/gui/Automation.h"
+#include "app/gui/DesktopEntry.h"
 #include "app/gui/Fonts.h"
 #include "app/gui/GuiApp.h"
 #include "app/gui/Layout.h"
 #include "app/gui/NavCamera.h"
+#include "app/gui/VulkanPrime.h"
 #include "i18n/catalog/Brand.h"
 
 #ifdef _WIN32
@@ -153,6 +157,10 @@ int spirula_gui_main(int argc, char** argv) {
     // progress bar and a button. Inherited by the children, so nothing this
     // window starts runs a curl the user did not press anything for.
     set_no_auto_fetch();
+    // Before the window maps: that is when the shell looks up its entry.
+    gui::register_desktop_entry();
+    // Must precede any GL context (VulkanPrime.h).
+    gui::prime_vulkan_driver();
 
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit()) {
@@ -166,6 +174,11 @@ int spirula_gui_main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    glfwWindowHintString(GLFW_WAYLAND_APP_ID, gui::kDesktopAppId);
+    glfwWindowHintString(GLFW_X11_CLASS_NAME, gui::kDesktopAppId);
+    glfwWindowHintString(GLFW_X11_INSTANCE_NAME, gui::kDesktopAppId);
+#endif
 #ifdef __APPLE__
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
 #endif
@@ -179,9 +192,14 @@ int spirula_gui_main(int argc, char** argv) {
         if (mw > 0) win_w = std::min(win_w, mw);
         if (mh > 0) win_h = std::min(win_h, mh);
     }
+    // A driven window still needs a real GL context, but nothing needs it on
+    // screen -- and one that is not on screen cannot be clicked on by accident.
+    if (spirula::env_on("GUI_OFFSCREEN"))
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+
     // The title is set from the catalog below, once GuiApp has settled the
     // language; this is only what the window is born with.
-    GLFWwindow* window = glfwCreateWindow(win_w, win_h, "Spirula Studio",
+    GLFWwindow* window = glfwCreateWindow(win_w, win_h, "Spirula Studio " SS_VERSION,
                                           nullptr, nullptr);
     if (!window) {
         std::fprintf(stderr, "%s\n",
@@ -209,9 +227,11 @@ int spirula_gui_main(int argc, char** argv) {
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init(glsl_version);
+    gui::automation::arm();
 
     {
         gui::GuiApp app;
+        gui::automation::set_state_source([&app] { return app.state_json(); });
         app.set_dpi_scale(layout_dpi(window));
         // The atlas has to exist before the first frame, and the language it
         // depends on is only settled once GuiApp has read its settings file.
@@ -238,16 +258,13 @@ int spirula_gui_main(int argc, char** argv) {
                 if (argv[i] && argv[i][0]) args.push_back(argv[i]);
             if (!args.empty()) app.handle_drop(args);
         }
-        // The title bar is interface copy too, and the language it is in is
-        // only settled after GuiApp has read its settings -- and changes again
-        // whenever the picker does. Comparing the string is enough of a
-        // change test: it is immortal .rodata that the current language
-        // selects, so this is one pointer-deep compare per frame.
-        std::string title;
+        // Catalog strings have static lifetime; a language change selects a new one.
+        const char* title_name = nullptr;
         auto sync_title = [&] {
             const char* want = spirula::i18n::msg::brand::window_title.get();
-            if (title == want) return;
-            title = want;
+            if (title_name == want) return;
+            title_name = want;
+            const std::string title = std::string(want) + " - v" SS_VERSION;
             glfwSetWindowTitle(window, title.c_str());
         };
         sync_title();
@@ -274,9 +291,13 @@ int spirula_gui_main(int argc, char** argv) {
 
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();
+            // After the backend's own mouse update, so an injected position
+            // is the later event and wins for this frame.
+            const bool scripted = gui::automation::begin_frame();
+            if (const auto d = gui::automation::take_drop(); !d.empty()) app.handle_drop(d);
             ImGui::NewFrame();
             app.frame();
-            const bool busy = ui_busy();
+            const bool busy = ui_busy() || scripted || app.animating();
             ImGui::Render();
 
             const double now = glfwGetTime();
@@ -293,6 +314,7 @@ int spirula_gui_main(int argc, char** argv) {
             glClearColor(0.07f, 0.07f, 0.08f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            gui::automation::end_frame(w, h);   // reads the back buffer
             glfwSwapBuffers(window);
         }
         // Joins worker threads (finishing a final checkpoint save if a stop
@@ -301,6 +323,7 @@ int spirula_gui_main(int argc, char** argv) {
         app.shutdown();
     }
 
+    gui::automation::shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();

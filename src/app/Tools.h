@@ -54,11 +54,17 @@ constexpr const char* kToolMesh  = "mesh";
 constexpr const char* kToolSfm   = "sfm";
 constexpr const char* kToolSam   = "sam";
 constexpr const char* kToolGeometry = "geometry";
+constexpr const char* kToolDense = "dense";
 constexpr const char* kToolGui   = "gui";
 // One scheduled phase. Not in --help: the scheduler is the producer, not a
 // human being at a terminal.
 constexpr const char* kToolWorker = "worker";
 constexpr const char* kToolAgent = "agent";
+constexpr const char* kToolEncode = "encode";
+constexpr const char* kToolE57 = "e57";
+constexpr const char* kToolLidar = "lidar";
+constexpr const char* kToolPartition = "partition";
+constexpr const char* kToolMarker = "marker";
 
 }  // namespace app
 
@@ -80,6 +86,9 @@ int spirula_sam_main(int argc, char** argv);
 #ifdef SS_TOOL_GEOMETRY
 int spirula_geometry_main(int argc, char** argv);
 #endif
+#ifdef SS_TOOL_DENSE
+int spirula_dense_main(int argc, char** argv);
+#endif
 #ifdef SS_TOOL_GUI
 int spirula_gui_main(int argc, char** argv);
 #endif
@@ -88,4 +97,17 @@ int spirula_worker_main(int argc, char** argv);
 #endif
 #ifdef SS_TOOL_AGENT
 int spirula_agent_main(int argc, char** argv);
+#endif
+#ifdef SS_TOOL_E57
+int spirula_e57_main(int argc, char** argv);
+int spirula_lidar_main(int argc, char** argv);
+#endif
+#ifdef SS_TOOL_ENCODE
+int spirula_encode_main(int argc, char** argv);
+#endif
+#ifdef SS_TOOL_PARTITION
+int spirula_partition_main(int argc, char** argv);
+#endif
+#ifdef SS_TOOL_MARKER
+int spirula_marker_main(int argc, char** argv);
 #endif

@@ -25,6 +25,7 @@
 
 #include "core/FilesystemPath.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +57,7 @@ struct ExifData {
     // GPS, from the separate IFD tag 0x8825 points at. Degrees, signed by the
     // hemisphere ref; altitude negated when GPSAltitudeRef says below sea level.
     bool has_gps = false;
+    bool gps_zero = false;      // a GPS block at 0, 0: written with no fix, so not has_gps
     bool has_alt = false;
     double lat_deg = 0, lon_deg = 0, alt_m = 0;
 
@@ -64,6 +66,14 @@ struct ExifData {
 
 namespace detail {
 
+inline bool seekTo(FILE* f, uint64_t off) {
+#if defined(_WIN32)
+    return _fseeki64(f, (long long)off, SEEK_SET) == 0;
+#else
+    return fseeko(f, (off_t)off, SEEK_SET) == 0;
+#endif
+}
+
 // Bounds-checked little/big-endian reader over the TIFF block. Every accessor
 // returns 0 out of range, so a truncated or hostile file yields empty fields
 // instead of a read past the buffer.
@@ -71,15 +81,35 @@ struct TiffReader {
     const uint8_t* p = nullptr;
     size_t n = 0;
     bool le = true;
+    // Set instead of `p` for a TIFF file, which is read where it is asked for:
+    // its directories often follow megabytes of pixels.
+    FILE* f = nullptr;
+    mutable std::vector<uint8_t> window;
+    mutable size_t window_at = 0;
 
+    const uint8_t* at(size_t o, size_t len) const {
+        if (o > n || len > n - o) return nullptr;
+        if (!f) return p + o;
+        if (o < window_at || o + len > window_at + window.size()) {
+            window.resize(std::max<size_t>(len, std::min<size_t>(4096, n - o)));
+            window_at = o;
+            if (!seekTo(f, o) || std::fread(window.data(), 1, window.size(), f) != window.size()) {
+                window.clear();
+                return nullptr;
+            }
+        }
+        return window.data() + (o - window_at);
+    }
     uint16_t u16(size_t o) const {
-        if (o + 2 > n) return 0;
-        return le ? (uint16_t)(p[o] | (p[o + 1] << 8)) : (uint16_t)((p[o] << 8) | p[o + 1]);
+        const uint8_t* q = at(o, 2);
+        if (!q) return 0;
+        return le ? (uint16_t)(q[0] | (q[1] << 8)) : (uint16_t)((q[0] << 8) | q[1]);
     }
     uint32_t u32(size_t o) const {
-        if (o + 4 > n) return 0;
-        return le ? (uint32_t)(p[o] | (p[o + 1] << 8) | (p[o + 2] << 16) | ((uint32_t)p[o + 3] << 24))
-                  : (uint32_t)(((uint32_t)p[o] << 24) | (p[o + 1] << 16) | (p[o + 2] << 8) | p[o + 3]);
+        const uint8_t* q = at(o, 4);
+        if (!q) return 0;
+        return le ? (uint32_t)(q[0] | (q[1] << 8) | (q[2] << 16) | ((uint32_t)q[3] << 24))
+                  : (uint32_t)(((uint32_t)q[0] << 24) | (q[1] << 16) | (q[2] << 8) | q[3]);
     }
 };
 
@@ -103,7 +133,11 @@ inline bool tiffValue(const TiffReader& r, size_t entry, double& out) {
     if (esz == 0) return false;
     size_t vo = (esz * count <= 4) ? entry + 8 : r.u32(entry + 8);
     switch (type) {
-        case 1: case 7: out = vo < r.n ? r.p[vo] : 0; return vo < r.n;
+        case 1: case 7: {
+            const uint8_t* q = r.at(vo, 1);
+            out = q ? *q : 0;
+            return q != nullptr;
+        }
         case 3: out = r.u16(vo); return true;
         case 4: out = r.u32(vo); return true;
         case 9: out = (int32_t)r.u32(vo); return true;
@@ -141,9 +175,11 @@ inline std::string tiffString(const TiffReader& r, size_t entry) {
     if (count == 0) return {};
     size_t vo = (count <= 4) ? entry + 8 : r.u32(entry + 8);
     if (vo >= r.n) return {};
-    size_t len = std::min((size_t)count, r.n - vo);
-    while (len > 0 && r.p[vo + len - 1] == '\0') len--;
-    std::string s((const char*)r.p + vo, len);
+    size_t len = std::min({(size_t)count, r.n - vo, (size_t)4096});
+    const uint8_t* q = r.at(vo, len);
+    if (!q) return {};
+    while (len > 0 && q[len - 1] == '\0') len--;
+    std::string s((const char*)q, len);
     // Trailing spaces are common ("NIKON CORPORATION   ").
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
     return s;
@@ -172,6 +208,11 @@ inline void parseGpsIfd(const TiffReader& r, size_t off, ExifData& out) {
         }
     }
     if (!has_lat || !has_lon || !lat_ref || !lon_ref) return;
+    // Zeros are what a camera writes with no fix, not a position.
+    if (lat[0] == 0 && lat[1] == 0 && lat[2] == 0 && lon[0] == 0 && lon[1] == 0 && lon[2] == 0) {
+        out.gps_zero = true;
+        return;
+    }
     out.lat_deg = lat[0] + lat[1] / 60.0 + lat[2] / 3600.0;
     out.lon_deg = lon[0] + lon[1] / 60.0 + lon[2] / 3600.0;
     if (lat_ref == 'S' || lat_ref == 's') out.lat_deg = -out.lat_deg;
@@ -242,10 +283,13 @@ inline ExifData parseExifTiff(const uint8_t* data, size_t size) {
     return out;
 }
 
-// A JPEG's APP1 Exif segment, "Exif\0\0" and the TIFF block after it; empty
-// when there is none. The marker chain is SEEKED -- a dataset parse asks every
-// image for its Orientation, and a fixed prefix would read megabytes per image.
-inline std::vector<uint8_t> readExifSegment(const std::string& path) {
+namespace detail {
+
+// The first APP1 segment whose payload starts with `sig`, `sig` included. The
+// marker chain is SEEKED -- a dataset parse asks every image for its
+// Orientation, and a fixed prefix would read megabytes per image.
+inline std::vector<uint8_t> readApp1Segment(const std::string& path, const char* sig,
+                                            size_t sig_len) {
     std::vector<uint8_t> seg_buf;
     const std::filesystem::path io_path =
         spirula::NativeFilesystemPath(std::filesystem::path(path));
@@ -275,12 +319,18 @@ inline std::vector<uint8_t> readExifSegment(const std::string& path) {
         if (!at(o + 2, hdr, 2)) break;
         const size_t seg = (size_t)(hdr[0] << 8 | hdr[1]);
         if (seg < 2) break;
-        // APP1 also carries XMP, so a segment that is not Exif keeps the walk
-        // going rather than ending it.
-        if (marker == 0xE1 && seg >= 8) {
-            seg_buf.resize(seg - 2);
-            if (!at(o + 4, seg_buf.data(), seg_buf.size())) break;
-            if (std::memcmp(seg_buf.data(), "Exif\0\0", 6) == 0) { fclose(f); return seg_buf; }
+        // APP1 carries both Exif and XMP, so a segment of the other kind keeps
+        // the walk going rather than ending it.
+        if (marker == 0xE1 && seg >= 2 + sig_len) {
+            seg_buf.resize(sig_len);
+            if (!at(o + 4, seg_buf.data(), sig_len)) break;
+            if (std::memcmp(seg_buf.data(), sig, sig_len) == 0) {
+                seg_buf.resize(seg - 2);
+                const bool whole = at(o + 4, seg_buf.data(), seg_buf.size());
+                fclose(f);
+                if (!whole) seg_buf.clear();
+                return seg_buf;
+            }
             seg_buf.clear();
         }
         o += 2 + (long)seg;
@@ -290,12 +340,72 @@ inline std::vector<uint8_t> readExifSegment(const std::string& path) {
     return seg_buf;
 }
 
+}  // namespace detail
+
+// A JPEG's APP1 Exif segment, "Exif\0\0" and the TIFF block after it; empty
+// when there is none.
+inline std::vector<uint8_t> readExifSegment(const std::string& path) {
+    return detail::readApp1Segment(path, "Exif\0\0", 6);
+}
+
+// A JPEG's XMP packet, the text after the namespace header; empty when there
+// is none.
+inline std::string readXmpPacket(const std::string& path) {
+    static const char kSig[] = "http://ns.adobe.com/xap/1.0/";   // the NUL is part of it
+    const std::vector<uint8_t> seg = detail::readApp1Segment(path, kSig, sizeof kSig);
+    if (seg.size() <= sizeof kSig) return {};
+    return std::string((const char*)seg.data() + sizeof kSig, seg.size() - sizeof kSig);
+}
+
+// A TIFF file's first directory is its EXIF block. Orientation is dropped: no
+// reader turns a TIFF's pixels, so all of them take the stored ones, as for a PNG.
+inline ExifData readTiffFileExif(const std::string& path) {
+    ExifData out;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return out;
+    uint8_t h[8];
+    const bool tiff = std::fread(h, 1, 8, f) == 8 &&
+                      ((h[0] == 'I' && h[1] == 'I' && h[2] == 42 && h[3] == 0) ||
+                       (h[0] == 'M' && h[1] == 'M' && h[2] == 0 && h[3] == 42));
+    long long size = -1;
+#if defined(_WIN32)
+    if (tiff && _fseeki64(f, 0, SEEK_END) == 0) size = _ftelli64(f);
+#else
+    if (tiff && fseeko(f, 0, SEEK_END) == 0) size = (long long)ftello(f);
+#endif
+    if (size > 8) {
+        detail::TiffReader r;
+        r.f = f;
+        r.n = (size_t)size;
+        r.le = h[0] == 'I';
+        const uint32_t ifd0 = r.u32(4);
+        if (ifd0 >= 8 && ifd0 < r.n) {
+            detail::parseIfd(r, ifd0, out, 0);
+            out.orientation = 1;
+            out.valid = true;
+        }
+    }
+    fclose(f);
+    return out;
+}
+
 // Read EXIF from an image file. Anything without one comes back invalid, which
 // every caller treats as "no prior".
 inline ExifData readExif(const std::string& path) {
     const std::vector<uint8_t> seg = readExifSegment(path);
-    if (seg.size() <= 6) return ExifData();
+    if (seg.size() <= 6) return readTiffFileExif(path);
     return parseExifTiff(seg.data() + 6, seg.size() - 6);
+}
+
+// Is `name`, a '/'-separated path under the image directory, under one of
+// `prefixes`? "" covers every image. What SfmConfig::exif_gps_off and
+// exif_attitude_off are matched with.
+inline bool exifPrefixCovers(const std::vector<std::string>& prefixes, const std::string& name) {
+    for (const std::string& p : prefixes)
+        if (p.empty() || (name.size() > p.size() && name.compare(0, p.size(), p) == 0 &&
+                          name[p.size()] == '/'))
+            return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +500,46 @@ inline void exifFlattenOrientation(uint8_t* tiff, size_t size, int w, int h) {
     }
     const size_t next = ifd0 + 2 + (size_t)n0 * 12;
     if (next + 4 <= size) for (int i = 0; i < 4; i++) tiff[next + i] = 0;
+}
+
+// Zero FocalLength and FocalLengthIn35mmFilm -- both read as "unknown" -- for
+// pixels they no longer describe: a 360 camera states the pinhole equivalent
+// of its whole frame, and exifFocalPx would make that a KNOWN fisheye focal.
+inline void exifClearFocal(uint8_t* tiff, size_t size) {
+    if (size < 8) return;
+    detail::TiffReader r;
+    r.p = tiff;
+    r.n = size;
+    if (tiff[0] == 'I' && tiff[1] == 'I') r.le = true;
+    else if (tiff[0] == 'M' && tiff[1] == 'M') r.le = false;
+    else return;
+    if (r.u16(2) != 42) return;
+    auto entries = [&](size_t off) {
+        uint16_t n = r.u16(off);
+        if ((size_t)n * 12 + off + 2 > size) n = (uint16_t)((size - off - 2) / 12);
+        return n;
+    };
+    const uint32_t ifd0 = r.u32(4);
+    if (ifd0 == 0 || (size_t)ifd0 + 2 > size) return;
+    size_t exif_ifd = 0;
+    for (uint16_t i = 0, n = entries(ifd0); i < n; i++) {
+        const size_t e = ifd0 + 2 + (size_t)i * 12;
+        if (r.u16(e) == 0x8769) exif_ifd = r.u32(e + 8);
+    }
+    if (exif_ifd == 0 || exif_ifd + 2 > size) return;
+    for (uint16_t i = 0, n = entries(exif_ifd); i < n; i++) {
+        const size_t e = exif_ifd + 2 + (size_t)i * 12;
+        const uint16_t tag = r.u16(e), type = r.u16(e + 2);
+        size_t at = 0, len = 0;
+        if (tag == 0xA405 && (type == 3 || type == 4)) {
+            at = e + 8;
+            len = type == 3 ? 2 : 4;
+        } else if (tag == 0x920A && type == 5) {
+            at = r.u32(e + 8);   // the numerator; the denominator stays nonzero
+            len = 4;
+        }
+        if (len > 0 && at + len <= size) std::memset(tiff + at, 0, len);
+    }
 }
 
 // The focal length in pixels of the *stored* image, or 0 if EXIF cannot say.

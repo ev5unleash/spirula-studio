@@ -1,17 +1,93 @@
 // FilmReel.cpp -- see FilmReel.h.
 
 #include "app/gui/FilmReel.h"
-
-#include "app/gui/FeatureOverlay.h"
-#include "app/gui/Layout.h"
-#include "app/gui/Ui.h"
-#include "i18n/catalog/Dataset.h"
+#include "app/DatasetPrep.h"
 
 #include <algorithm>
+#include <unordered_map>
 
-namespace dmsg = spirula::i18n::msg::dataset;
+namespace fs = std::filesystem;
 
 namespace gui {
+namespace {
+Stage prep_stage(app::Stage stage) {
+    // The GUI adds Align and Dense before the shared pipeline's final stages.
+    if (stage == app::Stage::Geometry) return Stage::Geometry;
+    if (stage == app::Stage::Finishing) return Stage::Finishing;
+    return static_cast<Stage>(stage);
+}
+}
+
+app::DatasetPrepSinks make_prep_sinks(RunProgress& progress, RunFilms films) {
+    app::DatasetPrepSinks sinks;
+    sinks.log = [&progress](app::Stage stage, const std::string& line, bool detail) {
+        progress.note(prep_stage(stage), line, detail);
+    };
+    sinks.enter = [&progress](app::Stage stage, const std::string& text) {
+        progress.enter(prep_stage(stage), text);
+    };
+    sinks.count = [&progress](app::Stage stage, int64_t done, int64_t total) {
+        progress.count(prep_stage(stage), done, total);
+    };
+    sinks.fraction = [&progress](app::Stage stage, float value) {
+        progress.fraction(prep_stage(stage), value);
+    };
+    sinks.detail = [&progress](app::Stage stage, const std::string& text) {
+        progress.detail(prep_stage(stage), text);
+    };
+    sinks.frame = [films](const app::PrepFrame& frame) {
+        FilmReel* reel = frame.mask_path.empty() && frame.feature_mask_path.empty()
+                             ? films.frames : films.masks;
+        if (!reel) return;
+        FilmFrame f;
+        f.name = frame.name;
+        f.image_path = frame.image_path;
+        f.mask_path = frame.mask_path;
+        f.feature_mask_path = frame.feature_mask_path;
+        reel->add(f, reel->wants() ? frame.rgb : nullptr, frame.width,
+                  frame.height, frame.mask, {}, frame.feature_mask);
+    };
+    sinks.scan_reset = [&progress](std::vector<app::PrepScanRow> source) {
+        std::vector<ScanRow> rows;
+        rows.reserve(source.size());
+        for (app::PrepScanRow& item : source)
+            rows.push_back({std::move(item.name), item.video, item.frames});
+        progress.scan_reset(std::move(rows));
+    };
+    sinks.scan_open = [&progress](size_t row) { progress.scan_open(row); };
+    sinks.scan_step = [&progress](size_t row, const app::FramePosition& at,
+                                  int64_t of, float cost) {
+        progress.scan_step(row, at, of, cost);
+    };
+    sinks.scan_spans = [&progress](
+                           size_t row,
+                           const std::vector<app::FrameSegmentSpan>& spans) {
+        progress.scan_spans(row, spans);
+    };
+    sinks.scan_plan = [&progress](size_t row, const app::FramePlan& plan,
+                                  int64_t frames) {
+        progress.scan_plan(row, plan, frames);
+    };
+    sinks.scan_decision = [&progress](
+                              size_t row,
+                              const app::FrameSelectionDecision& decision) {
+        progress.scan_decision(row, decision);
+    };
+    sinks.relist = [films](std::vector<app::PrepFrame> frames) {
+        if (!films.frames) return;
+        std::vector<FilmFrame> listed;
+        listed.reserve(frames.size());
+        for (app::PrepFrame& frame : frames) {
+            FilmFrame f;
+            f.name = std::move(frame.name);
+            f.image_path = std::move(frame.image_path);
+            listed.push_back(std::move(f));
+        }
+        films.frames->relist(std::move(listed));
+    };
+    sinks.picks = films.picks;
+    return sinks;
+}
 
 FilmReel::~FilmReel() { stop_loader(); }
 
@@ -44,7 +120,8 @@ std::vector<KeyPoint2D> FilmReel::thin(const KeyPoint2D* pts, size_t count,
 }
 
 void FilmReel::add(const FilmFrame& f, const uint8_t* rgb, int w, int h,
-                   const uint8_t* mask, FramePoints points) {
+                   const uint8_t* mask, FramePoints points,
+                   const uint8_t* feature_mask) {
     Picture pic;
     std::vector<KeyPoint2D> pts;
     if (rgb) {
@@ -53,10 +130,15 @@ void FilmReel::add(const FilmFrame& f, const uint8_t* rgb, int w, int h,
             std::lock_guard<std::mutex> lk(_mu);
             target = _target;
         }
-        make_picture(rgb, w, h, mask, target, pic);
+        make_picture(rgb, w, h, mask, target, pic, feature_mask);
         pts = thin(points.pts, points.count, w, h);
     }
     append(f, std::move(pic), std::move(pts));
+}
+
+static void read_picture(const FilmFrame& f, int target, Picture& pic) {
+    if (!f.panels.empty()) load_picture_row(f.panels, target, pic);
+    else load_picture(f.image_path, f.mask_path, target, pic, f.mask_flipped, f.feature_mask_path);
 }
 
 void FilmReel::add_loaded(const FilmFrame& f) {
@@ -66,8 +148,7 @@ void FilmReel::add_loaded(const FilmFrame& f) {
         target = _target;
     }
     Picture pic;
-    if (!f.panels.empty()) load_picture_row(f.panels, target, pic);
-    else load_picture(f.image_path, f.mask_path, target, pic, f.mask_flipped);
+    read_picture(f, target, pic);
     append(f, std::move(pic), {});
 }
 
@@ -77,6 +158,45 @@ void FilmReel::append(const FilmFrame& f, Picture&& pic,
     const int index = (int)_frames.size();
     _frames.push_back(f);
     if (!pic.empty()) put(index, std::move(pic), std::move(pts));
+}
+
+void FilmReel::relist(std::vector<FilmFrame> frames) {
+    int target = 0;
+    bool follow = false;
+    {
+        std::lock_guard<std::mutex> lk(_mu);
+        target = _target;
+        follow = _follow;
+    }
+    // Following shows the newest picture HELD, which in a reordered list need
+    // not be the last one.
+    Picture last;
+    if (follow && !frames.empty()) read_picture(frames.back(), target, last);
+    std::unordered_map<std::string, int> at;
+    for (size_t i = 0; i < frames.size(); i++) at.emplace(frames[i].image_path, (int)i);
+    std::lock_guard<std::mutex> lk(_mu);
+    const auto moved = [&](int old) {
+        if (old < 0 || old >= (int)_frames.size()) return -1;
+        const auto it = at.find(_frames[(size_t)old].image_path);
+        return it == at.end() ? -1 : it->second;
+    };
+    for (Slot& s : _cache) {
+        if (s.index < 0) continue;
+        s.index = moved(s.index);
+        if (s.index >= 0) continue;
+        _bytes -= s.pic.bytes();
+        s = Slot{};
+    }
+    _tex_index = moved(_tex_index);
+    if (_tex_index < 0) {
+        _tex_w = _tex_h = 0;
+        _tex_pts.clear();
+    }
+    if (const int shown = moved(_shown); shown >= 0) _shown = shown;
+    _want = -1;
+    ++_relisted;
+    _frames = std::move(frames);
+    if (!last.empty()) put((int)_frames.size() - 1, std::move(last), {});
 }
 
 void FilmReel::clear() {
@@ -98,6 +218,11 @@ void FilmReel::clear() {
 bool FilmReel::has_frames() const {
     std::lock_guard<std::mutex> lk(_mu);
     return !_frames.empty();
+}
+
+size_t FilmReel::size() const {
+    std::lock_guard<std::mutex> lk(_mu);
+    return _frames.size();
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +284,7 @@ void FilmReel::loader_loop() {
     for (;;) {
         FilmFrame f;
         int want = -1, target = 0;
+        uint64_t listed = 0;
         {
             std::unique_lock<std::mutex> lk(_mu);
             _cv.wait(lk, [this] {
@@ -167,6 +293,7 @@ void FilmReel::loader_loop() {
             if (_stop) return;
             want = _want;
             target = _target;
+            listed = _relisted;
             f = _frames[(size_t)want];
         }
         Picture pic;
@@ -177,7 +304,7 @@ void FilmReel::loader_loop() {
             if (!f.panels.empty()) {
                 load_picture_row(f.panels, target, pic);
             } else if (load_picture(f.image_path, f.mask_path, target, pic,
-                                    f.mask_flipped) &&
+                                    f.mask_flipped, f.feature_mask_path) &&
                        !f.points_path.empty()) {
                 std::vector<KeyPoint2D> kp;
                 if (read_keypoints_file(f.points_path, pic.src_w, pic.src_h, kp))
@@ -187,6 +314,7 @@ void FilmReel::loader_loop() {
             pic = Picture();
         }
         std::unique_lock<std::mutex> lk(_mu);
+        if (listed != _relisted) continue;
         if (pic.empty()) {
             // The producer writes its pictures through a queue, so the file
             // for the newest frame may not be there yet. Waiting beats caching
@@ -201,116 +329,105 @@ void FilmReel::loader_loop() {
 }
 
 // ---------------------------------------------------------------------------
-// The screen
+// OutputWatch
 // ---------------------------------------------------------------------------
 
-bool FilmReel::draw(float height) {
-    std::unique_lock<std::mutex> lk(_mu);
-    const int n = (int)_frames.size();
-    if (!n) return false;
-
-    // Following means the newest picture that is actually here, not the newest
-    // frame: the producer registers every frame and only offers a picture for
-    // as many as the screen can keep up with, and chasing the rest to disk
-    // would read the same file the producer is still writing.
-    int newest = -1;
-    for (const Slot& s : _cache) newest = std::max(newest, s.index);
-    if (_follow) _shown = newest >= 0 ? newest : n - 1;
-    _shown = std::clamp(_shown, 0, n - 1);
-
-    ImGui::BeginChild("##reel", ImVec2(0, height));
-
-    ImGui::BeginDisabled(n <= 1);
-    if (ui::ButtonRaw("<") && _shown > 0) {
-        _shown--;
-        _follow = false;
+OutputWatch::OutputWatch(FilmReel* reel, fs::path dir, fs::path images,
+                         fs::path depths, bool fresh_only)
+    : _reel(reel), _dir(std::move(dir)), _images(std::move(images)),
+      _depths(std::move(depths)) {
+    if (!_reel || !fresh_only) return;
+    for (const std::string& f : listing()) {
+        std::error_code ec;
+        _before[f] = fs::last_write_time(f, ec);
     }
-    ImGui::SameLine();
-    if (ui::ButtonRaw(">") && _shown < n - 1) {
-        _shown++;
-        _follow = _shown == n - 1;
-    }
-    ImGui::SameLine();
-    // "12 / 240" is two numbers and a separator: the same in every language.
-    char fmt[32];
-    std::snprintf(fmt, sizeof fmt, "%%d / %d", n);
-    int one_based = _shown + 1;
-    ImGui::SetNextItemWidth(px(190.0f));
-    if (ui::SliderIntRaw("##reelidx", &one_based, 1, n, fmt)) {
-        _shown = std::clamp(one_based - 1, 0, n - 1);
-        _follow = _shown == n - 1;
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ui::Checkbox(dmsg::reel_follow, &_follow) && _follow) _shown = n - 1;
-    ui::help_on_hover(dmsg::reel_follow_help);
-
-    // What the pane can show, rounded up so that dragging a splitter does not
-    // reload the picture on every frame of the drag.
-    const ImVec2 box = ImGui::GetContentRegionAvail();
-    const int want_side =
-        std::clamp((((int)std::max(box.x, box.y) + 255) / 256) * 256, 256, 4096);
-    _target = want_side;
-
-    Slot* slot = find(_shown);
-    if (slot && !slot->pic.empty()) {
-        slot->used = ++_clock;
-        // Also when the same frame came back at another size, which is what a
-        // resized pane asks the loader for below.
-        if (_tex_index != slot->index || _tex_w != slot->pic.w ||
-            _tex_h != slot->pic.h) {
-            if (!_tex) glGenTextures(1, &_tex);
-            glBindTexture(GL_TEXTURE_2D, _tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, slot->pic.w, slot->pic.h, 0,
-                         GL_RGB, GL_UNSIGNED_BYTE, slot->pic.rgb.data());
-            _tex_index = slot->index;
-            _tex_w = slot->pic.w;
-            _tex_h = slot->pic.h;
-            _tex_pts = slot->pts;
-        }
-    }
-    if (!slot || !slot->pic.fits(want_side)) {
-        _want = _shown;
-        start_loader();
-        _cv.notify_all();
-    }
-
-    if (_tex && _tex_w > 0 && _tex_h > 0) {
-        const std::string& name = _frames[(size_t)_tex_index].name;
-        if (!name.empty()) {
-            ImGui::SameLine();
-            ui::TextDisabledRaw(
-                elide_middle(name, ImGui::GetContentRegionAvail().x));
-        }
-        const float s = std::min(box.x / (float)_tex_w, box.y / (float)_tex_h);
-        if (s > 0.0f) {
-            const ImVec2 size(_tex_w * s, _tex_h * s);
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (box.x - size.x) * 0.5f);
-            const ImVec2 at = ImGui::GetCursorScreenPos();
-            ImGui::Image((ImTextureID)(intptr_t)_tex, size);
-            // Features drawn over the picture rather than baked into it: the
-            // same picture is shown before extraction reaches it.
-            draw_keypoints(ImGui::GetWindowDrawList(), _tex_pts, at, size,
-                           IM_COL32(120, 255, 140, 220));
-        }
-    }
-
-    ImGui::EndChild();
-    return true;
 }
 
-void FilmReel::destroy_gl() {
-    std::lock_guard<std::mutex> lk(_mu);
-    if (_tex) glDeleteTextures(1, &_tex);
-    _tex = 0;
-    _tex_index = -1;
-    _tex_w = _tex_h = 0;
-    _tex_pts.clear();
+std::vector<std::string> OutputWatch::listing() const {
+    std::vector<std::string> out;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator
+             it(_dir, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec))
+        if (it->is_regular_file(ec)) out.push_back(it->path().string());
+    return out;
+}
+
+void OutputWatch::poll(bool flush) {
+    if (!_reel) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!flush && now - _last < std::chrono::seconds(1)) return;
+    _last = now;
+
+    publish(_ripe);
+    _ripe.clear();
+
+    std::vector<std::string> found;
+    for (std::string& f : listing()) {
+        if (_seen.count(f)) continue;
+        const auto was = _before.find(f);
+        std::error_code ec;
+        if (was != _before.end() && fs::last_write_time(f, ec) == was->second) continue;
+        found.push_back(std::move(f));
+    }
+    std::sort(found.begin(), found.end());
+
+    if (!flush) {
+        _ripe = std::move(found);
+        return;
+    }
+    publish(found);
+}
+
+// The reel follows the newest picture it HOLDS, not the newest frame
+// registered (FilmReel::draw), so the last of a batch is read here or the
+// slider never leaves the first one it managed to load.
+void OutputWatch::publish(const std::vector<std::string>& batch) {
+    const bool want_pixels = !batch.empty() && _reel->wants();
+    for (size_t i = 0; i < batch.size(); i++) {
+        _seen.insert(batch[i]);
+        FilmFrame f;
+        f.name = fs::path(batch[i]).filename().string();
+        f.panels = row_for(batch[i]);
+        if (want_pixels && i + 1 == batch.size()) _reel->add_loaded(f);
+        else                                      _reel->add(f);
+    }
+}
+
+// The photograph, the normal map and the depth map of one frame. The map
+// is what was found; the other two are derived from its path, since the
+// three trees mirror each other (spirula geometry writes them that way).
+std::vector<PicturePanel> OutputWatch::row_for(const std::string& map) const {
+    std::error_code ec;
+    fs::path rel = fs::relative(map, _dir, ec);
+    if (ec || rel.empty()) rel = fs::path(map).filename();
+    std::vector<PicturePanel> out;
+    if (!_images.empty()) {
+        // The extension is the capture's, not the map's.
+        for (const char* ext : {".jpg", ".jpeg", ".png", ".webp", ".tif",
+                                ".tiff", ".bmp", ".exr", ".JPG", ".PNG"}) {
+            fs::path p = _images / rel;
+            p.replace_extension(ext);
+            if (!fs::is_regular_file(p, ec)) {
+                p = _images / rel.filename();
+                p.replace_extension(ext);
+            }
+            if (fs::is_regular_file(p, ec)) {
+                out.push_back({p.string(), false});
+                break;
+            }
+        }
+    }
+    const bool map_is_depth = _dir.filename() == "depths";
+    out.push_back({map, map_is_depth});
+    if (!map_is_depth && !_depths.empty()) {
+        // Not probed: the writer pool may not have reached it yet, and a
+        // panel that fails to load is skipped when the row is read.
+        fs::path d = _depths / rel;
+        d.replace_extension(".png");
+        out.push_back({d.string(), true});
+    }
+    return out;
 }
 
 }  // namespace gui

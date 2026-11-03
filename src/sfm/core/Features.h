@@ -15,11 +15,14 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/FilesystemPath.h"
+#include "core/MappedFile.h"
 
 namespace sfm {
 
@@ -67,7 +70,12 @@ struct FeatureSet {
     uint32_t dim = 128;
     DType dtype = DType::U8;
     std::vector<Keypoint> keypoints;
-    std::vector<uint8_t> descriptors;   // count*dim*dtypeSize bytes
+    std::vector<uint8_t> descriptors;   // count*dim*dtypeSize bytes, or empty when mapped
+    // Or the same bytes left in the feature file, mapped (readFeatures with `map`):
+    // pages the OS drops and reads back under pressure rather than heap that
+    // fails, at a gigabyte per thousand images. Read both through descData().
+    std::shared_ptr<const spirula::MappedFile> desc_map;
+    size_t desc_offset = 0;
     // Optional per-keypoint RGB sampled from the source image (count*3 bytes, or
     // empty). Written by `spirula-sfm extract`; the mapper averages them over each 3D
     // point's track to color the point cloud for 3DGS init. Empty for a feature
@@ -75,6 +83,16 @@ struct FeatureSet {
     std::vector<uint8_t> colors;
 
     uint32_t count() const { return (uint32_t)keypoints.size(); }
+    const uint8_t* descData() const {
+        return desc_map ? desc_map->data() + desc_offset : descriptors.data();
+    }
+    size_t descBytes() const {
+        return desc_map ? (size_t)count() * dim * dtypeSize(dtype) : descriptors.size();
+    }
+    void dropDescriptors() {
+        std::vector<uint8_t>().swap(descriptors);
+        desc_map.reset();
+    }
     bool hasColors() const { return colors.size() == (size_t)count() * 3; }
     // Whether any keypoint carries a detection score worth persisting. SIFT
     // leaves response at 0; a learned detector fills it in.
@@ -269,7 +287,7 @@ inline void validateFeatureSet(const std::string& path, const FeatureSet& fs) {
         validateFloatBytes(fs.descriptors.data(), fs.descriptors.size(), path);
 }
 
-inline FeatureSet parse(const std::string& path, bool withDescriptors) {
+inline FeatureSet parse(const std::string& path, bool withDescriptors, bool map = false) {
     requireHost();
     Reader r(path);
     char magic[4] = {};
@@ -315,9 +333,20 @@ inline FeatureSet parse(const std::string& path, bool withDescriptors) {
         if (v[2] < 0) bad(path, "negative keypoint scale");
         fs.keypoints[i] = {v[0], v[1], v[2], v[3], 0.0f};
     }
-    if (withDescriptors) fs.descriptors.resize(toSize(descriptorBytes, path));
+    if (withDescriptors && map && descriptorBytes > 0) {
+        auto mf = std::make_shared<spirula::MappedFile>();
+        if (mf->open(path).empty() && mf->size() >= r.offset + descriptorBytes) {
+            fs.desc_map = std::move(mf);
+            fs.desc_offset = (size_t)r.offset;
+        }
+    }
+    const bool mapped = fs.desc_map != nullptr;
+    if (withDescriptors && !mapped) fs.descriptors.resize(toSize(descriptorBytes, path));
     if (fs.dtype == DType::F32) {
-        if (withDescriptors) {
+        if (mapped) {
+            validateFloatBytes(fs.desc_map->data() + fs.desc_offset, (size_t)descriptorBytes, path);
+            r.skip(descriptorBytes);
+        } else if (withDescriptors) {
             r.read(fs.descriptors.data(), descriptorBytes);
             validateFloatBytes(fs.descriptors.data(), fs.descriptors.size(), path);
         } else {
@@ -330,7 +359,7 @@ inline FeatureSet parse(const std::string& path, bool withDescriptors) {
                 left -= take;
             }
         }
-    } else if (withDescriptors) {
+    } else if (withDescriptors && !mapped) {
         r.read(fs.descriptors.data(), descriptorBytes);
     } else {
         r.skip(descriptorBytes);
@@ -427,9 +456,15 @@ inline void writeFeatures(const std::string& path, const FeatureSet& fs) {
             if (!f) throw std::runtime_error("cannot write " + path);
         }
         std::error_code ec;
-        std::filesystem::rename(
-            spirula::NativeFilesystemPath(std::filesystem::path(tmp)),
-            spirula::NativeFilesystemPath(std::filesystem::path(path)), ec);
+        // Antivirus and indexers on Windows hold a fresh file open without
+        // delete-sharing for well under a second, failing the rename meanwhile.
+        for (int i = 0; i != 5; ++i) {
+            if (i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::filesystem::rename(
+                spirula::NativeFilesystemPath(std::filesystem::path(tmp)),
+                spirula::NativeFilesystemPath(std::filesystem::path(path)), ec);
+            if (!ec) break;
+        }
         if (ec) {
             std::error_code removeError;
             std::filesystem::remove(
@@ -459,8 +494,10 @@ inline bool peekFeatures(const std::string& path, uint32_t& count) {
     }
 }
 
-inline FeatureSet readFeatures(const std::string& path, bool with_descriptors = true) {
-    return feature_detail::parse(path, with_descriptors);
+// `map` leaves the descriptors in the file (FeatureSet::desc_map) instead of copying them.
+inline FeatureSet readFeatures(const std::string& path, bool with_descriptors = true,
+                               bool map = false) {
+    return feature_detail::parse(path, with_descriptors, map);
 }
 
 }  // namespace sfm

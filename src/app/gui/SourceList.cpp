@@ -1,6 +1,8 @@
 // SourceList.cpp -- see SourceList.h.
 
 #include "app/gui/SourceList.h"
+#include "app/LogLuts.h"
+#include "app/gui/RigGuess.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,16 +13,6 @@
 namespace fs = std::filesystem;
 
 namespace gui {
-using app::Pano360Probe;
-using app::VideoFacts;
-using app::camera_subfolders;
-using app::ffmpeg_probe_video;
-using app::is_dual_fisheye_path;
-using app::is_pano360_path;
-using app::is_video_path;
-using app::probe_pano360;
-using app::probe_video_tracks;
-using app::resolve_photo_folder;
 
 namespace {
 
@@ -59,7 +51,7 @@ bool is_reserved_dataset_name(std::string n) {
 // The sub-folder one input's frames go into, before de-duplication. It climbs
 // past a folder whose name only describes its contents, so `X/images` and
 // `Y/images` come out as `X` and `Y`, not `images` and `images_2`.
-std::string source_folder_base(const PrepInput& s) {
+std::string source_folder_base(const app::PrepInput& s) {
     fs::path p(s.path);
     if (s.is_video) return sanitize_name(p.stem().string());
     if (!p.empty() && p.filename().empty()) p = p.parent_path();  // trailing '/'
@@ -101,54 +93,82 @@ bool named_images(const fs::path& p) {
 }  // namespace
 
 
-std::string default_lens(const std::string& path) {
-    return is_dual_fisheye_path(path) ? "thin-prism-fisheye" : "opencv";
+std::string default_lens(const app::PrepInput& s) {
+    return app::has_fisheye_lens(s) ? "thin-prism-fisheye" : "opencv";
 }
 
 
-PrepInput make_source(const std::string& path, bool use_found_masks) {
+void set_packed_lenses(app::PrepInput& s, int width, int height, bool unstitched) {
+    if (s.packed_lenses > 0 || width <= 0 || height <= 0) return;
+    bool exact = false;
+    const int lenses = app::packed_lens_count(width, height, exact);
+    if (app::is_packed_lens_path(s.path)) {
+        s.packed_lenses = lenses;
+    } else if (unstitched && lenses >= 2) {
+        // Not known by its name, so make_source gave it a flat lens.
+        s.packed_lenses = lenses;
+        s.camera_model = default_lens(s);
+    }
+    if (s.packed_lenses >= 2) s.rig = app::kRigOwn;
+}
+
+
+app::PrepInput make_source(const std::string& path, bool use_found_masks) {
     std::error_code ec;
-    PrepInput s;
+    app::PrepInput s;
     s.path = path;
-    s.is_video = !fs::is_directory(path, ec) && is_video_path(path);
+    s.is_video = !fs::is_directory(path, ec) && app::is_video_path(path);
     // Resolved on the path the user picked, so the row shows the folder that
     // will actually be indexed rather than one that merely contains it.
     if (!s.is_video) {
-        resolve_photo_folder(path, s.path, s.mask_dir);
+        app::resolve_photo_folder(path, s.path, s.mask_dir);
         if (!use_found_masks) s.mask_dir.clear();
+        s.packed_lenses = app::probe_packed_lenses(s.path);
+        if (s.packed_lenses >= 2) s.rig = app::kRigOwn;
+        s.heif = app::folder_has_heif(s.path);
     }
-    s.camera_model = default_lens(path);
+    s.camera_model = default_lens(s);
     return s;
 }
 
 
-void probe_sources(std::vector<PrepInput>& sources,
+void probe_sources(std::vector<app::PrepInput>& sources,
                    const std::string& ffmpeg_exe) {
     static const std::atomic<bool> never{false};
     // What a .360 actually holds: the extraction plan and the lens both follow
     // from the packing, not from the extension.
-    for (PrepInput& s : sources) {
-        if (!s.is_video || s.pano360.valid() || !is_pano360_path(s.path)) continue;
-        const Pano360Probe p = probe_pano360(ffmpeg_exe, s.path, never);
+    for (app::PrepInput& s : sources) {
+        if (!s.is_video || s.pano360.valid() || !app::is_pano360_path(s.path)) continue;
+        const app::Pano360Probe p = app::probe_pano360(ffmpeg_exe, s.path, never);
         s.pano360 = p.layout;
         s.pano360_unsupported = p.unsupported;
     }
     // A file with several lenses starts as a rig of its own; the row can
     // still say otherwise.
-    for (PrepInput& s : sources) {
+    for (app::PrepInput& s : sources) {
         if (!s.is_video || s.video_tracks > 0) continue;
-        s.video_tracks = std::max(1, probe_video_tracks(ffmpeg_exe, s.path, never));
-        if (s.pano360.valid() || s.video_tracks >= 2) s.rig = kRigOwn;
+        s.video_tracks = std::max(1, app::probe_video_tracks(ffmpeg_exe, s.path, never));
+        if (s.pano360.valid() || s.video_tracks >= 2) s.rig = app::kRigOwn;
     }
+    for (app::PrepInput& s : sources) {
+        int w = 0, h = 0;
+        if (!s.is_video || s.packed_lenses != 0) continue;
+        const bool kandao = s.video_tracks == 1 && app::kandao_recording(s.path);
+        if ((kandao || app::is_packed_lens_path(s.path)) && source_pixel_size(s, ffmpeg_exe, w, h))
+            set_packed_lenses(s, w, h, kandao && app::kandao_unstitched(s.path, w, h));
+    }
+    for (app::PrepInput& s : sources)
+        if (s.is_video) s.lut_detected = app::detect_log_lut(s.path);
+    normalize_source_luts(sources);
 }
 
 
-void assign_source_subdirs(std::vector<PrepInput>& sources) {
+void assign_source_subdirs(std::vector<app::PrepInput>& sources) {
     // One input keeps the layout a one-video dataset has always had: frames
     // straight into images/. Several need a folder each, which is also what
     // makes them separate cameras.
     std::vector<std::string> taken;
-    for (PrepInput& s : sources) {
+    for (app::PrepInput& s : sources) {
         if (sources.size() < 2) {
             s.subdir.clear();
             continue;
@@ -165,28 +185,28 @@ void assign_source_subdirs(std::vector<PrepInput>& sources) {
 }
 
 
-void refresh_subcameras(std::vector<PrepInput>& sources) {
-    for (PrepInput& s : sources) {
+void refresh_subcameras(std::vector<app::PrepInput>& sources) {
+    for (app::PrepInput& s : sources) {
         std::vector<std::string> found;
         if (!s.is_video && !s.path.empty()) {
             std::error_code ec;
-            if (fs::is_directory(s.path, ec)) found = camera_subfolders(s.path);
+            if (fs::is_directory(s.path, ec)) found = app::camera_subfolders(s.path);
         }
         // One folder is a nested layout, not a choice to make.
         if (found.size() < 2) {
             s.subcameras.clear();
             continue;
         }
-        std::vector<SubCamera> next;
+        std::vector<app::SubCamera> next;
         next.reserve(found.size());
         for (const std::string& rel : found) {
-            SubCamera sc;
+            app::SubCamera sc;
             sc.rel = rel;
             // Empty means "same as the row above", so a folder nobody has
             // seen starts on the lens its input's kind suggests -- inheriting
             // a 360 file's fisheye is what ordinary photos must not do.
             sc.camera_model = s.camera_model;
-            for (const SubCamera& old : s.subcameras)
+            for (const app::SubCamera& old : s.subcameras)
                 if (old.rel == rel) sc = old;
             next.push_back(std::move(sc));
         }
@@ -195,22 +215,72 @@ void refresh_subcameras(std::vector<PrepInput>& sources) {
 }
 
 
-std::string default_workspace(const std::vector<PrepInput>& sources) {
+void guess_source_rigs(std::vector<app::PrepInput>& sources, bool force) {
+    const std::vector<app::CameraGroup> groups = app::camera_groups(sources);
+    std::vector<size_t> rows;
+    for (size_t i = 0; i < groups.size(); i++) {
+        const app::PrepInput& in = sources[groups[i].input];
+        // Lenses the input's own frames hold are its rig already.
+        if (in.is_video || in.packed_lenses >= 2) continue;
+        const int rig = app::group_rig(sources, groups[i]);
+        if (!force && rig != app::kRigNone) return;
+        rows.push_back(i);
+    }
+    if (rows.size() < 2) return;
+
+    std::vector<RigCandidate> folders;
+    for (size_t i : rows) {
+        const app::CameraGroup& g = groups[i];
+        const app::PrepInput& in = sources[g.input];
+        RigCandidate c;
+        c.name = g.rel.empty() ? fs::path(in.path).filename().string() : g.rel;
+        fs::path dir(in.path);
+        if (g.sub >= 0) dir /= in.subcameras[(size_t)g.sub].rel;
+        std::error_code ec;
+        const auto opts = fs::directory_options::follow_directory_symlink |
+                          fs::directory_options::skip_permission_denied;
+        // A subcamera's images sit directly in its folder; an input's may be
+        // nested, and matching is by path relative to it, as the rig's is.
+        for (fs::recursive_directory_iterator it(dir, opts, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (g.sub >= 0) it.disable_recursion_pending();
+            if (!it->is_regular_file(ec) || !app::is_image_file(it->path())) continue;
+            fs::path rel = it->path().lexically_relative(dir);
+            c.images.push_back(rel.replace_extension().generic_string());
+        }
+        std::sort(c.images.begin(), c.images.end());
+        c.images.erase(std::unique(c.images.begin(), c.images.end()), c.images.end());
+        folders.push_back(std::move(c));
+    }
+
+    const std::vector<int> rig = guess_rigs(folders);
+    for (size_t k = 0; k < rows.size(); k++) {
+        int& r = app::group_rig(sources, groups[rows[k]]);
+        if (rig[k] >= 0 && rig[k] < app::kRigShared) r = app::kRigFirstShared + rig[k];
+        else if (force && r >= app::kRigFirstShared) r = app::kRigNone;
+    }
+}
+
+
+namespace {
+
+std::string workspace_base(const std::vector<app::PrepInput>& sources, bool& exact) {
+    exact = false;
     if (sources.empty()) return {};
     std::string base;
-    // Normally a folder of its own, suffixed _2, _3, ... rather than pointing
-    // at something that already has content in it.
-    bool exact = false;
     if (sources.size() == 1) {
         const fs::path p(sources[0].path);
         if (sources[0].is_video) {
             base = (p.parent_path() / (p.stem().string() + "_dataset")).string();
-        } else if (named_images(p)) {
+        } else if (named_images(p) && !sources[0].heif) {
             // A dataset folder: images/ (and masks/) are already where every
             // parser looks for them, so the reconstruction belongs beside them
             // as sparse/ -- in that folder, not in a copy of it with a suffix.
             base = p.parent_path().string();
             exact = true;
+        } else if (named_images(p)) {
+            // ... unless they are HEIC, whose JPEGs need an images/ of their own.
+            base = p.parent_path().string() + "_dataset";
         } else {
             base = sources[0].path + "_dataset";
         }
@@ -220,13 +290,35 @@ std::string default_workspace(const std::vector<PrepInput>& sources) {
         const fs::path dir = fs::path(sources[0].path).parent_path();
         base = (dir / (dir.filename().string() + "_dataset")).string();
     }
+    return base;
+}
+
+}  // namespace
+
+std::string default_workspace(const std::vector<app::PrepInput>& sources) {
+    // Normally a folder of its own, suffixed _2, _3, ... rather than pointing
+    // at something that already has content in it.
+    bool exact = false;
+    const std::string base = workspace_base(sources, exact);
     if (base.empty()) return {};
     return exact ? base : fresh_workspace(base);
 }
 
+bool workspace_named_by(const std::vector<app::PrepInput>& sources, const std::string& ws) {
+    bool exact = false;
+    const std::string base = workspace_base(sources, exact);
+    if (base.empty() || ws.empty()) return false;
+    if (ws == base) return true;
+    if (exact || ws.size() <= base.size() + 1 || ws.compare(0, base.size() + 1, base + "_") != 0)
+        return false;
+    for (size_t i = base.size() + 1; i < ws.size(); i++)
+        if (!std::isdigit((unsigned char)ws[i])) return false;
+    return true;
+}
 
-bool any_pano360(const std::vector<PrepInput>& sources) {
-    for (const PrepInput& s : sources)
+
+bool any_pano360(const std::vector<app::PrepInput>& sources) {
+    for (const app::PrepInput& s : sources)
         if (s.pano360.valid()) return true;
     return false;
 }
@@ -234,9 +326,9 @@ bool any_pano360(const std::vector<PrepInput>& sources) {
 
 // The size box shows what the run will actually use, not a zero standing for
 // "work it out later": it is the one number here a user might want to change.
-void reset_pano_size(const std::vector<PrepInput>& sources,
+void reset_pano_size(const std::vector<app::PrepInput>& sources,
                      app::Pano360Options& pano) {
-    for (const PrepInput& s : sources)
+    for (const app::PrepInput& s : sources)
         if (s.pano360.valid()) {
             pano.size = app::pano360_default_size(s.pano360, pano);
             return;
@@ -244,7 +336,7 @@ void reset_pano_size(const std::vector<PrepInput>& sources,
 }
 
 
-bool source_pixel_size(const PrepInput& s, const std::string& ffmpeg_exe,
+bool source_pixel_size(const app::PrepInput& s, const std::string& ffmpeg_exe,
                        int& w, int& h) {
     static const std::atomic<bool> never{false};
     w = h = 0;
@@ -252,22 +344,22 @@ bool source_pixel_size(const PrepInput& s, const std::string& ffmpeg_exe,
     if (s.path.empty()) return false;
     if (s.is_video) {
         if (!fs::is_regular_file(s.path, ec)) return false;
-        VideoFacts f;
-        if (!ffmpeg_probe_video(ffmpeg_exe, s.path, f, never)) return false;
+        app::VideoFacts f;
+        if (!app::ffmpeg_probe_video(ffmpeg_exe, s.path, f, never)) return false;
         w = f.width;
         h = f.height;
     } else {
         if (!fs::is_directory(s.path, ec)) return false;
-        if (!DatasetPrep::first_image_dims(s.path, w, h)) return false;
+        if (!app::DatasetPrep::first_image_dims(s.path, w, h)) return false;
     }
     return w > 0 && h > 0;
 }
 
 
-bool sources_look_equirect(const std::vector<PrepInput>& sources,
+bool sources_look_equirect(const std::vector<app::PrepInput>& sources,
                            const std::string& ffmpeg_exe) {
     if (sources.empty()) return false;
-    for (const PrepInput& s : sources) {
+    for (const app::PrepInput& s : sources) {
         int w = 0, h = 0;
         if (!source_pixel_size(s, ffmpeg_exe, w, h)) return false;
         if (std::fabs((double)w / (double)h - 2.0) > 0.02) return false;
@@ -276,18 +368,18 @@ bool sources_look_equirect(const std::vector<PrepInput>& sources,
 }
 
 
-void normalize_source_lenses(std::vector<PrepInput>& sources,
+void normalize_source_lenses(std::vector<app::PrepInput>& sources,
                              std::string& camera_model) {
-    const std::vector<CameraGroup> groups = camera_groups(sources);
+    const std::vector<app::CameraGroup> groups = app::camera_groups(sources);
     if (groups.empty()) return;
     std::string above;
     for (size_t i = 0; i < groups.size(); i++) {
-        std::string& m = group_model(sources, groups[i]);
+        std::string& m = app::group_model(sources, groups[i]);
         if (i == 0) {
             // Nothing above to inherit from, so a row the removal of the one
             // above just promoted keeps what it was resolving to.
             if (m.empty()) m = camera_model;
-            if (m.empty()) m = default_lens(sources[groups[i].input].path);
+            if (m.empty()) m = default_lens(sources[groups[i].input]);
             above = m;
             continue;
         }
@@ -297,42 +389,55 @@ void normalize_source_lenses(std::vector<PrepInput>& sources,
     // A group whose images are the whole capture carries no prefix, so nothing
     // names it on the command line -- the dataset-wide --camera-model is what
     // it gets. Keep that equal to the first row, which is the row it is.
-    camera_model = group_model(sources, groups[0]);
+    camera_model = app::group_model(sources, groups[0]);
 }
 
 
-void normalize_source_fps(std::vector<PrepInput>& sources, float& video_fps) {
+void normalize_source_fps(std::vector<app::PrepInput>& sources, float& video_fps) {
     float above = 0.0f;
     bool first = true;
-    for (PrepInput& s : sources) {
+    for (app::PrepInput& s : sources) {
         if (!s.is_video) continue;
+        const float rate = std::max(s.fps, 0.0f);
         if (first) {
-            if (s.fps > 0.0f) video_fps = s.fps;
-            if (!(video_fps > 0.0f)) video_fps = 2.0f;
+            if (s.fps != 0.0f) video_fps = rate;
+            if (!(video_fps >= 0.0f)) video_fps = 2.0f;
             s.fps = 0.0f;
             above = video_fps;
             first = false;
-        } else if (s.fps == above) {
+        } else if (s.fps != 0.0f && rate == above) {
             s.fps = 0.0f;
-        } else if (s.fps > 0.0f) {
-            above = s.fps;
+        } else if (s.fps != 0.0f) {
+            above = rate;
         }
     }
 }
 
 
-void apply_lens_to_sources(std::vector<PrepInput>& sources, SfmJob& sfm,
+void normalize_source_luts(std::vector<app::PrepInput>& sources) {
+    for (size_t i = 0; i < sources.size(); i++) {
+        app::PrepInput& s = sources[i];
+        if (!s.is_video || s.lut.empty()) continue;
+        const std::string chosen = s.lut;
+        s.lut.clear();
+        if (app::input_lut(sources, i) != (chosen == app::kLutNone ? std::string() : chosen))
+            s.lut = chosen;
+    }
+}
+
+
+void apply_lens_to_sources(std::vector<app::PrepInput>& sources, SfmJob& sfm,
                            const std::string& model) {
     sfm.camera_model = model;
-    for (PrepInput& s : sources) {
+    for (app::PrepInput& s : sources) {
         s.camera_model = model;
-        for (SubCamera& sc : s.subcameras) sc.camera_model.clear();
+        for (app::SubCamera& sc : s.subcameras) sc.camera_model.clear();
     }
     normalize_source_lenses(sources, sfm.camera_model);
 }
 
 
-void apply_pano_lens(std::vector<PrepInput>& sources, SfmJob& sfm,
+void apply_pano_lens(std::vector<app::PrepInput>& sources, SfmJob& sfm,
                      ColmapJob& colmap) {
     const app::Pano360Options& p = sfm.prep.pano;
     if (p.mode == app::Pano360Mode::Off) return;
@@ -341,11 +446,11 @@ void apply_pano_lens(std::vector<PrepInput>& sources, SfmJob& sfm,
     // resolved against the first image in the tree -- cam0, the view on the
     // lens axis, which is the 90-degree one this halves (build_manifest).
     const float focal = faces ? 0.5f : 0.0f;
-    for (PrepInput& s : sources) {
+    for (app::PrepInput& s : sources) {
         if (!s.pano360.valid()) continue;
         s.camera_model = faces ? "pinhole" : "equirectangular";
         s.focal_factor = focal;
-        for (SubCamera& sc : s.subcameras) {
+        for (app::SubCamera& sc : s.subcameras) {
             sc.camera_model.clear();
             sc.focal_factor = 0.0f;
         }
@@ -361,38 +466,42 @@ void apply_pano_lens(std::vector<PrepInput>& sources, SfmJob& sfm,
 }
 
 
-void apply_capture_defaults(std::vector<PrepInput>& sources, SfmJob& sfm,
+void apply_capture_order(const std::vector<app::PrepInput>& sources, SfmJob& sfm,
+                         ColmapJob& colmap) {
+    if (sources.empty()) return;
+    const app::PrepInput& head = sources[0];
+    const bool ordered = head.is_video && head.sequential;
+    if (sfm.data_type != 2) sfm.data_type = ordered ? 1 : 0;
+    // NOT sequential for a dual-lens video or a 360 file's views: temporal
+    // neighbours miss every cross-lens pair -- 68/118 registered on an X5
+    // capture against 116/118 for automatic, which is content-based.
+    if (colmap.matcher != 3)
+        colmap.matcher = ordered && !app::is_dual_lens(head) && !any_pano360(sources) ? 2 : 1;
+}
+
+
+void apply_capture_defaults(std::vector<app::PrepInput>& sources, SfmJob& sfm,
                             ColmapJob& colmap) {
     normalize_source_fps(sources, sfm.prep.selection.video_fps);
     if (sources.empty()) return;
-    const bool video = sources[0].is_video;
-    const bool fisheye = is_dual_fisheye_path(sources[0].path);
-    sfm.data_type = video ? 1 : 0;
+    const bool dual = app::is_dual_lens(sources[0]);
     sfm.pairs = 0;               // automatic
-    // NOT sequential for a dual-lens video: the tracks are concatenated, so
-    // temporal neighbours miss every cross-lens pair -- 68/118 registered on an
-    // X5 capture against 116/118 for automatic, which is content-based.
-    colmap.matcher = (video && !fisheye) ? 2 : 1;
+    apply_capture_order(sources, sfm, colmap);
     colmap.seq_loop_closure = true;   // if switched to sequential
-    if (fisheye) {
+    if (app::has_fisheye_lens(sources[0])) {
         colmap.camera_model = "THIN_PRISM_FISHEYE";
     }
     // Several inputs are several cameras, and so is one dual-lens file.
-    if (sources.size() > 1 || fisheye) {
+    if (sources.size() > 1 || dual) {
         sfm.camera_mode = 1;
         colmap.camera_mode = 1;
     }
     if (any_pano360(sources)) {
-        // Views of one frame share no features, so temporal neighbours are not
-        // the pairs that hold a 360 dataset together; the same reasoning as the
-        // dual-lens case above, and content-based selection is the answer.
-        sfm.pairs = 0;
-        colmap.matcher = 2;
         // Every view of every 360 input is the same camera by construction --
         // one focal, one centre, no distortion -- so folder grouping would hand
         // bundle adjustment six copies of it to drift apart.
         bool all = true;
-        for (const PrepInput& s : sources) all = all && s.pano360.valid();
+        for (const app::PrepInput& s : sources) all = all && s.pano360.valid();
         sfm.camera_mode = all ? 0 : 1;
         colmap.camera_mode = all ? 0 : 1;
         if (sfm.prep.pano.mode == app::Pano360Mode::Off)
@@ -404,12 +513,15 @@ void apply_capture_defaults(std::vector<PrepInput>& sources, SfmJob& sfm,
 
 
 void dataset_adapt_preset(const std::string& preset,
-                          std::vector<PrepInput>& sources, SfmJob& sfm,
+                          std::vector<app::PrepInput>& sources, SfmJob& sfm,
                           ColmapJob& colmap, const std::string& ffmpeg_exe) {
     if (preset != "360-camera" || sources.empty()) return;
     // A packed dual-lens file (.insv/.360) is already handled: the pano plan
     // warps it into views and decides their lens, which is not this question.
+    // An .insp, .lrv or .prx measures 2:1 and is two fisheye circles, not a panorama.
     if (any_pano360(sources)) return;
+    for (const app::PrepInput& s : sources)
+        if (app::has_fisheye_lens(s)) return;
     if (!sources_look_equirect(sources, ffmpeg_exe)) return;
     apply_lens_to_sources(sources, sfm, "equirectangular");
     // COLMAP has no spherical model, so its own choice is left alone; the
@@ -418,7 +530,7 @@ void dataset_adapt_preset(const std::string& preset,
 }
 
 
-void resolve_source_lenses(std::vector<PrepInput>& sources, SfmJob& sfm,
+void resolve_source_lenses(std::vector<app::PrepInput>& sources, SfmJob& sfm,
                            ColmapJob& colmap) {
     if (sources.empty()) return;
     if (any_pano360(sources)) {
@@ -433,8 +545,8 @@ void resolve_source_lenses(std::vector<PrepInput>& sources, SfmJob& sfm,
     }
     // A capture whose lens the file itself names keeps it; anything else takes
     // the one the settings carry, which is how a preset reaches a whole batch.
-    for (const PrepInput& s : sources)
-        if (is_dual_fisheye_path(s.path)) {
+    for (const app::PrepInput& s : sources)
+        if (app::has_fisheye_lens(s)) {
             normalize_source_lenses(sources, sfm.camera_model);
             return;
         }

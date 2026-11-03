@@ -12,11 +12,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -24,13 +27,75 @@
 #include <vector>
 
 #include "sfm/core/Camera.h"
+#include "sfm/core/Spill.h"
 
 namespace sfm {
 
 // One putative correspondence: feature idx1 in image1 <-> idx2 in image2.
+// Nothing past a matcher's own cap reads a descriptor distance, so none is
+// kept: a 4000-image video holds 225M of these through mapping.
 struct FeatureMatch {
     uint32_t idx1 = 0, idx2 = 0;
-    float distance = 0;   // L2 descriptor distance (not persisted)
+};
+
+// Keep the `cap` matches of smallest `dist` (parallel to `m`), ordered as
+// std::partial_sort leaves them.
+inline void keepClosest(std::vector<FeatureMatch>& m, const std::vector<float>& dist,
+                        size_t cap) {
+    if (cap == 0 || m.size() <= cap) return;
+    struct Scored {
+        float d;
+        FeatureMatch m;
+    };
+    std::vector<Scored> s(m.size());
+    for (size_t k = 0; k < m.size(); k++) s[k] = {dist[k], m[k]};
+    std::partial_sort(s.begin(), s.begin() + (std::ptrdiff_t)cap, s.end(),
+                      [](const Scored& a, const Scored& b) { return a.d < b.d; });
+    m.resize(cap);
+    for (size_t k = 0; k < cap; k++) m[k] = s[k].m;
+}
+
+static_assert(sizeof(FeatureMatch) == 8, "matches.bin and spillMatches write it as is");
+
+// A pair's matches: owned, or a read-only view into the file spillMatches
+// mapped. Reading code sees one const array either way; writing to a view
+// throws, so a writer that runs after the spill fails loudly, not by copying.
+class MatchList {
+public:
+    MatchList() = default;
+    MatchList(std::vector<FeatureMatch> v) : v_(std::move(v)) {}
+    MatchList(std::initializer_list<FeatureMatch> l) : v_(l) {}
+
+    size_t size() const { return view_ ? n_ : v_.size(); }
+    bool empty() const { return size() == 0; }
+    const FeatureMatch* data() const { return view_ ? view_ : v_.data(); }
+    const FeatureMatch* begin() const { return data(); }
+    const FeatureMatch* end() const { return data() + size(); }
+    const FeatureMatch& operator[](size_t k) const { return data()[k]; }
+    bool isView() const { return view_ != nullptr; }
+
+    // The only ways to write, so that reading through a non-const reference
+    // still reads the view.
+    std::vector<FeatureMatch>& mut() {
+        if (view_) throw std::logic_error("MatchList: writing to spilled matches");
+        return v_;
+    }
+    void push_back(const FeatureMatch& m) { mut().push_back(m); }
+    void pop_back() { mut().pop_back(); }
+    void resize(size_t n) { mut().resize(n); }
+    void reserve(size_t n) { mut().reserve(n); }
+    std::vector<FeatureMatch> toVector() const { return {begin(), end()}; }
+
+    void view(const FeatureMatch* p, size_t n) {
+        std::vector<FeatureMatch>().swap(v_);
+        view_ = n ? p : nullptr;
+        n_ = n;
+    }
+
+private:
+    std::vector<FeatureMatch> v_;
+    const FeatureMatch* view_ = nullptr;
+    size_t n_ = 0;
 };
 
 // All matches between one ordered image pair. When geometric verification has
@@ -39,7 +104,7 @@ struct FeatureMatch {
 struct TwoViewMatches {
     uint32_t image1 = 0, image2 = 0;      // indices into MatchesDatabase::images
     int32_t config = 0;                   // 0 = unverified
-    std::vector<FeatureMatch> matches;
+    MatchList matches;
 };
 
 // One image's identity in the match database.
@@ -67,6 +132,8 @@ struct MatchesDatabase {
     bool hasCameras() const {
         return !cameras.empty() && camera_ids.size() == images.size();
     }
+    // What the pairs' views point into, once spillMatches has run.
+    std::shared_ptr<const SpillFile> spill;
 };
 
 // Verified inlier evidence grouped by canonical image-group pair.
@@ -424,9 +491,10 @@ inline MatchesDatabase parse(const std::string& path) {
                 bad(path, "pair endpoints are not an ordered unordered pair");
             if (nm > r.remaining() / 8) bad(path, "match count exceeds file");
             budget.take(mul(nm, sizeof(FeatureMatch), path), path);
-            pair.matches.resize(checkedSize(nm, path));
+            std::vector<FeatureMatch>& matches = pair.matches.mut();
+            matches.resize(checkedSize(nm, path));
             for (uint32_t j = 0; j < nm; j++) {
-                FeatureMatch& match = pair.matches[j];
+                FeatureMatch& match = matches[j];
                 match.idx1 = r.value<uint32_t>();
                 match.idx2 = r.value<uint32_t>();
                 if (match.idx1 >= db.images[pair.image1].num_features ||
@@ -693,6 +761,25 @@ inline bool readPairMatches(const std::string& path,
         f.read((char*)&out[i].idx2, 4);
     }
     if (!f) { out.clear(); return false; }
+    return true;
+}
+
+// Every pair's matches into a SpillFile at `path`, read back as MatchList
+// views. False, with `db` untouched, on any failure.
+inline bool spillMatches(MatchesDatabase& db, const std::string& path) {
+    std::vector<std::pair<const void*, size_t>> chunks;
+    for (const TwoViewMatches& p : db.pairs)
+        if (!p.matches.empty()) chunks.push_back({p.matches.data(), p.matches.size() * 8});
+    std::shared_ptr<const SpillFile> spill = SpillFile::write(path, chunks);
+    if (!spill) return false;
+    const FeatureMatch* at = reinterpret_cast<const FeatureMatch*>(spill->data());
+    for (TwoViewMatches& p : db.pairs) {
+        const size_t n = p.matches.size();
+        p.matches.view(at, n);
+        at += n;
+    }
+    db.spill = std::move(spill);
+    releaseFreedHeap();
     return true;
 }
 

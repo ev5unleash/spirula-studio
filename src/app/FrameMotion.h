@@ -116,6 +116,11 @@ struct FrameSegmentSpan {
 struct MotionStep {
     FramePosition end;
     float cost = 0.0f;
+    // 2D affine in UNIT-SQUARE coordinates (identity on a sphere). A plan composes
+    // `turn` between kept frames, so a wobble that returns costs nothing, and
+    // adds `drift` (parallax), which no model composes.
+    float turn[6] = {1, 0, 0, 0, 1, 0};
+    float drift = 0;
 };
 
 // Tracks one stream of grey frames. Costs are readable only after the last
@@ -163,15 +168,21 @@ struct MotionPlanInput {
     std::vector<FrameSegmentSpan> spans;
     std::vector<MotionStep> steps;
     int64_t frames = 0;
+    int64_t span = 0;    // frames of the clip measured; 0 = all `frames`
     int skip = 1;        // the fixed schedule's spacing
     int window = 1;      // the sharpness window, the closest two frames may be
     int max_frames = 0;  // 0 = no cap
     double fps = 0;      // the source's own rate; only for reporting
+    // What measured the steps' costs. A sphere's cost is a residual and
+    // nothing else, a flat one is mostly the frame turning over, so the two are
+    // not the same number and only inputs that agree on both share a budget.
+    MotionView view = MotionView::Planar;
+    float out_fov = 1.5708f;
 };
 
-// Which source frames each run should end its sharpness windows at, so that
-// kept frames differ by view rather than by time, within `range` of the rate
-// `skip` asks for. Several share ONE budget: what moves more gets more of it.
+// Where each run's sharpness windows end, so kept frames differ by view rather
+// than time, within `range` of the rate `skip` asks for. Inputs on one scale
+// share ONE budget, spent where they move more; unlike ones keep their own.
 std::vector<FramePlan> plan_by_motion(
     const std::vector<MotionPlanInput>& in, float range);
 

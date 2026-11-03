@@ -139,7 +139,7 @@ std::array<float, 3> face_normal(const meshing::MeshData& mesh,
     return n;
 }
 
-bool near(float a, float b, float tolerance) {
+bool close_to(float a, float b, float tolerance) {
     return std::fabs(a - b) <= tolerance;
 }
 
@@ -164,7 +164,7 @@ void check_normals(const meshing::MeshData& src,
             const auto expected = face_normal(src, mapped);
             for (int k = 0; k < 3; ++k)
                 for (int d = 0; d < 3; ++d)
-                    CHECK(near(back.N[(size_t)f[k]][d], expected[d], 2e-5f));
+                    CHECK(close_to(back.N[(size_t)f[k]][d], expected[d], 2e-5f));
         }
         return;
     }
@@ -173,7 +173,7 @@ void check_normals(const meshing::MeshData& src,
     for (size_t i = 0; i < back.V.size(); ++i) {
         if (ids[i] < 0) continue;
         for (int d = 0; d < 3; ++d)
-            CHECK(near(back.N[i][d], src.N[(size_t)ids[i]][d], tolerance));
+            CHECK(close_to(back.N[i][d], src.N[(size_t)ids[i]][d], tolerance));
     }
 }
 
@@ -206,7 +206,7 @@ void check_fields(const meshing::MeshData& src,
         for (size_t i = 0; i < back.UV.size(); ++i) {
             if (ids[i] < 0) continue;
             for (int d = 0; d < 2; ++d)
-                CHECK(near(back.UV[i][d], src.UV[(size_t)ids[i]][d],
+                CHECK(close_to(back.UV[i][d], src.UV[(size_t)ids[i]][d],
                            spec.fmt == "obj" ? 2e-5f : 2e-6f));
         }
 

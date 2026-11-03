@@ -281,7 +281,7 @@ std::string pairPayloadDigest(const PairDependency& dependency,
     oriented.reserve(pair.matches.size());
     const bool reverse = pair.image1 != dependency.image1;
     for (const FeatureMatch& match : pair.matches)
-        oriented.push_back(reverse ? FeatureMatch{match.idx2, match.idx1, 0} : match);
+        oriented.push_back(reverse ? FeatureMatch{match.idx2, match.idx1} : match);
     return canonicalPairDigest(dependency, pair.config, oriented);
 }
 
@@ -340,8 +340,7 @@ void MatchJournal::record(uint32_t a, uint32_t b, int32_t config, uint32_t putat
         uint32_t x = 0, y = 0;
         std::memcpy(&x, (const char*)idx1 + i * stride, 4);
         std::memcpy(&y, (const char*)idx2 + i * stride, 4);
-        matches.push_back(endpoint_swap ? FeatureMatch{y, x, 0}
-                                        : FeatureMatch{x, y, 0});
+        matches.push_back(endpoint_swap ? FeatureMatch{y, x} : FeatureMatch{x, y});
     }
     const std::string payload_digest =
         canonicalPairDigest(dependency, config, matches);
@@ -497,8 +496,8 @@ bool readJournal(const fs::path& file, const std::string& signature,
                 const bool swap = canonicalSwap(dependency);
                 for (const auto& match : record.matches)
                     pair.matches.push_back(swap
-                                              ? FeatureMatch{match.second, match.first, 0}
-                                              : FeatureMatch{match.first, match.second, 0});
+                                              ? FeatureMatch{match.second, match.first}
+                                              : FeatureMatch{match.first, match.second});
                 bool valid = dependency.image1 < images.size() &&
                              dependency.image2 < images.size();
                 for (const FeatureMatch& match : pair.matches)

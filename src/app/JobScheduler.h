@@ -56,9 +56,13 @@ struct Phase {
     std::string actual_device;
     std::string actual_device_name;
     std::string output;
-    std::vector<std::string> outputs;  // validated artifact paths
+    std::vector<std::string> outputs;           // validated artifact paths
+    std::vector<std::string> expected_outputs;  // absolute, frozen at submit
     std::vector<std::string> args;
     std::string payload = "{}";
+    // app::encode_dataset_record_plan JSON for prep/sfm/dense/geometry, else
+    // empty; the worker records step transitions in the frozen workspace.
+    std::string dataset_record;
     std::string outcome = "pending";
     bool completed = false;
     int exit_code = -1;
@@ -90,6 +94,8 @@ struct Job : app::worker::ProjectReference {
     std::string options_payload;
     std::vector<std::string> args;
     std::string created_at;   // ISO-ish; display only
+    // Earlier jobs that must all succeed before any phase of this one starts.
+    std::vector<std::string> depends_on;
 
     std::vector<Phase> phases;
     size_t completed_prefix = 0;
@@ -122,6 +128,7 @@ struct WorkflowSubmitOpts : app::worker::ProjectReference {
     std::string options_payload;
     std::vector<Phase> phases;
     std::vector<PathClaim> path_claims;
+    std::vector<std::string> depends_on;  // existing job IDs only
     bool add_scheduler_publish = true;
 };
 
@@ -186,7 +193,7 @@ public:
     bool try_reserve_foreground_device(const std::string& device);
     void set_foreground_device(const std::string& device);
     void retry(const std::string& job_id);          // Interrupted/Failed/Stopped → Queued
-    void remove(const std::string& job_id);         // pending/finished rows only
+    void remove(const std::string& job_id);         // pending/finished rows nothing unfinished depends on
     void pause_dispatch(bool on);
     bool dispatch_paused() const;
 
@@ -226,8 +233,13 @@ private:
     bool acquire_claim_leases_locked(const Job& job, std::string& error);
     void release_claim_leases_locked(const std::string& job_id);
     bool advance_local_phase_locked(Job& job);
+    enum class Dependencies { Satisfied, Waiting, Failed };
+    Dependencies dependencies_locked(const Job& job, std::string* error = nullptr) const;
+    bool holds_claims_locked(const Job& job) const;
     static bool valid_phase_order(const std::vector<Phase>& phases,
                                   std::string& error);
+    // Publish once sat before train; moves it last when that is the only fault.
+    static bool migrate_legacy_publish_order(std::vector<Phase>& phases);
 
     std::string _config_dir;
     std::string _state_path;

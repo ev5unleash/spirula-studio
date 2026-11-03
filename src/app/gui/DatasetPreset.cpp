@@ -3,6 +3,7 @@
 #include "app/gui/DatasetPreset.h"
 
 #include "data/JsonField.h"
+#include "dense/ConfigFields.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,22 +16,32 @@ namespace {
 
 // X(key in the file, member of DatasetSettings). A setting is here or it is
 // context, and context is: the input list, the output folder, the mask
-// clicks, the border stencils, the tool paths and the redo-a-step flags.
+// clicks, the fitted borders, the tool paths and the redo-a-step flags.
 #define SS_DATASET_PRESET_FIELDS(X)                                           \
     X("engine_colmap",              colmap_engine)                            \
+    X("dense_enable",               sfm.dense.enable)                         \
+    X("dense_use_for_training",     sfm.dense.use_for_training)               \
+    X("dense_log_performance",      sfm.dense.log_performance)                \
+    X("dense_config",               sfm.dense.config)                         \
     /* ---- input handling and frame extraction ---- */                       \
     X("resume",                     sfm.prep.resume)                          \
     X("photo_import",               sfm.prep.photo_import)                    \
     X("use_found_masks",            use_found_masks)                          \
-    X("flip_found_masks",            sfm.prep.flip_found_masks)                \
-    X("video_fps",                  sfm.prep.selection.video_fps)            \
+    X("flip_found_masks",           sfm.prep.flip_found_masks)                \
+    X("video_fps",                  sfm.prep.selection.video_fps)             \
     X("adaptive_fps",               sfm.prep.selection.adaptive)              \
     X("adaptive_range",             sfm.prep.selection.adaptive_range)        \
     X("sharp_window",               sfm.prep.selection.sharp_window)          \
     X("minimum_sharpness",          sfm.prep.selection.minimum_sharpness)     \
     X("rescue_frames",              sfm.prep.selection.rescue_frames)         \
-    X("sync_tracks",                sfm.prep.selection.sync_tracks)            \
-    X("max_frames",                 sfm.prep.selection.max_frames)             \
+    X("skip_blurry",                sfm.prep.skip_blurry)                     \
+    X("blur_px",                    sfm.prep.blur_px)                         \
+    X("blur_neighbour",             sfm.prep.blur_neighbour)                  \
+    X("similar_bits",               sfm.prep.similar_bits)                    \
+    X("blur_review",                sfm.prep.blur_review)                     \
+    X("keep_skipped",               sfm.prep.keep_skipped)                    \
+    X("sync_tracks",                sfm.prep.selection.sync_tracks)           \
+    X("max_frames",                 sfm.prep.selection.max_frames)            \
     X("auto_rotate",                sfm.prep.auto_rotate)                     \
     X("force_external_decode",      sfm.prep.force_external_decode)           \
     X("pano_mode",                  sfm.prep.pano.mode)                       \
@@ -41,24 +52,28 @@ namespace {
     /* ---- colour space ---- */                                              \
     X("image_gamut",                sfm.image_gamut)                          \
     X("image_is_linear",            sfm.image_is_linear)                      \
+    X("image_exposure",             sfm.image_exposure)                       \
     X("point_color_in_image_space", sfm.point_color_in_image_space)           \
     /* ---- masking ---- */                                                   \
     X("mask_enable",                sfm.prep.mask_enable)                     \
     X("mask_features",              sfm.mask_features)                        \
     X("mask_border",                border_enable)                            \
+    X("mask_frame_shapes",          frame_shapes)                             \
     X("mask_model",                 mask_model_id)                            \
+    X("mask_text_detector",         mask_detector_id)                         \
     X("mask_prompt",                mask.prompt)                              \
     X("mask_negative_prompt",       mask.negative_prompt)                     \
+    X("mask_feature_prompt",        mask.feature_prompt)                      \
     X("mask_keep_subject",          mask.keep_subject)                        \
     X("mask_dilate_ratio",          mask.dilate_ratio)                        \
     X("mask_shrink_ratio",          mask.shrink_ratio)                        \
     X("mask_max_image_size",        mask.max_image_size)                      \
     X("mask_threshold",             mask.threshold)                           \
     X("mask_nms",                   mask.nms)                                 \
+    X("mask_box_threshold",         mask.box_threshold)                       \
     X("mask_memory",                sfm.prep.mask_memory)                     \
     X("mask_detect_every",          sfm.prep.mask_detect_every)               \
     X("mask_memory_frames",         sfm.prep.mask_memory_frames)              \
-    X("force_external_masking",     sfm.prep.force_external_masking)          \
     /* ---- depth and normals ---- */                                         \
     X("geometry_enable",            sfm.geometry.enable)                      \
     X("geometry_model",             sfm.geometry.model)                       \
@@ -71,6 +86,7 @@ namespace {
     X("geometry_depth_mm",          sfm.geometry.depth_mm)                    \
     X("geometry_ray_depth",         sfm.geometry.ray_depth)                   \
     X("geometry_split",             sfm.geometry.split)                       \
+    X("geometry_face_res",          sfm.geometry.face_res)                    \
     X("geometry_overwrite",         sfm.geometry.overwrite)                   \
     /* ---- the built-in reconstruction ---- */                               \
     X("sfm_quality",                sfm.quality)                              \
@@ -80,6 +96,7 @@ namespace {
     X("sfm_pairs",                  sfm.pairs)                                \
     X("sfm_overlap",                sfm.overlap)                              \
     X("sfm_loop_closure",           sfm.loop_closure)                         \
+    X("sfm_prefilter_sequential",   sfm.prefilter_sequential)                 \
     X("sfm_init_focal_px",          sfm.init_focal_px)                        \
     X("sfm_init_distortion",        sfm.init_distortion)                      \
     X("sfm_distortion_refine",      sfm.distortion_refine)                    \
@@ -93,6 +110,7 @@ namespace {
     X("sfm_matcher",                sfm.matcher)                              \
     X("sfm_metric_gps",             sfm.metric_gps)                           \
     X("sfm_sensor_gauge",           sfm.sensor_gauge)                         \
+    X("sfm_exif_attitude",          sfm.exif_attitude)                        \
     X("sfm_keep_intermediate",      sfm.keep_intermediate)                    \
     X("sfm_ba_cpu",                 sfm.ba_cpu)                               \
     X("sfm_subprocess",             sfm.subprocess)                           \
@@ -130,6 +148,11 @@ void clamp_to(T& v, T lo, T hi) { v = std::clamp(v, lo, hi); }
 
 template <typename E>
 void clamp_enum(E& v, int lo, int hi) { v = (E)std::clamp((int)v, lo, hi); }
+
+// An index into one of SfmRunner.h's spelling tables: a hand-written bound
+// falls behind the day the table grows.
+template <int N>
+void clamp_index(int& v, const char* const (&)[N]) { v = std::clamp(v, 0, N - 1); }
 
 // One of `options`, or the first of them. A model name the runners do not
 // know reconstructs into nothing, so a hand-edited file cannot carry one.
@@ -178,10 +201,16 @@ bool dataset_apply_preset(DatasetSettings& s, const std::string& name) {
         // capture whose own frames measure 2:1.
         s.sfm.camera_model = "thin-prism-fisheye";
         s.colmap.camera_model = "THIN_PRISM_FISHEYE";
-        // Whoever holds a 360 camera is in every frame of it, and so is
-        // whatever they carry.
+        // Whoever holds a 360 camera is in every frame of it, and so are
+        // whatever they carry and their shadow.
         s.sfm.prep.mask_enable = true;
-        s.mask.prompt = "person; hand; backpack";
+        s.mask.prompt = "tourist; visitor; pedestrian; photographer; child; person; hand; backpack; "
+                        "selfie stick; shadow of person";
+        // People that are pictures or carvings of people, which the
+        // role terms above would otherwise take.
+        s.mask.negative_prompt = "painting; statue; poster";
+        // Clouds and moving water yield feature points that drift.
+        s.mask.feature_prompt = "sky; cloud; water; wave";
         s.sfm.mask_features = true;
         s.border_enable = true;
         return true;
@@ -211,7 +240,8 @@ bool dataset_apply_preset(DatasetSettings& s, const std::string& name) {
 
 
 void sanitize_dataset_settings(DatasetSettings& s) {
-    PrepJob& p = s.sfm.prep;
+    s.colmap.dense = s.sfm.dense;
+    app::PrepJob& p = s.sfm.prep;
     clamp_enum(p.photo_import, 0, app::kNumPhotoImports - 1);
     clamp_enum(p.pano.mode, 0, (int)app::Pano360Mode::Equirect);
     clamp_to(p.pano.size, 0, 16384);
@@ -226,6 +256,8 @@ void sanitize_dataset_settings(DatasetSettings& s) {
             std::clamp(p.selection.minimum_sharpness, 0.0f, 1e9f);
     clamp_to(p.selection.rescue_frames, 0,
              app::FrameSelectionSettings::kMaxRescueFrames);
+    p.blur_px = std::clamp(p.blur_px, 1.0f, 40.0f);
+    clamp_to(p.similar_bits, 0, 32);
     clamp_to(p.selection.max_frames, 1, 1000000);
     clamp_to(p.mask_detect_every, 1, 1000);
     clamp_to(p.mask_memory_frames, 0, 64);
@@ -236,6 +268,7 @@ void sanitize_dataset_settings(DatasetSettings& s) {
     m.shrink_ratio = std::clamp(m.shrink_ratio, 0.0f, 1.0f);
     m.threshold = std::clamp(m.threshold, 0.0f, 1.0f);
     m.nms = std::clamp(m.nms, 0.0f, 1.0f);
+    m.box_threshold = std::clamp(m.box_threshold, 0.0f, 1.0f);
 
     GeometryJob& g = s.sfm.geometry;
     clamp_to(g.max_size, 64, 8192);
@@ -243,19 +276,21 @@ void sanitize_dataset_settings(DatasetSettings& s) {
     clamp_to(g.jpeg_quality, 1, 100);
     clamp_to(g.ray_depth, 0, 2);
     clamp_to(g.split, 0, 2);
+    clamp_to(g.face_res, 0, 1);
 
     SfmJob& j = s.sfm;
-    clamp_to(j.quality, 0, 3);
-    clamp_to(j.data_type, 0, 2);
-    clamp_to(j.camera_mode, 0, 2);
-    clamp_to(j.pairs, 0, 3);
+    clamp_index(j.quality, kSfmQuality);
+    clamp_index(j.data_type, kSfmDataType);
+    clamp_index(j.camera_mode, kSfmCameraMode);
+    clamp_index(j.pairs, kSfmPairs);
     clamp_to(j.overlap, 1, 1000);
     clamp_to(j.distortion_refine, 0, 2);
-    clamp_to(j.mapper, 0, 1);
-    clamp_to(j.features, 0, 2);
+    clamp_index(j.mapper, kSfmMapper);
+    clamp_index(j.features, kSfmFeatures);
     clamp_to(j.matcher, 0, 1);
-    clamp_to(j.metric_gps, 0, 2);
-    clamp_to(j.sensor_gauge, 0, 2);
+    clamp_index(j.metric_gps, kSfmMetricGps);
+    clamp_index(j.sensor_gauge, kSfmSensorGauge);
+    clamp_index(j.exif_attitude, kSfmExifAttitude);
     clamp_to(j.feature_shards, 1, 256);
     clamp_to(j.max_features, 0, 1000000);
     clamp_to(j.max_image_size, 0, 32768);
@@ -284,6 +319,25 @@ void sanitize_dataset_settings(DatasetSettings& s) {
     c.abs_pose_max_error = std::max(0.0f, c.abs_pose_max_error);
 }
 
+
+std::string dataset_settings_json(const DatasetSettings& s) {
+    JsonWriter w;
+    w.object();
+#define SS_DS_EMIT(key, member) w.field_raw(key, json_field::emit(s.member));
+    SS_DATASET_PRESET_FIELDS(SS_DS_EMIT)
+#undef SS_DS_EMIT
+    w.end();
+    return w.str();
+}
+
+void read_dataset_settings_json(const JsonValue& fields, DatasetSettings& s) {
+    if (!fields.is_object()) return;
+#define SS_DS_LOAD(key, member)                                               \
+    if (const JsonValue* v = fields.find(key)) json_field::assign(s.member, *v);
+    SS_DATASET_PRESET_FIELDS(SS_DS_LOAD)
+#undef SS_DS_LOAD
+    sanitize_dataset_settings(s);
+}
 
 void save_dataset_preset(const DatasetPreset& p, const std::string& path) {
     PresetHeader head{p.name, p.description, path};

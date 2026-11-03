@@ -73,7 +73,7 @@ int main() {
     auto check = [&](bool ok, const char* name) {
         if (!ok) { std::printf("FAIL %s\n", name); ++failures; }
     };
-    auto near = [&](double a, double b) { return std::isfinite(a) && std::abs(a - b) < 1e-5; };
+    auto close_to = [&](double a, double b) { return std::isfinite(a) && std::abs(a - b) < 1e-5; };
     try {
         const fs::path root = fs::current_path() / "parser-fixtures";
         test::write_scene(root / "nerfstudio");
@@ -84,22 +84,22 @@ int main() {
         for (const char* name : {"nerfstudio", "text", "binary", "metashape"}) {
             DatasetParserConfig cfg;
             const auto full = parse_dataset((root / name).u8string(), cfg, "");
-            check(near(full.train_frame_scale, 0.25), "scale uses all six camera positions");
+            check(close_to(full.train_frame_scale, 0.25), "scale uses all six camera positions");
             for (float coefficient : full.dist_coeffs)
-                check(near(coefficient, 0.0), "pinhole has no distortion");
+                check(close_to(coefficient, 0.0), "pinhole has no distortion");
             check(full.num_cameras == 6 && full.points.num() == 64, "canonical camera and seed counts");
             for (int i = 0; i < full.num_cameras; ++i) {
                 check(fs::path(full.image_filenames[i]).filename() == "view" + std::to_string(i) + ".png",
                       "frame identity and ordering");
                 const double expected[12] = {1, 0, 0, (i - 2.5) * 0.1, 0, -1, 0, 0, 0, 0, -1, 0};
-                for (int k = 0; k < 12; ++k) check(near(full.c2w[i * 12 + k], expected[k]), "canonical camera pose");
-                for (int k = 0; k < 4; ++k) check(near(full.intrins[i * 4 + k], k < 2 ? 50 : 32), "canonical intrinsics");
+                for (int k = 0; k < 12; ++k) check(close_to(full.c2w[i * 12 + k], expected[k]), "canonical camera pose");
+                for (int k = 0; k < 4; ++k) check(close_to(full.intrins[i * 4 + k], k < 2 ? 50 : 32), "canonical intrinsics");
                 check(full.widths[i] == 64 && full.heights[i] == 64, "image dimensions");
             }
             for (int i = 0; i < full.points.num(); ++i) {
-                check(near(full.points.xyz[i * 3], (i % 8 - 3.5) * 0.08) &&
-                      near(full.points.xyz[i * 3 + 1], (i / 8 - 3.5) * 0.08) &&
-                      near(full.points.xyz[i * 3 + 2], 2.0 + 0.03 * ((i % 8 + i / 8) % 3)), "seed coordinates");
+                check(close_to(full.points.xyz[i * 3], (i % 8 - 3.5) * 0.08) &&
+                      close_to(full.points.xyz[i * 3 + 1], (i / 8 - 3.5) * 0.08) &&
+                      close_to(full.points.xyz[i * 3 + 2], 2.0 + 0.03 * ((i % 8 + i / 8) % 3)), "seed coordinates");
                 check(full.points.rgb.at(i * 3) == 128 && full.points.rgb.at(i * 3 + 1) == 160 &&
                       full.points.rgb.at(i * 3 + 2) == 192, "seed colors");
             }
@@ -108,8 +108,8 @@ int main() {
                 check(full.camera_models == reference.camera_models && full.camera_distortions == reference.camera_distortions,
                       "equivalent camera models and distortion tiers");
                 for (size_t i = 0; i < full.dist_coeffs.size(); ++i)
-                    check(near(full.dist_coeffs[i], reference.dist_coeffs.at(i)), "equivalent distortion coefficients");
-                check(near(full.train_frame_scale, reference.train_frame_scale), "equivalent train-frame scale");
+                    check(close_to(full.dist_coeffs[i], reference.dist_coeffs.at(i)), "equivalent distortion coefficients");
+                check(close_to(full.train_frame_scale, reference.train_frame_scale), "equivalent train-frame scale");
             }
             for (const char* split : {"interval", "fraction"}) {
                 cfg.eval_mode = split; cfg.eval_interval = 3; cfg.train_split_fraction = 0.5f;
@@ -129,7 +129,7 @@ int main() {
                 frames.insert(eval.image_filenames.begin(), eval.image_filenames.end());
                 check(frames.size() == 6 && frames.size() == train_size + eval.image_filenames.size(), "train/eval partition all source frames");
                 check(train.train_to_normalized == eval.train_to_normalized &&
-                      near(train.train_frame_scale, eval.train_frame_scale), "normalization is computed before splitting");
+                      close_to(train.train_frame_scale, eval.train_frame_scale), "normalization is computed before splitting");
             }
             std::printf("Checked %s scene and both split modes\n", name);
         }

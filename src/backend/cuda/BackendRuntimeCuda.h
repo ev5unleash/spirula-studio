@@ -22,15 +22,21 @@ namespace backend {
 // counter/table are shared across all translation units. Allocation is pooled
 // upstream (Tensor.h), so this map is touched rarely, not per frame.
 namespace detail {
+// Leaked on purpose: DevicePool::global() is constructed before the first
+// device_malloc, so it is destroyed after these and frees through them.
 inline std::mutex& alloc_mutex() {
-    static std::mutex m;
-    return m;
+    static std::mutex* m = new std::mutex();
+    return *m;
 }
 inline std::unordered_map<void*, size_t>& alloc_sizes() {
-    static std::unordered_map<void*, size_t> m;
-    return m;
+    static auto* m = new std::unordered_map<void*, size_t>();
+    return *m;
 }
 inline std::atomic<uint64_t>& device_bytes() {
+    static std::atomic<uint64_t> v{0};
+    return v;
+}
+inline std::atomic<uint64_t>& device_peak_bytes() {
     static std::atomic<uint64_t> v{0};
     return v;
 }
@@ -105,8 +111,14 @@ inline MemoryUsage memory_usage() {
         cudaGetLastError();
     }
     m.process_bytes = detail::device_bytes().load(std::memory_order_relaxed);
+    m.process_peak_bytes = detail::device_peak_bytes().load(std::memory_order_relaxed);
     m.has_process = true;
     return m;
+}
+
+inline void memory_peak_reset() {
+    detail::device_peak_bytes().store(detail::device_bytes().load(std::memory_order_relaxed),
+                                      std::memory_order_relaxed);
 }
 
 inline cudaMemcpyKind _to_cuda(MemcpyKind kind) {
@@ -146,7 +158,10 @@ inline void* device_malloc(size_t bytes) {
     if (ptr) {
         std::lock_guard<std::mutex> lock(detail::alloc_mutex());
         detail::alloc_sizes()[ptr] = bytes;
-        detail::device_bytes().fetch_add(bytes, std::memory_order_relaxed);
+        const uint64_t now =
+            detail::device_bytes().fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        if (now > detail::device_peak_bytes().load(std::memory_order_relaxed))
+            detail::device_peak_bytes().store(now, std::memory_order_relaxed);
     }
     return ptr;
 }

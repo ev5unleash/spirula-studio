@@ -37,8 +37,7 @@ endforeach()
 add_dependencies(scheduler_test spirula)
 
 if(SS_BUILD_GUI)
-    foreach(SS_TEST IN ITEMS command_argv_test preset_roundtrip_test
-            recon_stamp_test frames_stamp_test)
+    foreach(SS_TEST IN ITEMS command_argv_test preset_roundtrip_test)
         ss_register_test(${SS_TEST} "headless;fast" 60)
     endforeach()
     ss_register_test(batch_process_test "headless;worker" 60 "$<TARGET_FILE:spirula>")

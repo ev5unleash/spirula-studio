@@ -11,7 +11,8 @@
 // PhotoImport::InPlace records nothing in the workspace, so re-opening such a
 // dataset means setting data.image_dir in the dataparser options by hand.
 
-#include "app/DatasetPrep.h"   // MaskClick
+#include "app/DatasetPrep.h"
+#include "app/gui/DatasetPlan.h"
 #include "app/gui/FilmReel.h"
 #include "app/gui/GeometryRunner.h"
 #include "app/gui/PrepProgress.h"
@@ -25,14 +26,6 @@
 #include <vector>
 
 namespace gui {
-using app::CameraGroup;
-using app::DatasetPrep;
-using app::MaskClick;
-using app::PhotoImport;
-using app::PrepInput;
-using app::PrepJob;
-using app::PrepResult;
-using app::WorkspaceState;
 
 // COLMAP camera models the dataset parser understands (ColmapParser.cpp).
 inline const char* kColmapCameraModels[] = {
@@ -65,29 +58,19 @@ struct ColmapJob {
     // images/ tree here too -- but COLMAP's feature_extractor takes ONE camera
     // model for the run, so the per-input models a PrepInput can carry are only
     // honoured by the built-in reconstruction.
-    std::vector<PrepInput> inputs;
+    std::vector<app::PrepInput> inputs;
     std::string workspace;               // output dataset dir (created)
-    bool resume = true;                  // reuse artifacts an interrupted
-                                         // run left in the workspace:
-                                         // extracted frames, masks (mask.py
-                                         // resumes), features + matches
-                                         // (COLMAP skips existing DB rows),
-                                         // and completed sparse models.
+    bool resume = true;                  // reuse what an interrupted run
+                                         // left: frames, masks, features +
+                                         // matches, completed sparse models.
                                          // false = require a clean folder.
     std::string colmap_exe = "colmap";
     std::string ffmpeg_exe = "ffmpeg";
-    std::string python_exe = "python3";  // for the masking script
     bool force_external_decode = false;  // ffmpeg even when we could decode
-    bool force_external_masking = false; // mask.py even when we could segment
 
-    // Steps a re-run redoes rather than reuses; see PrepJob.
-    bool redo_frames = false;
-    bool redo_masks = false;
-    bool redo_model = false;             // reconstruct again over existing
-                                         // frames, masks and features
-    bool settings_built_model = false;   // see SfmJob
+    PlanRequest request;                 // see SfmJob
     bool mask_features = true;           // ... and so is this
-    PhotoImport photo_import = PhotoImport::ConvertJpeg;  // see PrepJob
+    app::PhotoImport photo_import = app::PhotoImport::ConvertJpeg;  // see PrepJob
 
     // Canonical native selector for frame extraction and masking; external
     // COLMAP does not read it, so its routing remains a separate compatibility
@@ -117,8 +100,16 @@ struct ColmapJob {
     bool seq_loop_closure = true;        // sequential: vocab-tree loop
                                          // detection (SIFT features only)
 
-    // Video frame extraction and selection policy.
+    // Video frame extraction and selection policy (rate, adaptive spacing,
+    // sharpness window, tracks, cap).
     app::FrameSelectionSettings selection;
+    // Which chosen frames are left out after all (see PrepJob).
+    bool skip_blurry = false;
+    float blur_px = 8.0f;
+    bool blur_neighbour = true;
+    int similar_bits = 0;
+    bool keep_skipped = true;
+    bool auto_rotate = true;
     app::Pano360Options pano;            // see PrepJob
 
     // Advanced
@@ -157,15 +148,15 @@ struct ColmapJob {
     bool final_bundle_adjust = true;     // bundle_adjuster refinement pass
     std::string vocab_tree_path;         // "" = auto find / download
 
-    // AI masking. The built-in path wants a checkpoint file
-    // (mask_model_path, from ModelCache); the mask.py fallback wants
-    // a model name it understands (mask_model).
+    // AI masking
     bool mask_enable = false;
     std::string mask_prompt;             // "people; cars; ..."
     std::string mask_negative_prompt;
+    std::string mask_feature_prompt;     // what features skip, training keeps
     bool mask_keep_subject = false;      // prompt names what to KEEP
     std::string mask_model_path;
-    std::string mask_model = "sam2.1_hiera_large";
+    std::string mask_detector_path;      // Grounding DINO, when one is paired
+    float mask_detector_threshold = 0.3f;
     int mask_max_image_size = 1600;
     float mask_dilate_ratio = 0.05f;
     float mask_threshold = 0.5f;         // all five: see PrepJob in DatasetPrep.h
@@ -173,16 +164,18 @@ struct ColmapJob {
     bool mask_memory = false;            // track objects across a video's frames
     int mask_detect_every = 1;
     int mask_memory_frames = 0;
-    std::vector<MaskClick> mask_clicks;  // clicked objects, see DatasetPrep.h
+    std::vector<app::MaskClick> mask_clicks;  // clicked objects, see DatasetPrep.h
 
     // The photographs' colour space; masking and geometry convert to sRGB.
     std::string image_gamut;
     std::optional<bool> image_is_linear;
+    std::string image_exposure;
 
     // Depth and normals, written after the reconstruction from the dataset it
     // produced. Shared with the built-in path (SfmJob), which runs the same
     // child over the same folder.
     GeometryJob geometry;
+    DenseJob dense;
 };
 
 class ColmapRunner {
@@ -205,11 +198,15 @@ public:
     std::string mask_dir();              // mask_dir to train with ("" = none)
     bool mask_flipped() const;           // ... and are they white where REMOVED?
 
+    // What preparation is handed, so the panel plans from the same job.
+    static app::PrepJob prep_job(const ColmapJob& job);
+
 private:
     void run(ColmapJob job);
     void take_reconstruction(ColmapJob& job);
-    void take_masking(PrepJob& prep);
+    void take_masking(app::PrepJob& prep);
     void take_geometry(ColmapJob& job);
+    void take_dense(ColmapJob& job);
     void log(const std::string& line, bool detail = true);
     int  exec(const std::vector<std::string>& argv);
     void set_stage(Stage st, const std::string& s);

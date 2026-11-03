@@ -2,10 +2,13 @@
 
 #include "app/gui/BatchProcess.h"
 
+#include "app/gui/StencilPreset.h"
+
 #include "app/AppPaths.h"
 #include "app/TrainerCore.h"
 #include "app/gui/SourceList.h"
 #include "app/gui/TrainPreset.h"
+#include "checkpoint/SplatPly.h"
 #include "data/Json.h"
 #include "data/JsonWrite.h"
 #include "i18n/catalog/Gui.h"
@@ -24,9 +27,6 @@ namespace fs = std::filesystem;
 namespace gui {
 
 namespace msg = spirula::i18n::msg::gui;
-using app::folder_has_images;
-using app::folder_looks_like_dataset;
-using app::is_video_path;
 
 namespace {
 
@@ -81,11 +81,45 @@ bool is_set(const std::string& text) {
     return text.find_first_not_of(" \t") != std::string::npos;
 }
 
+bool valid_floater_override(const std::string& value) {
+    return value.empty() || value == "off" || value == "mild" || value == "strong";
+}
+
 // Which built-in a row's Dataset stage runs on. A row written before there
 // were any names none, and the base one is what it always had.
 std::string builtin_dataset_name(const BatchRow& row) {
     return row.dataset_preset.name.empty() ? std::string("general")
                                            : row.dataset_preset.name;
+}
+
+// Match the mesh child's dataset lookup: run config.json, relative to its run directory.
+bool model_records_dataset(const std::string& model) {
+    if (model.empty()) return false;
+    std::error_code ec;
+    try {
+        auto [ply, run_dir] = spirula::find_splat_ply(model);
+        (void)ply;
+        const fs::path cfg = fs::path(run_dir) / "config.json";
+        if (!fs::is_regular_file(cfg, ec)) return false;
+        const JsonValue run_cfg = json_parse_file(cfg.string());
+        const JsonValue* d = run_cfg.find("data");
+        if (!d || d->is_null()) return false;
+        fs::path cand = d->as_string();
+        if (cand.is_relative()) cand = fs::path(run_dir) / cand;
+        return fs::exists(cand, ec);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// An empty row override leaves the mesh preset's selection unchanged.
+void apply_mesh_overrides(const BatchMeshOptions& opt, MeshJob& job) {
+    if (opt.colors)
+        for (int i = 0; i < kNumMeshColorModes; i++)
+            job.colors[i] = (opt.colors & (1 << i)) != 0;
+    if (opt.formats)
+        for (int i = 0; i < kNumMeshFormats; i++)
+            job.formats[i] = (opt.formats & (1 << i)) != 0;
 }
 
 
@@ -138,11 +172,13 @@ bool same_run(const BatchRun& a, const BatchRun& b) {
     if (a.preset.path != b.preset.path) return false;
     if (a.preset.path.empty() && a.preset.name != b.preset.name) return false;
     return a.cap_max == b.cap_max && a.sh_degree == b.sh_degree &&
-           a.iterations == b.iterations;
+           a.iterations == b.iterations && a.floater_suppression == b.floater_suppression;
 }
 
 bool same_train_work(const BatchRow& a, const BatchRow& b) {
     if (a.dataset != b.dataset || a.dataset.empty()) return false;
+    if (a.does(BatchStage::Merge) != b.does(BatchStage::Merge)) return false;
+    if (a.partition != b.partition || a.partition_part != b.partition_part) return false;
     if (a.runs.size() != b.runs.size()) return false;
     for (size_t i = 0; i < a.runs.size(); i++)
         if (!same_run(a.runs[i], b.runs[i])) return false;
@@ -284,21 +320,98 @@ std::vector<BatchTask> batch_plan(const std::vector<BatchRow>& rows) {
                         out.push_back({i, BatchStage::Mesh, k});
             }
         }
+        if (r.does(BatchStage::Merge)) out.push_back({i, BatchStage::Merge, 0});
     }
     return out;
 }
 
 
+BatchProgress batch_progress(const std::vector<BatchTask>& tasks, int current,
+                             double frac, double elapsed) {
+    BatchProgress p;
+    p.total = (int)tasks.size();
+    // What a finished task of each stage took, which is the only honest thing
+    // to estimate an unstarted one of the same stage with.
+    double stage_sum[kNumBatchStages] = {}, all_sum = 0;
+    int stage_n[kNumBatchStages] = {}, all_n = 0;
+    for (const BatchTask& t : tasks) {
+        if (t.status == BatchStatus::Running) p.running++;
+        if (t.status != BatchStatus::Pending &&
+            t.status != BatchStatus::Running)
+            p.done++;
+        if (t.status != BatchStatus::Done || t.seconds <= 0.0) continue;
+        stage_sum[(int)t.stage] += t.seconds;
+        stage_n[(int)t.stage]++;
+        all_sum += t.seconds;
+        all_n++;
+    }
+    auto guess = [&](BatchStage s) -> double {
+        if (stage_n[(int)s] > 0) return stage_sum[(int)s] / stage_n[(int)s];
+        return all_n > 0 ? all_sum / all_n : -1.0;
+    };
+
+    double total = 0.0;
+    bool known = true;
+    for (int i = 0; i < (int)tasks.size(); i++) {
+        const BatchTask& t = tasks[(size_t)i];
+        if (i == current) {
+            // Its own runner knows best, except a dataset run, whose fraction
+            // counts steps rather than time: there a finished one's length wins.
+            // A task cannot be estimated to finish before now.
+            double rem = -1.0;
+            const double g = guess(t.stage);
+            if (t.stage == BatchStage::Dataset && stage_n[(int)t.stage] > 0)
+                rem = std::max(g - elapsed, 0.0);
+            else if (frac > 0.02 && frac < 1.0) rem = elapsed * (1.0 - frac) / frac;
+            else if (g > 0.0) rem = std::max(g - elapsed, 0.0);
+            p.task_remaining = rem;
+            if (rem < 0.0) known = false;
+            else total += rem;
+            continue;
+        }
+        if (t.status != BatchStatus::Pending) continue;
+        const double g = guess(t.stage);
+        if (g <= 0.0) known = false;
+        else total += g;
+    }
+    p.remaining = known ? total : -1.0;
+    return p;
+}
 
 
 std::string batch_dataset_workspace(const BatchRow& row) {
     if (!row.dataset.empty()) return row.dataset;
     if (row.sources.empty()) return {};
-    std::vector<PrepInput> probe;
+    std::vector<app::PrepInput> probe;
     for (const std::string& p : row.sources) probe.push_back(make_source(p, true));
     return default_workspace(probe);
 }
 
+
+bool batch_model_needs(const BatchRow& row, BatchModelNeeds& out) {
+    if (!row.enabled || !row.does(BatchStage::Dataset)) return false;
+    DatasetSettings s;
+    std::error_code ec;
+    if (!row.dataset_preset.path.empty()) {
+        if (!fs::is_regular_file(row.dataset_preset.path, ec)) return false;
+        try {
+            s = load_dataset_preset(row.dataset_preset.path).s;
+        } catch (const std::exception&) {
+            return false;
+        }
+    } else if (!dataset_apply_preset(s, builtin_dataset_name(row))) {
+        return false;
+    }
+    out = BatchModelNeeds{};
+    out.mask = s.sfm.prep.mask_enable;
+    out.mask_model_id = s.mask_model_id;
+    out.mask_detector_id = s.mask_detector_id;
+    out.geometry = s.sfm.geometry.enable;
+    out.geometry_model = s.sfm.geometry.model;
+    out.dense = s.sfm.dense.enable;
+    out.dense_checkpoint = s.sfm.dense.config.checkpoint;
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // The pre-flight
@@ -318,9 +431,9 @@ void check_dataset_stage(const BatchRow& row, const BatchCapabilities& caps,
             if (p.empty() || !fs::exists(p, ec)) {
                 out.push_back(issue_of(msg::chk_source_missing, kSt, true, p));
             } else if (fs::is_directory(p, ec)) {
-                if (!folder_has_images(p))
+                if (!app::folder_has_images(p))
                     out.push_back(issue_of(msg::chk_source_no_images, kSt, true, p));
-            } else if (!is_video_path(p)) {
+            } else if (!app::is_video_path(p)) {
                 out.push_back(issue_of(msg::chk_source_unsupported, kSt, true, p));
             }
         }
@@ -353,21 +466,20 @@ void check_dataset_stage(const BatchRow& row, const BatchCapabilities& caps,
 
     const bool have_engine = s.colmap_engine ? caps.colmap : caps.builtin_sfm;
     if (!have_engine) out.push_back(issue_of(msg::chk_engine_unavailable, kSt, true));
-    if (s.colmap_engine || s.sfm.prep.force_external_masking)
+    if (s.colmap_engine)
         out.push_back(issue_of(msg::scheduler_external_interactive, kSt, true));
 
     if (s.sfm.prep.mask_enable) {
         // A batch has no clicks -- they belong to the frames they were drawn
         // on and a preset cannot carry them -- so the text prompt is the only
         // prompt there is.
-        if (s.mask.prompt.empty())
+        const bool prompted = !caps.mask_model_prompted || caps.mask_model_prompted(s.mask_model_id);
+        if (prompted && s.mask.prompt.empty() && s.mask.feature_prompt.empty())
             out.push_back(issue_of(msg::chk_mask_no_prompt, kSt, true));
-        if (s.sfm.prep.force_external_masking) {
-            // mask.py resolves its own model by name; nothing here can say
-            // whether it is there.
-        } else if (!caps.masking) {
+        if (!caps.masking) {
             out.push_back(issue_of(msg::chk_masking_unavailable, kSt, true));
-        } else if (caps.mask_model_ready && !caps.mask_model_ready(s.mask_model_id)) {
+        } else if (caps.mask_model_ready &&
+                   !caps.mask_model_ready(s.mask_model_id, s.mask_detector_id)) {
             out.push_back(issue_of(msg::chk_mask_model_missing, kSt, true,
                                    s.mask_model_id));
         }
@@ -382,19 +494,19 @@ void check_dataset_stage(const BatchRow& row, const BatchCapabilities& caps,
                                    s.sfm.geometry.model));
     }
 
-    // A preset made for photographs, pointed at a video (or the other way
-    // round): it still runs, and it picks the wrong pairing strategy.
-    if (!row.sources.empty() && !row.dataset_preset.path.empty()) {
-        bool any_video = false, any_photos = false;
-        for (const std::string& p : row.sources) {
-            const bool vid = !fs::is_directory(p, ec) && is_video_path(p);
-            any_video = any_video || vid;
-            any_photos = any_photos || !vid;
-        }
-        if (s.sfm.data_type == 1 && !any_video && any_photos)
-            out.push_back(issue_of(msg::chk_capture_is_photos, kSt, false));
-        if (s.sfm.data_type != 1 && any_video && !any_photos)
-            out.push_back(issue_of(msg::chk_capture_is_video, kSt, false));
+    if (s.sfm.dense.enable && caps.dense_model_ready &&
+        !caps.dense_model_ready(s.sfm.dense.config.checkpoint))
+        out.push_back(issue_of(msg::chk_dense_model_missing, kSt, true,
+                               s.sfm.dense.config.checkpoint));
+
+    // A preset that pairs frames in video order, pointed at photographs: it
+    // still runs, and it picks the wrong pairing strategy. The other way round
+    // is ordinary -- a video's order is off unless asked for.
+    if (!row.sources.empty() && !row.dataset_preset.path.empty() && s.sfm.data_type == 1) {
+        bool any_video = false;
+        for (const std::string& p : row.sources)
+            any_video = any_video || (!fs::is_directory(p, ec) && app::is_video_path(p));
+        if (!any_video) out.push_back(issue_of(msg::chk_capture_is_photos, kSt, false));
     }
 
     const std::string ws = batch_dataset_workspace(row);
@@ -404,7 +516,7 @@ void check_dataset_stage(const BatchRow& row, const BatchCapabilities& caps,
         out.push_back(issue_of(msg::chk_output_is_file, kSt, true, ws));
     } else if (existing_ancestor(fs::absolute(ws, ec)).empty()) {
         out.push_back(issue_of(msg::chk_output_unusable, kSt, true, ws));
-    } else if (folder_looks_like_dataset(ws)) {
+    } else if (app::folder_looks_like_dataset(ws)) {
         // A run left to itself REUSES a model rather than spending an hour
         // rebuilding one, which is right for adding masks and wrong for
         // someone who expected a fresh reconstruction.
@@ -424,11 +536,11 @@ void check_train_stage(const BatchRow& row, const BatchCapabilities& caps,
             out.push_back(issue_of(msg::chk_dataset_missing, kSt, true, row.dataset));
         else if (!fs::is_directory(row.dataset, ec))
             out.push_back(issue_of(msg::chk_dataset_not_a_dir, kSt, true, row.dataset));
-        else if (!folder_looks_like_dataset(row.dataset))
+        else if (!app::folder_looks_like_dataset(row.dataset))
             out.push_back(issue_of(msg::chk_dataset_unreadable, kSt, true, row.dataset));
     }
-    if (made_here && batch_num_runs(row) > 1)
-        out.push_back(issue_of(msg::chk_linked_train_count, kSt, true));
+    if (!row.partition.empty() && !fs::is_regular_file(row.partition, ec))
+        out.push_back(issue_of(msg::chk_partition_missing, kSt, true, row.partition));
 
     const spirula::i18n::Msg* bad[] = {&msg::chk_bad_max_splats,
                                        &msg::chk_bad_sh_degree,
@@ -440,6 +552,14 @@ void check_train_stage(const BatchRow& row, const BatchCapabilities& caps,
         for (size_t i = 0; i < specs.size(); i++)
             if (!parse_override(specs[i].text, specs[i].lo, specs[i].hi, &scratch))
                 out.push_back(issue_of(*bad[i], kSt, true, specs[i].text));
+        if (!valid_floater_override(run.floater_suppression)) {
+            BatchIssue issue;
+            issue.raw = spirula::i18n::format(spirula::i18n::msg::log::err_bad_flag_value,
+                                              {"floater_suppression", run.floater_suppression});
+            issue.stage = kSt;
+            issue.fatal = true;
+            out.push_back(std::move(issue));
+        }
 
         const BatchPreset& p = run.preset;
         TrainConfig cfg;
@@ -457,7 +577,7 @@ void check_train_stage(const BatchRow& row, const BatchCapabilities& caps,
         }
         // Everything the trainer refuses outright, asked before the queue has
         // spent an hour getting to this row.
-        if (std::string what = spirula::train_config_unsupported(cfg); !what.empty())
+        if (std::string what = spirula::train_config_error(cfg); !what.empty())
             out.push_back(issue_of(msg::chk_unsupported, kSt, true, what));
         // A missing image folder is a warning, not an error: the COLMAP and
         // Nerfstudio parsers both index images by what the reconstruction
@@ -481,8 +601,43 @@ void check_train_stage(const BatchRow& row, const BatchCapabilities& caps,
     if (!caps.device) out.push_back(issue_of(msg::chk_no_device, kSt, true));
 }
 
-void check_mesh_stage(const BatchRow&, std::vector<BatchIssue>& out) {
-    out.push_back(issue_of(msg::chk_mesh_interactive, BatchStage::Mesh, true));
+void check_mesh_stage(const BatchRow& row, std::vector<BatchIssue>& out) {
+    constexpr BatchStage kSt = BatchStage::Mesh;
+    std::error_code ec;
+    if (row.model.empty() && !row.does(BatchStage::Train))
+        out.push_back(issue_of(msg::chk_mesh_no_model, kSt, true));
+    else if (!row.model.empty() && !fs::exists(row.model, ec))
+        out.push_back(issue_of(msg::chk_mesh_model_missing, kSt, true, row.model));
+    if (row.model.empty() && row.does(BatchStage::Train) &&
+        batch_num_meshes(row) == 0)
+        out.push_back(issue_of(msg::chk_mesh_no_runs, kSt, false));
+
+    MeshJob job;
+    if (!row.mesh.preset.path.empty()) {
+        if (!fs::is_regular_file(row.mesh.preset.path, ec)) {
+            out.push_back(issue_of(msg::chk_preset_missing, kSt, true,
+                                   row.mesh.preset.path));
+            return;
+        }
+        try {
+            job = load_mesh_preset(row.mesh.preset.path).job;
+        } catch (const std::exception& e) {
+            out.push_back(issue_of(msg::chk_preset_unreadable, kSt, true,
+                                   row.mesh.preset.path));
+            BatchIssue raw;
+            raw.raw = e.what();
+            raw.fatal = true;
+            raw.stage = kSt;
+            out.push_back(std::move(raw));
+            return;
+        }
+    }
+    apply_mesh_overrides(row.mesh, job);
+    if (mesh_job_writes_nothing(job))
+        out.push_back(issue_of(msg::chk_mesh_no_output, kSt, true));
+    if (job.use_data && row.dataset.empty() && !row.does(BatchStage::Dataset) &&
+        !row.does(BatchStage::Train) && !model_records_dataset(row.model))
+        out.push_back(issue_of(msg::chk_mesh_no_dataset, kSt, false));
 }
 
 }  // namespace
@@ -496,7 +651,8 @@ std::vector<BatchIssue> batch_check_row(const BatchRow& row,
     if (!row.enabled) return out;
 
     const bool anything = row.does(BatchStage::Dataset) ||
-                          row.does(BatchStage::Train) || row.does(BatchStage::Mesh);
+                          row.does(BatchStage::Train) || row.does(BatchStage::Mesh) ||
+                          row.does(BatchStage::Merge);
     if (!anything) {
         out.push_back(issue_of(msg::chk_nothing_to_do, BatchStage::Dataset, false));
         return out;
@@ -506,6 +662,10 @@ std::vector<BatchIssue> batch_check_row(const BatchRow& row,
     if (row.does(BatchStage::Train))
         check_train_stage(row, caps, row.does(BatchStage::Dataset), out);
     if (row.does(BatchStage::Mesh)) check_mesh_stage(row, out);
+    std::error_code ec;
+    if (row.does(BatchStage::Merge) &&
+        (row.partition.empty() || !fs::is_regular_file(row.partition, ec)))
+        out.push_back(issue_of(msg::chk_partition_missing, BatchStage::Merge, true, row.partition));
 
     // ---- what the LIST says, rather than the row ----
     const std::string ws = row.does(BatchStage::Dataset)
@@ -550,7 +710,7 @@ std::vector<BatchIssue> batch_check_row(const BatchRow& row,
 // ---------------------------------------------------------------------------
 
 bool batch_build_dataset_job(const BatchRow& row, const std::string& ffmpeg_exe,
-                             std::vector<PrepInput>& sources,
+                             std::vector<app::PrepInput>& sources,
                              DatasetSettings& settings, std::string& workspace,
                              std::string& error) {
     sources.clear();
@@ -597,9 +757,26 @@ bool batch_build_dataset_job(const BatchRow& row, const std::string& ffmpeg_exe,
             settings.colmap.camera_mode = capture.colmap.camera_mode;
         }
     }
+    // The screen draws these on each input; a batch row has only the preset.
+    if (settings.border_enable) {
+        app::MaskSet set;
+        if (!settings.frame_shapes.empty() &&
+            !load_stencil_preset(settings.frame_shapes, set, error)) {
+            error = "drawn areas not found: " + error;
+            return false;
+        }
+        for (app::PrepInput& in : sources) {
+            // A GoPro's views are cut out of its sphere: no lens border to fit.
+            in.stencil.detect_border = !in.pano360.valid() && !app::is_pano360_path(in.path);
+            app::apply_mask_set(in.stencil, set);
+        }
+    }
+    // A row has no Sequential switch to tick: a preset captured as video is it.
+    for (app::PrepInput& in : sources) in.sequential = in.is_video && settings.sfm.data_type == 1;
     resolve_source_lenses(sources, settings.sfm, settings.colmap);
     assign_source_subdirs(sources);
     refresh_subcameras(sources);
+    guess_source_rigs(sources, /*force=*/false);
     normalize_source_lenses(sources, settings.sfm.camera_model);
 
     workspace = batch_dataset_workspace(row);
@@ -616,7 +793,8 @@ bool batch_build_train_config(const BatchRow& row, int variant,
                               const std::string& image_dir,
                               const std::string& mask_dir, bool mask_flipped,
                               TrainConfig& cfg, std::string& preset_base,
-                              std::string& error) {
+                              std::string& error,
+                              std::set<std::string>* touched_fields) {
     const BatchRun run = batch_run_of(row, variant);
 
     std::set<std::string> touched;
@@ -626,6 +804,10 @@ bool batch_build_train_config(const BatchRow& row, int variant,
     if (!image_dir.empty()) cfg.image_dir = image_dir;
     if (!mask_dir.empty()) cfg.mask_dir = mask_dir;
     if (!mask_dir.empty()) cfg.flip_mask = mask_flipped;
+    if (!row.partition.empty()) {
+        cfg.partition = row.partition;
+        cfg.partition_part = row.partition_part;
+    }
     cfg.output_dir_prefix = row.output_dir.empty()
                                 ? (fs::path(dataset) / "outputs").string()
                                 : row.output_dir;
@@ -651,10 +833,22 @@ bool batch_build_train_config(const BatchRow& row, int variant,
         cfg.*o.field = v;
         touched.insert(o.flag);
     }
+    if (!valid_floater_override(run.floater_suppression)) {
+        error = spirula::i18n::format(spirula::i18n::msg::log::err_bad_flag_value,
+                                       {"floater_suppression", run.floater_suppression});
+        return false;
+    }
+    if (!run.floater_suppression.empty()) {
+        cfg.floater_suppression = run.floater_suppression;
+        touched.insert("floater_suppression");
+    }
 
     // The same resolution order the trainer screen uses, so a run trains with
     // the values the options editor would have shown for this preset.
-    train_resolve_macros(cfg, touched);
+    TrainConfig macro_base;
+    train_apply_preset(macro_base, preset_base);
+    train_resolve_macros(cfg, touched, nullptr, &macro_base);
+    if (touched_fields) *touched_fields = touched;
     return true;
 }
 
@@ -667,6 +861,30 @@ std::vector<std::string> batch_config_args(const TrainConfig& cfg) {
     return out;
 }
 
+bool batch_build_mesh_job(const BatchRow& row, const std::string& model,
+                          const std::string& dataset, MeshJob& job,
+                          std::string& error) {
+    job = MeshJob{};
+    if (!row.mesh.preset.path.empty()) {
+        try {
+            job = load_mesh_preset(row.mesh.preset.path).job;
+        } catch (const std::exception& e) {
+            error = e.what();
+            return false;
+        }
+    }
+    apply_mesh_overrides(row.mesh, job);
+    if (model.empty()) {
+        error = "no model to mesh";
+        return false;
+    }
+    job.checkpoint = model;
+    job.output = default_mesh_output(model);
+    job.data_dir = job.use_data ? dataset : std::string();
+    sanitize_mesh_job(job);
+    return true;
+}
+
 
 
 
@@ -676,13 +894,14 @@ std::vector<std::string> batch_config_args(const TrainConfig& cfg) {
 
 namespace {
 
-// The three overrides, wherever a file spells them. They sat on the row
-// before they sat on the run, and a queue written then still loads.
+// Row-level overrides keep queues written before per-run settings readable.
 void read_overrides(const JsonValue& j, BatchRun& run) {
     if (const JsonValue* v = j.find("cap_max")) run.cap_max = v->as_string();
     if (const JsonValue* v = j.find("sh_degree")) run.sh_degree = v->as_string();
     if (const JsonValue* v = j.find("num_iterations"))
         run.iterations = v->as_string();
+    if (const JsonValue* v = j.find("floater_suppression"))
+        run.floater_suppression = v->as_string();
 }
 
 BatchRow read_row(const JsonValue& j) {
@@ -691,9 +910,14 @@ BatchRow read_row(const JsonValue& j) {
         for (const JsonValue& e : v->arr)
             if (!e.as_string().empty()) r.sources.push_back(e.as_string());
     if (const JsonValue* v = j.find("dataset")) r.dataset = v->as_string();
+    if (const JsonValue* v = j.find("image_dir")) r.image_dir = v->as_string();
+    if (const JsonValue* v = j.find("mask_dir")) r.mask_dir = v->as_string();
+    if (const JsonValue* v = j.find("mask_flipped")) r.mask_flipped = v->as_bool(false);
     if (const JsonValue* v = j.find("model")) r.model = v->as_string();
     if (const JsonValue* v = j.find("output_dir")) r.output_dir = v->as_string();
     if (const JsonValue* v = j.find("device")) r.device = v->as_string();
+    if (const JsonValue* v = j.find("partition")) r.partition = v->as_string();
+    if (const JsonValue* v = j.find("partition_part")) r.partition_part = (int)v->as_int(-1);
     if (const JsonValue* v = j.find("scheduler_ids"); v && v->is_array())
         for (const JsonValue& e : v->arr)
             if (!e.as_string().empty())
@@ -737,6 +961,7 @@ BatchRow read_row(const JsonValue& j) {
         for (int i = 0; i < kNumBatchStages && i < (int)v->arr.size(); i++)
             r.stages[i] = v->arr[(size_t)i].as_bool();
     if (const JsonValue* v = j.find("enabled")) r.enabled = v->as_bool(true);
+    if (const JsonValue* v = j.find("done")) r.done = v->as_bool(false) && !r.enabled;
     return r;
 }
 
@@ -790,9 +1015,18 @@ void save_batch_list(const std::vector<BatchRow>& rows) {
         for (const std::string& s : r.sources) w.value(s);
         w.end();
         w.field("dataset", r.dataset);
+        if (!r.image_dir.empty()) w.field("image_dir", r.image_dir);
+        if (!r.mask_dir.empty()) {
+            w.field("mask_dir", r.mask_dir);
+            w.field("mask_flipped", r.mask_flipped);
+        }
         w.field("model", r.model);
         w.field("output_dir", r.output_dir);
         w.field("device", r.device);
+        if (!r.partition.empty()) {
+            w.field("partition", r.partition);
+            w.field("partition_part", r.partition_part);
+        }
         w.key("scheduler_ids").array();
         for (const std::string& id : r.scheduler_ids) w.value(id);
         w.end();
@@ -811,6 +1045,7 @@ void save_batch_list(const std::vector<BatchRow>& rows) {
             w.field("cap_max", run.cap_max);
             w.field("sh_degree", run.sh_degree);
             w.field("num_iterations", run.iterations);
+            w.field("floater_suppression", run.floater_suppression);
             w.field("mesh", run.mesh);
             w.end();
         }
@@ -819,6 +1054,7 @@ void save_batch_list(const std::vector<BatchRow>& rows) {
         for (int i = 0; i < kNumBatchStages; i++) w.value(r.stages[i]);
         w.end();
         w.field("enabled", r.enabled);
+        if (r.done) w.field("done", true);
         w.end();
     }
     w.end();

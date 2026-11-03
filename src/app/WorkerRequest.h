@@ -36,7 +36,7 @@ struct Request : ProjectReference {
     std::string request_path; // source JSON path; not part of the schema
     std::string job_id;
     std::string attempt_id;
-    std::string phase;        // prep | train | sfm-extract | sfm | geometry
+    std::string phase;        // prep | sfm-extract | sfm | dense | geometry | train | mesh | merge
     std::string device;       // resolved device identity
     std::string device_name;  // captured display name
     std::string work_dir;     // cwd for the phase
@@ -44,6 +44,12 @@ struct Request : ProjectReference {
     std::string result_path;  // where to leave the result JSON
     std::vector<std::string> args;  // argv tokens past the tool name
     std::string payload = "{}";     // phase-specific JSON object
+    // Absolute artifacts this phase promises, frozen at submit and checked
+    // before the phase completes. Distinct from Result::outputs.
+    std::vector<std::string> expected_outputs;
+    // app::encode_dataset_record_plan JSON; empty when the phase records no
+    // dataset provenance. Recorded into `workspace`, never a path of its own.
+    std::string dataset_record;
 };
 
 struct Result {
@@ -68,6 +74,10 @@ Request parse_request(const std::string& path);
 
 void validate_request(const Request& r);
 
+// A promised artifact: a non-empty regular file or a non-empty directory,
+// never a symlink or anything else. False with `error` set otherwise.
+bool validate_artifact(const std::string& path, std::string& error);
+
 // Parse the worker's atomic result.  The request identity and phase are
 // checked by the scheduler, not inferred from a human log.
 Result parse_result(const std::string& path);
@@ -87,8 +97,5 @@ app::PrepJob deserialize_prep_job(const std::string& payload);
 // paths become absolute before the worker sees them.
 bool freeze_prep_job(app::PrepJob& job, const std::string& base_dir,
                      std::string& error);
-
-// Scheduled prep must never silently invoke reference/scripts/mask.py.
-bool reject_external_masking(const app::PrepJob& job, std::string& error);
 
 }  // namespace app::worker

@@ -2,10 +2,468 @@
 
 #include "app/gui/Subprocess.h"
 
+#include <algorithm>
 #include <cctype>
+#include <filesystem>
+#include <thread>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
 
 namespace gui {
+
+namespace {
+
+// Feed a chunk into the line splitter. Both '\n' and a bare '\r' end a line
+// -- ffmpeg/curl emit progress as '\r'-terminated updates that would
+// otherwise never surface in the log (and look like a hang).
+void emit_lines(std::string& acc, const char* buf, size_t n,
+                const std::function<void(const std::string&)>& on_line) {
+    acc.append(buf, n);
+    size_t pos = 0, nl;
+    while ((nl = acc.find_first_of("\r\n", pos)) != std::string::npos) {
+        if (acc[nl] == '\r' && nl + 1 >= acc.size())
+            break;   // might be the first half of a \r\n; wait for more
+        size_t next = nl + 1;
+        if (acc[nl] == '\r' && acc[next] == '\n') next++;
+        if (nl > pos && on_line) on_line(acc.substr(pos, nl - pos));
+        pos = next;
+    }
+    acc.erase(0, pos);
+}
+
+void emit_tail(std::string& acc, const std::function<void(const std::string&)>& on_line) {
+    if (!acc.empty() && on_line) on_line(acc);
+    acc.clear();
+}
+
+#ifdef _WIN32
+
+// Quote one argument per MSVCRT rules.
+std::string quote_arg(const std::string& a) {
+    if (!a.empty() && a.find_first_of(" \t\"") == std::string::npos) return a;
+    std::string out = "\"";
+    size_t bs = 0;
+    for (char c : a) {
+        if (c == '\\') { bs++; continue; }
+        if (c == '"') { out.append(bs * 2 + 1, '\\'); out += '"'; bs = 0; continue; }
+        out.append(bs, '\\'); bs = 0;
+        out += c;
+    }
+    out.append(bs * 2, '\\');
+    out += '"';
+    return out;
+}
+
+#endif
+
+}  // namespace
+
+
+#ifdef _WIN32
+
+struct ProcessPipe::Impl {
+    HANDLE process = nullptr;
+    HANDLE in_wr = nullptr;
+    HANDLE out_rd = nullptr;
+    std::thread reader;
+    std::function<void(const std::string&)> on_line;
+};
+
+bool ProcessPipe::start(const std::vector<std::string>& argv,
+                        std::function<void(const std::string&)> on_line) {
+    if (argv.empty() || _impl->process) return false;
+    std::string cmdline;
+    for (size_t i = 0; i < argv.size(); i++)
+        cmdline += (i ? " " : "") + quote_arg(argv[i]);
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE in_rd = nullptr, out_wr = nullptr;
+    if (!CreatePipe(&in_rd, &_impl->in_wr, &sa, 1 << 20)) return false;
+    if (!CreatePipe(&_impl->out_rd, &out_wr, &sa, 0)) {
+        CloseHandle(in_rd);
+        CloseHandle(_impl->in_wr);
+        _impl->in_wr = nullptr;
+        return false;
+    }
+    SetHandleInformation(_impl->in_wr, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(_impl->out_rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_rd;
+    si.hStdOutput = out_wr;
+    si.hStdError = out_wr;
+    PROCESS_INFORMATION pi{};
+    std::vector<char> cmd(cmdline.begin(), cmdline.end());
+    cmd.push_back('\0');
+    // An encoder saturates every core; the window showing its progress
+    // must still draw, so it runs a notch below.
+    const BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
+                                   nullptr, &si, &pi);
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    if (!ok) {
+        CloseHandle(_impl->in_wr);
+        CloseHandle(_impl->out_rd);
+        _impl->in_wr = _impl->out_rd = nullptr;
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    _impl->process = pi.hProcess;
+    _impl->on_line = std::move(on_line);
+    Impl* im = _impl.get();
+    _impl->reader = std::thread([im] {
+        std::string acc;
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(im->out_rd, buf, sizeof buf, &got, nullptr) && got)
+            emit_lines(acc, buf, got, im->on_line);
+        emit_tail(acc, im->on_line);
+    });
+    return true;
+}
+
+bool ProcessPipe::write(const void* data, size_t bytes) {
+    if (!_impl->in_wr) return false;
+    const char* p = (const char*)data;
+    while (bytes > 0) {
+        DWORD put = 0;
+        const DWORD chunk = (DWORD)std::min<size_t>(bytes, 1 << 24);
+        if (!WriteFile(_impl->in_wr, p, chunk, &put, nullptr) || !put) return false;
+        p += put;
+        bytes -= put;
+    }
+    return true;
+}
+
+int ProcessPipe::finish() {
+    if (!_impl->process) return kSpawnFailed;
+    if (_impl->in_wr) { CloseHandle(_impl->in_wr); _impl->in_wr = nullptr; }
+    WaitForSingleObject(_impl->process, INFINITE);
+    if (_impl->reader.joinable()) _impl->reader.join();
+    DWORD code = 1;
+    GetExitCodeProcess(_impl->process, &code);
+    CloseHandle(_impl->process);
+    CloseHandle(_impl->out_rd);
+    _impl->process = _impl->out_rd = nullptr;
+    return (int)code;
+}
+
+void ProcessPipe::kill() {
+    if (_impl->process) TerminateProcess(_impl->process, 1);
+}
+
+ProcessPipe::~ProcessPipe() {
+    if (_impl->process) {
+        kill();
+        finish();
+    }
+}
+
+
+struct ProcessReader::Impl {
+    HANDLE process = nullptr;
+    HANDLE out_rd = nullptr, err_rd = nullptr;
+    std::thread reader;
+    std::function<void(const std::string&)> on_line;
+};
+
+bool ProcessReader::start(const std::vector<std::string>& argv,
+                          std::function<void(const std::string&)> on_line) {
+    if (argv.empty() || _impl->process) return false;
+    std::string cmdline;
+    for (size_t i = 0; i < argv.size(); i++)
+        cmdline += (i ? " " : "") + quote_arg(argv[i]);
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE out_wr = nullptr, err_wr = nullptr;
+    if (!CreatePipe(&_impl->out_rd, &out_wr, &sa, 1 << 20)) return false;
+    if (!CreatePipe(&_impl->err_rd, &err_wr, &sa, 0)) {
+        CloseHandle(_impl->out_rd);
+        CloseHandle(out_wr);
+        _impl->out_rd = nullptr;
+        return false;
+    }
+    SetHandleInformation(_impl->out_rd, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(_impl->err_rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = INVALID_HANDLE_VALUE;
+    si.hStdOutput = out_wr;
+    si.hStdError = err_wr;
+    PROCESS_INFORMATION pi{};
+    std::vector<char> cmd(cmdline.begin(), cmdline.end());
+    cmd.push_back('\0');
+    const BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(out_wr);
+    CloseHandle(err_wr);
+    if (!ok) {
+        CloseHandle(_impl->out_rd);
+        CloseHandle(_impl->err_rd);
+        _impl->out_rd = _impl->err_rd = nullptr;
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    _impl->process = pi.hProcess;
+    _impl->on_line = std::move(on_line);
+    Impl* im = _impl.get();
+    _impl->reader = std::thread([im] {
+        std::string acc;
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(im->err_rd, buf, sizeof buf, &got, nullptr) && got)
+            emit_lines(acc, buf, got, im->on_line);
+        emit_tail(acc, im->on_line);
+    });
+    return true;
+}
+
+size_t ProcessReader::read(void* data, size_t bytes) {
+    if (!_impl->out_rd) return 0;
+    DWORD got = 0;
+    const DWORD want = (DWORD)std::min<size_t>(bytes, 1 << 24);
+    if (!ReadFile(_impl->out_rd, data, want, &got, nullptr)) return 0;
+    return got;
+}
+
+int ProcessReader::finish() {
+    if (!_impl->process) return kSpawnFailed;
+    // Closed first: a child still writing then fails instead of blocking.
+    if (_impl->out_rd) { CloseHandle(_impl->out_rd); _impl->out_rd = nullptr; }
+    WaitForSingleObject(_impl->process, INFINITE);
+    if (_impl->reader.joinable()) _impl->reader.join();
+    DWORD code = 1;
+    GetExitCodeProcess(_impl->process, &code);
+    CloseHandle(_impl->process);
+    CloseHandle(_impl->err_rd);
+    _impl->process = _impl->err_rd = nullptr;
+    return (int)code;
+}
+
+void ProcessReader::kill() {
+    if (_impl->process) TerminateProcess(_impl->process, 1);
+}
+
+ProcessReader::~ProcessReader() {
+    if (_impl->process) {
+        kill();
+        finish();
+    }
+}
+
+#else
+
+struct ProcessPipe::Impl {
+    pid_t pid = -1;
+    int in_fd = -1, out_fd = -1;
+    std::thread reader;
+    std::function<void(const std::string&)> on_line;
+};
+
+bool ProcessPipe::start(const std::vector<std::string>& argv,
+                        std::function<void(const std::string&)> on_line) {
+    if (argv.empty() || _impl->pid > 0) return false;
+    // A child that dies mid-frame must fail the write, not kill this process.
+    signal(SIGPIPE, SIG_IGN);
+    int in[2], out[2];
+    if (pipe(in) != 0) return false;
+    if (pipe(out) != 0) { close(in[0]); close(in[1]); return false; }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        return false;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        // Below the window, as on Windows.
+        if (nice(10) == -1) {}
+        dup2(in[0], STDIN_FILENO);
+        dup2(out[1], STDOUT_FILENO);
+        dup2(out[1], STDERR_FILENO);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        std::vector<char*> args;
+        for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+    close(in[0]);
+    close(out[1]);
+    fcntl(in[1], F_SETFD, FD_CLOEXEC);
+    fcntl(out[0], F_SETFD, FD_CLOEXEC);
+    _impl->pid = pid;
+    _impl->in_fd = in[1];
+    _impl->out_fd = out[0];
+    _impl->on_line = std::move(on_line);
+    Impl* im = _impl.get();
+    _impl->reader = std::thread([im] {
+        std::string acc;
+        char buf[4096];
+        for (;;) {
+            const ssize_t got = read(im->out_fd, buf, sizeof buf);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            emit_lines(acc, buf, (size_t)got, im->on_line);
+        }
+        emit_tail(acc, im->on_line);
+    });
+    return true;
+}
+
+bool ProcessPipe::write(const void* data, size_t bytes) {
+    if (_impl->in_fd < 0) return false;
+    const char* p = (const char*)data;
+    while (bytes > 0) {
+        const ssize_t put = ::write(_impl->in_fd, p, bytes);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return false;
+        p += put;
+        bytes -= (size_t)put;
+    }
+    return true;
+}
+
+int ProcessPipe::finish() {
+    if (_impl->pid <= 0) return kSpawnFailed;
+    if (_impl->in_fd >= 0) { close(_impl->in_fd); _impl->in_fd = -1; }
+    int status = 0;
+    while (waitpid(_impl->pid, &status, 0) < 0 && errno == EINTR) {}
+    if (_impl->reader.joinable()) _impl->reader.join();
+    close(_impl->out_fd);
+    _impl->out_fd = -1;
+    _impl->pid = -1;
+    if (WIFEXITED(status)) {
+        const int code = WEXITSTATUS(status);
+        return code == 127 ? kSpawnFailed : code;
+    }
+    return 1;
+}
+
+void ProcessPipe::kill() {
+    if (_impl->pid > 0) ::kill(-_impl->pid, SIGKILL);
+}
+
+ProcessPipe::~ProcessPipe() {
+    if (_impl->pid > 0) {
+        kill();
+        finish();
+    }
+}
+
+
+struct ProcessReader::Impl {
+    pid_t pid = -1;
+    int out_fd = -1, err_fd = -1;
+    std::thread reader;
+    std::function<void(const std::string&)> on_line;
+};
+
+bool ProcessReader::start(const std::vector<std::string>& argv,
+                          std::function<void(const std::string&)> on_line) {
+    if (argv.empty() || _impl->pid > 0) return false;
+    int out[2], err[2];
+    if (pipe(out) != 0) return false;
+    if (pipe(err) != 0) { close(out[0]); close(out[1]); return false; }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(out[0]); close(out[1]); close(err[0]); close(err[1]);
+        return false;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        const int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) dup2(devnull, STDIN_FILENO);
+        dup2(out[1], STDOUT_FILENO);
+        dup2(err[1], STDERR_FILENO);
+        close(out[0]); close(out[1]); close(err[0]); close(err[1]);
+        std::vector<char*> args;
+        for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+    close(out[1]);
+    close(err[1]);
+    fcntl(out[0], F_SETFD, FD_CLOEXEC);
+    fcntl(err[0], F_SETFD, FD_CLOEXEC);
+    _impl->pid = pid;
+    _impl->out_fd = out[0];
+    _impl->err_fd = err[0];
+    _impl->on_line = std::move(on_line);
+    Impl* im = _impl.get();
+    _impl->reader = std::thread([im] {
+        std::string acc;
+        char buf[4096];
+        for (;;) {
+            const ssize_t got = ::read(im->err_fd, buf, sizeof buf);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            emit_lines(acc, buf, (size_t)got, im->on_line);
+        }
+        emit_tail(acc, im->on_line);
+    });
+    return true;
+}
+
+size_t ProcessReader::read(void* data, size_t bytes) {
+    if (_impl->out_fd < 0) return 0;
+    for (;;) {
+        const ssize_t got = ::read(_impl->out_fd, data, bytes);
+        if (got < 0 && errno == EINTR) continue;
+        return got > 0 ? (size_t)got : 0;
+    }
+}
+
+int ProcessReader::finish() {
+    if (_impl->pid <= 0) return kSpawnFailed;
+    // Closed first: a child still writing then fails instead of blocking.
+    if (_impl->out_fd >= 0) { close(_impl->out_fd); _impl->out_fd = -1; }
+    int status = 0;
+    while (waitpid(_impl->pid, &status, 0) < 0 && errno == EINTR) {}
+    if (_impl->reader.joinable()) _impl->reader.join();
+    close(_impl->err_fd);
+    _impl->err_fd = -1;
+    _impl->pid = -1;
+    if (WIFEXITED(status)) {
+        const int code = WEXITSTATUS(status);
+        return code == 127 ? kSpawnFailed : code;
+    }
+    return 1;
+}
+
+void ProcessReader::kill() {
+    if (_impl->pid > 0) ::kill(-_impl->pid, SIGKILL);
+}
+
+ProcessReader::~ProcessReader() {
+    if (_impl->pid > 0) {
+        kill();
+        finish();
+    }
+}
+
+#endif
+
+ProcessPipe::ProcessPipe() : _impl(new Impl) {}
+ProcessReader::ProcessReader() : _impl(new Impl) {}
 
 std::vector<std::string> split_args(const std::string& s) {
     std::vector<std::string> out;
@@ -42,7 +500,6 @@ std::vector<std::string> split_args(const std::string& s) {
     return out;
 }
 
-
 std::string safe_arg(const std::string& text) {
     std::string out;
     out.reserve(text.size());
@@ -76,6 +533,14 @@ std::vector<std::string> command_argv(const std::string& command,
              at = arg.find(token, at + safe.size()))
             arg.replace(at, token.size(), safe);
     return argv;
+}
+
+bool command_exists(const std::string& exe) {
+    // A folder typed as a tool location (issue #201) passes the PATH check and
+    // then fails to start with nothing in the log.
+    std::error_code ec;
+    if (fs::is_directory(fs::u8path(exe), ec)) return false;
+    return app::proc::command_exists(exe);
 }
 
 }  // namespace gui

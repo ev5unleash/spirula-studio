@@ -10,10 +10,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -22,6 +30,20 @@ constexpr double kPi = 3.14159265358979323846;   // MSVC has no M_PI by default
 
 
 namespace dsparse {
+
+ColmapPoints3D read_seed_pointcloud(const std::string& dataset_dir,
+                                   const std::string& path) {
+    const std::string resolved = (fs::path(dataset_dir) / fs::path(path)).string();
+    ColmapPoints3D points = read_ply_points(resolved);
+    if (points.num() == 0)
+        throw std::runtime_error(spirula::i18n::format(
+            spirula::i18n::msg::data::seed_cloud_empty, {resolved}));
+    for (double v : points.xyz)
+        if (!std::isfinite(v))
+            throw std::runtime_error(spirula::i18n::format(
+                spirula::i18n::msg::data::seed_cloud_nonfinite, {resolved}));
+    return points;
+}
 
 // Each image's EXIF Orientation, or an empty vector when nothing asks for a
 // turn. Only JPEG carries the tag, so anything else is skipped without opening
@@ -65,18 +87,24 @@ double compute_normalized_transform(const double* c2w, int64_t n,
         R_out[0] = R_out[4] = R_out[8] = 1.0;
     }
     if (n <= 0) return 1.0;
+    std::vector<double> pos(n * 3);
+    for (int64_t i = 0; i < n; i++)
+        for (int r = 0; r < 3; r++) pos[i*3 + r] = c2w[i*12 + r*4 + 3];
+    const std::vector<char> inlier = outlier_keep_mask(pos, n, kStrayCameraThreshold);
     double up[3] = {0, 0, 0}, center[3] = {0, 0, 0};
+    int64_t n_inlier = 0;
     for (int64_t i = 0; i < n; i++) {
         double u[3] = {0, 1, 0};
         if (exif_orientation) exif_up_gl(exif_orientation[i], u);
-        for (int r = 0; r < 3; r++) {
+        for (int r = 0; r < 3; r++)
             for (int k = 0; k < 3; k++) up[r] += c2w[i*12 + r*4 + k] * u[k];
-            center[r] += c2w[i*12 + r*4 + 3];
-        }
+        if (!inlier[i]) continue;
+        n_inlier++;
+        for (int r = 0; r < 3; r++) center[r] += pos[i*3 + r];
     }
     double un = std::sqrt(up[0]*up[0] + up[1]*up[1] + up[2]*up[2]);
     for (auto& u : up) u /= std::max(un, 1e-12);
-    for (auto& c : center) c /= (double)n;
+    for (auto& c : center) c /= (double)n_inlier;
 
     double axis[3] = {up[1], -up[0], 0.0};              // up x z
     double s = std::sqrt(axis[0]*axis[0] + axis[1]*axis[1]);
@@ -99,13 +127,16 @@ double compute_normalized_transform(const double* c2w, int64_t n,
 
     double max_abs = 0.0;
     for (int64_t i = 0; i < n; i++) {
+        if (!inlier[i]) continue;
         double d[3];
         for (int r = 0; r < 3; r++) d[r] = c2w[i*12 + r*4 + 3] - center[r];
         for (int r = 0; r < 3; r++)
             max_abs = std::max(max_abs,
                 std::abs(R[r][0]*d[0] + R[r][1]*d[1] + R[r][2]*d[2]));
     }
-    double scale_factor = 1.0 / std::max(max_abs, 1e-12);
+    // Cameras all in one place (one photo, a tripod's turn) have no size to
+    // fit, and 1/1e-12 leaves train_to_normalized singular in float.
+    const double scale_factor = max_abs > 1e-9 ? 1.0 / max_abs : 1.0;
 
     // T_n_from_camera = scale * [R_align | -R_align @ center]
     for (int r = 0; r < 3; r++) {
@@ -138,6 +169,12 @@ void invert_affine4x4(const double in[16], double out[16]) {
     }
     out[12] = out[13] = out[14] = 0.0;
     out[15] = 1.0;
+}
+
+void train_to_normalized_inverse(const ParsedDataset& ds, double out[16]) {
+    double T[16];
+    for (int i = 0; i < 16; i++) T[i] = ds.train_to_normalized[i];
+    invert_affine4x4(T, out);
 }
 
 
@@ -230,25 +267,111 @@ void assign_val_split(ParsedDataset& ds, float validation_fraction) {
 // ---------------------------------------------------------------------------
 // Auxiliary buffer discovery
 // ---------------------------------------------------------------------------
+namespace {
+// Read once per folder, not once per image without a direct match, which made
+// discovery quadratic in the image count. A changed folder changes its mtime.
+std::shared_ptr<const std::vector<std::string>> listed_files(const fs::path& dir) {
+    static std::mutex mu;
+    static std::map<std::string, std::pair<fs::file_time_type,
+                                           std::shared_ptr<const std::vector<std::string>>>> cache;
+    std::error_code ec;
+    const fs::file_time_type stamp =
+        fs::last_write_time(spirula::NativeFilesystemPath(dir), ec);
+    if (ec) return std::make_shared<const std::vector<std::string>>();
+    std::lock_guard<std::mutex> lk(mu);
+    if (const auto it = cache.find(dir.string()); it != cache.end() && it->second.first == stamp)
+        return it->second.second;
+    auto names = std::make_shared<std::vector<std::string>>();
+    for (auto it = fs::directory_iterator(spirula::NativeFilesystemPath(dir), ec);
+         !ec && it != fs::directory_iterator();
+         it.increment(ec))
+        if (it->is_regular_file(ec)) names->push_back(it->path().filename().string());
+    if (cache.size() >= 16) cache.clear();
+    cache[dir.string()] = {stamp, names};
+    return names;
+}
+}  // namespace
+
 std::string find_aux_file(const std::string& aux_dir_s, const std::string& rel_name,
                           const char* suffix_tag) {
-    fs::path aux_dir = spirula::LogicalFilesystemPath(fs::path(aux_dir_s));
-    if (!fs::is_directory(spirula::NativeFilesystemPath(aux_dir))) return "";
-    fs::path rel(rel_name);
-    std::string stem_rel = (rel.parent_path() / rel.stem()).string();
+    const fs::path aux_dir = spirula::LogicalFilesystemPath(fs::path(aux_dir_s));
+    const fs::path rel = fs::path(rel_name).lexically_normal();
+    if (rel.empty() || rel.is_absolute() || *rel.begin() == "..") return "";
+    std::error_code ec;
+    if (!fs::is_directory(spirula::NativeFilesystemPath(aux_dir), ec)) return "";
+    const std::string stem_rel = (rel.parent_path() / rel.stem()).string();
     const std::string exts[] = {".png", ".PNG", ".jpg", ".JPG", ".jpeg", ".JPEG"};
     std::vector<std::string> candidates;
     for (const auto& e : exts) {
-        candidates.push_back(rel_name + e);   // image.jpg.png
-        candidates.push_back(stem_rel + e);   // image.png
+        candidates.push_back(rel.string() + e);   // image.jpg.png
+        candidates.push_back(stem_rel + e);       // image.png
     }
-    candidates.push_back(stem_rel + "_" + suffix_tag + ".png");   // image_mask.png
+    if (suffix_tag && *suffix_tag) {
+        const std::string tag = suffix_tag;
+        for (const auto& e : exts) {
+            candidates.push_back(rel.string() + "." + tag + e);     // image.jpg.mask.png
+            candidates.push_back(stem_rel + "." + tag + e);         // image.mask.png
+            candidates.push_back(rel.string() + "_" + tag + e);     // image.jpg_mask.png
+            candidates.push_back(stem_rel + "_" + tag + e);         // image_mask.png
+            candidates.push_back(rel.string() + "-" + tag + e);     // image.jpg-mask.png
+            candidates.push_back(stem_rel + "-" + tag + e);         // image-mask.png
+        }
+    }
+    if (rel.has_parent_path()) {
+        const std::string fname = rel.filename().string();
+        const std::string fstem = rel.stem().string();
+        for (const auto& e : exts) {
+            candidates.push_back(fname + e);
+            candidates.push_back(fstem + e);
+        }
+        if (suffix_tag && *suffix_tag) {
+            const std::string tag = suffix_tag;
+            for (const auto& e : exts) {
+                candidates.push_back(fname + "." + tag + e);
+                candidates.push_back(fstem + "." + tag + e);
+                candidates.push_back(fname + "_" + tag + e);
+                candidates.push_back(fstem + "_" + tag + e);
+            }
+        }
+    }
     for (const auto& cand : candidates) {
         fs::path p = aux_dir / cand;
-        if (fs::exists(spirula::NativeFilesystemPath(p)))
+        if (fs::exists(spirula::NativeFilesystemPath(p), ec))
             return spirula::LogicalFilesystemPath(p).string();
     }
+    if (suffix_tag && *suffix_tag) {
+        const std::string fname = rel.filename().string();
+        const std::string tag = suffix_tag;
+        // RealityScan's indexed export: "<image file>_<digits>.<tag>.png".
+        auto indexed = [&](const std::string& name) {
+            if (name.size() <= fname.size() + 1 || name.compare(0, fname.size(), fname) != 0 ||
+                name[fname.size()] != '_')
+                return false;
+            size_t d = fname.size() + 1;
+            const size_t digits = d;
+            while (d < name.size() && std::isdigit((unsigned char)name[d])) d++;
+            if (d == digits || d == name.size() || std::strchr("._-", name[d]) == nullptr)
+                return false;
+            for (const auto& e : exts)
+                if (name.compare(d + 1, std::string::npos, tag + e) == 0) return true;
+            return false;
+        };
+        for (const fs::path& sdir : {aux_dir / rel.parent_path(), aux_dir}) {
+            for (const std::string& name : *listed_files(sdir))
+                if (indexed(name))
+                    return spirula::LogicalFilesystemPath(sdir / name).string();
+            if (!rel.has_parent_path()) break;
+        }
+    }
     return "";
+}
+
+
+std::string relative_under(const std::string& path, const std::string& dir) {
+    const fs::path rel = fs::path(path).lexically_normal().lexically_relative(
+        fs::path(dir).lexically_normal());
+    if (rel.empty() || *rel.begin() == "..") return "";
+    return rel.generic_string();
 }
 
 
@@ -467,6 +590,43 @@ std::array<double, 3> scene_center(CenterMode mode, const double* c2w, int64_t n
 }
 
 namespace {
+// Whether |c| exceeds `threshold` times the median distance of `pos` to c.
+bool far_from_origin(const double* pos, int64_t n, const std::array<double, 3>& c,
+                     float threshold, int64_t step) {
+    std::vector<double> dist;
+    dist.reserve((size_t)(n / step + 1));
+    for (int64_t i = 0; i < n; i += step) {
+        const double dx = pos[i*3] - c[0], dy = pos[i*3+1] - c[1], dz = pos[i*3+2] - c[2];
+        dist.push_back(std::sqrt(dx*dx + dy*dy + dz*dz));
+    }
+    const double radius = median_of(dist);
+    return std::sqrt(c[0]*c[0] + c[1]*c[1] + c[2]*c[2]) > (double)threshold * radius;
+}
+}  // namespace
+
+ResolvedCenter resolve_scene_center(const std::string& name, float auto_threshold,
+                                    const double* c2w, int64_t n,
+                                    const double* points, int64_t m) {
+    if (name != "auto") {
+        const CenterMode mode = center_mode_from_name(name);
+        return {mode, scene_center_t(mode, c2w, n, points, m, 3, 0)};
+    }
+    // Cameras first: there are few of them, and most datasets stop here.
+    if (n > 0) {
+        const std::vector<double> cams = camera_positions(c2w, n);
+        const std::array<double, 3> c = geometric_median_t(cams.data(), n, 3, 0);
+        if (!far_from_origin(cams.data(), n, c, auto_threshold, 1)) return {};
+        if (m <= 0) return {CenterMode::CameraMedian, c};
+    }
+    if (m <= 0) return {};
+    // A verdict needs a radius, not every point: sampled as a viewport centre is.
+    constexpr int64_t kSamples = 1 << 18;
+    const std::array<double, 3> c = geometric_median_t(points, m, 3, kSamples);
+    if (!far_from_origin(points, m, c, auto_threshold, sample_step(m, kSamples))) return {};
+    return {CenterMode::PointMedian, m <= kSamples ? c : geometric_median_t(points, m, 3, 0)};
+}
+
+namespace {
 template <typename T>
 CenterTable scene_centers_t(const double* c2w, int64_t n, const T* points,
                             int64_t m, int stride, const double* A) {
@@ -494,13 +654,16 @@ CenterTable scene_centers(const double* c2w, int64_t n, const double* points,
 CenterTable scene_centers(const ParsedDataset& ds) {
     const int64_t n = std::min<int64_t>(ds.num_cameras, (int64_t)ds.c2w.size() / 12);
     std::vector<double> c2w(ds.c2w.begin(), ds.c2w.begin() + n * 12);
-    double A[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-    if (ds.train_frame_scale != 1.0f) {
-        double T[16];
-        for (int i = 0; i < 16; i++) T[i] = ds.train_to_normalized[i];
-        invert_affine4x4(T, A);
-    }
+    double A[16];
+    train_to_normalized_inverse(ds, A);
     return scene_centers_t(c2w.data(), n, ds.points.xyz.data(), ds.points.num(), 3, A);
+}
+
+ResolvedCenter parse_center(const DatasetParserConfig& cfg, const double* c2w,
+                            int64_t n, const ColmapPoints3D& points) {
+    if (cfg.center) return {center_mode_from_name(cfg.center_mode), *cfg.center};
+    return resolve_scene_center(cfg.center_mode, cfg.center_auto_threshold, c2w, n,
+                                points.xyz.data(), points.num());
 }
 
 std::vector<char> outlier_keep_mask(const std::vector<double>& pos,
@@ -514,7 +677,9 @@ std::vector<char> outlier_keep_mask(const std::vector<double>& pos,
         double dx = pos[i*3] - y[0], dy = pos[i*3+1] - y[1], dz = pos[i*3+2] - y[2];
         dist[i] = std::sqrt(dx*dx + dy*dy + dz*dz);
     }
-    double mad = median_of(dist);
+    std::vector<double> sorted = dist;   // median_of reorders its argument
+    double mad = median_of(sorted);
+    if (!(mad > 0.0)) return keep;   // most cameras at one spot: no spread to judge by
     for (int64_t i = 0; i < n; i++)
         keep[i] = dist[i] <= (double)threshold * mad;
     return keep;
@@ -596,6 +761,34 @@ void fit_camera_resolution(const DatasetParserConfig& cfg,
     if (src && src->source_model >= 0)
         srccam::rescale(src->source_model, src->params, sx, sy);
     W = tw; H = th;
+}
+
+void read_gauge(const std::string& dir, ParsedDataset& ds) {
+    std::ifstream f(spirula::NativeFilesystemPath(fs::path(dir) / "gauge.txt"));
+    if (!f) return;
+    auto number = [](const std::string& v, double& out) {
+        char* end = nullptr;
+        out = std::strtod(v.c_str(), &end);
+        return end != v.c_str() && !*end;
+    };
+    spirula::GeoReference& geo = ds.gauge_geo;
+    bool lat = false, lon = false, alt = false;
+    // Line at a time, so a comment with an odd number of words cannot shift
+    // every key onto the wrong value.
+    std::string line;
+    while (std::getline(f, line)) {
+        std::istringstream in(line);
+        std::string key, value;
+        if (!(in >> key >> value) || key[0] == '#') continue;
+        if (key == "oriented") ds.gauge_oriented = value == "1";
+        else if (key == "metric") ds.gauge_metric = value == "1";
+        else if (key == "origin_lat") lat = number(value, geo.lat_deg);
+        else if (key == "origin_lon") lon = number(value, geo.lon_deg);
+        else if (key == "origin_alt") alt = number(value, geo.alt_m);
+        else if (key == "alt_source") geo.alt_source = value;
+    }
+    geo.ok = lat && lon;
+    if (!alt) geo.alt_source.clear();
 }
 
 }  // namespace dsparse

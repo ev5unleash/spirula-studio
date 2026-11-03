@@ -2,6 +2,9 @@
 
 #include "app/Subprocess.h"
 
+#include <cstddef>
+#include <memory>
+
 namespace gui {
 
 constexpr int kSpawnFailed = -1;
@@ -22,9 +25,48 @@ inline int run_process(const std::vector<std::string>& argv,
     return res.exit_code;
 }
 
-inline bool command_exists(const std::string& exe) {
-    return app::proc::command_exists(exe);
-}
+// A child whose STDIN this process writes -- raw frames into an encoder.
+// Its merged stdout and stderr still arrive line by line, on a thread of the
+// pipe's own. write() and finish() belong to one thread.
+class ProcessPipe {
+public:
+    ProcessPipe();
+    ~ProcessPipe();
+    bool start(const std::vector<std::string>& argv,
+               std::function<void(const std::string&)> on_line);
+    // False once the child has stopped reading, which is how a crashed
+    // encoder is noticed.
+    bool write(const void* data, size_t bytes);
+    // Close its stdin and wait: the exit code, or kSpawnFailed.
+    int finish();
+    void kill();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
+
+// A child whose STDOUT this process reads as bytes -- decoded frames out of
+// ffmpeg. Its stderr arrives line by line on a thread of the pipe's own.
+class ProcessReader {
+public:
+    ProcessReader();
+    ~ProcessReader();
+    bool start(const std::vector<std::string>& argv,
+               std::function<void(const std::string&)> on_line);
+    // Up to `bytes`; 0 at end of stream or on error. Blocks.
+    size_t read(void* data, size_t bytes);
+    // Wait for the child: its exit code, or kSpawnFailed.
+    int finish();
+    void kill();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
+
+// True when `exe` resolves to an executable (PATH search like the shell).
+bool command_exists(const std::string& exe);
 
 // Splits a flag or command string the way a shell would for the simple cases:
 // whitespace separates (a line break included), "quoted runs" stay together,

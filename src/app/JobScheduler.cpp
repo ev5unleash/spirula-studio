@@ -214,12 +214,12 @@ fs::path training_output_dir(const Job& j) {
     return fs::u8path(prefix) / fs::u8path(name);
 }
 
-bool training_output_published(const Job& j, std::string& error) {
-    if (j.output_dir.empty()) {
+bool training_output_published(const std::string& output_dir, std::string& error) {
+    if (output_dir.empty()) {
         error = "training worker produced no output directory";
         return false;
     }
-    const fs::path config = fs::u8path(j.output_dir) / "config.json";
+    const fs::path config = fs::u8path(output_dir) / "config.json";
     std::error_code ec;
     if (!fs::is_regular_file(config, ec) || fs::file_size(config, ec) == 0 || ec) {
         error = "training worker produced no published config.json";
@@ -235,24 +235,61 @@ bool training_output_published(const Job& j, std::string& error) {
     return true;
 }
 
+// Stages in workflow order. Train and mesh share one rank: the variants of a
+// row interleave, each mesh after the run it reads. Merge stands alone.
+constexpr int kVariantRank = 5;
+int phase_rank(const std::string& phase) {
+    if (phase == "prep") return 0;
+    if (phase == "sfm-extract") return 1;
+    if (phase == "sfm") return 2;
+    if (phase == "dense") return 3;
+    if (phase == "geometry") return 4;
+    if (phase == "train" || phase == "mesh" || phase == "merge") return kVariantRank;
+    if (phase == "publish") return 6;
+    return -1;
+}
+
+// Phases that run on a leased GPU. Publish is local; merge is CPU-only.
+bool uses_device(const std::string& phase) {
+    return phase != "publish" && phase != "merge";
+}
+
+bool path_within(const std::string& parent, const std::string& child) {
+    const fs::path a = fs::u8path(canonical_claim_path(parent));
+    const fs::path b = fs::u8path(canonical_claim_path(child));
+    if (a.empty() || b.empty()) return false;
+    auto i = a.begin(), j = b.begin();
+    for (; i != a.end() && j != b.end(); ++i, ++j)
+        if (*i != *j) return false;
+    return i == a.end();
+}
+
 void set_arg_value(std::vector<std::string>& args, const char* key, const std::string& value) {
     for (size_t i = args.size(); i-- > 1;)
         if (args[i - 1] == key) { args[i] = value; return; }
     args.push_back(key); args.push_back(value);
 }
 
+// The prep phase's outputs are images, then masks and feature masks when it
+// made them; the native SfM flags for those replace whatever the GUI planned.
 void bind_prep_masks(std::vector<std::string>& args,
                      const std::vector<std::string>& prep_outputs) {
-    const std::string mask_dir =
-        app::resolve_prep_outputs({}, prep_outputs).mask_dir;
+    std::string mask_dir, feature_dir;
+    for (size_t i = 1; i < prep_outputs.size(); ++i) {
+        const bool feature = fs::u8path(prep_outputs[i]).lexically_normal().filename().u8string() ==
+                             app::kFeatureMaskDirName;
+        std::string& slot = feature ? feature_dir : mask_dir;
+        if (!slot.empty()) throw std::runtime_error("prep outputs name two mask folders");
+        slot = prep_outputs[i];
+    }
     const bool have_masks = !mask_dir.empty();
     bool explicit_no_masks = false;
     bool flip_mask = false;
     std::vector<std::string> bound;
-    bound.reserve(args.size() + (have_masks ? 2 : 1));
+    bound.reserve(args.size() + 5);
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& arg = args[i];
-        if (arg == "--masks" || arg == "--mask-dir") {
+        if (arg == "--masks" || arg == "--mask-dir" || arg == "--feature-masks") {
             if (i + 1 >= args.size() || args[i + 1].empty() ||
                 args[i + 1][0] == '-') {
                 throw std::runtime_error(arg + ": missing value");
@@ -278,6 +315,10 @@ void bind_prep_masks(std::vector<std::string>& args,
         if (flip_mask) bound.push_back("--flip-mask");
     } else {
         bound.push_back("--no-masks");
+    }
+    if (!feature_dir.empty()) {
+        bound.push_back("--feature-masks");
+        bound.push_back(feature_dir);
     }
     args = std::move(bound);
 }
@@ -333,7 +374,7 @@ bool validate_phase_result(const Job& job, const Phase& phase,
         return false;
     }
     if (phase.phase == "train") {
-        if (!training_output_published(job, error) ||
+        if (!training_output_published(job.output_dir, error) ||
             !validate_output(job, job.output_dir, error))
             return false;
     }
@@ -369,12 +410,18 @@ bool validate_phase_result(const Job& job, const Phase& phase,
         if (!feature_validator(job, phase, result.outputs.front(), error))
             return false;
     }
-    if (phase.phase == "geometry" && result.outputs.empty()) {
-        error = "geometry worker produced no validated output";
+    if ((phase.phase == "geometry" || phase.phase == "dense") && result.outputs.empty()) {
+        error = phase.phase + " worker produced no validated output";
+        return false;
+    }
+    if ((phase.phase == "mesh" || phase.phase == "merge") && phase.expected_outputs.empty()) {
+        error = phase.phase + " phase names no expected output";
         return false;
     }
     for (const std::string& output : result.outputs)
         if (!validate_output(job, output, error)) return false;
+    for (const std::string& output : phase.expected_outputs)
+        if (!app::worker::validate_artifact(output, error)) return false;
     return true;
 }
 
@@ -450,6 +497,13 @@ bool rebind_project_reference(
     }
 }
 
+void append_unique(std::vector<std::string>& out, const std::string& path) {
+    if (path.empty()) return;
+    const std::string key = canonical_claim_path(path);
+    for (const std::string& have : out)
+        if (canonical_claim_path(have) == key) return;
+    out.push_back(path);
+}
 
 std::string phase_json(const Phase& p) {
     std::ostringstream out;
@@ -461,9 +515,13 @@ std::string phase_json(const Phase& p) {
         << ",\"actual_device_name\":" << quote(p.actual_device_name)
         << ",\"output\":" << quote(p.output) << ",\"outputs\":[";
     for (size_t i = 0; i < p.outputs.size(); ++i) out << (i ? "," : "") << quote(p.outputs[i]);
+    out << "],\"expected_outputs\":[";
+    for (size_t i = 0; i < p.expected_outputs.size(); ++i)
+        out << (i ? "," : "") << quote(p.expected_outputs[i]);
     out << "],\"args\":[";
     for (size_t i = 0; i < p.args.size(); ++i) out << (i ? "," : "") << quote(p.args[i]);
     out << "],\"payload\":" << quote(p.payload)
+        << ",\"dataset_record\":" << quote(p.dataset_record)
         << ",\"outcome\":" << quote(p.outcome)
         << ",\"completed\":" << (p.completed ? "true" : "false")
         << ",\"exit_code\":" << p.exit_code
@@ -482,8 +540,10 @@ Phase parse_phase(const JsonValue& v) {
     p.actual_device_name = string_field(v, "actual_device_name");
     p.output = raw_string_field(v, "output");
     p.outputs = path_array(v, "outputs");
+    p.expected_outputs = path_array(v, "expected_outputs", false);
     p.args = string_array(v, "args");
     p.payload = string_field(v, "payload");
+    p.dataset_record = string_field(v, "dataset_record", false);
     p.outcome = string_field(v, "outcome");
     p.completed = bool_field(v, "completed");
     p.exit_code = int_field(v, "exit_code");
@@ -511,7 +571,9 @@ void write_request_file(const app::worker::Request& r, const fs::path& path) {
       << "  \"workspace\": " << quote(r.workspace) << ",\n"
       << "  \"result_path\": " << quote(r.result_path) << ",\n"
       << "  \"args\": " << string_array_json(r.args) << ",\n"
-      << "  \"payload\": " << quote(r.payload) << "\n}\n";
+      << "  \"expected_outputs\": " << string_array_json(r.expected_outputs) << ",\n"
+      << "  \"payload\": " << quote(r.payload) << ",\n"
+      << "  \"dataset_record\": " << quote(r.dataset_record) << "\n}\n";
     f.flush();
     if (!f) throw std::runtime_error("cannot flush request file");
 }
@@ -700,20 +762,28 @@ void JobScheduler::transition_locked(Job& j, JobState s, std::string err) {
 bool JobScheduler::valid_phase_order(const std::vector<Phase>& phases, std::string& error) {
     if (phases.empty()) { error = "workflow has no phases"; return false; }
     int previous = -1;
-    for (const Phase& p : phases) {
-        int rank = p.phase == "prep" ? 0 :
-                   p.phase == "sfm-extract" ? 1 :
-                   p.phase == "sfm" ? 2 : p.phase == "geometry" ? 3 :
-                   p.phase == "train" ? 4 : p.phase == "publish" ? 5 : -1;
+    bool merge = false;
+    size_t work = 0;
+    for (size_t i = 0; i < phases.size(); ++i) {
+        const Phase& p = phases[i];
+        const int rank = phase_rank(p.phase);
         if (rank < 0) { error = "unsupported workflow phase: " + p.phase; return false; }
-        if (rank <= previous) { error = "workflow phases are not ordered"; return false; }
+        if (rank < previous || (rank == previous && rank != kVariantRank)) {
+            error = "workflow phases are not ordered"; return false;
+        }
         previous = rank;
-        if (p.phase == "publish" && p.optional) { error = "publish phase cannot be optional"; return false; }
+        if (p.phase == "publish") {
+            if (p.optional) { error = "publish phase cannot be optional"; return false; }
+        } else {
+            ++work;
+        }
+        merge = merge || p.phase == "merge";
     }
+    if (merge && work != 1) { error = "merge phase must stand alone"; return false; }
     return true;
 }
 
-static bool migrate_legacy_publish_order(std::vector<Phase>& phases) {
+bool JobScheduler::migrate_legacy_publish_order(std::vector<Phase>& phases) {
     const auto publish = std::find_if(phases.begin(), phases.end(),
         [](const Phase& phase) { return phase.phase == "publish"; });
     const auto train = std::find_if(phases.begin(), phases.end(),
@@ -723,19 +793,36 @@ static bool migrate_legacy_publish_order(std::vector<Phase>& phases) {
     Phase moved = std::move(*publish);
     phases.erase(publish);
     phases.push_back(std::move(moved));
-    int previous = -1;
-    for (const Phase& phase : phases) {
-        const int rank = phase.phase == "prep" ? 0 :
-                         phase.phase == "sfm-extract" ? 1 :
-                         phase.phase == "sfm" ? 2 :
-                         phase.phase == "geometry" ? 3 :
-                         phase.phase == "train" ? 4 :
-                         phase.phase == "publish" ? 5 : -1;
-        if (rank <= previous || (phase.phase == "publish" && phase.optional))
-            return false;
-        previous = rank;
+    std::string error;
+    return valid_phase_order(phases, error);
+}
+
+JobScheduler::Dependencies JobScheduler::dependencies_locked(const Job& job,
+                                                            std::string* error) const {
+    Dependencies worst = Dependencies::Satisfied;
+    for (const std::string& id : job.depends_on) {
+        const auto it = _jobs.find(id);
+        if (it == _jobs.end()) {
+            if (error) *error = "dependency " + id + " is missing";
+            return Dependencies::Failed;
+        }
+        switch (it->second->state) {
+            case JobState::Succeeded: break;
+            case JobState::Queued: case JobState::Starting:
+            case JobState::Running: case JobState::Stopping:
+                worst = Dependencies::Waiting; break;
+            default:
+                if (error) *error = "dependency " + id + " did not succeed";
+                return Dependencies::Failed;
+        }
     }
-    return true;
+    return worst;
+}
+
+// Paths belong to a job once it is admitted -- its leases taken -- not when it
+// merely becomes eligible: waiters are admitted in submission order.
+bool JobScheduler::holds_claims_locked(const Job& job) const {
+    return owns_claims(job) && _claim_leases.count(job.job_id) != 0;
 }
 
 bool JobScheduler::claim_paths_locked(const Job& job, std::string& error) const {
@@ -756,7 +843,7 @@ bool JobScheduler::claim_paths_locked(const Job& job, std::string& error) const 
             }
         }
         for (const auto& [id, other] : _jobs) {
-            if (id == job.job_id || !owns_claims(*other)) continue;
+            if (id == job.job_id || !holds_claims_locked(*other)) continue;
             for (const PathClaim& theirs : other->path_claims) {
                 if (path_claims_conflict(claim, theirs)) {
                     error = "path claim overlaps job " + id;
@@ -840,6 +927,15 @@ std::string JobScheduler::submit(const WorkflowSubmitOpts& o) {
     }
     std::string phase_error;
     if (!valid_phase_order(phases, phase_error)) return {};
+    size_t trains = 0;
+    for (const Phase& phase : phases) {
+        trains += phase.phase == "train";
+        if (phase.phase == "merge" && !phase.planned_device.empty()) return {};
+        if (!phase.dataset_record.empty() &&
+            (o.workspace.empty() || (phase.phase != "prep" && phase.phase != "sfm" &&
+                                     phase.phase != "dense" && phase.phase != "geometry")))
+            return {};
+    }
     auto j = std::make_shared<Job>();
     static_cast<app::worker::ProjectReference&>(*j) =
         static_cast<const app::worker::ProjectReference&>(o);
@@ -883,7 +979,18 @@ std::string JobScheduler::submit(const WorkflowSubmitOpts& o) {
     }
     for (Phase& phase : j->phases) {
         if (phase.phase == "train") {
-            set_arg_value(phase.args, "--output-dir-name", j->job_id);
+            // Variants each name their run; one implicit name would be shared.
+            if (phase.output.empty() && trains > 1) return {};
+            if (phase.output.empty()) {
+                set_arg_value(phase.args, "--output-dir-name", j->job_id);
+            } else {
+                fs::path output = fs::u8path(phase.output);
+                if (output.is_relative()) output = fs::u8path(j->work_dir) / output;
+                output = output.lexically_normal();
+                if (output.filename().empty()) return {};
+                set_arg_value(phase.args, "--output-dir-prefix", output.parent_path().u8string());
+                set_arg_value(phase.args, "--output-dir-name", output.filename().u8string());
+            }
             if (phase.output.empty()) {
                 const std::string prefix = arg_value(phase.args, "--output-dir-prefix");
                 const std::string name = arg_value(phase.args, "--output-dir-name");
@@ -911,6 +1018,13 @@ std::string JobScheduler::submit(const WorkflowSubmitOpts& o) {
                     path_claims_conflict(claim, {phase.output, true}))
                     claimed = true;
             if (!claimed) j->path_claims.push_back({phase.output, true});
+        }
+        for (std::string& output : phase.expected_outputs) {
+            std::string normalized;
+            if (!normalize_path(output, fs::u8path(j->work_dir), normalized,
+                                path_error))
+                return {};
+            output = std::move(normalized);
         }
     }
     j->created_at = now_iso();
@@ -955,9 +1069,46 @@ std::string JobScheduler::submit(const WorkflowSubmitOpts& o) {
             return {};
         claim.path = std::move(normalized);
     }
+    std::vector<std::string> promised, train_outputs;
+    for (size_t i = 0; i < j->phases.size(); ++i) {
+        const Phase& phase = j->phases[i];
+        if (phase.phase == "train") {
+            for (const std::string& other : train_outputs)
+                if (canonical_claim_path(other) == canonical_claim_path(phase.output))
+                    return {};
+            train_outputs.push_back(phase.output);
+        }
+        if (phase.phase == "mesh" && !phase.args.empty()) {
+            std::string model;
+            if (!normalize_path(phase.args.front(), fs::u8path(j->work_dir), model,
+                                path_error))
+                return {};
+            for (size_t k = i + 1; k < j->phases.size(); ++k)
+                if (j->phases[k].phase == "train" &&
+                    canonical_claim_path(j->phases[k].output) == canonical_claim_path(model))
+                    return {};
+        }
+        for (const std::string& output : phase.expected_outputs) {
+            const size_t before = promised.size();
+            append_unique(promised, output);
+            if (promised.size() == before) return {};
+            bool covered = false;
+            for (const PathClaim& claim : j->path_claims)
+                covered = covered || (claim.write && path_within(claim.path, output));
+            if (!covered) return {};
+        }
+    }
     const fs::path dir = fs::u8path(_config_dir) / "jobs" / j->job_id;
     std::lock_guard<std::mutex> lk(_mu);
     if (!_state_error.empty()) return {};
+    for (size_t i = 0; i < o.depends_on.size(); ++i) {
+        const std::string& id = o.depends_on[i];
+        if (!_jobs.count(id) ||
+            std::find(o.depends_on.begin(), o.depends_on.begin() + (ptrdiff_t)i, id) !=
+                o.depends_on.begin() + (ptrdiff_t)i)
+            return {};
+    }
+    j->depends_on = o.depends_on;
     std::error_code ec;
     fs::create_directories(dir.parent_path(), ec);
     if (ec) return {};
@@ -966,8 +1117,11 @@ std::string JobScheduler::submit(const WorkflowSubmitOpts& o) {
     j->run_dir = dir.u8string();
     j->path_claims.push_back({j->run_dir, true});
     std::string claim_error;
-    bool runnable = claim_paths_locked(*j, claim_error);
-    if (runnable) runnable = acquire_claim_leases_locked(*j, claim_error);
+    bool runnable = true;
+    if (dependencies_locked(*j) == Dependencies::Satisfied) {
+        runnable = claim_paths_locked(*j, claim_error);
+        if (runnable) runnable = acquire_claim_leases_locked(*j, claim_error);
+    }
     if (!runnable) {
         j->state = JobState::Blocked;
         j->error = claim_error.empty() ? "workflow paths are unavailable"
@@ -1032,6 +1186,7 @@ void JobScheduler::cancel(const std::string& job_id) {
     it->second->pending_resume = false;
     release_claim_leases_locked(job_id);
     save_locked();
+    _cv.notify_all();  // dependants of a cancelled job are blocked by the dispatcher
 }
 
 bool JobScheduler::request_pause(const std::string& job_id) {
@@ -1105,11 +1260,14 @@ void JobScheduler::set_device(const std::string& job_id, const std::string& devi
     std::lock_guard<std::mutex> lk(_mu);
     auto it = _jobs.find(job_id); if (it == _jobs.end() || it->second->state != JobState::Queued) return;
     Job& j = *it->second;
-    j.device = device;
-    if (!device_name.empty()) j.device_name = device_name;
     for (size_t i = j.current_phase; i < j.phases.size(); ++i) {
+        if (!uses_device(j.phases[i].phase)) continue;
         j.phases[i].planned_device = device;
         if (!device_name.empty()) j.phases[i].planned_device_name = device_name;
+    }
+    if (j.current_phase < j.phases.size()) {
+        j.device = j.phases[j.current_phase].planned_device;
+        j.device_name = j.phases[j.current_phase].planned_device_name;
     }
     queue_event_locked(j); save_locked(); _cv.notify_all();
 }
@@ -1160,8 +1318,11 @@ void JobScheduler::retry(const std::string& job_id) {
             return;
         }
         std::string claim_error;
-        if (!claim_paths_locked(j, claim_error) ||
-            !acquire_claim_leases_locked(j, claim_error)) {
+        const Dependencies deps = dependencies_locked(j, &claim_error);
+        if (deps == Dependencies::Failed ||
+            (deps == Dependencies::Satisfied &&
+             (!claim_paths_locked(j, claim_error) ||
+              !acquire_claim_leases_locked(j, claim_error)))) {
             transition_locked(j, JobState::Blocked, claim_error);
             save_locked();
             return;
@@ -1186,6 +1347,11 @@ void JobScheduler::remove(const std::string& job_id) {
     auto jit = _jobs.find(job_id); if (jit == _jobs.end()) return;
     const Job& j = *jit->second;
     if (j.state == JobState::Running || j.state == JobState::Starting || j.state == JobState::Stopping) return;
+    for (const auto& [id, other] : _jobs)
+        if (other->state != JobState::Succeeded &&
+            std::find(other->depends_on.begin(), other->depends_on.end(), job_id) !=
+                other->depends_on.end())
+            return;
     release_claim_leases_locked(job_id);
     _jobs.erase(jit); _queue.erase(std::remove(_queue.begin(), _queue.end(), job_id), _queue.end()); save_locked();
 }
@@ -1232,6 +1398,8 @@ bool JobScheduler::save_locked() {
               << ",\"last_exit_code\":" << j.last_exit_code << ",\"completed_prefix\":" << j.completed_prefix
               << ",\"current_phase\":" << j.current_phase << ",\"args\":[";
             for (size_t i = 0; i < j.args.size(); ++i) f << (i ? "," : "") << quote(j.args[i]);
+            f << "],\"depends_on\":[";
+            for (size_t i = 0; i < j.depends_on.size(); ++i) f << (i ? "," : "") << quote(j.depends_on[i]);
             f << "],\"path_claims\":[";
             for (size_t i = 0; i < j.path_claims.size(); ++i) {
                 if (i) f << ',';
@@ -1284,7 +1452,10 @@ void JobScheduler::load() {
             const std::string id = string_field(el, "job_id");
             if (!finite_integer(order) || order < 0 || order >= std::ldexp(1.0, 64) || !ids.insert(id).second || !orders.insert((uint64_t)order).second) { error = "scheduler state has an invalid job"; return false; }
             const std::string phase = string_field(el, "phase");
-            if (phase != "prep" && phase != "sfm-extract" && phase != "sfm" && phase != "geometry" && phase != "publish" && phase != "train") { error = "scheduler state has an invalid job"; return false; }
+            if (phase_rank(phase) < 0) { error = "scheduler state has an invalid job"; return false; }
+            const std::string device = string_field(el, "device");
+            if ((uses_device(phase) && device.empty()) || raw_string_field(el, "run_dir").empty() || string_field(el, "created_at").empty()) { error = "scheduler state has an invalid job"; return false; }
+            (void)string_array(el, "depends_on", false);
             const std::string state = string_field(el, "state"); try { state_from_string(state); } catch (...) { error = "scheduler state has an invalid job"; return false; }
             if (!finite_integer(number_field(el, "last_exit_code"))) { error = "scheduler state has an invalid job"; return false; }
             if (loaded_schema >= 2) {
@@ -1368,6 +1539,7 @@ void JobScheduler::load() {
         j->output_dir = raw_string_field(el, "output_dir"); j->workspace = raw_string_field(el, "workspace", false); j->source_paths = path_array(el, "source_paths", false);
         j->options_payload = string_field(el, "options_payload", false); j->created_at = string_field(el, "created_at"); j->attempt_id = string_field(el, "attempt_id"); j->error = string_field(el, "error");
         j->args = string_array(el, "args");
+        j->depends_on = string_array(el, "depends_on", false);
         j->last_exit_code = int_field(el, "last_exit_code");
         j->pending_resume = loaded_schema >= 2 ? bool_field(el, "pending_resume") : false;
         const JobState loaded_job_state = state_from_string(string_field(el, "state"));
@@ -1473,6 +1645,12 @@ void JobScheduler::load() {
                                           normalized, path_error);
                 if (paths_ok) output = normalized;
             }
+            for (std::string& output : phase.expected_outputs) {
+                if (!paths_ok) break;
+                paths_ok = normalize_path(output, fs::u8path(j->work_dir),
+                                          normalized, path_error);
+                if (paths_ok) output = normalized;
+            }
         }
         if (paths_ok && !j->project_root.empty()) {
             const fs::path project_root = fs::u8path(j->project_root);
@@ -1519,29 +1697,59 @@ void JobScheduler::load() {
             load_changed = true;
         }
         _jobs[j->job_id] = j;
-        if (owns_claims(*j)) {
-            const bool queued = j->state == JobState::Queued;
-            std::string lease_error;
-            if (!claim_paths_locked(*j, lease_error) ||
-                !acquire_claim_leases_locked(*j, lease_error)) {
-                j->state = JobState::Blocked;
-                j->error = lease_error;
-                load_changed = true;
-                if (j->current_phase < j->phases.size()) {
-                    j->phases[j->current_phase].outcome = "failed";
-                    j->phases[j->current_phase].error = lease_error;
-                }
-            } else if (queued) {
-                _queue.push_back(j->job_id);
+    }
+    std::vector<std::shared_ptr<Job>> ordered;
+    ordered.reserve(_jobs.size());
+    for (const auto& [_, job] : _jobs) ordered.push_back(job);
+    std::sort(ordered.begin(), ordered.end(),
+              [](const auto& a, const auto& b) { return a->order < b->order; });
+    for (const auto& job : ordered) {
+        for (size_t i = 0; i < job->depends_on.size(); ++i) {
+            const std::string& id = job->depends_on[i];
+            const auto dep = _jobs.find(id);
+            const bool repeated = std::find(job->depends_on.begin(),
+                                            job->depends_on.begin() + (ptrdiff_t)i, id) !=
+                                  job->depends_on.begin() + (ptrdiff_t)i;
+            if (repeated || id == job->job_id ||
+                (dep != _jobs.end() && dep->second->order >= job->order)) {
+                _state_error = "scheduler state has invalid job dependencies";
+                _paused.store(true);
+                return;
             }
+        }
+    }
+    std::vector<std::shared_ptr<Job>> admit;
+    for (const auto& job : ordered) {
+        if (!owns_claims(*job)) continue;
+        // Waiting or failed dependencies are settled by the dispatcher.
+        if (job->state == JobState::Queued &&
+            dependencies_locked(*job) != Dependencies::Satisfied)
+            _queue.push_back(job->job_id);
+        else admit.push_back(job);
+    }
+    // Claims are re-taken in submission order: a job holds nothing until it is
+    // admitted, so a later job never displaces an earlier one.
+    for (const auto& job : admit) {
+        std::string lease_error;
+        if (!claim_paths_locked(*job, lease_error) ||
+            !acquire_claim_leases_locked(*job, lease_error)) {
+            job->state = JobState::Blocked;
+            job->error = lease_error;
+            load_changed = true;
+            if (job->current_phase < job->phases.size()) {
+                job->phases[job->current_phase].outcome = "failed";
+                job->phases[job->current_phase].error = lease_error;
+            }
+        } else if (job->state == JobState::Queued) {
+            _queue.push_back(job->job_id);
         }
     }
     for (auto i = _jobs.begin(); i != _jobs.end(); ++i)
         for (auto j = std::next(i); j != _jobs.end(); ++j)
             for (const PathClaim& a : i->second->path_claims)
                 for (const PathClaim& b : j->second->path_claims)
-                    if (owns_claims(*i->second) &&
-                        owns_claims(*j->second) &&
+                    if (holds_claims_locked(*i->second) &&
+                        holds_claims_locked(*j->second) &&
                         path_claims_conflict(a, b)) {
                         _state_error = "scheduler state has overlapping path claims";
                         _paused.store(true);
@@ -1557,9 +1765,13 @@ bool JobScheduler::has_eligible_job_locked() const {
     for (const std::string& id : _queue) {
         auto it = _jobs.find(id); if (it == _jobs.end() || it->second->state != JobState::Queued) continue;
         const Job& j = *it->second;
+        const Dependencies deps = dependencies_locked(j);
+        if (deps == Dependencies::Waiting) continue;
+        if (deps == Dependencies::Failed) return true;
+        if (!_claim_leases.count(j.job_id)) return true;  // newly eligible: admit it
         if (j.current_phase >= j.phases.size()) return true;
         const Phase& p = j.phases[j.current_phase];
-        if (p.phase == "publish") return true;
+        if (!uses_device(p.phase)) return true;
         if (p.planned_device.empty() || p.planned_device == "auto" ||
             (!_leases.count(p.planned_device) &&
              p.planned_device != _foreground_device))
@@ -1580,20 +1792,31 @@ bool JobScheduler::advance_local_phase_locked(Job& j) {
         Phase& p = j.phases[j.current_phase];
         if (j.completed_prefix != j.current_phase) return false;
         if (j.current_phase == 0) return false;
-        const Phase& previous = j.phases[j.current_phase - 1];
-        if (previous.outputs.empty() && previous.output.empty()) return false;
-        std::string artifact_error;
-        if (!previous.output.empty() &&
-            !validate_output(j, previous.output, artifact_error))
-            return false;
-        for (const std::string& output : previous.outputs)
-            if (!validate_output(j, output, artifact_error)) return false;
+        // Publication covers the final stage: every variant of it, each of
+        // which must still hold what it produced.
+        std::vector<std::string> outputs;
+        size_t first = j.current_phase;
+        while (first > 0 && phase_rank(j.phases[first - 1].phase) ==
+                                phase_rank(j.phases[j.current_phase - 1].phase))
+            --first;
+        for (size_t k = first; k < j.current_phase; ++k) {
+            const Phase& done = j.phases[k];
+            const bool own_output = done.outputs.empty() || done.phase == "train";
+            if (done.outputs.empty() && done.output.empty()) return false;
+            std::string error;
+            if (own_output && !done.output.empty() && !validate_output(j, done.output, error)) return false;
+            for (const std::string& output : done.outputs)
+                if (!validate_output(j, output, error)) return false;
+            for (const std::string& output : done.expected_outputs)
+                if (!app::worker::validate_artifact(output, error)) return false;
+            if (own_output) append_unique(outputs, done.output);
+            for (const std::string& output : done.outputs) append_unique(outputs, output);
+        }
         p.outcome = "success";
         p.completed = true;
         p.error.clear();
-        p.output = previous.output;
-        p.outputs = previous.outputs;
-        if (p.outputs.empty() && !p.output.empty()) p.outputs.push_back(p.output);
+        p.output = j.phases[j.current_phase - 1].output;
+        p.outputs = std::move(outputs);
         j.completed_prefix++;
         j.current_phase++;
     }
@@ -1606,10 +1829,6 @@ bool JobScheduler::advance_local_phase_locked(Job& j) {
     j.device = j.phases[j.current_phase].planned_device;
     j.device_name = j.phases[j.current_phase].planned_device_name;
     j.args = j.phases[j.current_phase].args;
-    if (j.phase == "train") {
-        set_arg_value(j.args, "--output-dir-name", j.job_id);
-        j.phases[j.current_phase].args = j.args;
-    }
     j.output_dir = j.phases[j.current_phase].output;
     if (j.phase == "train" && j.output_dir.empty()) {
         if (const fs::path output = training_output_dir(j); !output.empty()) {
@@ -1639,7 +1858,22 @@ void JobScheduler::dispatch_one() {
                 Job& candidate_job = *it->second;
                 if (candidate_job.current_phase >= candidate_job.phases.size()) { _queue.erase(_queue.begin() + (ptrdiff_t)i); candidate_job.state = JobState::Succeeded; save_locked(); discarded = true; break; }
                 Phase& p = candidate_job.phases[candidate_job.current_phase];
-                if (p.phase != "publish" && (_leases.count(p.planned_device) || p.planned_device == _foreground_device)) continue;
+                std::string dependency_error;
+                const Dependencies deps = dependencies_locked(candidate_job, &dependency_error);
+                if (deps == Dependencies::Waiting) continue;
+                if (deps == Dependencies::Failed) { _queue.erase(_queue.begin() + (ptrdiff_t)i); p.error = dependency_error; transition_locked(candidate_job, JobState::Blocked, dependency_error); release_claim_leases_locked(candidate_job.job_id); save_locked(); discarded = true; break; }
+                // Admission comes before device availability, in queue order, so a
+                // later job cannot take paths an earlier one is waiting on a GPU for.
+                if (!_claim_leases.count(candidate_job.job_id)) {
+                    std::string admit_error;
+                    if (!claim_paths_locked(candidate_job, admit_error) ||
+                        !acquire_claim_leases_locked(candidate_job, admit_error)) {
+                        if (admit_error.empty()) admit_error = "workflow paths are unavailable";
+                        _queue.erase(_queue.begin() + (ptrdiff_t)i); p.error = admit_error; transition_locked(candidate_job, JobState::Blocked, admit_error); save_locked(); discarded = true; break;
+                    }
+                }
+                const bool device = uses_device(p.phase);
+                if (device && (_leases.count(p.planned_device) || p.planned_device == _foreground_device)) continue;
                 std::string claim_error;
                 if (!claim_paths_locked(candidate_job, claim_error)) { _queue.erase(_queue.begin() + (ptrdiff_t)i); p.error = claim_error; transition_locked(candidate_job, JobState::Blocked, claim_error); release_claim_leases_locked(candidate_job.job_id); save_locked(); discarded = true; break; }
                 try {
@@ -1654,8 +1888,9 @@ void JobScheduler::dispatch_one() {
                     discarded = true;
                     break;
                 }
-                if (p.phase != "publish" && (p.planned_device.empty() || p.planned_device == "auto")) { _queue.erase(_queue.begin() + (ptrdiff_t)i); p.error = "device must be resolved before dispatch"; transition_locked(candidate_job, JobState::Blocked, p.error); release_claim_leases_locked(candidate_job.job_id); save_locked(); discarded = true; break; }
-                if (p.phase != "publish" && _device_validator) {
+                if (device && (p.planned_device.empty() || p.planned_device == "auto")) { _queue.erase(_queue.begin() + (ptrdiff_t)i); p.error = "device must be resolved before dispatch"; transition_locked(candidate_job, JobState::Blocked, p.error); release_claim_leases_locked(candidate_job.job_id); save_locked(); discarded = true; break; }
+                if (!device && p.phase != "publish" && !p.planned_device.empty()) { _queue.erase(_queue.begin() + (ptrdiff_t)i); p.error = p.phase + " runs on the CPU and takes no device"; transition_locked(candidate_job, JobState::Blocked, p.error); release_claim_leases_locked(candidate_job.job_id); save_locked(); discarded = true; break; }
+                if (device && _device_validator) {
                     std::string error; bool valid = false; try { valid = _device_validator(p.planned_device, error); } catch (const std::exception& e) { error = e.what(); }
                     if (!valid) { _queue.erase(_queue.begin() + (ptrdiff_t)i); p.error = error.empty() ? "device is unavailable" : error; transition_locked(candidate_job, JobState::Blocked, p.error); release_claim_leases_locked(candidate_job.job_id); save_locked(); discarded = true; break; }
                 }
@@ -1696,8 +1931,8 @@ void JobScheduler::dispatch_one() {
             }
             candidate->path_leases = leases->second;
             std::string device_error;
-            if (!candidate->device_lease.try_acquire(p.planned_device,
-                                                      device_error)) {
+            if (uses_device(p.phase) &&
+                !candidate->device_lease.try_acquire(p.planned_device, device_error)) {
                 _queue.erase(_queue.begin() + (ptrdiff_t)idx);
                 p.error = device_error;
                 transition_locked(*j, JobState::Blocked, device_error);
@@ -1710,7 +1945,7 @@ void JobScheduler::dispatch_one() {
             const JobState previous_state = j->state; const std::string previous_attempt = j->attempt_id; const std::string previous_error = j->error;
             j->attempt_id = new_attempt_id(); p.actual_device = p.planned_device; p.actual_device_name = p.planned_device_name; p.outcome = "running"; j->state = JobState::Starting; j->error.clear();
             if (!save_locked()) { j->state = previous_state; j->attempt_id = previous_attempt; j->error = previous_error; _paused.store(true); return; }
-            _queue.erase(_queue.begin() + (ptrdiff_t)idx); _leases[p.planned_device] = j->job_id;
+            _queue.erase(_queue.begin() + (ptrdiff_t)idx); if (uses_device(p.phase)) _leases[p.planned_device] = j->job_id;
             queue_event_locked(*j); att = std::move(candidate); att->id = j->attempt_id; att->job_id = j->job_id; att->phase_index = j->current_phase; _active[j->job_id] = att; break;
         }
     }
@@ -1766,6 +2001,8 @@ void JobScheduler::supervisor_main(std::shared_ptr<Attempt> att) {
     request.result_path = res_path.u8string();
     request.args = phase.args;
     request.payload = phase.payload;
+    request.expected_outputs = phase.expected_outputs;
+    request.dataset_record = phase.dataset_record;
     try {
         if (completed_prep) bind_prep_masks(request.args, prep_outputs);
         app::worker::validate_request(request);
@@ -1863,6 +2100,8 @@ void JobScheduler::supervisor_main(std::shared_ptr<Attempt> att) {
                     saved.output = result.sparse_path;
                     saved.outputs.push_back(result.sparse_path);
                 }
+                for (const std::string& output : phase.expected_outputs)
+                    append_unique(saved.outputs, output);
                 job.completed_prefix =
                     std::max(job.completed_prefix, att->phase_index + 1);
                 job.current_phase = att->phase_index + 1;

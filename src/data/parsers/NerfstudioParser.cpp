@@ -87,23 +87,7 @@ struct PlyElement {
         for (const auto& p : props) s += ply_type_size(p.type);
         return s;
     }
-    int find(const char* n) const {
-        for (size_t i = 0; i < props.size(); i++)
-            if (props[i].name == n) return (int)i;
-        return -1;
-    }
 };
-
-std::string read_header_line(FILE* f, const std::string& path) {
-    std::string line;
-    for (;;) {
-        int c = std::fgetc(f);
-        if (c == EOF) throw std::runtime_error("PLY: truncated header in " + path);
-        if (c == '\n') break;
-        if (c != '\r') line += (char)c;
-    }
-    return line;
-}
 
 std::vector<std::string> split_ws(const std::string& s) {
     std::vector<std::string> out;
@@ -121,25 +105,26 @@ std::vector<std::string> split_ws(const std::string& s) {
 }  // namespace
 
 
-ColmapPoints3D read_ply_points(const std::string& path) {
-    const fs::path io_path =
-        spirula::NativeFilesystemPath(fs::path(path));
-#ifdef _WIN32
-    FILE* f = ::_wfopen(io_path.c_str(), L"rb");
-#else
-    FILE* f = std::fopen(io_path.c_str(), "rb");
-#endif
-    if (!f) throw std::runtime_error("PLY: cannot open " + path);
-    struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+PlyVertexReader::PlyVertexReader(std::string bytes, std::string what)
+    : bytes_(std::move(bytes)), what_(std::move(what)) {
+    size_t pos = 0;
+    auto header_line = [&]() {
+        size_t nl = bytes_.find('\n', pos);
+        if (nl == std::string::npos)
+            throw std::runtime_error("PLY: truncated header in " + what_);
+        std::string line = bytes_.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos = nl + 1;
+        return line;
+    };
 
     // ---- Header ------------------------------------------------------------
-    if (read_header_line(f, path) != "ply")
-        throw std::runtime_error("PLY: missing magic in " + path);
+    if (header_line() != "ply")
+        throw std::runtime_error("PLY: missing magic in " + what_);
     bool binary = false;
     std::vector<PlyElement> elements;
     for (;;) {
-        std::string line = read_header_line(f, path);
-        auto tok = split_ws(line);
+        auto tok = split_ws(header_line());
         if (tok.empty()) continue;
         if (tok[0] == "comment" || tok[0] == "obj_info") continue;
         if (tok[0] == "format") {
@@ -168,110 +153,142 @@ ColmapPoints3D read_ply_points(const std::string& path) {
         }
     }
 
-    // ---- Slurp the data section once ----------------------------------------
-    // Buffering the data section avoids slow per-scalar stdio, especially in
-    // Emscripten's virtual filesystem.
-    long data_off = std::ftell(f);
-    std::fseek(f, 0, SEEK_END);
-    long fsize = std::ftell(f);
-    std::fseek(f, data_off, SEEK_SET);
-    std::string buf;
-    buf.resize((size_t)(fsize > data_off ? fsize - data_off : 0));
-    if (!buf.empty() && std::fread(&buf[0], 1, buf.size(), f) != buf.size())
-        throw std::runtime_error("PLY: cannot read " + path);
-    const char* p = buf.data();
-    const char* end = buf.data() + buf.size();
 
     // ---- Locate the vertex element ------------------------------------------
-    ColmapPoints3D pts;
+    const char* p = bytes_.data() + pos;
+    const char* end = bytes_.data() + bytes_.size();
     for (const auto& el : elements) {
         if (el.name != "vertex") {
             // Skip a preceding element; only possible with fixed-size props.
             if (el.has_list)
                 throw std::runtime_error(
-                    "PLY: list property before vertex element not supported in " + path);
+                    "PLY: list property before vertex element not supported in " + what_);
             if (binary) {
                 const size_t stride = el.stride();
                 if (!stride || static_cast<uint64_t>(el.count) >
                                    static_cast<size_t>(end - p) / stride)
-                    throw std::runtime_error("PLY: truncated " + path);
+                    throw std::runtime_error("PLY: truncated " + what_);
                 p += static_cast<size_t>(el.count) * stride;
             } else {
                 for (int64_t i = 0; i < el.count; i++) {
                     const char* nl = (const char*)std::memchr(p, '\n', end - p);
-                    if (!nl) throw std::runtime_error("PLY: truncated " + path);
+                    if (!nl) throw std::runtime_error("PLY: truncated " + what_);
                     p = nl + 1;
                 }
             }
             continue;
         }
         if (el.has_list)
-            throw std::runtime_error("PLY: list property in vertex element of " + path);
-        int ix = el.find("x"), iy = el.find("y"), iz = el.find("z");
-        int ir = el.find("red"), ig = el.find("green"), ib = el.find("blue");
-        if (ix < 0 || iy < 0 || iz < 0)
-            throw std::runtime_error("PLY: vertex element missing x/y/z in " + path);
-        if (ir < 0 || ig < 0 || ib < 0)
-            throw std::runtime_error("PLY: vertex element missing red/green/blue in " + path);
-
-        const size_t nprops = el.props.size();
-        std::vector<size_t> offsets(nprops);
-        size_t off = 0;
-        for (size_t i = 0; i < nprops; i++) {
-            offsets[i] = off;
-            off += ply_type_size(el.props[i].type);
+            throw std::runtime_error("PLY: list property in vertex element of " + what_);
+        const size_t min_row = binary ? el.stride() : el.props.size();
+        if (!min_row || static_cast<uint64_t>(el.count) >
+                            static_cast<size_t>(end - p) / min_row)
+            throw std::runtime_error("PLY: truncated " + what_);
+        binary_ = binary;
+        count_ = el.count;
+        data_ = (size_t)(p - bytes_.data());
+        for (const PlyProp& prop : el.props) {
+            names_.push_back(prop.name);
+            types_.push_back((uint8_t)prop.type);
         }
-        const size_t stride = off;
-        const size_t remaining = static_cast<size_t>(end - p);
-        const size_t min_row = binary ? stride : nprops;
-        if (!min_row || static_cast<uint64_t>(el.count) > remaining / min_row ||
-            static_cast<uint64_t>(el.count) > pts.xyz.max_size() / 3 ||
-            static_cast<uint64_t>(el.count) > pts.rgb.max_size() / 3)
-            throw std::runtime_error("PLY: truncated " + path);
-
-        // Colors stored as float/double are 0..1; integer types pass through.
-        auto to_u8 = [&](double v, PlyType t) -> uint8_t {
-            if (t == PlyType::F32 || t == PlyType::F64) v *= 255.0;
-            return (uint8_t)std::min(std::max(v, 0.0), 255.0);
-        };
-
-        pts.xyz.resize(static_cast<size_t>(el.count) * 3);
-        pts.rgb.resize(static_cast<size_t>(el.count) * 3);
-        if (binary) {
-            for (int64_t i = 0; i < el.count; i++) {
-                const uint8_t* row = (const uint8_t*)p + (size_t)i * stride;
-                pts.xyz[i*3 + 0] = ply_read_scalar(row + offsets[ix], el.props[ix].type);
-                pts.xyz[i*3 + 1] = ply_read_scalar(row + offsets[iy], el.props[iy].type);
-                pts.xyz[i*3 + 2] = ply_read_scalar(row + offsets[iz], el.props[iz].type);
-                pts.rgb[i*3 + 0] = to_u8(ply_read_scalar(row + offsets[ir], el.props[ir].type), el.props[ir].type);
-                pts.rgb[i*3 + 1] = to_u8(ply_read_scalar(row + offsets[ig], el.props[ig].type), el.props[ig].type);
-                pts.rgb[i*3 + 2] = to_u8(ply_read_scalar(row + offsets[ib], el.props[ib].type), el.props[ib].type);
-            }
-        } else {
-            // strtod-walk: no per-row line/token allocations. strtod skips
-            // leading whitespace (including newlines), so rows self-delimit.
-            std::vector<double> vals(nprops);
-            for (int64_t i = 0; i < el.count; i++) {
-                for (size_t k = 0; k < nprops; k++) {
-                    char* q;
-                    vals[k] = fast_strtod(p, &q);
-                    if (q == p)
-                        throw std::runtime_error("PLY: short ascii row in " + path);
-                    p = q;
-                }
-                pts.xyz[i*3 + 0] = vals[ix];
-                pts.xyz[i*3 + 1] = vals[iy];
-                pts.xyz[i*3 + 2] = vals[iz];
-                pts.rgb[i*3 + 0] = to_u8(vals[ir], el.props[ir].type);
-                pts.rgb[i*3 + 1] = to_u8(vals[ig], el.props[ig].type);
-                pts.rgb[i*3 + 2] = to_u8(vals[ib], el.props[ib].type);
-            }
-        }
-        if (pts.num() == 0)
-            throw std::runtime_error("PLY: no points in " + path);
-        return pts;
+        return;
     }
-    throw std::runtime_error("PLY: no vertex element in " + path);
+    throw std::runtime_error("PLY: no vertex element in " + what_);
+}
+
+int PlyVertexReader::column(const char* name) const {
+    for (size_t i = 0; i < names_.size(); i++)
+        if (names_[i] == name) return (int)i;
+    return -1;
+}
+
+bool PlyVertexReader::is_float(int column) const {
+    const PlyType t = (PlyType)types_.at(column);
+    return t == PlyType::F32 || t == PlyType::F64;
+}
+
+void PlyVertexReader::each(const std::vector<int>& cols,
+                           const std::function<void(const double*)>& row) const {
+    const size_t nprops = names_.size();
+    std::vector<size_t> offsets(nprops);
+    size_t stride = 0;
+    for (size_t i = 0; i < nprops; i++) {
+        offsets[i] = stride;
+        stride += ply_type_size((PlyType)types_[i]);
+    }
+    std::vector<double> v(cols.size());
+    const char* p = bytes_.data() + data_;
+    if (binary_) {
+        for (int64_t i = 0; i < count_; i++) {
+            const uint8_t* r = (const uint8_t*)p + (size_t)i * stride;
+            for (size_t k = 0; k < cols.size(); k++)
+                v[k] = ply_read_scalar(r + offsets[cols[k]], (PlyType)types_[cols[k]]);
+            row(v.data());
+        }
+        return;
+    }
+    // strtod-walk: no per-row line/token allocations. strtod skips leading
+    // whitespace (including newlines), so rows self-delimit.
+    std::vector<double> vals(nprops);
+    for (int64_t i = 0; i < count_; i++) {
+        for (size_t k = 0; k < nprops; k++) {
+            char* q;
+            vals[k] = fast_strtod(p, &q);
+            if (q == p) throw std::runtime_error("PLY: short ascii row in " + what_);
+            p = q;
+        }
+        for (size_t k = 0; k < cols.size(); k++) v[k] = vals[cols[k]];
+        row(v.data());
+    }
+}
+
+
+ColmapPoints3D read_ply_points(const std::string& path) {
+    // One read of the whole file: per-row stdio (worse still under
+    // Emscripten's virtual FS) made large ascii clouds take tens of seconds.
+    const fs::path io_path = spirula::NativeFilesystemPath(fs::path(path));
+#ifdef _WIN32
+    FILE* f = ::_wfopen(io_path.c_str(), L"rb");
+#else
+    FILE* f = std::fopen(io_path.c_str(), "rb");
+#endif
+    if (!f) throw std::runtime_error("PLY: cannot open " + path);
+    std::string bytes;
+    {
+        struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+        std::fseek(f, 0, SEEK_END);
+        long fsize = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        bytes.resize((size_t)(fsize > 0 ? fsize : 0));
+        if (!bytes.empty() && std::fread(&bytes[0], 1, bytes.size(), f) != bytes.size())
+            throw std::runtime_error("PLY: cannot read " + path);
+    }
+    PlyVertexReader ply(std::move(bytes), path);
+
+    int ix = ply.column("x"), iy = ply.column("y"), iz = ply.column("z");
+    int ir = ply.column("red"), ig = ply.column("green"), ib = ply.column("blue");
+    if (ix < 0 || iy < 0 || iz < 0)
+        throw std::runtime_error("PLY: vertex element missing x/y/z in " + path);
+    if (ir < 0 || ig < 0 || ib < 0)
+        throw std::runtime_error("PLY: vertex element missing red/green/blue in " + path);
+
+    // Colors stored as float/double are 0..1; integer types pass through.
+    const double rgb_scale[3] = {ply.is_float(ir) ? 255.0 : 1.0,
+                                 ply.is_float(ig) ? 255.0 : 1.0,
+                                 ply.is_float(ib) ? 255.0 : 1.0};
+    ColmapPoints3D pts;
+    pts.xyz.resize(ply.count() * 3);
+    pts.rgb.resize(ply.count() * 3);
+    int64_t i = 0;
+    ply.each({ix, iy, iz, ir, ig, ib}, [&](const double* v) {
+        for (int k = 0; k < 3; k++) {
+            pts.xyz[i*3 + k] = v[k];
+            pts.rgb[i*3 + k] =
+                (uint8_t)std::min(std::max(v[3 + k] * rgb_scale[k], 0.0), 255.0);
+        }
+        i++;
+    });
+    return pts;
 }
 
 
@@ -412,15 +429,6 @@ void invert3x3d(const double m[3][3], double out[3][3]) {
     out[2][0] = (d*i - e*h)*inv; out[2][1] = (b*h - a*i)*inv; out[2][2] = (a*e - b*d)*inv;
 }
 
-// Path of `file_path` relative to the configured image dir (for aux-buffer
-// probing); falls back to the full relative path when not under image_dir.
-std::string rel_to_image_dir(const std::string& file_path, const std::string& image_dir) {
-    std::string prefix = image_dir;
-    if (!prefix.empty() && prefix.back() != '/') prefix += '/';
-    if (file_path.rfind(prefix, 0) == 0) return file_path.substr(prefix.size());
-    return file_path;
-}
-
 }  // namespace
 
 
@@ -433,7 +441,12 @@ ParsedDataset parse_nerfstudio_dataset(const std::string& dataset_dir,
         throw std::runtime_error("NerfstudioParser: " + transforms_path.string() +
                                  " does not exist");
     JsonValue meta = json_parse_file(transforms_path.string());
-    return parse_nerfstudio_meta(meta, root.string(), cfg);
+    ParsedDataset ds = parse_nerfstudio_meta(meta, root.string(), cfg);
+    dsparse::read_gauge(root.string(), ds);
+    std::error_code ec;
+    ds.edited_in_place = fs::exists(
+        spirula::NativeFilesystemPath(transforms_path.string() + ".orig"), ec);
+    return ds;
 }
 
 // Shared back-end: consumes an already-built transforms.json-shaped meta.
@@ -441,15 +454,16 @@ ParsedDataset parse_nerfstudio_dataset(const std::string& dataset_dir,
 // _parser_metashape_data -> _parse_nerfstudio_data(transforms[0]).
 ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
                                     const std::string& dataset_dir,
-                                    const DatasetParserConfig& cfg) {
-    fs::path root =
+                                    const DatasetParserConfig& cfg,
+                                    const ColmapPoints3D* given_points) {
+    const fs::path root =
         spirula::LogicalFilesystemPath(fs::path(dataset_dir));
     const JsonValue* jframes = meta.find("frames");
     if (!jframes || !jframes->is_array() || jframes->arr.empty())
         throw std::runtime_error("NerfstudioParser: no frames in transforms.json");
 
     // ---- Collect frames; skip .webp / missing files ---------------------
-    struct Frame { const JsonValue* j; std::string file_path; std::string abs; };
+    struct Frame { const JsonValue* j; std::string file_path, abs, sort_key; };
     std::vector<Frame> frames;
     for (const JsonValue& fr : jframes->arr) {
         const JsonValue* fp = fr.find("file_path");
@@ -461,7 +475,8 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
                                                {file_path}).c_str());
             continue;
         }
-        fs::path abs = spirula::LogicalFilesystemPath(root / file_path);
+        const fs::path abs = spirula::LogicalFilesystemPath(
+            (root / file_path).lexically_normal());
         if (cfg.require_image_files &&
             !fs::exists(spirula::NativeFilesystemPath(abs))) {
             std::fprintf(stderr, "%s %s\n", dmsg::word_warning.get(),
@@ -469,12 +484,12 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
                                                {file_path}).c_str());
             continue;
         }
-        frames.push_back({&fr, file_path, abs.string()});
+        frames.push_back({&fr, file_path, abs.string(), abs.generic_string()});
     }
     if (frames.empty())
         throw std::runtime_error("NerfstudioParser: no usable frames");
     std::sort(frames.begin(), frames.end(),
-              [](const Frame& a, const Frame& b) { return a.abs < b.abs; });
+              [](const Frame& a, const Frame& b) { return a.sort_key < b.sort_key; });
 
     // ---- All-frame c2w -------------------------------------------------------
     auto read_c2w = [](const JsonValue& fr, double* out12) {
@@ -514,7 +529,11 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
 
     // ---- Seed points ------------------------------------------------------
     ColmapPoints3D points;
-    {
+    if (!cfg.seed_pointcloud.empty()) {
+        points = dsparse::read_seed_pointcloud(dataset_dir, cfg.seed_pointcloud);
+    } else if (given_points) {
+        points = *given_points;
+    } else {
         std::string ply_rel;
         if (const JsonValue* v = meta.find("ply_file_path")) ply_rel = v->as_string();
         else {
@@ -524,23 +543,15 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
                     break;
                 }
         }
-        if (ply_rel.empty()) {
-            // Lenient (viewer) mode: a transforms.json with no point cloud
-            // still yields camera poses / frustums. The trainer requires the
-            // seed cloud.
-            if (cfg.require_image_files)
-                throw std::runtime_error(
-                    "NerfstudioParser: no initial point cloud found (ply_file_path / "
-                    "sparse_pc.ply / pointcloud.ply)");
-        } else if (cfg.require_image_files ||
-                   fs::exists(spirula::NativeFilesystemPath(root / ply_rel))) {
+        // No cloud at all is poses alone, which the trainer seeds at random
+        // (--random-init). A named file that is missing is still an error.
+        if (!ply_rel.empty() &&
+            (cfg.require_image_files ||
+             fs::exists(spirula::NativeFilesystemPath(root / ply_rel))))
             points = read_ply_points((root / ply_rel).string());
-        }
     }
 
-    // ---- applied_transform inverse (train_frame="points" branch): poses and
-    // points go back to the ORIGINAL (pre-applied_transform) frame, which is
-    // where the centre is taken. -------------------------------------------
+    // Scene centering is measured in the frame before applied_transform.
     double A[3][3] = {{1,0,0},{0,1,0},{0,0,1}}, b[3] = {0, 0, 0};
     bool applied = false;
     if (const JsonValue* at = meta.find("applied_transform")) {
@@ -581,9 +592,8 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
     // ---- Centering, over ALL post-outlier frames and every point, still in
     // double. The same shift is A @ center + b in the transforms.json frame,
     // after which the map between the two frames is A alone. ----------------
-    const dsparse::CenterMode center_mode = dsparse::center_mode_from_name(cfg.center_mode);
-    const std::array<double, 3> center = dsparse::scene_center(
-        center_mode, c2w_world.data(), n_all, points.xyz.data(), points.num());
+    const auto [center_mode, center] =
+        dsparse::parse_center(cfg, c2w_world.data(), n_all, points);
     double center_json[3];
     for (int r = 0; r < 3; r++)
         center_json[r] = A[r][0]*center[0] + A[r][1]*center[1] + A[r][2]*center[2] + b[r];
@@ -631,6 +641,10 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
     ds.num_cameras = N;
     ds.train_frame_scale = (float)(scale_factor != 0.0 ? 1.0 / scale_factor : 1.0);
     ds.center = center;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) ds.raw_to_file[r * 4 + c] = A[r][c];
+        ds.raw_to_file[r * 4 + 3] = b[r];
+    }
     ds.center_mode = dsparse::kCenterModeNames[(int)center_mode];
     ds.points = std::move(points);
     ds.c2w.resize(N * 12);
@@ -788,19 +802,20 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
         // probing as fallback (_add_auxiliary_buffers). Unlike the Python
         // parser (which requires all-or-none), per-image absence is allowed
         // -- the C++ DataManager's convention ("" = none for this image).
-        std::string rel = rel_to_image_dir(F.file_path, cfg.image_dir);
+        std::string rel = dsparse::relative_under(F.abs, (root / cfg.image_dir).string());
+        if (rel.empty()) rel = dsparse::relative_under(F.abs, root.string());
         if (const JsonValue* v = fr.find("mask_path"))
-            mask_files[j] = (root / v->as_string()).string();
+            mask_files[j] = (root / v->as_string()).lexically_normal().string();
         else
             mask_files[j] = dsparse::find_aux_file(
                 (root / cfg.mask_dir).string(), rel, "mask");
         if (const JsonValue* v = fr.find("depth_file_path"))
-            depth_files[j] = (root / v->as_string()).string();
+            depth_files[j] = (root / v->as_string()).lexically_normal().string();
         else
             depth_files[j] = dsparse::find_aux_file(
                 (root / cfg.depth_dir).string(), rel, "depth");
         if (const JsonValue* v = fr.find("normal_file_path"))
-            normal_files[j] = (root / v->as_string()).string();
+            normal_files[j] = (root / v->as_string()).lexically_normal().string();
         else
             normal_files[j] = dsparse::find_aux_file(
                 (root / cfg.normal_dir).string(), rel, "normal");

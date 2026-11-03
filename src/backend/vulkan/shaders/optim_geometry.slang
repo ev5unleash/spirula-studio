@@ -9,6 +9,7 @@
 //
 // Barriers only exist in the kNonShQuant reduces, which every thread
 // reaches (`inside` masks work, never control flow around a reduce).
+#include "shaders/projective_depth.slang"
 #define CudaDeviceExport ForceInline
 #include "shaders/per_splat_losses.slang"
 #include "shaders/pixel_wise.slang"
@@ -16,6 +17,7 @@
 #undef CudaDeviceExport
 #include "optim_quant.slang"
 #include "screen_size_hinge.slang"
+#include "visit.slang"
 
 [SpecializationConstant]
 const int kScaleAgnostic = 0;
@@ -59,6 +61,7 @@ struct OptimGeoParams {
     float* radii;          // (kScaleAgnostic)
     float* densify_score;  // optional output (has_densify_score)
     int* steps;            // per-splat steps (has_steps)
+    uint* visit_counters;  // per-splat render counters (has_visit)
     // block-wise 16-bit quantized gradients (kGqMask; bound per 256 splats)
     uint* gq_means_packed;
     float2* gq_means_bounds;
@@ -82,6 +85,12 @@ struct OptimGeoParams {
     float4* nq_opacities_bounds;
     float4* nq_dc_bounds;
     // learning rates + regularizer weights (already divided by N host-side)
+    float4* depth_states;
+    float* depth_information;
+    float4* depth_centers;
+    int* depth_cameras;
+    float depth_lr, depth_angular_lr;
+    uint has_depth, depth_photo, depth_relative, depth_pad;
     float lr_means;
     float lr_quats;
     float lr_scales;
@@ -105,6 +114,8 @@ struct OptimGeoParams {
     uint32_t has_densify_score;
     uint32_t numel;
     uint32_t wgs_per_row;
+    uint32_t has_visit;
+    uint32_t skip_unrendered_reg;
     uint32_t _pad0;
 };
 
@@ -157,6 +168,7 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
     float4 nq_mm_mean = float4(1e30f, -1e30f, 1e30f, -1e30f);
     float4 nq_mm_dc = float4(1e30f, -1e30f, 1e30f, -1e30f);
 
+    bool regularize = true;
     if (inside) {
         float step = float(p.has_steps != 0 ? p.steps[gid] : p.scalar_step);
         float ibc1 = 1.0f / (1.0f - pow(kGeoBeta1, step));
@@ -198,6 +210,15 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
         _geo_grad_read<1>((kGqMask & 8) != 0, p.gq_opac_packed,
                           p.gq_opac_bounds, p.v_opacities, block_id, gid,
                           gd_opac);
+        bool rendered = gd_opac[0] != 0.0f;
+        if (p.has_visit != 0)
+            p.visit_counters[gid] = visit_step(p.visit_counters[gid], rendered);
+        regularize = !(p.skip_unrendered_reg != 0 && !rendered);
+        if (!regularize) {
+            v_scale = float3(0.0f);
+            v_quat = float4(0.0f);
+            v_opac = 0.0f;
+        }
         v_scale += p.grad_scale * float3(gd_scale[0], gd_scale[1],
                                          gd_scale[2]);
         v_quat += p.grad_scale * float4(gd_quat[0], gd_quat[1], gd_quat[2],
@@ -224,7 +245,7 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
             oq_state_read<3>(kNonShQuant != 0, p.nq_scales_packed,
                              p.nq_scales_bounds, p.g1_scales, p.g2_scales,
                              block_id, gid, g1, g2);
-            v_scale += screen_size_hinge_grad(
+            if (regularize) v_scale += screen_size_hinge_grad(
                 p.radii[gid], p.max_screen_size, p.max_screen_size_penalty,
                 scale,
                 oq_sqrt3(float3(g2[0], g2[1], g2[2]) * ibc2) +
@@ -334,6 +355,22 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                 p.v_means[3 * gid + 1] = 0.0f;
                 p.v_means[3 * gid + 2] = 0.0f;
             }
+            float4 projective_state = float4(0);
+            float3 projective_anchor = float3(0), projective_camera = float3(0);
+            float projective_gradient = 0;
+            float3 data_scale_gradient = p.grad_scale*float3(gd_scale[0],gd_scale[1],gd_scale[2]);
+            bool projective_active = p.has_depth != 0 && p.radii[gid] > 0
+                && dot(v_mean,v_mean)+dot(data_scale_gradient,data_scale_gradient) > 0;
+            if (projective_active) {
+                projective_state = p.depth_states[gid];
+                projective_active = projective_state.x > 0;
+                if (projective_active) {
+                    projective_anchor = p.depth_centers[max(int(projective_state.x),1)-1].xyz;
+                    projective_camera = p.depth_centers[p.depth_cameras[0]].xyz;
+                    projective_gradient = projective_depth_gradient(projective_anchor,projective_camera,
+                        mean,v_mean,data_scale_gradient,p.depth_photo != 0);
+                }
+            }
             // densification score: ||dL/dmean_world|| * max post-exp world
             // scale (pre-update log scales).
             if (p.has_densify_score != 0) {
@@ -392,6 +429,17 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                     p.g2_means[3 * gid + i] = g2[i];
                 }
             }
+            if (projective_active) {
+                float3 updated_mean = new_mean;
+                float3 updated_scale = float3(p.scales[3*gid],p.scales[3*gid+1],p.scales[3*gid+2]);
+                projective_depth_update(projective_anchor,projective_camera,p.depth_lr,p.depth_angular_lr,
+                    p.depth_photo != 0,p.depth_relative != 0,projective_gradient,p.depth_information[gid],
+                    projective_state,updated_mean,updated_scale);
+                p.means[3*gid] = updated_mean.x; p.means[3*gid+1] = updated_mean.y; p.means[3*gid+2] = updated_mean.z;
+                p.scales[3*gid] = updated_scale.x; p.scales[3*gid+1] = updated_scale.y; p.scales[3*gid+2] = updated_scale.z;
+                p.depth_states[gid] = projective_state;
+            }
+
         }
 
         // update features_dc (only under kNonShQuant; the fp32 path keeps

@@ -546,7 +546,7 @@ std::optional<std::string> EncodeMessage(const wire::Message& message,
     return json;
 }
 
-bool SendMessage(TlsChannel& channel, const wire::Message& message,
+bool send_message(TlsChannel& channel, const wire::Message& message,
                  std::string* error = nullptr) {
     const auto encoded = EncodeMessage(message, UnixNowMs());
     if (!encoded) {
@@ -4708,7 +4708,7 @@ struct LeaderServer::Impl final {
             if (stopping.load(std::memory_order_acquire) ||
                 session->stopping.load(std::memory_order_acquire))
                 return false;
-            if (!SendMessage(channel, message)) return false;
+            if (!send_message(channel, message)) return false;
         }
         offered = true;
         return true;
@@ -4740,7 +4740,7 @@ struct LeaderServer::Impl final {
         if (stopping.load(std::memory_order_acquire) ||
             session->stopping.load(std::memory_order_acquire))
             return false;
-        return SendMessage(channel, message);
+        return send_message(channel, message);
     }
 
     bool ReplyFeatureDecision(TlsChannel& channel,
@@ -5278,7 +5278,7 @@ struct LeaderServer::Impl final {
             if (stopping.load(std::memory_order_acquire) ||
                 session->stopping.load(std::memory_order_acquire))
                 return false;
-            if (!SendMessage(channel, message)) return false;
+            if (!send_message(channel, message)) return false;
         }
         offered = true;
         return true;
@@ -5294,7 +5294,7 @@ struct LeaderServer::Impl final {
         if (stopping.load(std::memory_order_acquire) ||
             session->stopping.load(std::memory_order_acquire))
             return false;
-        return SendMessage(channel, message);
+        return send_message(channel, message);
     }
 
     bool ReplyPortableDecision(TlsChannel& channel,
@@ -5921,7 +5921,7 @@ struct LeaderServer::Impl final {
         if (stopping.load(std::memory_order_acquire) ||
             session->stopping.load(std::memory_order_acquire))
             return false;
-        if (!SendMessage(channel, message)) return false;
+        if (!send_message(channel, message)) return false;
         offered = true;
         return true;
     }
@@ -5936,7 +5936,7 @@ struct LeaderServer::Impl final {
         if (stopping.load(std::memory_order_acquire) ||
             session->stopping.load(std::memory_order_acquire))
             return false;
-        return SendMessage(channel, message);
+        return send_message(channel, message);
     }
 
     bool ReplyTrainingDecision(
@@ -6567,7 +6567,7 @@ struct LeaderServer::Impl final {
             return false;
         wire::Message response;
         response.payload = LeaderStatus();
-        return SendMessage(channel, response);
+        return send_message(channel, response);
     }
 
     bool ProcessStatus(TlsChannel& channel, const std::shared_ptr<Session>& session,

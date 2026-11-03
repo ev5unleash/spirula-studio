@@ -290,17 +290,36 @@ void _engine_bilagrid_tv_into(float* tv_buf3_device) {
     if (engine().bilagrid_normal.enabled) run(engine().bilagrid_normal, 2);
 }
 
-// Populate engine().bilagrid_cur_cam_indices from a host or device int32
-// tensor. Empty/null tensor -> leave it null (kernels fall back to identity).
-// Called by engine_bilagrid_forward / engine_ppisp_forward, and directly by
-// engine_train_step before the forwards.
 void _set_cur_cam_indices(TorchTensorView tv) {
-    if (std::get<0>(tv) == 0 || std::get<2>(tv).empty()) {
-        engine().bilagrid_cur_cam_indices = DeviceVector<int32_t>();
-    } else {
-        engine().bilagrid_cur_cam_indices = _hv_to_dv<int32_t>(
-            PoolSlot::EngBgCamIndices, tv);
+    auto& s = engine();
+    s.optim.projective_one_center = false;
+    s.optim.projective_center_id = -1;
+    if (std::get<0>(tv) == 0 || std::get<2>(tv).empty() || std::get<2>(tv)[0] <= 0) {
+        s.bilagrid_cur_cam_indices = DeviceVector<int32_t>();
+        return;
     }
+    s.bilagrid_cur_cam_indices = _hv_to_dv<int32_t>(PoolSlot::EngBgCamIndices,tv);
+    int64_t n = std::get<2>(tv)[0];
+    const auto& centers = s.projective_centers_host;
+    if (centers.empty()) { s.optim.projective_one_center = n == 1; return; }
+    const int32_t* indices = reinterpret_cast<const int32_t*>(std::get<0>(tv));
+    std::vector<int32_t> host;
+    if (_is_device_ptr(indices)) {
+        host.resize(n);
+        backend::memcpy_sync(host.data(),indices,n*sizeof(int32_t),backend::MemcpyKind::DeviceToHost);
+        indices = host.data();
+    }
+    int32_t first = indices[0];
+    if (first < 0 || (size_t)first >= centers.size()) return;
+    const float4 c = centers[first];
+    for (int64_t i = 1; i < n; ++i) {
+        int32_t id = indices[i];
+        if (id < 0 || (size_t)id >= centers.size()) return;
+        const float4 v = centers[id];
+        if (c.x != v.x || c.y != v.y || c.z != v.z) return;
+    }
+    s.optim.projective_one_center = true;
+    s.optim.projective_center_id = first;
 }
 
 // Apply bilagrid forward in-place for each enabled type for the current batch.
@@ -329,11 +348,16 @@ void engine_bilagrid_forward(TorchTensorView cam_indices) {
         // pre = current renders.rgb (pointer alias, no D2D copy). The bilagrid
         // kernels already accept distinct in/out pointers, so we read pre and
         // write into a fresh "post" buffer, then re-point engine state.
+        auto& fwd = engine().fwd;
         engine().bilagrid_rgb.fwd_pre = fwd_rgb_tensor;
-        DeviceTensor3D<float3> post_rgb;
-        post_rgb.resize(PoolSlot::EngBgRgbPost, C_batch, H, W);
-        const float* in_ptr  = (const float*)engine().bilagrid_rgb.fwd_pre.data_ptr();
-        float*       out_ptr = (float*)post_rgb.data_ptr();
+        engine().bilagrid_rgb.fwd_pre_fmt = fwd.rgb_fmt;
+        engine().bilagrid_rgb.fwd_pre_transient =
+            fwd_rgb_tensor.data_ptr() != nullptr &&
+            fwd_rgb_tensor.data_ptr() == engine().appearance.transient_post.data_ptr();
+        DeviceTensor3D<float3> post_rgb =
+            _engine_image(PoolSlot::EngBgRgbPost, C_batch, H, W, fwd.image_fmt);
+        const PixelPtr in_ptr(fwd_rgb_tensor.data_ptr(), fwd.rgb_fmt);
+        const PixelOut out_ptr(post_rgb.data_ptr(), fwd.image_fmt);
 
         int L = (int)engine().bilagrid_rgb.grids.size<1>();
         int gH = (int)engine().bilagrid_rgb.grids.size<2>();
@@ -358,6 +382,7 @@ void engine_bilagrid_forward(TorchTensorView cam_indices) {
                 kBilagridStream, cam_idx_dev);
         }
         fwd_rgb_tensor = post_rgb;
+        fwd.rgb_fmt = fwd.image_fmt;
     }
 
     // --- Depth (gt side) ---
@@ -507,7 +532,13 @@ void _engine_bilagrid_backward_hook(
         // v_render_rgb is the gradient w.r.t. POST-bilagrid rgb (what entered loss).
         // The backward overwrites it with the gradient w.r.t. PRE-bilagrid rgb.
         float* v_rgb_ptr = (float*)std::get<0>(v_render_rgb);
-        const float* rgb_pre_ptr = (const float*)engine().bilagrid_rgb.fwd_pre.data_ptr();
+        if (engine().bilagrid_rgb.fwd_pre_transient) {
+            pool_begin_phase(PoolPhase::ImageBwd);
+            engine().bilagrid_rgb.fwd_pre = _engine_appearance_replay();
+            engine().bilagrid_rgb.fwd_pre_transient = false;
+        }
+        const PixelPtr rgb_pre_ptr(engine().bilagrid_rgb.fwd_pre.data_ptr(),
+                                   engine().bilagrid_rgb.fwd_pre_fmt);
 
         const std::string& bg_type = engine().bilagrid_rgb.type;
         spirula::bilagrid::ContextKey bg_key_rgb{

@@ -10,6 +10,7 @@
 #include "app/gui/DatasetPreset.h"
 #include "app/gui/MeshPreset.h"
 #include "core/SourcePath.h"
+#include "dense/ConfigFields.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -79,9 +80,11 @@ static void test_dataset_preset() {
     s.use_found_masks = false;
     s.border_enable = true;
     s.mask_model_id = "sam2.1_hiera_large";
+    s.mask_detector_id = "gdino-base";
+    s.frame_shapes = "selfie stick";
 
     s.sfm.prep.resume = false;
-    s.sfm.prep.photo_import = gui::PhotoImport::Move;
+    s.sfm.prep.photo_import = app::PhotoImport::Move;
     s.sfm.prep.flip_found_masks = true;
     s.sfm.prep.selection.video_fps = 5.5f;
     s.sfm.prep.selection.adaptive = true;
@@ -89,6 +92,12 @@ static void test_dataset_preset() {
     s.sfm.prep.selection.sharp_window = 7;
     s.sfm.prep.selection.minimum_sharpness = 23.5f;
     s.sfm.prep.selection.rescue_frames = 6;
+    s.sfm.prep.skip_blurry = true;
+    s.sfm.prep.blur_px = 12.5f;
+    s.sfm.prep.blur_neighbour = false;
+    s.sfm.prep.similar_bits = 9;
+    s.sfm.prep.blur_review = true;
+    s.sfm.prep.keep_skipped = false;
     s.sfm.prep.selection.sync_tracks = false;
     s.sfm.prep.selection.max_frames = 1234;
     s.sfm.prep.auto_rotate = false;
@@ -100,24 +109,48 @@ static void test_dataset_preset() {
 
     s.sfm.image_gamut = "Display P3";
     s.sfm.image_is_linear = true;
+    s.sfm.image_exposure = "auto";
     s.sfm.point_color_in_image_space = true;
 
     s.sfm.prep.mask_enable = true;
     s.sfm.mask_features = false;
     s.mask.prompt = "people; cars";
     s.mask.negative_prompt = "statue";
+    s.mask.feature_prompt = "sky; cloud";
     s.mask.keep_subject = true;
     s.mask.dilate_ratio = 0.25f;
     s.mask.shrink_ratio = 0.125f;
     s.mask.max_image_size = 1024;
     s.mask.threshold = 0.75f;
     s.mask.nms = 0.4f;
+    s.mask.box_threshold = 0.45f;
     s.sfm.prep.mask_memory = true;
     s.sfm.prep.mask_detect_every = 4;
     s.sfm.prep.mask_memory_frames = 5;
-    s.sfm.prep.force_external_masking = true;
 
     s.sfm.geometry.enable = true;
+    s.sfm.dense.enable = true;
+    s.sfm.dense.use_for_training = false;
+    s.sfm.dense.log_performance = true;
+    s.sfm.dense.config.apply_preset("fast");
+    s.sfm.dense.config.pairs.reference_coverage = 7;
+    s.sfm.dense.config.geometry.min_source_images = 2;
+    s.sfm.dense.config.min_overlap = 0.73;
+    s.sfm.dense.config.match.memory_budget_bytes = 3456789012ull;
+    s.sfm.dense.config.match.precision = spirula::roma::InferencePrecision::Mixed;
+    s.sfm.dense.config.use_masks = false;
+    s.sfm.dense.config.sparse_face_pairs = false;
+    s.sfm.dense.config.matching_space = "source";
+    s.sfm.dense.config.reference_fraction = 0.63;
+    s.sfm.dense.config.samples_per_reference = 12345;
+    s.sfm.dense.config.sampling_seed = 72;
+    s.sfm.dense.config.source_reprojection_error = 0.075;
+    s.sfm.dense.config.two_image_points = "auto";
+    s.sfm.dense.config.free_space_test = false;
+    s.sfm.dense.config.far_isolated = false;
+    s.sfm.dense.config.reprojection_check = true;
+    s.sfm.dense.config.max_depth_error_per_cell = 0.05;
+    s.sfm.dense.config.max_baseline = 0;
     s.sfm.geometry.model = "moge2-vitl";
     s.sfm.geometry.max_size = 800;
     s.sfm.geometry.num_tokens = 2400;
@@ -127,6 +160,7 @@ static void test_dataset_preset() {
     s.sfm.geometry.jpeg_quality = 80;
     s.sfm.geometry.depth_mm = true;
     s.sfm.geometry.ray_depth = 1;
+    s.sfm.geometry.face_res = 1;
     s.sfm.geometry.split = 2;
     s.sfm.geometry.overwrite = true;
 
@@ -136,6 +170,7 @@ static void test_dataset_preset() {
     s.sfm.camera_mode = 2;
     s.sfm.pairs = 3;
     s.sfm.overlap = 25;
+    s.sfm.prefilter_sequential = true;
     s.sfm.loop_closure = false;
     s.sfm.init_focal_px = 1500.0f;
     s.sfm.init_distortion = "0.1,0.02";
@@ -145,10 +180,11 @@ static void test_dataset_preset() {
     s.sfm.max_features = 8192;
     s.sfm.max_image_size = 2000;
     s.sfm.mapper = 1;
-    s.sfm.features = 1;
+    s.sfm.features = (int)std::size(gui::kSfmFeatures) - 1;
     s.sfm.matcher = 1;
     s.sfm.metric_gps = 2;
     s.sfm.sensor_gauge = 1;
+    s.sfm.exif_attitude = 1;
     s.sfm.keep_intermediate = false;
     s.sfm.ba_cpu = true;
     s.sfm.subprocess = true;
@@ -194,9 +230,12 @@ static void test_dataset_preset() {
     CHECK_EQ(b.use_found_masks, s.use_found_masks);
     CHECK_EQ(b.border_enable, s.border_enable);
     CHECK_EQ(b.mask_model_id, s.mask_model_id);
+    CHECK_EQ(b.mask_detector_id, s.mask_detector_id);
+    CHECK_EQ(b.frame_shapes, s.frame_shapes);
 
     CHECK_EQ(b.sfm.prep.resume, s.sfm.prep.resume);
     CHECK(b.sfm.prep.photo_import == s.sfm.prep.photo_import);
+    CHECK_EQ(b.sfm.prep.flip_found_masks, s.sfm.prep.flip_found_masks);
     CHECK_EQ(b.sfm.prep.selection.video_fps, s.sfm.prep.selection.video_fps);
     CHECK_EQ(b.sfm.prep.selection.adaptive, s.sfm.prep.selection.adaptive);
     CHECK_EQ(b.sfm.prep.selection.adaptive_range, s.sfm.prep.selection.adaptive_range);
@@ -204,6 +243,12 @@ static void test_dataset_preset() {
     CHECK_EQ(b.sfm.prep.selection.minimum_sharpness,
              s.sfm.prep.selection.minimum_sharpness);
     CHECK_EQ(b.sfm.prep.selection.rescue_frames, s.sfm.prep.selection.rescue_frames);
+    CHECK_EQ(b.sfm.prep.skip_blurry, s.sfm.prep.skip_blurry);
+    CHECK_EQ(b.sfm.prep.blur_px, s.sfm.prep.blur_px);
+    CHECK_EQ(b.sfm.prep.blur_neighbour, s.sfm.prep.blur_neighbour);
+    CHECK_EQ(b.sfm.prep.similar_bits, s.sfm.prep.similar_bits);
+    CHECK_EQ(b.sfm.prep.blur_review, s.sfm.prep.blur_review);
+    CHECK_EQ(b.sfm.prep.keep_skipped, s.sfm.prep.keep_skipped);
     CHECK_EQ(b.sfm.prep.selection.sync_tracks, s.sfm.prep.selection.sync_tracks);
     CHECK_EQ(b.sfm.prep.selection.max_frames, s.sfm.prep.selection.max_frames);
     CHECK_EQ(b.sfm.prep.auto_rotate, s.sfm.prep.auto_rotate);
@@ -216,24 +261,31 @@ static void test_dataset_preset() {
 
     CHECK_EQ(b.sfm.image_gamut, s.sfm.image_gamut);
     CHECK(b.sfm.image_is_linear == s.sfm.image_is_linear);
+    CHECK(b.sfm.image_exposure == s.sfm.image_exposure);
     CHECK_EQ(b.sfm.point_color_in_image_space, s.sfm.point_color_in_image_space);
 
     CHECK_EQ(b.sfm.prep.mask_enable, s.sfm.prep.mask_enable);
     CHECK_EQ(b.sfm.mask_features, s.sfm.mask_features);
     CHECK_EQ(b.mask.prompt, s.mask.prompt);
     CHECK_EQ(b.mask.negative_prompt, s.mask.negative_prompt);
+    CHECK_EQ(b.mask.feature_prompt, s.mask.feature_prompt);
     CHECK_EQ(b.mask.keep_subject, s.mask.keep_subject);
     CHECK_EQ(b.mask.dilate_ratio, s.mask.dilate_ratio);
     CHECK_EQ(b.mask.shrink_ratio, s.mask.shrink_ratio);
     CHECK_EQ(b.mask.max_image_size, s.mask.max_image_size);
     CHECK_EQ(b.mask.threshold, s.mask.threshold);
     CHECK_EQ(b.mask.nms, s.mask.nms);
+    CHECK_EQ(b.mask.box_threshold, s.mask.box_threshold);
     CHECK_EQ(b.sfm.prep.mask_memory, s.sfm.prep.mask_memory);
     CHECK_EQ(b.sfm.prep.mask_detect_every, s.sfm.prep.mask_detect_every);
     CHECK_EQ(b.sfm.prep.mask_memory_frames, s.sfm.prep.mask_memory_frames);
-    CHECK_EQ(b.sfm.prep.force_external_masking, s.sfm.prep.force_external_masking);
 
     CHECK_EQ(b.sfm.geometry.enable, s.sfm.geometry.enable);
+    CHECK_EQ(b.sfm.dense.enable, s.sfm.dense.enable);
+    CHECK_EQ(b.sfm.dense.use_for_training, s.sfm.dense.use_for_training);
+    CHECK_EQ(b.sfm.dense.log_performance, s.sfm.dense.log_performance);
+    CHECK_EQ(spirula::dense::config_json(b.sfm.dense.config), spirula::dense::config_json(s.sfm.dense.config));
+    CHECK_EQ(spirula::dense::config_json(b.colmap.dense.config), spirula::dense::config_json(s.sfm.dense.config));
     CHECK_EQ(b.sfm.geometry.model, s.sfm.geometry.model);
     CHECK_EQ(b.sfm.geometry.max_size, s.sfm.geometry.max_size);
     CHECK_EQ(b.sfm.geometry.num_tokens, s.sfm.geometry.num_tokens);
@@ -243,6 +295,7 @@ static void test_dataset_preset() {
     CHECK_EQ(b.sfm.geometry.jpeg_quality, s.sfm.geometry.jpeg_quality);
     CHECK_EQ(b.sfm.geometry.depth_mm, s.sfm.geometry.depth_mm);
     CHECK_EQ(b.sfm.geometry.ray_depth, s.sfm.geometry.ray_depth);
+    CHECK_EQ(b.sfm.geometry.face_res, s.sfm.geometry.face_res);
     CHECK_EQ(b.sfm.geometry.split, s.sfm.geometry.split);
     CHECK_EQ(b.sfm.geometry.overwrite, s.sfm.geometry.overwrite);
 
@@ -252,6 +305,7 @@ static void test_dataset_preset() {
     CHECK_EQ(b.sfm.camera_mode, s.sfm.camera_mode);
     CHECK_EQ(b.sfm.pairs, s.sfm.pairs);
     CHECK_EQ(b.sfm.overlap, s.sfm.overlap);
+    CHECK_EQ(b.sfm.prefilter_sequential, s.sfm.prefilter_sequential);
     CHECK_EQ(b.sfm.loop_closure, s.sfm.loop_closure);
     CHECK_EQ(b.sfm.init_focal_px, s.sfm.init_focal_px);
     CHECK_EQ(b.sfm.init_distortion, s.sfm.init_distortion);
@@ -266,6 +320,7 @@ static void test_dataset_preset() {
     CHECK_EQ(b.sfm.matcher, s.sfm.matcher);
     CHECK_EQ(b.sfm.metric_gps, s.sfm.metric_gps);
     CHECK_EQ(b.sfm.sensor_gauge, s.sfm.sensor_gauge);
+    CHECK_EQ(b.sfm.exif_attitude, s.sfm.exif_attitude);
     CHECK_EQ(b.sfm.keep_intermediate, s.sfm.keep_intermediate);
     CHECK_EQ(b.sfm.ba_cpu, s.sfm.ba_cpu);
     CHECK_EQ(b.sfm.subprocess, s.sfm.subprocess);
@@ -364,6 +419,7 @@ static void test_sanitize() {
     s.sfm.prep.selection.minimum_sharpness = -4.0f;
     s.sfm.prep.selection.rescue_frames = -9;
     s.mask.threshold = 4.0f;
+    s.mask.box_threshold = -2.0f;
     s.colmap.matcher = 0;
     s.colmap.camera_model = "NONSENSE";
     gui::sanitize_dataset_settings(s);
@@ -375,6 +431,7 @@ static void test_sanitize() {
     CHECK(s.sfm.prep.selection.minimum_sharpness >= 0.0f);
     CHECK(s.sfm.prep.selection.rescue_frames >= 0);
     CHECK(s.mask.threshold <= 1.0f);
+    CHECK(s.mask.box_threshold >= 0.0f);
     CHECK(s.colmap.matcher >= 1);
     CHECK_EQ(s.colmap.camera_model, std::string("OPENCV"));
 
@@ -401,6 +458,36 @@ static void test_sanitize() {
     two.colors[0] = false;
     CHECK_EQ(gui::mesh_job_outputs(two).size(), (size_t)1);
     CHECK_EQ(gui::mesh_job_outputs(two)[0], std::string("C:/runs/one/mesh.ply"));
+}
+
+// A key a newer build no longer knows is skipped, not an error.
+static void test_unknown_key_ignored() {
+    const std::string path = (scratch() / "old_dataset.json").string();
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (!f) return;
+    std::fputs("{\"spirula_preset\": 1, \"kind\": \"dataset\", \"name\": \"old\", "
+               "\"settings\": {\"mask_enable\": true, "
+               "\"force_external_masking\": true}}", f);
+    std::fclose(f);
+    try {
+        CHECK(gui::load_dataset_preset(path).s.sfm.prep.mask_enable);
+    } catch (const std::exception&) {
+        CHECK(!"a preset with an unknown key must load");
+    }
+
+    // ... and so is one inside the nested dense settings, which a dataset's
+    // record also carries: a crash on opening the dataset otherwise.
+    try {
+        gui::DatasetSettings s;
+        gui::read_dataset_settings_json(
+            json_parse("{\"dense_config\": {\"preset\": \"fast\", \"source\": \"depth\", "
+                       "\"depth_step\": 2, \"neighbors\": 5}}"),
+            s);
+        CHECK_EQ(s.sfm.dense.config.pairs.neighbors, 5);
+    } catch (const std::exception&) {
+        CHECK(!"dense settings with a retired key must load");
+    }
 }
 
 // The schema marker is optional for legacy files, but anything malformed or
@@ -524,10 +611,46 @@ static void test_kinds_do_not_cross() {
     CHECK(threw);
 }
 
+static void test_dense_draft_restore() {
+    gui::DatasetPreset saved;
+    saved.name = "Dense draft";
+    saved.s.sfm.dense.enable = true;
+    auto& config = saved.s.sfm.dense.config;
+    config.apply_preset("fast");
+    config.pairs.neighbors = 1;
+    config.geometry.min_source_images = 3;
+    config.stride = 2;
+    config.use_masks = true;
+    const auto expected = spirula::dense::config_json(config);
+    try {
+        gui::DatasetSettings restored;
+        gui::read_dataset_settings_json(json_parse(gui::dataset_settings_json(saved.s)), restored);
+        CHECK_EQ(spirula::dense::config_json(restored.sfm.dense.config), expected);
+        CHECK_EQ(spirula::dense::config_json(restored.colmap.dense.config), expected);
+        CHECK(restored.sfm.dense.enable);
+        const auto path = (scratch() / "dense_draft.json").string();
+        gui::save_dataset_preset(saved, path);
+        const auto loaded = gui::load_dataset_preset(path);
+        CHECK_EQ(spirula::dense::config_json(loaded.s.sfm.dense.config), expected);
+        bool rejected = false;
+        try { loaded.s.sfm.dense.config.validate_run(); }
+        catch (const std::exception&) { rejected = true; }
+        CHECK(rejected);
+        restored.sfm.dense.config.pairs.neighbors = 2;
+        restored.sfm.dense.config.validate_run();
+    } catch (const std::exception& e) {
+        std::printf("FAIL dense draft restore: %s\n", e.what());
+        failures++;
+    }
+}
+
 int main() {
     test_dataset_preset();
     test_mesh_preset();
     test_sanitize();
+    test_unknown_key_ignored();
+    test_dense_draft_restore();
+    test_kinds_do_not_cross();
     test_preset_schema();
     test_dataset_selection_schema();
     if (failures) {

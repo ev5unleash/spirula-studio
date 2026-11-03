@@ -22,8 +22,15 @@ set(SS_SFM_SHADERS ${SS_SFM_SRC}/shaders)
 # ---------------------------------------------------------------------------
 # Shader variant matrix
 # ---------------------------------------------------------------------------
-# One BA blob per cached (Real, Loss) pair (src/sfm/README.md).
-set(SS_SFM_REALS "float;double;df" CACHE STRING
+# One BA blob per cached (Real, Loss) pair (src/sfm/README.md). slangc aborts
+# on every ba_df_* variant under Windows (docs/build.md), so no df default there.
+if(WIN32)
+    set(_sfm_reals_default "float;double")
+else()
+    #set(_sfm_reals_default "float;double;df")
+    set(_sfm_reals_default "float;double")
+endif()
+set(SS_SFM_REALS "${_sfm_reals_default}" CACHE STRING
     "SfM bundle-adjustment scalar configurations to compile")
 set(SS_SFM_LOSSES "trivial;huber;cauchy" CACHE STRING
     "SfM bundle-adjustment robust losses to compile")
@@ -130,17 +137,9 @@ list(LENGTH _sfm_blobs _sfm_nblobs)
 message(STATUS "SfM SPIR-V: ${_sfm_nblobs} blobs "
     "(reals: ${SS_SFM_REALS}; losses: ${SS_SFM_LOSSES})")
 
-# List file for the embed step (keeps the command line short).
-set(_sfm_listfile ${_sfm_spirv_dir}/blobs.txt)
-string(REPLACE ";" "\n" _sfm_listbody "${_sfm_blobs}")
-ss_write_if_different(${_sfm_listfile} "${_sfm_listbody}\n")
-
-add_custom_command(OUTPUT ${_sfm_embed_cpp}
-    COMMAND ${SS_SFM_SPIRV_TOOL} embed --sfm ${_sfm_embed_cpp}
-            --list ${_sfm_listfile}
-    DEPENDS ${SS_SFM_SPIRV_TOOL} ${_sfm_blobs} ${_sfm_listfile}
-    COMMENT "Embedding SfM SPIR-V (${_sfm_nblobs} blobs)"
-    VERBATIM)
+ss_embed_spirv(${_sfm_embed_cpp} ${_sfm_spirv_dir}/blobs.txt
+    "Embedding SfM SPIR-V (${_sfm_nblobs} blobs)"
+    BLOBS ${_sfm_blobs} FLAGS --sfm)
 
 # ---------------------------------------------------------------------------
 # Library
@@ -157,6 +156,11 @@ add_library(ss_sfm STATIC
     ${SS_SRC}/external/stb_image_impl.cpp
     ${SS_SRC}/external/stb_image_write_impl.cpp
     ${SS_SRC}/core/ExrImage.cpp
+    ${SS_SRC}/core/IccProfile.cpp
+    ${SS_SRC}/core/ImageFile.cpp
+    ${SS_SRC}/core/MappedFile.cpp
+    ${SS_SRC}/core/TiffImage.cpp
+    ${SS_SRC}/core/SceneAlign.cpp
     ${SS_SRC}/external/miniz.c
 )
 target_include_directories(ss_sfm PUBLIC ${SS_SRC})
@@ -177,6 +181,11 @@ target_compile_options(ss_sfm PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>
     $<$<COMPILE_LANGUAGE:C>:${SPLAT_C_FLAGS}>)
 set_property(TARGET ss_sfm PROPERTY CXX_STANDARD 17)
+if(MSVC)
+    # Pipeline.cpp instantiates enough templates to exceed the default section limit.
+    set_source_files_properties(${SS_SFM_SRC}/Pipeline.cpp
+        PROPERTIES COMPILE_OPTIONS /bigobj)
+endif()
 
 # Most of the pipeline is still header-only (the split into translation units is
 # port plan phase 3). List the headers so IDEs and `ninja -t deps` see them.

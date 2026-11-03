@@ -10,15 +10,17 @@
 #include "config/TrainConfig.h"
 #include "i18n/Message.h"
 
+#include <cstddef>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace gui {
 
 // The three things a row can do, in the order they happen.
-enum class BatchStage { Dataset, Train, Mesh };
-inline constexpr int kNumBatchStages = 3;
+enum class BatchStage { Dataset, Train, Mesh, Merge };
+inline constexpr int kNumBatchStages = 4;
 
 enum class BatchStatus { Pending, Running, Done, Failed, Skipped, Stopped };
 
@@ -46,8 +48,6 @@ struct BatchPreset {
     std::string name;
 };
 
-// One training run of a row: which preset, and the three numbers changed often
-// enough that a preset per combination would be the wrong shape of work.
 struct BatchRun {
     BatchPreset preset{"", "3dgs"};
     // "" is "whatever the preset says". TEXT, because 0 is a legal
@@ -55,6 +55,7 @@ struct BatchRun {
     std::string cap_max;
     std::string sh_degree;
     std::string iterations;
+    std::string floater_suppression;
     // Does the row's Mesh stage cover this run? Off for the big appearance
     // run that would run out of memory meshing, on for the cheap one trained
     // beside it for exactly that purpose.
@@ -80,11 +81,22 @@ struct BatchRow {
     // filled in as that stage finishes.
     std::string dataset;
 
+    // Where the dataset's photographs and masks are when not under it. A
+    // Dataset stage of this batch fills them in itself; these are for a row
+    // pointed at a finished folder whose images lie elsewhere.
+    std::string image_dir, mask_dir;
+    bool mask_flipped = false;
+
     // ---- training ----
     // One run each; empty means one run on the built-in default, so a row that
     // just says "train this" needs nothing filled in.
     std::vector<BatchRun> runs;
     std::string output_dir;             // "" = <dataset>/outputs
+    // One part of a scene partition (data/ScenePartition.h), trained with
+    // --partition / --partition-part; a Merge row names the partition with no
+    // part and joins the parts' models found under `output_dir`.
+    std::string partition;
+    int partition_part = -1;
 
     // ---- meshing ----
     // The model to mesh. Empty means the runs this row trained, which is what
@@ -92,10 +104,12 @@ struct BatchRow {
     std::string model;
     BatchMeshOptions mesh;
 
-    bool stages[kNumBatchStages] = {false, true, false};
+    bool stages[kNumBatchStages] = {false, true, false, false};
     bool enabled = true;      // kept on the list, left out of this run
     std::string device;
     std::vector<std::string> scheduler_ids;
+    // Ran through in a finished batch; ticking the row again clears it.
+    bool done = false;
     bool scheduler_active = false;
 
     // From the last batch_check_row(); empty until one has run.
@@ -111,6 +125,11 @@ struct BatchTask {
     int row = 0;
     BatchStage stage = BatchStage::Train;
     int variant = 0;
+    // UI snapshots only; JobScheduler remains the execution authority.
+    BatchStatus status = BatchStatus::Pending;
+    double seconds = 0.0;
+    int job = -1;
+    size_t first_phase = 0, last_phase = 0;
 };
 
 std::vector<BatchTask> batch_plan(const std::vector<BatchRow>& rows);
@@ -120,9 +139,17 @@ int batch_num_runs(const BatchRow& row);
 BatchRun batch_run_of(const BatchRow& row, int variant);
 int batch_num_meshes(const BatchRow& row);
 
+struct BatchProgress {
+    int done = 0, total = 0, running = 0;
+    double task_remaining = -1.0;
+    double remaining = -1.0;
+};
+BatchProgress batch_progress(const std::vector<BatchTask>& tasks, int current,
+                             double frac, double elapsed);
+
 // What stands for the summary line inside the command a finished queue runs.
 // Braces because the alternatives are punctuation a shell would eat: `<>` is
-// redirection, `%..%` and `$..` are variables. gui::command_argv() fills it.
+// redirection, `%..%` and `$..` are variables. app::proc::command_argv() fills it.
 inline constexpr char kBatchMessageToken[] = "{message}";
 
 // What this build and this machine can do, asked once and handed to every
@@ -133,10 +160,14 @@ struct BatchCapabilities {
     bool colmap = false;
     bool masking = false;         // segmentation is compiled in and usable
     bool geometry = false;        // `spirula geometry` is available
-    // Is that checkpoint already on disk? A batch cannot stop to accept a
-    // licence or wait on a 2 GB download, so a missing one is found here.
-    std::function<bool(const std::string&)> mask_model_ready;
+    // Is that checkpoint (and its text detector) already on disk? A batch cannot
+    // stop to accept a licence or wait on a 2 GB download, so a missing one is
+    // found here.
+    std::function<bool(const std::string&, const std::string&)> mask_model_ready;
+    // Does it read the text prompt? BiRefNet needs none, and runs without one.
+    std::function<bool(const std::string&)> mask_model_prompted;
     std::function<bool(const std::string&)> geometry_model_ready;
+    std::function<bool(const std::string&)> dense_model_ready;   // by DenseConfig::checkpoint
 };
 
 // Check one row. `all`/`index` are for the checks that are about the list
@@ -145,6 +176,21 @@ std::vector<BatchIssue> batch_check_row(const BatchRow& row,
                                         const std::vector<BatchRow>& all,
                                         int index,
                                         const BatchCapabilities& caps);
+
+// The checkpoints a row's Dataset stage will read. Nothing is checked against the
+// disk: it names what the preset switches on, so the queue can ask for every
+// licence it needs once, up front, rather than stop halfway to ask.
+struct BatchModelNeeds {
+    bool mask = false;
+    std::string mask_model_id, mask_detector_id;
+    bool geometry = false;
+    std::string geometry_model;
+    bool dense = false;
+    std::string dense_checkpoint;
+};
+// False for a row that is off, has no Dataset stage, or whose preset cannot be read
+// (the pre-flight reports that one); `out` is then untouched.
+bool batch_model_needs(const BatchRow& row, BatchModelNeeds& out);
 
 // ---- what each stage runs with ------------------------------------------
 //
@@ -155,7 +201,7 @@ std::vector<BatchIssue> batch_check_row(const BatchRow& row,
 // The capture's own defaults are applied first and the preset over them, so a
 // preset decides everything except the lens a capture is KNOWN to need.
 bool batch_build_dataset_job(const BatchRow& row, const std::string& ffmpeg_exe,
-                             std::vector<PrepInput>& sources,
+                             std::vector<app::PrepInput>& sources,
                              DatasetSettings& settings, std::string& workspace,
                              std::string& error);
 
@@ -167,11 +213,16 @@ bool batch_build_train_config(const BatchRow& row, int variant,
                               const std::string& image_dir,
                               const std::string& mask_dir, bool mask_flipped,
                               TrainConfig& cfg, std::string& preset_base,
-                              std::string& error);
+                              std::string& error,
+                              std::set<std::string>* touched_fields = nullptr);
 
 // Serialize every resolved training option so the worker cannot reapply a
 // preset macro or inherit GUI state.
 std::vector<std::string> batch_config_args(const TrainConfig& cfg);
+
+bool batch_build_mesh_job(const BatchRow& row, const std::string& model,
+                          const std::string& dataset, MeshJob& job,
+                          std::string& error);
 
 
 // Where a row's dataset goes when the row does not say: derived from the

@@ -13,9 +13,11 @@
 #include "sfm/core/Telemetry.h"
 #include "sfm/map/Orient.h"
 #include "sfm/map/SensorGauge.h"
+#include "sfm/tests/SyntheticTelemetry.h"
 #include "sfm/tests/TestMain.h"
 
 using namespace sfm;
+using namespace synth_telemetry;
 
 static int fails = 0;
 static void check(bool ok, const std::string& what) {
@@ -33,140 +35,6 @@ static double angleDeg(const Mat3& A, const Mat3& B) {
 static double angleDeg(const Vec3& a, const Vec3& b) {
     const double d = std::max(-1.0, std::min(1.0, a.dot(b) / (a.norm() * b.norm())));
     return std::acos(d) * 180.0 / M_PI;
-}
-
-// ---- the synthetic world ---------------------------------------------------
-
-struct Scenario {
-    double duration = 120;
-    double motion = 1.0;       // 0 = a camera that never moves
-    double turning = 1.0;      // 0 = a camera that never rotates
-    bool gps = true;
-    bool stale_gps = false;
-    bool mirrored = false;     // IMU axes reported left-handed
-    double clock_offset = 0;   // IMU clock ahead of the video by this many seconds
-    Vec3 bg{0.004, -0.003, 0.002};
-    Vec3 ba{0.03, -0.02, 0.05};
-    double gyro_noise = 0.002, accel_noise = 0.02;
-    // A camera writing a fused attitude and one accelerometer reading per
-    // frame instead of a raw gyro: the DJI Osmo 360.
-    bool attitude_only = false;
-    double accel_rate = 0;   // 0 keeps the 1 kHz the gyro is written at
-    unsigned seed = 7;
-};
-
-// Camera-to-world pose of the walk at t: an arc with a bob and a wobble.
-static void poseAt(const Scenario& sc, double t, Mat3& R_wc, Vec3& p) {
-    const double m = sc.motion, q = sc.turning;
-    const double w = 2 * M_PI / 60;
-    // A walk round a circle with speed changes and turns of about 0.5 m/s^2:
-    // the low-frequency accelerations frames a second apart can see.
-    const double th = (w * t + 0.12 * std::sin(0.5 * t) + 0.03 * std::sin(1.3 * t + 0.7)) * m;
-    const double rad = 15 + 0.6 * std::sin(0.9 * t) * m;
-    p = {rad * std::cos(th) + 0.03 * std::sin(2 * M_PI * 2 * t) * m,
-         rad * std::sin(th) + 0.03 * std::cos(2 * M_PI * 1.9 * t) * m,
-         1.5 + 0.02 * std::sin(2 * M_PI * 2 * t + 0.4) * m + 0.4 * std::sin(0.31 * t) * m};
-    const double yaw = (th + 0.5 * std::sin(0.7 * t)) * q, pitch = 0.35 * std::sin(0.45 * t + 1.0) * q,
-                 roll = 0.25 * std::sin(0.83 * t + 2.0) * q;
-    // Camera looks along +z of a frame that is yawed/pitched/rolled; y down.
-    const Mat3 Rz = angleAxisToRotation({0, 0, yaw});
-    const Mat3 Rx = angleAxisToRotation({pitch, 0, 0});
-    const Mat3 Ry = angleAxisToRotation({0, roll, 0});
-    // Base: camera z = world x (forward), camera y = world -z (down), camera x = world -y.
-    const Mat3 base = {0, -1, 0, 0, 0, -1, 1, 0, 0};   // columns are camera axes in world
-    R_wc = mul(mul(mul(Rz, Rx), Ry), transpose(base));
-}
-
-static Telemetry synthesize(const Scenario& sc, const Mat3& R_ci) {
-    std::mt19937 rng(sc.seed);
-    std::normal_distribution<double> N(0, 1);
-    Telemetry t;
-    t.carrier = TelemetryCarrier::Camm;
-    t.camera = "synthetic";
-    t.video_fps = 24;
-    t.video_duration = sc.duration;
-    const double dt = 1e-3;
-    const Vec3 g_w{0, 0, -9.81};
-    const Mat3 D = sc.mirrored ? Mat3{-1, 0, 0, 0, 1, 0, 0, 0, 1} : mat3Identity();
-    for (double ti = -0.5; ti <= sc.duration + 0.5; ti += dt) {
-        Mat3 R0, R1, R2;
-        Vec3 p0, p1, p2;
-        const double h = 2e-3;
-        poseAt(sc, ti - h, R0, p0);
-        poseAt(sc, ti, R1, p1);
-        poseAt(sc, ti + h, R2, p2);
-        const Vec3 acc_w = (p2 - p1 * 2.0 + p0) * (1.0 / (h * h));
-        // omega in the camera frame from the finite-difference of R_wc.
-        const Mat3 dR = mul(transpose(R0), R2);
-        const Vec3 omega_c = rotationToAngleAxis(dR) * (1.0 / (2 * h));
-        const Mat3 R_wi = mul(R1, R_ci);
-        const Vec3 omega_i = mul(transpose(R_ci), omega_c);
-        const Vec3 f_i = mul(transpose(R_wi), acc_w - g_w);
-        const double adt = sc.accel_rate > 0 ? 1.0 / sc.accel_rate : dt;
-        Vec3 wm = mul(D, omega_i + sc.bg + Vec3{N(rng), N(rng), N(rng)} * (sc.gyro_noise / std::sqrt(dt)));
-        Vec3 am = mul(D, f_i + sc.ba + Vec3{N(rng), N(rng), N(rng)} * (sc.accel_noise / std::sqrt(adt)));
-        const double tv = ti + sc.clock_offset;
-        if (sc.attitude_only) {
-            const Quat q = rotationToQuaternion(mul(R_wi, transpose(D)));
-            t.orientation.push_back({tv, q[0], q[1], q[2], q[3]});
-        } else {
-            t.gyro.push_back({tv, wm.x, wm.y, wm.z});
-        }
-        if (sc.accel_rate > 0 && std::fmod(ti + 0.5, adt) >= dt) continue;
-        t.accel.push_back({tv, am.x, am.y, am.z});
-    }
-    if (sc.gps) {
-        const double lat0 = 43.66, lon0 = -79.39;
-        const double Re = 6378137.0;
-        for (double ti = 0; ti <= sc.duration; ti += 0.1) {
-            Mat3 R;
-            Vec3 p;
-            const double tf = sc.stale_gps ? 0.0 : std::floor(ti);   // 1 Hz updates
-            poseAt(sc, tf, R, p);
-            std::mt19937 rj((unsigned)(tf * 1000) + sc.seed);
-            const double e = p.x + 1.0 * N(rj), n = p.y + 1.0 * N(rj), u = p.z + 3.0 * N(rj);
-            TelemetryGps g;
-            g.t = ti;
-            g.fix = true;
-            g.lat = lat0 + n / Re * 180 / M_PI;
-            g.lon = lon0 + e / (Re * std::cos(lat0 * M_PI / 180)) * 180 / M_PI;
-            g.alt = 100 + u;
-            g.has_alt = true;
-            g.dop = 1.5;
-            t.gps.push_back(g);
-        }
-    }
-    return t;
-}
-
-// The reconstruction: one image per second, poses in a random gauge M
-// (world = M(model)), so the solver has to find M.
-static Reconstruction synthesizeModel(const Scenario& sc, const Sim3& M, double fps_frames = 1.0) {
-    Reconstruction rec;
-    Camera cam;
-    cam.width = 1000;
-    cam.height = 1000;
-    rec.cameras[1] = cam;
-    const Sim3 Minv = invertSim3(M);
-    uint32_t id = 1;
-    for (double ti = 0.5; ti < sc.duration; ti += 1.0 / fps_frames) {
-        Mat3 R_wc;
-        Vec3 p;
-        poseAt(sc, ti, R_wc, p);
-        Pose world;
-        world.R = transpose(R_wc);
-        world.t = mul(world.R, p) * -1.0;
-        Image im;
-        im.id = id;
-        im.camera_id = 1;
-        char name[64];
-        std::snprintf(name, sizeof name, "cam0/%05d.jpg", (int)std::lround(ti * 24));
-        im.name = name;
-        im.pose = transformPose(Minv, world);
-        im.registered = true;
-        rec.images[id++] = im;
-    }
-    return rec;
 }
 
 static void printGroups(const SensorGaugeResult& r) {
@@ -189,7 +57,8 @@ struct RunResult {
     double up_err_deg = 0, scale_err = 0, calib_err_deg = 0;
 };
 
-static RunResult runScenario(const Scenario& sc, SensorMode mode = SensorMode::Auto) {
+static RunResult runScenario(const Scenario& sc, SensorMode mode = SensorMode::Auto,
+                             bool gps = true) {
     RunResult out;
     out.R_ci = angleAxisToRotation(Vec3{0.3, -1.2, 0.7});
     Telemetry t = synthesize(sc, out.R_ci);
@@ -209,6 +78,7 @@ static RunResult runScenario(const Scenario& sc, SensorMode mode = SensorMode::A
     cap.timeline = &tl;
     SensorGaugeOptions opt;
     opt.mode = mode;
+    opt.gps = gps;
     out.r = fitSensorGauge(rec, {cap}, opt);
     const SensorGaugeResult& r = out.r;
     // The recovered T must take model up to +Z and model units to metres.
@@ -305,8 +175,24 @@ int cmdSensorGaugeTest(int, char**) {
     // ---- T5: up only mode ------------------------------------------------------
     {
         Scenario sc;
-        RunResult rr = runScenario(sc, SensorMode::Up);
+        RunResult rr = runScenario(sc, SensorMode::Up, false);
         check(rr.r.applied && !rr.r.metric && rr.up_err_deg < 0.5, "T5 up-only mode");
+        check(rr.r.no_scale == SensorNoScale::NotAsked, "T5 scale not asked");
+    }
+    {
+        Scenario sc;
+        RunResult rr = runScenario(sc, SensorMode::Up);
+        std::printf("T5b up + GPS: up %.3f deg, scale err %.4f\n", rr.up_err_deg, rr.scale_err);
+        check(rr.r.applied && rr.r.metric && rr.r.scale_from_gps && !rr.r.scale_from_imu &&
+                  rr.r.up_from_imu && rr.up_err_deg < 0.5,
+              "T5b IMU up, GPS scale");
+    }
+    {
+        Scenario sc;
+        RunResult rr = runScenario(sc, SensorMode::Auto, false);
+        check(rr.r.applied && rr.r.metric && rr.r.scale_from_imu && !rr.r.scale_from_gps &&
+                  !rr.r.place_from_gps,
+              "T5c GPS off");
     }
     // ---- T6: GPS only (no IMU streams) ----------------------------------------
     {
@@ -353,7 +239,34 @@ int cmdSensorGaugeTest(int, char**) {
         check(rr.calib_err_deg < 1.0, "T7 extrinsic within 1 deg");
         check(std::fabs(r.groups[0].g_norm - 9.81) < 0.3, "T7 gravity norm");
     }
-    // ---- T8: portable offset+rate mapping stays inside telemetry support -----
+    // ---- T8: the Avata 360 -- an attitude into a z-down world, no accelerometer
+    {
+        Scenario sc;
+        sc.attitude_only = true;
+        sc.no_accel = true;
+        sc.z_down_world = true;
+        sc.declare_up = true;
+        RunResult rr = runScenario(sc);
+        const SensorGaugeResult& r = rr.r;
+        std::printf("T8 attitude, no accel: applied=%d metric=%d up=%.3f deg calib=%.3f deg sign=%.0f "
+                    "scale_err=%.4f\n", r.applied, r.metric, rr.up_err_deg, rr.calib_err_deg,
+                    r.groups[0].fit.gyro_sign, rr.scale_err);
+        printGroups(r);
+        check(r.groups[0].fit.ok && rr.calib_err_deg < 1.0, "T8 extrinsic within 1 deg, no accelerometer");
+        check(r.up_from_imu && rr.up_err_deg < 0.5, "T8 up from the declared vertical within 0.5 deg");
+        check(r.applied && r.metric && r.scale_from_gps && !r.scale_from_imu, "T8 metric from GPS alone");
+    }
+    // ---- T8b: the same with no vertical declared ------------------------------
+    {
+        Scenario sc;
+        sc.attitude_only = true;
+        sc.no_accel = true;
+        sc.z_down_world = true;
+        RunResult rr = runScenario(sc);
+        check(!rr.r.up_from_imu && rr.r.groups[0].fit.reason == ExtrinsicFail::NoStream,
+              "T8b no vertical declared, no up");
+    }
+    // ---- T9: portable offset+rate mapping stays inside telemetry support -----
     {
         Scenario sc;
         sc.gps = false;
@@ -364,13 +277,13 @@ int cmdSensorGaugeTest(int, char**) {
         tl.time_rate = 2.0;
         tl.time_rate_estimated = true;
         std::string err;
-        check(tl.init(t, c, err), "T8 timeline accepts a finite estimated rate");
-        check(tl.coversImu(0.25), "T8 rate maps local time into support");
-        check(!tl.coversImu(1000), "T8 extrapolation is refused");
+        check(tl.init(t, c, err), "T9 timeline accepts a finite estimated rate");
+        check(tl.coversImu(0.25), "T9 rate maps local time into support");
+        check(!tl.coversImu(1000), "T9 extrapolation is refused");
         Mat3 R;
-        check(!tl.rotationBetween(-100, -99, R), "T8 out-of-support interpolation is refused");
+        check(!tl.rotationBetween(-100, -99, R), "T9 out-of-support interpolation is refused");
         tl.time_rate = 0;
-        check(!tl.rotationBetween(0, 1, R), "T8 invalid rate is refused");
+        check(!tl.rotationBetween(0, 1, R), "T9 invalid rate is refused");
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

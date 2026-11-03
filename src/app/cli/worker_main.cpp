@@ -5,6 +5,8 @@
 #include "app/Subprocess.h"
 #include "app/TextFile.h"
 #include "app/Tools.h"
+#include "app/DatasetRecord.h"
+#include "app/DatasetStencils.h"
 #include "app/WorkerRequest.h"
 #include "core/Env.h"
 
@@ -16,6 +18,9 @@
 #endif
 #ifdef SS_TOOL_TRAIN
 #include "app/AgentTrainingJob.h"
+#endif
+#ifdef SS_TOOL_DENSE
+#include "dense/Generation.h"
 #endif
 
 #include <algorithm>
@@ -60,13 +65,8 @@
 namespace fs = std::filesystem;
 
 #ifdef SS_TOOL_SFM
-int spirula_sfm_main(int argc, char** argv);
 void spirula_sfm_set_cancel_token(const std::atomic<bool>* token);
 #endif
-#ifdef SS_TOOL_GEOMETRY
-int spirula_geometry_main(int argc, char** argv);
-#endif
-
 namespace {
 
 bool protect_output_lease(std::string& error) {
@@ -206,10 +206,18 @@ struct WorkerControl {
     }
 };
 
+// `merge` is `spirula partition merge`; everything else is the tool of the
+// phase's name. Merge is host-only and gets no device.
 std::vector<std::string> build_argv(const app::worker::Request& r) {
     std::vector<std::string> argv;
-    if (r.phase == "sfm-extract") argv.push_back("spirula sfm");
-    else argv.push_back("spirula " + r.phase);
+    if (r.phase == "merge") {
+        argv.push_back(std::string("spirula ") + app::kToolPartition);
+        argv.push_back("merge");
+    } else if (r.phase == "sfm-extract") {
+        argv.push_back("spirula sfm");
+    } else {
+        argv.push_back("spirula " + r.phase);
+    }
     argv.insert(argv.end(), r.args.begin(), r.args.end());
     if (!r.device.empty()) { argv.push_back("--device"); argv.push_back(r.device); }
     return argv;
@@ -582,6 +590,58 @@ int run_portable_training(const app::worker::Request& r,
     }
 }
 #endif
+// The dataset steps a phase may record. Train, mesh and merge record none.
+bool phase_records(const std::string& phase, app::Step step) {
+    if (phase == "prep") return step == app::Step::Frames || step == app::Step::Masks;
+    if (phase == "sfm") return step == app::Step::Model;
+    if (phase == "dense") return step == app::Step::Dense;
+    if (phase == "geometry") return step == app::Step::Geometry;
+    return false;
+}
+
+// The request's frozen app::DatasetRecordPlan, written into the leased
+// workspace through the canonical record writer. Inactive when it is empty.
+class Provenance {
+public:
+    bool open(const app::worker::Request& r, std::string& error) {
+        if (!app::decode_dataset_record_plan(r.dataset_record, _plan, error)) return false;
+        for (const app::DatasetRecordStep& s : _plan.steps)
+            if (!phase_records(r.phase, s.step)) {
+                error = "dataset record: phase " + r.phase + " cannot record that step";
+                return false;
+            }
+        return true;
+    }
+    bool active() const { return !_plan.steps.empty(); }
+    bool declares(app::Step step) const {
+        for (const app::DatasetRecordStep& s : _plan.steps)
+            if (s.step == step) return true;
+        return false;
+    }
+    // Settings, then every declared step started in dependency order.
+    void begin(const std::string& workspace) {
+        if (!active()) return;
+        bool makes[app::kNumSteps] = {};
+        for (const app::DatasetRecordStep& s : _plan.steps) makes[(int)s.step] = true;
+        app::write_record_settings(workspace, _plan.settings_json, _plan.inputs_json, makes);
+        _recorder.emplace(workspace, app::read_dataset_record(workspace));
+        std::vector<app::DatasetRecordStep> ordered = _plan.steps;
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const auto& a, const auto& b) { return (int)a.step < (int)b.step; });
+        for (app::DatasetRecordStep& s : ordered)
+            _recorder->begin(s.step, std::move(s.fields), std::move(s.made));
+    }
+    void finish(app::Step step, std::vector<app::PrepCapture> captures = {}) {
+        if (_recorder) _recorder->finish(step, std::move(captures));
+    }
+    void finish_all() {
+        for (const app::DatasetRecordStep& s : _plan.steps) finish(s.step);
+    }
+
+private:
+    app::DatasetRecordPlan _plan;
+    std::optional<app::StepRecorder> _recorder;
+};
 
 int run_sfm(const app::worker::Request& r, app::worker::Result& result) {
 #ifdef SS_TOOL_SFM
@@ -654,33 +714,71 @@ int run_sfm(const app::worker::Request& r, app::worker::Result& result) {
 #endif
 }
 
-int run_prep(const app::worker::Request& r, app::worker::Result& result) {
+int run_prep(const app::worker::Request& r, app::worker::Result& result, Provenance& record) {
     WorkerControl control;
     try {
         app::PrepJob job = app::worker::deserialize_prep_job(r.payload);
         job.device = r.device;
-        std::string reject;
-        if (app::worker::reject_external_masking(job, reject) ||
-            (job.mask_enable && !app::backends().builtin_masking)) {
-            if (reject.empty())
-                reject = "scheduled prep rejects external Python masking; enable a native SAM build "
-                         "(ffmpeg CPU decoding remains allowed)";
-            result.outcome = "failed"; result.message = reject; result.exit_code = 2; return 2;
+        if (job.mask_enable && !app::backends().builtin_masking) {
+            result.outcome = "failed"; result.exit_code = 2;
+            result.message = "scheduled prep requires built-in native masking: " +
+                             app::backends().masking_reason;
+            return 2;
+        }
+        if (record.active() && fs::u8path(job.workspace).lexically_normal() !=
+                                   fs::u8path(r.workspace).lexically_normal()) {
+            result.outcome = "failed"; result.exit_code = 2;
+            result.message = "worker: recorded prep workspace differs from the leased workspace";
+            return 2;
+        }
+        record.begin(r.workspace);
+        // The drawn stencils travel with the dataset, as the interactive run
+        // saves them; a failed save is reported, not a failed run.
+        if (std::any_of(job.inputs.begin(), job.inputs.end(),
+                        [](const app::PrepInput& in) { return !in.stencil.empty(); })) {
+            std::vector<std::pair<std::string, app::MaskSet>> sets;
+            for (const app::PrepInput& in : job.inputs)
+                sets.emplace_back(in.path, app::mask_set_of(in.stencil));
+            std::string stencil_error;
+            for (const std::string& file : app::save_dataset_stencils(job.workspace, sets, stencil_error))
+                std::printf("stencil saved: %s\n", file.c_str());
+            if (!stencil_error.empty())
+                std::printf("stencil save failed: %s\n", stencil_error.c_str());
+            std::fflush(stdout);
         }
         app::PrepResult prepared;
+        bool frames_done = false, masks_done = false;
+        // Steps finish on DatasetPrep's own stage boundaries, with the captures
+        // the run actually cut; a later failure leaves the rest unfinished.
+        auto done = [&](app::Stage stage, const app::PrepJob&) {
+            if (stage == app::Stage::Frames && record.declares(app::Step::Frames)) {
+                record.finish(app::Step::Frames, prepared.captures);
+                frames_done = true;
+            } else if (stage == app::Stage::Masks && record.declares(app::Step::Masks)) {
+                record.finish(app::Step::Masks);
+                masks_done = true;
+            }
+        };
         std::string error;
         app::DatasetPrep prep(control.stop);
-        if (!prep.run(job, prepared, error)) {
+        if (!prep.run(job, prepared, error, {}, done)) {
             result.exit_code = control.stop.load() ? 42 : 2;
             result.outcome = control.stop.load() ? "stopped" : "failed";
             result.message = error;
             return result.exit_code;
         }
+        if ((record.declares(app::Step::Frames) && !frames_done) ||
+            (record.declares(app::Step::Masks) && !masks_done)) {
+            result.outcome = "failed"; result.exit_code = 2;
+            result.message = "worker: prep finished without completing a recorded step";
+            return 2;
+        }
+        if (prepared.frames_rebuilt) app::discard_rebuilt_frame_intermediates(job.workspace);
         result.exit_code = 0; result.outcome = "success";
+        // Images first, then masks and feature masks: the scheduler binds SfM's flags from them.
         if (!prepared.image_dir.empty()) result.outputs.push_back(prepared.image_dir);
         if (!prepared.mask_dir.empty()) result.outputs.push_back(prepared.mask_dir);
-        if (!prepared.provenance_sidecar.empty())
-            result.outputs.push_back(prepared.provenance_sidecar);
+        if (!prepared.feature_mask_dir.empty()) result.outputs.push_back(prepared.feature_mask_dir);
         result.images = prepared.n_images;
         return 0;
     } catch (const std::exception& e) {
@@ -724,10 +822,22 @@ int run_tool_phase(const app::worker::Request& r, app::worker::Result& result) {
         result.outcome = "spawn_failed"; result.message = "worker: train phase unavailable in this build"; return 100;
 #endif
     }
+    // Geometry, dense, mesh and merge take no cancel token: a STOP that lands
+    // while they run is honoured at their edges, and the supervisor's grace
+    // period kills them otherwise. A stopped phase never reports success.
+    auto stopped = [&](const WorkerControl& control) {
+        if (!control.stop.load()) return false;
+        result.outcome = "stopped"; result.message = "worker: " + r.phase + " stopped";
+        result.outputs.clear();
+        return true;
+    };
+    (void)stopped;
     if (r.phase == "geometry") {
 #ifdef SS_TOOL_GEOMETRY
         WorkerControl control;
+        if (stopped(control)) return 42;
         const int rc = spirula_geometry_main(argc, argv.data());
+        if (stopped(control)) return 42;
         if (rc == 0) {
             if (std::find(r.args.begin(), r.args.end(), "--depth") != r.args.end())
                 result.outputs.push_back((fs::u8path(r.workspace) / "depths").u8string());
@@ -737,6 +847,49 @@ int run_tool_phase(const app::worker::Request& r, app::worker::Result& result) {
         return rc;
 #else
         result.outcome = "spawn_failed"; result.message = "worker: geometry phase unavailable in this build"; return 100;
+#endif
+    }
+    if (r.phase == "dense") {
+#ifdef SS_TOOL_DENSE
+        WorkerControl control;
+        if (stopped(control)) return 42;
+        const int rc = spirula_dense_main(argc, argv.data());
+        if (stopped(control)) return 42;
+        if (rc != 0) return rc;
+        // The published generation is only known now; its record and checksum
+        // are what the scheduler gets, never a path assumed at submit.
+        const spirula::dense::ArtifactFiles files = spirula::dense::artifact_files(r.args.front());
+        if (!spirula::dense::artifact_checksum_valid(files)) {
+            result.outcome = "failed";
+            result.message = "worker: dense run published no valid cloud under " + r.args.front();
+            return 2;
+        }
+        if (stopped(control)) return 42;
+        result.outputs.push_back(files.cloud.u8string());
+        result.outputs.push_back(files.manifest.u8string());
+        return 0;
+#else
+        result.outcome = "spawn_failed"; result.message = "worker: dense phase unavailable in this build"; return 100;
+#endif
+    }
+    if (r.phase == "mesh") {
+#ifdef SS_TOOL_MESH
+        WorkerControl control;
+        if (stopped(control)) return 42;
+        const int rc = spirula_mesh_main(argc, argv.data());
+        return stopped(control) ? 42 : rc;
+#else
+        result.outcome = "spawn_failed"; result.message = "worker: mesh phase unavailable in this build"; return 100;
+#endif
+    }
+    if (r.phase == "merge") {
+#ifdef SS_TOOL_PARTITION
+        WorkerControl control;
+        if (stopped(control)) return 42;
+        const int rc = spirula_partition_main(argc, argv.data());
+        return stopped(control) ? 42 : rc;
+#else
+        result.outcome = "spawn_failed"; result.message = "worker: merge phase unavailable in this build"; return 100;
 #endif
     }
     result.outcome = "failed"; result.message = "worker: unknown phase " + r.phase; return 101;
@@ -778,12 +931,22 @@ int spirula_worker_main(int argc, char** argv) {
             app::worker::publish_result(req, res); return 3;
         }
     }
+    // The record descriptor is checked before any tool or device starts.
+    Provenance record;
+    std::string record_error;
+    if (!record.open(req, record_error)) {
+        res.outcome = "failed"; res.exit_code = 2; res.message = record_error;
+        app::worker::publish_result(req, res); return 2;
+    }
     int rc = 100;
     try {
-        if (req.phase == "prep") rc = run_prep(req, res);
-        else if (req.phase == "sfm") rc = run_sfm(req, res);
-        else if (req.phase == "sfm-extract") rc = run_sfm_extract(req, res);
-        else rc = run_tool_phase(req, res);
+        if (req.phase == "prep") rc = run_prep(req, res, record);
+        else {
+            record.begin(req.workspace);
+            if (req.phase == "sfm") rc = run_sfm(req, res);
+            else if (req.phase == "sfm-extract") rc = run_sfm_extract(req, res);
+            else rc = run_tool_phase(req, res);
+        }
     } catch (const std::exception& e) {
         res.outcome = "failed"; res.exit_code = 99; res.message = e.what();
         app::worker::publish_result(req, res); return 99;
@@ -794,6 +957,27 @@ int spirula_worker_main(int argc, char** argv) {
         else if (rc == 42) res.outcome = "stopped";
         else if (rc == 100) { res.outcome = "spawn_failed"; if (res.message.empty()) res.message = "phase unavailable in this build"; }
         else res.outcome = "failed";
+    }
+    // A recorded step finishes only once its real outputs hold up; prep
+    // finished its own on DatasetPrep's stage callbacks.
+    if (record.active() && req.phase != "prep" &&
+        (res.outcome == "success" || res.outcome == "partial" || res.outcome == "nonmetric")) {
+        std::string artifact_error;
+        bool valid = true;
+        for (const std::string& output : res.outputs) {
+            std::error_code ec;
+            if (!fs::exists(fs::u8path(output), ec)) {
+                valid = false; artifact_error = "worker output does not exist: " + output;
+            }
+        }
+        for (const std::string& output : req.expected_outputs)
+            valid = valid && app::worker::validate_artifact(output, artifact_error);
+        if (valid) {
+            record.finish_all();
+        } else {
+            res.outcome = "failed"; res.message = artifact_error;
+            if (rc == 0) rc = res.exit_code = 2;
+        }
     }
     if (!app::worker::publish_result(req, res))
         std::fprintf(stderr, "worker: could not publish result to %s\n", req.result_path.c_str());

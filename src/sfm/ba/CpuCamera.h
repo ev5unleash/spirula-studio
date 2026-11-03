@@ -379,28 +379,30 @@ template <class Fn> inline void withLoss(const std::string& loss, Fn&& fn) {
 // Residual and Jacobian
 // ================
 
-inline double primalValue(double x) { return x; }
-template <int N> inline double primalValue(const Jet<N>& x) { return x.a; }
+// theta^2 below which angleAxisRotate takes its first-order branch: Ceres'
+// AngleAxisRotatePoint threshold, double epsilon. Must match kSmallAngle2 in camera.slang.
+constexpr double kSmallAngle2 = 2.220446049250313e-16;
 
+inline double scalarOf(double x) { return x; }
+template <int N> inline double scalarOf(const Jet<N>& x) { return x.a; }
+
+// out = R(aa) p, matching camera.slang down to its 1e-15 guard on the norm. Below
+// theta^2 = eps it is Ceres' p + aa x p, whose derivative -[p]x the norm cannot give at 0.
 template <class T> inline void angleAxisRotate(const T axis[3], const T p[3], T out[3]) {
-    T norm2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
-    // The analytic first-order limit avoids differentiating sqrt at zero.
-    if (primalValue(norm2) == 0.0) {
-        T cr[3] = {axis[1] * p[2] - axis[2] * p[1], axis[2] * p[0] - axis[0] * p[2], axis[0] * p[1] - axis[1] * p[0]};
-        for (int i = 0; i < 3; i++) out[i] = p[i] + cr[i];
+    const T t2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+    if (scalarOf(t2) <= kSmallAngle2) {
+        out[0] = p[0] + (axis[1] * p[2] - axis[2] * p[1]);
+        out[1] = p[1] + (axis[2] * p[0] - axis[0] * p[2]);
+        out[2] = p[2] + (axis[0] * p[1] - axis[1] * p[0]);
         return;
     }
-    T theta = sqrt(norm2);
-    T inv = T(1.0) / theta;
+    T theta = sqrt(t2);
+    T inv = T(1.0) / (theta + T(1e-15));
     T a[3] = {axis[0] * inv, axis[1] * inv, axis[2] * inv};
-    // Half-angle identities avoid cancellation in 1 - cos(theta).
-    T halfTheta = theta * T(0.5);
-    T sh = sin(halfTheta), ch = cos(halfTheta);
-    T st = T(2.0) * sh * ch, oneMinusCt = T(2.0) * sh * sh;
-    T ct = T(1.0) - oneMinusCt;
+    T st = sin(theta), ct = cos(theta);
     T dp = a[0] * p[0] + a[1] * p[1] + a[2] * p[2];
     T cr[3] = {a[1] * p[2] - a[2] * p[1], a[2] * p[0] - a[0] * p[2], a[0] * p[1] - a[1] * p[0]};
-    T w = dp * oneMinusCt;
+    T w = dp * (T(1.0) - ct);
     for (int i = 0; i < 3; i++) out[i] = p[i] * ct + cr[i] * st + a[i] * w;
 }
 
@@ -443,17 +445,16 @@ inline void residualRig(const double pose[6], const double ext[6], const double*
 // derivative in the point.
 inline void angleAxisMatrix(const double axis[3], double R[9]) {
     const double norm2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
-    if (norm2 == 0.0) {
+    if (norm2 <= kSmallAngle2) {
         R[0] = R[4] = R[8] = 1.0;
-        R[1] = R[2] = R[3] = R[5] = R[6] = R[7] = 0.0;
+        R[1] = -axis[2], R[2] = axis[1], R[3] = axis[2];
+        R[5] = -axis[0], R[6] = -axis[1], R[7] = axis[0];
         return;
     }
     const double th = std::sqrt(norm2);
-    const double inv = 1.0 / th;
+    const double inv = 1.0 / (th + 1e-15);
     const double a0 = axis[0] * inv, a1 = axis[1] * inv, a2 = axis[2] * inv;
-    const double halfTheta = th * 0.5;
-    const double sh = std::sin(halfTheta), ch = std::cos(halfTheta);
-    const double st = 2.0 * sh * ch, w = 2.0 * sh * sh, ct = 1.0 - w;
+    const double st = std::sin(th), ct = std::cos(th), w = 1.0 - ct;
     R[0] = ct + w * a0 * a0;
     R[1] = w * a0 * a1 - st * a2;
     R[2] = w * a0 * a2 + st * a1;

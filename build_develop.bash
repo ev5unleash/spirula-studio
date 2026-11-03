@@ -49,11 +49,33 @@ fi
 # pointer reads exactly like a live one.
 bash tools/check_comments.sh >/dev/null || { bash tools/check_comments.sh; exit 1; }
 
-# Comment blocks in uncommitted work must fit the AGENTS.md budget. Also wired
-# into CMake (cmake/SsChecks.cmake), which covers a bare cmake/ninja build;
-# running it here fails before the configure step rather than after it.
+# The mask editor's testable half is built without SS_BUILD_SAM; an unguarded
+# sam/ include there is invisible to mask_doc_test's link-level symbol gate.
+bash tools/check_sam_guard.sh >/dev/null || { bash tools/check_sam_guard.sh; exit 1; }
+
+# The mask panel has no unit seam; this pins its gates as text, and names each
+# one that went missing.
+bash tools/mask_editor_checks/survivors.sh >/dev/null ||
+    { bash tools/mask_editor_checks/survivors.sh | command grep '^FAIL'; exit 1; }
+
+# The licence dialog has no unit seam either; this pins that its Accept records
+# through the store the CLI reads.
+bash tools/license_checks/survivors.sh >/dev/null ||
+    { bash tools/license_checks/survivors.sh | command grep '^FAIL'; exit 1; }
+
+# The embedded licence texts are generated from LICENSES/; a stale copy would show
+# the user terms other than the file says.
+if command -v python3 >/dev/null 2>&1; then
+    python3 tools/gen_license_texts.py --check ||
+        { echo "src/core/LicenseTexts.cpp is stale: python3 tools/gen_license_texts.py"; exit 1; }
+fi
+
+# Comment blocks in uncommitted work must fit the AGENTS.md budget, and no
+# source may name a <windows.h> macro. CMake (cmake/SsChecks.cmake) runs both
+# too; running them here fails before the configure step rather than after it.
 if command -v python3 >/dev/null 2>&1; then
     python3 tools/check_comment_length.py || exit 1
+    python3 tools/check_winmacro.py --quiet || exit 1
 fi
 
 # Homebrew's libomp is keg-only: nothing points at it, so CMake finds no

@@ -110,22 +110,15 @@ int colmap_model_id(const std::string& name) {
 }  // namespace
 
 
-// gauge.txt beside the model (sfm/Pipeline.h): what the frame is worth. Absent
-// for every reconstruction not made here, and then the answer is "nothing".
-void read_gauge(const std::string& recon_dir, ParsedDataset& ds) {
-    std::ifstream f(spirula::NativeFilesystemPath(
-        fs::path(recon_dir) / "gauge.txt"));
-    if (!f) return;
-    // Line at a time, so a comment with an odd number of words cannot shift
-    // every key onto the wrong value.
-    std::string line;
-    while (std::getline(f, line)) {
-        std::istringstream in(line);
-        std::string key, value;
-        if (!(in >> key >> value) || key[0] == '#') continue;
-        if (key == "oriented") ds.gauge_oriented = value == "1";
-        else if (key == "metric") ds.gauge_metric = value == "1";
-    }
+// Whether an editor save has replaced any of the model's files.
+static bool has_edit_originals(const std::string& recon_dir) {
+    std::error_code ec;
+    for (const char* name : {"images.bin", "images.txt", "points3D.bin",
+                             "points3D.txt", "frames.bin"})
+        if (fs::exists(spirula::NativeFilesystemPath(
+                fs::path(recon_dir) / (std::string(name) + ".orig")), ec))
+            return true;
+    return false;
 }
 
 std::map<int32_t, ColmapCamera> read_cameras_binary(const std::string& recon_dir) {
@@ -705,11 +698,10 @@ static std::string find_colmap_recon(const std::string& dataset_dir,
             probe.push_back(rel);
     }
 
-    // points3D is required only in strict (trainer) mode; the lenient viewer
-    // accepts a cameras-only reconstruction (poses / frustums).
+    // points3D is optional: without it the model is poses alone, which the
+    // trainer seeds at random (--random-init) and the viewer draws as frustums.
     auto has_recon = [&](const ColmapModelFmt& f) {
-        return f.cameras != ColmapFmt::None && f.images != ColmapFmt::None &&
-               (f.points3D != ColmapFmt::None || !cfg.require_image_files);
+        return f.cameras != ColmapFmt::None && f.images != ColmapFmt::None;
     };
     *fmt = ColmapModelFmt{};
     for (const auto& rel : probe) {
@@ -719,7 +711,7 @@ static std::string find_colmap_recon(const std::string& dataset_dir,
     }
 
     // Nothing matched: report the first probed dir that holds *some* of the
-    // three files (a recon that lost points3D, say) rather than none.
+    // files (a model that lost images.bin, say) rather than none.
     if (near_miss) {
         for (const auto& rel : probe) {
             ColmapModelFmt f =
@@ -728,12 +720,13 @@ static std::string find_colmap_recon(const std::string& dataset_dir,
                 {"cameras", f.cameras}, {"images", f.images},
                 {"points3D", f.points3D}};
             std::vector<std::string> present, missing;
-            for (const auto& [base, e] : files)
-                (e == ColmapFmt::None ? missing : present)
-                    .push_back(std::string(base) +
-                               (e == ColmapFmt::Bin  ? ".bin"
-                                : e == ColmapFmt::Text ? ".txt"
-                                                       : ".bin or .txt"));
+            for (const auto& [base, e] : files) {
+                const std::string name = std::string(base) +
+                    (e == ColmapFmt::Bin  ? ".bin"
+                     : e == ColmapFmt::Text ? ".txt" : ".bin or .txt");
+                if (e != ColmapFmt::None) present.push_back(name);
+                else if (std::string(base) != "points3D") missing.push_back(name);
+            }
             if (present.empty() || missing.empty()) continue;
             *near_miss = (rel.empty() ? std::string("the dataset dir")
                                       : "'" + rel + "'") +
@@ -746,7 +739,7 @@ static std::string find_colmap_recon(const std::string& dataset_dir,
 }
 
 ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
-                                   const DatasetParserConfig& cfg) {
+                                    const DatasetParserConfig& cfg) {
     const std::string logical_dataset_dir =
         spirula::LogicalFilesystemPath(fs::path(dataset_dir)).string();
     ColmapModelFmt fmt;
@@ -755,7 +748,7 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
                                               /*verbose=*/true, &near_miss);
     if (recon_dir.empty())
         throw std::runtime_error(
-            "ColmapParser: no COLMAP reconstruction (cameras/images/points3D"
+            "ColmapParser: no COLMAP reconstruction (cameras and images"
             " .bin or .txt) found under " + dataset_dir +
             (near_miss.empty() ? "" : " -- " + near_miss));
 
@@ -772,10 +765,11 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
                                      std::to_string(id) + " has " +
                                      std::to_string(cam.params.size()) +
                                      " params, expected 2 (w, h)");
-        // COLMAP stores (w, h) as *metadata* params, so they are the camera's
-        // own dimensions by construction. A mismatch means a corrupt or
-        // hand-edited model, and the two would disagree about the projection.
-        if (cam.params[0] != (double)cam.width || cam.params[1] != (double)cam.height)
+        // COLMAP stores (w, h) as *metadata* params, so a mismatch means a
+        // corrupt or hand-edited model. Half a pixel of slack: v2026.9.24's
+        // SfM wrote 2*pi*(w/2pi), which is off by an ulp.
+        if (std::abs(cam.params[0] - (double)cam.width) > 0.5 ||
+            std::abs(cam.params[1] - (double)cam.height) > 0.5)
             throw std::runtime_error(
                 "ColmapParser: EQUIRECTANGULAR camera " + std::to_string(id) +
                 " params (" + std::to_string((int64_t)cam.params[0]) + ", " +
@@ -794,19 +788,54 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
                             .c_str());
     }
 
-    // ---- Assemble frames sorted by image filename ----------------------
-    std::vector<const ColmapImage*> frames;
+    // ---- Frames sorted by image path. Names are relative to image_dir, or to
+    // the dataset ("images/x.png") where the file is; folded lexically, so an
+    // "x/../" through a missing directory still resolves. -------------------
+    const std::string image_dir = spirula::LogicalFilesystemPath(
+        (fs::path(logical_dataset_dir) / cfg.image_dir).lexically_normal()).string();
+    struct Frame { const ColmapImage* im; std::string path, sort_key, aux_name; };
+    std::vector<Frame> frames;
     frames.reserve(images.size());
-    for (const auto& [id, im] : images) frames.push_back(&im);
+    std::vector<std::string> missing;
+    for (const auto& [id, im] : images) {
+        std::error_code ec;
+        fs::path path = spirula::LogicalFilesystemPath(
+            (fs::path(image_dir) / im.name).lexically_normal());
+        const fs::path in_dataset = spirula::LogicalFilesystemPath(
+            (fs::path(logical_dataset_dir) / im.name).lexically_normal());
+        if (!fs::exists(spirula::NativeFilesystemPath(path), ec) &&
+            fs::exists(spirula::NativeFilesystemPath(in_dataset), ec))
+            path = in_dataset;
+        if (cfg.require_image_files &&
+            !fs::exists(spirula::NativeFilesystemPath(path), ec)) {
+            missing.push_back(path.string());
+            continue;
+        }
+        std::string aux_name = dsparse::relative_under(path.string(), image_dir);
+        if (aux_name.empty())
+            aux_name = dsparse::relative_under(path.string(), logical_dataset_dir);
+        frames.push_back({&im, path.string(), path.generic_string(), std::move(aux_name)});
+    }
+    // Exporters list images they did not write (RealityScan leaves the ones
+    // it failed to align, with NaN observations), so skip those. None found
+    // is a wrong image dir, not a partial export.
+    if (frames.empty() && !missing.empty())
+        throw std::runtime_error("ColmapParser: " + missing.front() +
+                                 " does not exist (set --image-dir if needed)");
+    std::sort(missing.begin(), missing.end());
+    for (const std::string& m : missing)
+        std::printf("%s %s\n", spirula::i18n::msg::data::word_warning.get(),
+                    spirula::i18n::format(spirula::i18n::msg::data::image_missing,
+                                          {m}).c_str());
     std::sort(frames.begin(), frames.end(),
-              [](const ColmapImage* a, const ColmapImage* b) { return a->name < b->name; });
+              [](const Frame& a, const Frame& b) { return a.sort_key < b.sort_key; });
 
     // ---- All-frame c2w (needed for outlier filter + train_frame_scale) ----
     int64_t n_all = (int64_t)frames.size();
     std::vector<double> c2w_all(n_all * 12);
     std::vector<double> positions(n_all * 3);
     for (int64_t i = 0; i < n_all; i++) {
-        colmap_to_c2w(*frames[i], &c2w_all[i*12]);
+        colmap_to_c2w(*frames[i].im, &c2w_all[i*12]);
         for (int r = 0; r < 3; r++) positions[i*3 + r] = c2w_all[i*12 + r*4 + 3];
     }
 
@@ -814,7 +843,7 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
     {
         std::vector<char> keep = dsparse::outlier_keep_mask(
             positions, n_all, cfg.outlier_threshold);
-        std::vector<const ColmapImage*> kept;
+        std::vector<Frame> kept;
         std::vector<double> kept_c2w;
         for (int64_t i = 0; i < n_all; i++) {
             if (!keep[i]) continue;
@@ -826,19 +855,18 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
         n_all = (int64_t)frames.size();
     }
 
-    // In lenient (viewer) mode, tolerate a missing points3D file so a
-    // cameras-only reconstruction still yields camera poses / frustums.
     ColmapPoints3D points;
-    if (fmt.points3D == ColmapFmt::Bin)
+    if (!cfg.seed_pointcloud.empty())
+        points = dsparse::read_seed_pointcloud(dataset_dir, cfg.seed_pointcloud);
+    else if (fmt.points3D == ColmapFmt::Bin)
         points = read_points3D_binary(recon_dir);
     else if (fmt.points3D == ColmapFmt::Text)
         points = read_points3D_text(recon_dir);
 
     // ---- Centering, over ALL post-outlier frames and every point, while
     // both are still double --------------------------------------------------
-    const dsparse::CenterMode center_mode = dsparse::center_mode_from_name(cfg.center_mode);
-    const std::array<double, 3> center = dsparse::scene_center(
-        center_mode, c2w_all.data(), n_all, points.xyz.data(), points.num());
+    const auto [center_mode, center] =
+        dsparse::parse_center(cfg, c2w_all.data(), n_all, points);
     for (int64_t i = 0; i < n_all; i++)
         for (int r = 0; r < 3; r++) c2w_all[i*12 + r*4 + 3] -= center[r];
     for (int64_t i = 0; i < points.num(); i++)
@@ -848,14 +876,9 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
     // frames (train + eval, matching the Python dataparser, which splits
     // after normalization). No applied_transform on the COLMAP path, so
     // train_to_normalized = inv(T_n_from_camera). -----------------------------
-    fs::path image_dir = spirula::LogicalFilesystemPath(
-        fs::path(logical_dataset_dir) / cfg.image_dir);
-
     // Read before the split, like everything else the whole set decides.
     std::vector<std::string> all_paths(n_all);
-    for (int64_t i = 0; i < n_all; i++)
-        all_paths[i] = spirula::LogicalFilesystemPath(
-            image_dir / frames[i]->name).string();
+    for (int64_t i = 0; i < n_all; i++) all_paths[i] = frames[i].path;
     const std::vector<uint8_t> exif_o =
         dsparse::read_exif_orientations(cfg.exif_orientation, all_paths);
     // `apply` turns the pixels, so the levelling has nothing left to correct.
@@ -869,9 +892,7 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
     float train_frame_scale = (float)(scale_factor != 0.0 ? 1.0 / scale_factor : 1.0);
 
     // ---- eval_mode train subset --------------------------------------------
-    std::vector<std::string> names(n_all);
-    for (int64_t i = 0; i < n_all; i++) names[i] = frames[i]->name;
-    std::vector<int64_t> subset = dsparse::train_subset(n_all, names, cfg);
+    std::vector<int64_t> subset = dsparse::train_subset(n_all, all_paths, cfg);
 
     ParsedDataset ds;
     const int64_t N = (int64_t)subset.size();
@@ -882,7 +903,8 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
     ds.center = center;
     ds.center_mode = dsparse::kCenterModeNames[(int)center_mode];
     ds.points = std::move(points);
-    read_gauge(recon_dir, ds);
+    dsparse::read_gauge(recon_dir, ds);
+    ds.edited_in_place = has_edit_originals(recon_dir);
     ds.camera_models.reserve(N);
     ds.camera_distortions.reserve(N);
     ds.image_filenames.reserve(N);
@@ -915,7 +937,8 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
 
     for (int64_t j = 0; j < N; j++) {
         const int64_t i = subset[j];
-        const ColmapImage& im = *frames[i];
+        const ColmapImage& im = *frames[i].im;
+        const std::string& name = frames[i].aux_name;
         auto cam_it = cameras.find(im.camera_id);
         if (cam_it == cameras.end())
             throw std::runtime_error("ColmapParser: image " + im.name +
@@ -923,12 +946,7 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
                                      std::to_string(im.camera_id));
         const ColmapCamera& cam = cam_it->second;
 
-        fs::path img_path = spirula::LogicalFilesystemPath(image_dir / im.name);
-        if (cfg.require_image_files &&
-            !fs::exists(spirula::NativeFilesystemPath(img_path)))
-            throw std::runtime_error("ColmapParser: " + img_path.string() +
-                                     " does not exist (set --image-dir if needed)");
-        ds.image_filenames.push_back(img_path.string());
+        ds.image_filenames.push_back(frames[i].path);
 
         const int turns =
             exif_turn ? sfm::exifTransform(exif_o[i]).turns_cw : 0;
@@ -956,11 +974,11 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
 
         // Auxiliary supervision buffers, discovered by filename convention.
         mask_files[j]   = dsparse::find_aux_file(
-            (fs::path(dataset_dir) / cfg.mask_dir).string(),   im.name, "mask");
+            (fs::path(dataset_dir) / cfg.mask_dir).string(),   name, "mask");
         depth_files[j]  = dsparse::find_aux_file(
-            (fs::path(dataset_dir) / cfg.depth_dir).string(),  im.name, "depth");
+            (fs::path(dataset_dir) / cfg.depth_dir).string(),  name, "depth");
         normal_files[j] = dsparse::find_aux_file(
-            (fs::path(dataset_dir) / cfg.normal_dir).string(), im.name, "normal");
+            (fs::path(dataset_dir) / cfg.normal_dir).string(), name, "normal");
         any_mask   |= !mask_files[j].empty();
         any_depth  |= !depth_files[j].empty();
         any_normal |= !normal_files[j].empty();
@@ -988,27 +1006,25 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
 // complaint, which told the user nothing about what was actually wrong.
 // ===========================================================================
 
-// A Metashape camera export is <document ...><chunk ...><sensors>...; sniff
-// the head of the file so an unrelated .xml that happens to sit in the
-// directory is not mistaken for one (a plain "*.xml is present" test makes
-// any random folder look like a Metashape dataset).
-static bool looks_like_metashape_xml(const fs::path& p) {
+// An export is <document><chunk>..., a .psx <document path="..."/>. Sniffed,
+// because a plain "*.xml is present" test makes any folder with a stray .xml
+// look like a Metashape dataset.
+static bool looks_like_metashape(const fs::path& p, bool project) {
     std::ifstream f(spirula::NativeFilesystemPath(p), std::ios::binary);
     if (!f) return false;
     char buf[8192];
     f.read(buf, sizeof buf);
     std::string head(buf, (size_t)f.gcount());
     return head.find("<document") != std::string::npos &&
-           head.find("<chunk") != std::string::npos;
+           head.find(project ? "path=" : "<chunk") != std::string::npos;
 }
 
-// Does the dataset dir hold a Metashape camera export? A .xml is the only
-// mandatory input (MetashapeParser.cpp resolve_input); an explicitly
-// configured one counts unconditionally -- the user named it, so any problem
-// with it belongs in the Metashape parser's own error message.
-static bool has_metashape_xml(const std::string& dataset_dir,
-                              const DatasetParserConfig& cfg) {
-    if (!cfg.metashape_xml.empty()) return true;
+// Does the dataset dir hold a Metashape camera export or project? An
+// explicitly configured one counts unconditionally -- the user named it, so
+// any problem with it belongs in the Metashape parser's own error message.
+static bool metashape_here(const std::string& dataset_dir,
+                           const DatasetParserConfig& cfg) {
+    if (!cfg.metashape_xml.empty() || !cfg.metashape_psx.empty()) return true;
     std::error_code ec;
     for (fs::directory_iterator it(
              spirula::NativeFilesystemPath(fs::path(dataset_dir)), ec), end;
@@ -1018,10 +1034,25 @@ static bool has_metashape_xml(const std::string& dataset_dir,
             continue;
         std::string ext = it->path().extension().string();
         for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
-        if (ext == ".xml" && looks_like_metashape_xml(it->path())) return true;
+        if ((ext == ".xml" || ext == ".psx") &&
+            looks_like_metashape(it->path(), ext == ".psx"))
+            return true;
     }
     return false;
 }
+
+std::string find_colmap_model(const std::string& dataset_dir,
+                              const std::string& recon_dir_hint,
+                              bool* points_text) {
+    DatasetParserConfig cfg;
+    cfg.recon_dir = recon_dir_hint;
+    ColmapModelFmt fmt;
+    const std::string dir = find_colmap_recon(dataset_dir, cfg, &fmt, false);
+    if (points_text) *points_text = fmt.points3D == ColmapFmt::Text;
+    if (fmt.points3D == ColmapFmt::None) return {};
+    return dir;
+}
+
 
 ParsedDataset parse_dataset(const std::string& dataset_dir,
                             const DatasetParserConfig& cfg,
@@ -1055,8 +1086,7 @@ ParsedDataset parse_dataset(const std::string& dataset_dir,
     bool has_colmap = !find_colmap_recon(logical_dataset_dir.string(), cfg, &fmt,
                                          /*verbose=*/false,
                                          &colmap_near_miss).empty();
-    bool has_metashape =
-        has_metashape_xml(logical_dataset_dir.string(), cfg);
+    bool has_metashape = metashape_here(logical_dataset_dir.string(), cfg);
 
     if (has_colmap) {
         if (!has_metashape)
@@ -1081,9 +1111,10 @@ ParsedDataset parse_dataset(const std::string& dataset_dir,
         dataset_dir + " does not look like a supported dataset.\n"
         "Looked for:\n"
         "  nerfstudio  transforms.json in the dataset dir\n"
-        "  COLMAP      cameras/images/points3D (.bin or .txt) under sparse/0,\n"
-        "              colmap/sparse/0, sparse, colmap or the dataset dir itself\n"
-        "  Metashape   a camera-export .xml in the dataset dir\n" +
+        "  COLMAP      cameras and images, points3D if any (.bin or .txt) under\n"
+        "              sparse/0, colmap/sparse/0, sparse, colmap or the dataset\n"
+        "              dir itself\n"
+        "  Metashape   a camera-export .xml or a .psx project in the dataset dir\n" +
         (colmap_near_miss.empty() ? std::string()
                                   : "Closest match: " + colmap_near_miss + ".\n") +
         "Point --data at the dataset folder that contains one of these, or use\n"

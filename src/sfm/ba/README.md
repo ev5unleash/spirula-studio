@@ -31,12 +31,12 @@ sfm/ba/
   Problem.h          model registry, camera groups, column layout, per-model obs lists,
                        BAL problem loading
   Options.h          scalar config, solver selection, options and stats
-  Solver.h           LM driver (records one command buffer per iteration)
+  Solver.h           LM driver (records each iteration in watchdog-sized submits)
   SolverCpu.h        the same solver on the host -- see "Host fallback" below
   CpuCamera.h        host mirror of the camera and loss models, forward-mode duals
   CpuDense.h         packed blocked Cholesky for the host path
   CpuParallel.h      the process-wide worker pool the host path runs on
-src/app/cli/sfm_ba.cpp   the `spirula sfm ba` subcommand: BAL problems + PLY dump
+src/app/cli/sfm_ba.cpp   the `spirula sfm ba` subcommand: a model's global BA, or a BAL problem
 ```
 
 `spirv_tool nocontract` (src/backend/vulkan/shaders/) is the SPIR-V post-pass
@@ -48,20 +48,23 @@ regenerates the minimax transcendental coefficients in `df.slang` /
 
 ```bash
 bash build_develop.bash -DSS_BACKEND=vulkan
-./build_vulkan/spirula sfm ba /path/to/bal/problem-16-22106-pre.txt --real double
-./build_vulkan/spirula sfm ba problem.txt --real df --loss huber --loss-param 1.0 --ply out
-./build_vulkan/spirula sfm ba /path/to/sparse/0 -o refined/       # a COLMAP model
-./build_vulkan/spirula sfm ba /path/to/sparse/0 --real cpu        # ... on the host
+./build_vulkan/spirula sfm ba /path/to/sparse/0 refined/0        # a COLMAP model
+./build_vulkan/spirula sfm ba /path/to/sparse/0 /path/to/sparse/0 # ... in place
+./build_vulkan/spirula sfm ba /path/to/sparse/0 refined/0 --real cpu   # ... on the host
+./build_vulkan/spirula sfm ba problem-16-22106-pre.txt out.ply --real df --loss huber
 ./build_vulkan/sfm_cholesky_test 500 --real df          # dense solver unit test
 ./build_vulkan/sfm_ba_cpu_test                          # host solver vs a written-out reference
 ./build_vulkan/sfm_bounded_schur_test --device uuid:<physical-GPU-UUID>
 ```
 
-Given a *directory* rather than a BAL file, `ba` reads a COLMAP sparse model and
-runs exactly the global BA the mapper runs on it (`sfm/map/Bundle.h`, Huber 2 px
-unless `--loss` says otherwise). That is how the solver is profiled and
-regression-tested on real captures instead of on BAL, which has neither shared
-intrinsics groups nor any camera model but Snavely's.
+`ba` reads a COLMAP sparse model, runs the global BA the mapper runs on it
+(`sfm/map/Bundle.h`, Huber 2 px unless `--loss` says otherwise, the rigs in the
+model's `rigs.txt` unless `--rig` names others) and writes the model to the
+output directory, which may be the input. It goes through the mapper's own
+device-failure path (`solveBundle`), checkpoint resume included. That is also
+how the solver is profiled on real captures instead of on BAL, which has
+neither shared intrinsics groups nor any camera model but Snavely's; a BAL file
+as the input writes the refined points as a PLY instead.
 
 The shader variant matrix can be trimmed for faster iteration:
 `-DSS_SFM_REALS=df -DSS_SFM_LOSSES=trivial`. slangc is taken from PATH
@@ -74,7 +77,7 @@ performance claim. Scalar-selection and host-fallback policies are unchanged.
 
 Options: `--real float|double|df|cpu`, `--loss trivial|huber|cauchy`,
 `--loss-param X`, `--model snavely|snavely_f`, `--shared-intrinsics`,
-`--max-iters N`, `--damping X`, `--rtol X`, `--patience N`, `--ply prefix`,
+`--max-iters N`, `--damping X`, `--rtol X`, `--patience N`, `--rig SPEC`,
 `--solver auto|dense|cg`, `--vram-budget MB`, `--cg-iters N`, `--cg-tol X`,
 `--cg-fallback auto|on|off`,
 `--device I`, `--validate`, `--quiet`, `--profile` (per-kernel GPU time
@@ -82,6 +85,16 @@ breakdown from timestamp queries, printed after the solve),
 `--spv-path FILE` (load a hand-compiled module instead of the embedded one).
 
 ## Design notes
+
+### Pose priors
+
+A sensor's factors on the poses (`sfm/ba/Priors.h`, `docs/notes/sensor-priors.md`)
+reach both solvers as a CSR of 6x6 frame blocks and a gradient, assembled on
+the host every LM iteration at the accepted parameters: `prior_add_s` /
+`prior_add_g` on the dense path, `prior_add_m` (preconditioner) and
+`prior_matvec` (the product) on CG, the same three on the host. The cost adds
+the priors at the trial poses the iteration reads back. `BAProblem::priors`
+null leaves everything as it was.
 
 ### Parameterization & camera groups
 
@@ -157,6 +170,63 @@ The pass also does *no* `S`/`g` accumulation on any path -- the Schur kernels
 own it (below), which is what lets a rejected step re-run the whole assembly
 from the stored Jacobians instead of restoring a snapshot of `S`.
 
+### Buffers past 4 GB, and compact Jacobians
+
+`Jc` is the solver's largest buffer by far -- `2 x dof` scalars an observation,
+44 at fp64 for a refined dual-fisheye rig with the thin-prism model, against
+~120 bytes for everything else per observation -- and on a large capture it
+outgrows what one descriptor can bind. `maxStorageBufferRange` is 4 GB on
+NVIDIA, and a buffer bound past it is not refused: the accesses beyond 4 GB
+wrap. A 4000-image dual-fisheye capture (16.3M observations, a 4727 MB `Jc`)
+assembled the system from those wrapped Jacobians, so LM rejected every step,
+drove the damping to 1e2-1e5 and stopped with the cost flat (5.9020e6 ->
+5.9017e6), where the host solver reached 5.75e6 in five iterations. The
+mapper's last bundle adjustments on that capture, the ones that refine the rig,
+were all of that kind.
+
+So `Jc` and `Jp` are split into up to four buffers of at most
+`min(maxStorageBufferRange, maxMemoryAllocationSize)` each, 16 GB of either
+(`planChunks`; RADV caps an allocation at 4 GB too); a solve needing more stores
+them at fp32 first (below). The kernels reach them only through
+`jcAt`/`jcPut`/`jpAt`/`jpPut`, which take the chunk size as a specialization
+constant: a problem that fits one buffer specializes to the plain indexed load
+and costs nothing (per-kernel GPU time on the 22042-image capture within 0.5% of
+before, where a runtime index test cost `cg_cam_diag` 27%). Split, the hot CG
+kernels pay for it -- forced into two chunks there, `cg_scatter` +30% and
+`cg_gather` +10% -- which is the price of an answer on a solve that used to
+return garbage. Any other buffer past the limit, or a fifth chunk, refuses the
+device instead of corrupting the solve, which sends it to the host
+(`solveBundle`). `SS_SFM_BA_CHUNKS=2..4` splits any problem that many ways,
+which is how the tests exercise the path.
+
+A solve that does not fit the VRAM budget in full precision stores `Jc`, `Jp`
+and the weighted residual at fp32 instead (`jac32_`, specialization constant 0),
+before falling to the host. Every consumer reads the same rounded values -- the
+point blocks are accumulated from the rounded `Jp` and residual too -- and
+every product of two of them is exact in fp64, so the system assembled is
+exactly that of the rounded Jacobian; the cost and all accumulation stay in
+fp64. Since the cost is
+stationary in the step, the rounding enters it at second order: on the
+4000-image capture both storages print identical costs to ten digits for the
+first four iterations and end 2e-6 apart (5.739352e6 against 5.739363e6). It
+takes VRAM from 6764 MB to 4027 MB there and the solve from 53 s to 69 s, since
+a GeForce converts each load to fp64 on its fp64 units, so it is a fallback
+and never the default. The host solver does the same against its own budget
+(half the machine's RAM): a solve too big for the device lands there, and in
+fp64 it would want as many gigabytes of RAM as the device lacked of VRAM.
+`SS_SFM_BA_JAC32=1` forces it on either, `0` forbids it. It does not meet the
+tighter of the parity tests' tolerances (`sfm_rig_test` at 1e-5,
+`sfm_map_test`'s run-to-run A/B at 1e-9), as `df` does not either.
+
+Two more per-observation savings are exact and always on: observations that are
+all floats -- every keypoint is -- are uploaded as the floats they are
+(`obs32_`, constant 3), and `model_obs` is not uploaded at all when it is the
+identity, one camera model behind every observation (`obsIdentity_`, constant
+4). With the fp32 residual that is 20 bytes an observation, 1 GB at the 50M of
+a 12580-image capture: on a 12 GB card its 51M-observation solves then stayed
+on the device (29 s, against 148 s on the host), and only the last, at 53.8M,
+still went to the host.
+
 ### Schur assembly (pair-aggregated)
 
 The Schur products `S -= A_up (App+l)^-1 A_up^T` are accumulated per unordered
@@ -188,20 +258,12 @@ float/double use native atomic-add hardware and barely noticed.
 
 ### Bounded observation-Schur dispatch
 
-DenseObs assembly uses `ObservationSchurDispatch.h` for all observation-Schur
-column tiers (`c`, `m`, `w`, `x`). Each dispatch covers at most 8,192 observations
-(64 groups of 128); `Push.u0` remains the total observation count, `Push.u1` is
-the absolute observation offset and `Push.f0` is damping. The shader bounds the
-partial final workgroup against the total count. This uses ordinary dispatch,
-not dispatch-base, so the global observation range is not one dispatch's group
-count.
-
-The helper consumes and fences any pending prefix first, clearing its caller's
-handle before submission. Each chunk owns a fresh command buffer with barriers,
-is fenced before the next chunk, and checks cancellation between chunks.
-Callers must record Cholesky or other downstream work in a fresh buffer rather
-than reuse the consumed prefix. The shared sequence also covers rejected-step
-reassembly and solver reuse; it does not split pair-Schur or implicit CG work.
+DenseObs assembly launches `schur_obs` (all column tiers `c`, `m`, `w`, `x`)
+through the solver's budgeted `launch()`: a range of at most the submit budget
+(`core/SubmitBudget.h`), placed by `Push.u4` (the range's first observation),
+with `Push.u0` the total observation count. The shader bounds the partial final
+workgroup against `u0`. Rejected-step reassembly and solver reuse go through the
+same path; it does not split implicit CG work.
 
 `sfm_bounded_schur_test` exercises the actual DF `BundleSolver` route against
 the host oracle across every column tier, multi-chunk/partial-tail assembly,
@@ -323,16 +385,103 @@ state (rho, alpha, beta, tolerance) lives in a small device buffer, dot
 products are two-stage reductions, and every kernel no-ops once the
 convergence flag is set, so a fixed iteration cap is recorded (adapted each
 LM iteration from the previous count) and the LM loop keeps its single
-cost readback. Stopping rule: relative residual `--cg-tol` (default 0.1,
-inexact-Newton style -- LM's accept/reject guards the step quality) with a
-`--cg-iters` cap (default 100).
+cost readback.
+
+Stopping rule: relative residual `--cg-tol` (default 0.1, inexact-Newton
+style -- LM's accept/reject guards the step quality), or, whichever comes
+first, the last step lowering the quadratic model `Q = x^T S x / 2 - g^T x` by
+less than `SolverOptions::cg_model_tol` (default 0.1) of the average step so
+far -- Nash and Sofer's truncated-Newton test, `i (Q_i - Q_i-1) / Q_i`, which
+is how Ceres stops its CG under LM. `Q` costs nothing to track: a CG step
+lowers it by `alpha rho / 2`. The residual test alone keeps iterating after
+the steps have stopped mattering: on the 4102-image capture below the model
+test takes 40% fewer iterations (2376 against 3954 over a 50-iteration solve,
+34 s against 55 s) to the same final cost, 1.879209721e6 to all ten digits
+printed. It settles for a residual near the square root of its tolerance,
+though, so a caller that wants the exact step (the tests, `SS_SFM_CMP_STEP`)
+sets it to 0. `--cg-iters` caps both (default 100).
+
+### Coarse correction (two-level preconditioner)
+
+Block Jacobi sees one camera at a time, and the slow modes of a long capture
+are not local: a stretch of the trajectory bending, twisting or drifting in
+scale *as a whole*, which every camera block finds nearly free. On a
+4102-image dataset, CG hit its 100-iteration cap from the
+fourth LM iteration on, and the truncated steps fell behind the dense
+solver's: 1.879283e6 after 10 LM iterations against its 1.879271e6. Holding
+the intrinsics fixed changed nothing, so it is not the dropped pose/intrinsics
+coupling.
+
+So the preconditioner has a second level: `M^-1 = M_J^-1 + P A_c^-1 P^T` with
+`A_c = P^T S P`. `P` gives every cluster of `k` consecutive frames 7 dofs, a
+similarity motion of the world (rotation `w`, translation `tau`, scale `s`),
+mapped onto each frame's pose parameters exactly: `d(angle-axis) = -Jr^-1 w`,
+`dt = s t - R tau` (`tc_basis`, in fp32 -- the basis only has to span the slow
+modes). A constant pose delta per cluster instead was measured and is clearly
+worse (66 and 100 CG iterations where the similarity basis takes 35 and 50):
+it cannot move a cluster rigidly unless every frame in it faces the same way.
+
+`A_c` comes from the same per-observation Jacobians as everything else: the
+`B` part per image from `cg_cam_diag`'s Gram blocks (`tc_bpart`), the Schur
+part per pair of *runs* -- a track's observations inside one cluster, which
+are contiguous since tracks are sorted by image -- grouped by cluster pair on
+the host so that one warp sums a coarse block and writes it once
+(`tc_schur`; issuing its sums as atomics per point was 145 ms a build against
+80). It is factored by the dense kernels in the packed-`S` buffer the CG path
+otherwise leaves empty, and the factor is then inverted in place (`tc_dinv`,
+`tc_inv_row`), so applying it is two triangular matrix-vector products
+(`tc_lmul`, `tc_ltmul`, ~0.17 ms at 3591 dofs) rather than 2 n / 32 dependent
+solve dispatches (~4 ms, more than half a CG iteration).
+
+Size and cost: `k` is the smallest cluster that keeps `A_c` under 4096 dofs
+and the run-pair table under two entries per observation (long tracks span
+many small clusters) -- 8 frames on the 4102-image capture, 38 on a
+22042-image one. The extra VRAM is the table and the frame basis; `A_c`
+itself (67 MB at most) reuses packed `S`. A build is the size of a dense
+factor, so it happens only when the last CG solve took more than 12
+iterations, and is reused for up to three solves unless the damping has moved
+tenfold -- a stale `A_c` only costs iterations.
+
+One global BA each (`spirula sfm ba`, defaults, RTX 5070), before and after
+this correction and the stopping rule above:
+
+| capture | solver | CG its/solve | solve | final cost |
+|---|---|---|---|---|
+| 4102-image (well-conditioned) | cg | 89.8 -> 50.4 | 29.1 s -> 31.6 s (30 -> 49 LM its) | 1.879241e6 -> 1.879210e6 |
+| 6946-image (dual-fisheye rig) | cg | 81.0 -> 41.8 | 97.6 s -> 51.2 s | 4.659347e6 -> 4.659219e6 |
+| 22042-image ([campus](https://repo-sam.inria.fr/fungraph/hierarchical-3d-gaussians/datasets/)) | cg | 47.5 -> 73.7 | 120.2 s -> 193.4 s (47 -> 50 LM its) | 1.046347e7 -> 1.044832e7 |
+| 1068-image (linear trajectory) | dense -> cg | -- -> 8.1 | 56.7 s -> 3.6 s | 1.822009e6 both |
+
+Where a run got longer it is because it no longer stalls: the old 4102-image
+solve stopped on tie-zone patience, and the campus one sat at 1.0483e7 from
+iteration 12 to 20 where the new one passes its final cost at iteration 14
+(about 55 s) and goes on improving.
+
+On the 4102-image dataset the coarse-corrected CG tracks the dense solver's cost to
+seven digits iteration for iteration (1.879220953e6 against 1.879220943e6 at
+iteration 29), which the plain one never does; it then keeps improving where
+the plain one stops on its tie-zone patience. `SS_SFM_BA_COARSE=0` turns it
+off; the host solver has the same correction (`coarseBuild`).
+
+The global similarity is a gauge freedom, so `A_c` is singular up to the
+damping. Its diagonal is scaled by `1 + 1e-8`, and a pivot under 1e-6 of its
+row's original diagonal is replaced by that diagonal (`pivot()` in
+`cholesky.slang`), which keeps the factor bounded however far rounding has
+made the matrix indefinite. If a CG solve still stops before its first step,
+the iteration is redone without `A_c`, and it stays off for the solve when
+that was the difference.
 
 The CG path allocates no packed S, no Y, and no pair-entry lists, so VRAM
 stays linear in observations. Preprocessing also skips the pair-table sort (3.6 s -> 1.2 s
 there). Solver selection and the dense fallback are VRAM-aware: the budget
 is `--vram-budget` (default 90% of the device-local heap); `auto` picks
-dense for small problems, CG when the dense estimate exceeds the budget or
-`n_dim > 8192`. With `--cg-fallback on` (or `auto`, which enables it only
+dense for small problems, CG when the dense estimate exceeds the budget,
+`n_dim > 8192`, or CG's estimated iteration costs under half the dense one's.
+That last test is about track length: the dense assembly is quadratic in it
+(`schur_obs` walks the track per observation), CG linear. A 1068-image
+capture of a robot drifting slowly through one module, 70 observations per
+track by `sum t^2 / sum t`, spent 3.7 s an iteration in `schur_obs` alone and
+59 s a solve; on CG it is 6.3 s, to the same final cost. With `--cg-fallback on` (or `auto`, which enables it only
 when dense+CG together fit in half the budget) the dense machinery is kept
 allocated; a truncated-CG step is kept if it still lowered the cost, and
 only a cost-raising capped solve is re-solved densely from the reused
@@ -344,6 +493,14 @@ inexact steps on its own, at zero extra memory.
 `SS_SFM_CMP_STEP=1` (env) solves one assembly with both paths and prints the
 step difference: with `--cg-tol 1e-8` the CG step matches the dense step to
 ~1e-8 at fp64.
+
+Two guards keep a badly scaled problem from breaking CG. A 22042-image model
+with a point 2e-9 from a camera centre has camera Gram entries of 1e23, and
+below damping ~1e-9 rounding makes `S` indefinite there: the LM damping is
+floored at 1e-8, which is still Gauss-Newton to eight digits, and a CG solve
+that stops before its first step counts as a failed step (damping up) rather
+than a zero one. The block-Jacobi factor floors a pivot under 1e-10 of its
+block's largest diagonal and decouples it, where it used to cascade to NaN.
 
 ### Host fallback (`--real cpu`)
 
@@ -413,9 +570,10 @@ until the solver stalls in an ill-conditioned plateau, and a flat gentle
 reject multiplier recovers λ too slowly on ill-conditioned configs — hence
 hold-on-tie plus escalate-on-reject.
 
-Each iteration records one command buffer (assembly → Schur → factor+solve →
-point back-sub → parameter updates → cost) and reads back a single cost
-scalar for the accept/reject decision. Rejects restore parameters from
+Each iteration records assembly → Schur → factor+solve → point back-sub →
+parameter updates → cost and reads back a single cost scalar for the
+accept/reject decision. A small problem's iteration is one submit; a large one
+is cut into submits of about 0.25 s of GPU time (see "Watchdog" below). Rejects restore parameters from
 device-side backups — and since the restored parameters still match that
 iteration's per-observation Jacobians (`Jc`/`Jp`/`res`/`App`, plus a `Bp`
 snapshot), the retry skips the Jacobian pass entirely and re-solves with the
@@ -423,6 +581,37 @@ new λ -- and since the Schur kernels rebuild `S` and `g` from those on every
 path, nothing else has to be snapshotted (the packed `S` snapshot the atomic
 path used to keep was the single largest buffer on that path). Rejected steps are therefore cheap, which is what makes the fine λ
 search affordable.
+
+### Watchdog
+
+A submit that runs past the driver's watchdog (2 s under Windows TDR and for
+amdgpu on Linux) loses the device. One LM iteration of a 6946-image rig capture
+(13 M observations, CG at ~80 iterations per solve) is 2.4 s of GPU time on an
+RTX 5070, and a forced-dense one at `n_dim = 20864` is ~8 s, so both used to
+reset any GPU with a watchdog, however fast. The solver now records through a
+per-device `SubmitBudget` (`core/SubmitBudget.h`, `docs/notes/gpu-submit-budget.md`):
+it cuts at barriers, splits the big per-observation, per-chunk and per-tile
+launches into ranges (push constant `u4`), and reads the CG convergence flag
+back at each cut so a converged loop stops recording. The cost model is
+per-kernel weights measured on the RTX 5070 at fp64; since other devices differ
+per kernel (df `schur_obs` on a 2-CU iGPU costs 21x its weight, because its
+CAS atomics contend), each big kernel's first launch on a device is a 1/32-budget
+range timed alone, and its weight is rescaled by what it took.
+
+On a 22042-image capture (29.5 M observations, CG) the unsplit iterations were
+40 of 42 submits over 2 s, 5.0 s the longest, on that same RTX 5070; split, the
+longest of 678 is 0.32 s, and the solve takes 151 s instead of 212 s, since a
+converged CG loop is no longer recorded out to its iteration cap.
+
+A device solve also downloads its accepted parameters every 5 s
+(`SolverOptions::checkpoint`), so when a device does fail, the host solve that
+takes over (`solveBundle`) starts from that iterate and damping, not from the
+beginning. The problem's per-observation tables are not kept on the host for
+that: once uploaded they are freed (`releaseHostTables`, ~55 bytes an
+observation, 0.9 GB at 16M), and a host solve takes a copy `buildBundle` makes
+again from the untouched reconstruction, with the checkpointed parameters.
+`SS_SFM_BA_FAIL_AFTER=N` loses the device after N iterations of every solve;
+`sfm_map_test` and `sfm_seam_weld_test` pass through that path at 0 and 2.
 
 ## Results (RTX 4080 Super + i9 32 threads, 50 LM iterations cap)
 
@@ -491,14 +680,12 @@ peak (the largest single BA being 6372 images / 12.7 M observations).
   400M-entry cap it falls back to the atomic per-observation Schur kernel),
   and packed indexing is 32-bit: `n(n+1)/2 < 2^31` (n ≲ 65k camera DOF).
   Neither limit applies to the CG path.
-- CG iteration counts are conditioning-dependent: on well-behaved covis
-  graphs (1936) ~9 iters/solve; on the outlier-heavy 871 ~56, which is why
-  auto keeps problems below `n_dim = 8192` on the dense path. A stronger
-  preconditioner (visibility clustering / power series) is the known next
-  step for ill-conditioned sets -- and the more so now that sharing is
-  allowed, since a shared group costs the preconditioner its pose/intrinsics
-  coupling: the 4194-image capture above converges in 10 iterations/solve, but
-  the 6281-image one sits at the 100 cap for its final refinement pass.
+- CG iteration counts are conditioning-dependent. The coarse correction
+  takes care of the long-wavelength modes of a long capture, but its clusters
+  are consecutive frames, so it assumes image order follows the trajectory
+  (true of video and of most photo walks); a shuffled collection gets a
+  valid but weaker coarse space. At damping ~1e-7 the 4102-image dataset still
+  needs 80-100 iterations per solve.
 - fp32 CG inherits the documented fp32 normal-equation stall (block-Jacobi
   is nearly exact at high damping, so it still descends, but final cost is
   looser than fp64/df -- same as fp32 dense, slightly amplified).
@@ -509,4 +696,4 @@ peak (the largest single BA being 6372 images / 12.7 M observations).
   CUDA prototype).
 - The BAL loader covers the Snavely models only. Every other camera model
   reaches the solver through `sfm/map/Bundle.h` instead, which is what the
-  mapper uses; `spirula sfm ba` is a solver benchmark, not a general front end.
+  mapper and a model given to `spirula sfm ba` use.

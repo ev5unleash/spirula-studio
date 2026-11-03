@@ -1,13 +1,15 @@
 #pragma once
 
 // Host checkpoint layout adaptation writes an ordinary state.tar for the
-// exact-match engine loader. It supports cap/SH changes, bilagrid resize, and
-// dropping bilagrid/PPISP; additions and storage changes are rejected.
+// exact-match engine loader. It supports cap/SH-degree/lobe-count changes,
+// bilagrid resize, and dropping bilagrid/PPISP; additions and storage changes
+// are rejected.
 //
 // Buffers are rewritten one at a time because the motivating case has no VRAM
 // left. Quantized buffers use the engine's host-callable codecs in Tensor.h.
 //
-// Splat reduction drops unsaturated newest slots first, then lowest opacity.
+// Splats past min(cur_ckpt, max_new) go newest first, by up to the
+// checkpoint's unsaturated slack (max_ckpt - cur_ckpt), then faintest first.
 
 #include "data/Json.h"
 
@@ -23,7 +25,8 @@ namespace ckpt {
 // also depends on the dataset carrying those maps, which only setup knows.
 struct TargetLayout {
     int64_t max_num_splats = 0;
-    int     num_sh         = 0;    // SH coefficients per colour channel
+    int     num_sh         = 0;    // float3 per features_sh row, lobes included
+    int     sb_lobes       = 0;
     int     sh_optim_bits = 32;
     int     sh_value_bits = 32;
     int     non_sh_optim_bits = 32;

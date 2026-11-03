@@ -46,6 +46,8 @@ void engine_reset();
 
 // --- Setup ---
 
+// features_sh is [N, K, 3]: SH bands, then `sb_lobes` lobes at the end of
+// each row (core/ColorBasis.h).
 void set_data_3dgs(
     int64_t num_splats,
     TorchTensorView means,
@@ -53,8 +55,17 @@ void set_data_3dgs(
     TorchTensorView scales,
     TorchTensorView opacities,
     TorchTensorView features_dc,
-    TorchTensorView features_sh
+    TorchTensorView features_sh,
+    int sb_lobes
 );
+
+// The region the run may grow in (data/RegionProgram.h): program [n, 6, 4],
+// field nodes [m, 8] and seeds [k, 4], a camera field (labels = index) for
+// normals, sample pattern [s, 4]; copied now. Empty program clears it.
+void engine_set_region(TorchTensorView program, TorchTensorView field_bvh,
+                       TorchTensorView field_seeds, TorchTensorView camera_bvh,
+                       TorchTensorView camera_seeds, TorchTensorView pattern,
+                       float outside_weight, float outside_opacity_decay = 1.0f);
 
 void set_camera_params(
     int width,
@@ -151,6 +162,7 @@ std::map<std::string, float> engine_compute_loss_backward(
     // loss weights
     std::array<float, (int)LossWeightIndex::length> loss_weights,
     float w_ssim,
+    int perceptual_loss,  // PerceptualLoss: what w_ssim weights
     int num_loss_scales,
     // When positive, overrides num_loss_scales based on the render resolution
     // (see LossConfig::loss_scale_min_pixels). Zero leaves it untouched.
@@ -462,30 +474,25 @@ std::map<std::string, float> engine_train_step_managed(
     bool packed,
     const EngineStepConfig& cfg);
 
+// The progressive-resolution divisor of the last managed step (1 = loaded size).
+int engine_train_resolution_divisor();
+// Seconds managed steps waited for the DataManager since the last call; resets it.
+double engine_take_data_wait_seconds();
+
 // Answer the DataDecodeError a managed step threw: true re-runs the decode
 // the worker is parked on, false abandons the pipeline. See DataManager.h.
 void engine_resolve_data_error(bool retry);
 
-// Pull the next batch from the DataManager, install it as GT + camera params,
-// and run the forward pass only -- no loss, no backward, no optimizer, no
-// densification. What an eval pass needs: it reuses the same decode, mask and
-// fisheye/equirect warp path training does, so eval GT is the warped GT and
-// not a host-side reconstruction of it.
-//
-// Afterwards `engine_copy_gt_rgb_to_host` and `engine_copy_render_to_host`
-// read the pair back. Returns the POST-split view count in the batch (K per
-// input image), or 0 when the stream is exhausted.
-//
-// Call `engine_setup_data_manager` with the eval split first; that replaces
-// the training DataManager, so this belongs after the training loop.
-int engine_eval_forward(std::string primitive, int sh_degree, bool packed);
+// Render one eval image by dataset index, using the training decode and warp path.
+// The installed GT remains available to the host-copy functions. Returns face count.
+int engine_eval_forward(int index, std::string primitive, int sh_degree, bool packed);
 
 // Same, for ONE image by dataset index (the GUI's compare view), rendering one
-// pass of its faces: returns that pass's views, `out_passes` the image's count.
-// Overwrites the GT and camera state a step owns -- BETWEEN steps, under its mutex.
+// pass of its faces as step `cfg` would: returns that pass's views, `out_passes`
+// the image's count. Overwrites a step's GT and camera -- BETWEEN steps, under its mutex.
 int engine_preview_forward(int index, std::string primitive, int sh_degree,
                            bool packed, bool apply_color_correction,
-                           const LossConfig& loss, int pass = 0,
+                           const EngineStepConfig& cfg, int pass = 0,
                            int* out_passes = nullptr);
 
 // --- Debug rendering ---
@@ -499,8 +506,15 @@ void engine_debug_forward(
 // --- Query internal state ---
 
 void engine_copy_accum_buffer(TorchTensorView dst);
+// Per-camera visit stats for deficit view sampling: accumulated after every
+// backward once enabled, read back as [num_post] sums and counts.
+void engine_set_view_stats(bool enabled);
+void engine_read_view_stats(std::vector<float>& cam_sum, std::vector<uint32_t>& cam_cnt);
+
 int64_t engine_get_cur_num_splats();
 int64_t engine_get_max_num_splats();
+int engine_get_num_sh();   // float3 per features_sh row: SH bands, then lobes
+int engine_get_sb_lobes();
 
 // `out_rgb_raw` is the pre-color-space-conversion render (linear / wide-gamut)
 // stashed by the color-space forward hook. Null OK; when the engine has no
@@ -642,7 +656,8 @@ void engine_scene_set_data_3dgs(
     TorchTensorView scales,
     TorchTensorView opacities,
     TorchTensorView features_dc,
-    TorchTensorView features_sh
+    TorchTensorView features_sh,
+    int sb_lobes
 );
 
 // The model's own colour space, applied by engine_scene_activate. Two models
@@ -651,6 +666,12 @@ void engine_scene_set_data_3dgs(
 void engine_scene_set_color_space(int slot, bool enabled, int transfer,
                                   bool is_linear,
                                   std::vector<float> color_matrix);
+
+// Overwrite one attribute array of a loaded slot in place, at the shape
+// engine_scene_set_data_3dgs uploaded it with. `field` names one of means /
+// quats / scales / opacities / features_dc / features_sh.
+void engine_scene_update(int slot, const std::string& field,
+                         TorchTensorView data);
 
 // Bind `slot` to the world buffers. Throws when the slot holds nothing.
 void engine_scene_activate(int slot);
@@ -665,6 +686,12 @@ std::vector<std::tuple<std::string, size_t, size_t>> engine_get_pool_breakdown()
 std::vector<std::tuple<std::string, std::string, size_t, size_t>>
 engine_get_pool_breakdown_categorized();
 size_t engine_get_scratch_bytes();
+
+// GPU seconds the next step spends in its splat stages (forward, raster and
+// projection backward, optimizer, densify) for the trainer's ETA model. Arm
+// before the step, read after; < 0 if not armed or the device has no timer.
+void engine_step_timing_arm();
+double engine_step_timing_read();
 
 // Formatted per-category pool report (SS_PROFILE). Reads the pool's
 // high-water capacities, so it is a peak, not an instantaneous figure.
@@ -697,9 +724,5 @@ void engine_save_checkpoint(
     const OptimConfig* intended_optim = nullptr
 );
 
-// Restore engine state from `input_dir`/state.tar (resume training). The engine
-// skeleton must already be configured (world seeded at max_num_splats; any
-// bilagrid/PPISP channels in the checkpoint initialized). Sets runtime scalars +
-// optimizer layout from state.json, force-allocates optimizer/appearance-optim
-// buffers, and restores every saved buffer by slot name. Returns the saved step.
-int engine_load_checkpoint(std::string input_dir);
+// Requires seeded world buffers and initialized appearance channels; returns the saved step.
+int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth = true);

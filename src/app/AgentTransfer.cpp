@@ -447,7 +447,7 @@ bool EnsureStageDirectory(const fs::path& root, fs::path& stage) {
     return !ec && IsWithin(root, resolved);
 }
 
-bool ReplaceFile(const fs::path& from, const fs::path& to) {
+bool replace_file(const fs::path& from, const fs::path& to) {
 #ifdef _WIN32
     return MoveFileExW(NativeFilesystemPath(from).c_str(),
                        NativeFilesystemPath(to).c_str(),
@@ -975,7 +975,7 @@ TransferResult ReceiveArtifactsImpl(detail::FrameTransport transport,
             if (!SingleLinkedRegularFile(destination, true, destination_exists,
                                          destination_size))
                 return SendError(transport, TransferError::Filesystem);
-            if (!ReplaceFile(partial, destination))
+            if (!replace_file(partial, destination))
                 return SendError(transport, TransferError::Filesystem);
             bool final_matches = false;
             if (!ExistingMatches(root, file.path, file, final_matches))

@@ -4,11 +4,9 @@
 #include "app/FrameExtract.h"
 #endif
 #include "app/DatasetPrep.h"
+#include "app/LogLuts.h"
 
 namespace gui {
-using app::VideoFacts;
-using app::ffmpeg_probe_video;
-using app::is_pano360_path;
 
 namespace {
 
@@ -32,19 +30,22 @@ SourceProbeInfo probe(const std::string& path, const std::string& ffmpeg_exe,
     }
 #endif
     if (!cancel.load() && !have_native_metadata) {
-        VideoFacts facts;
-        if (ffmpeg_probe_video(ffmpeg_exe, path, facts, cancel)) {
+        app::VideoFacts facts;
+        if (app::ffmpeg_probe_video(ffmpeg_exe, path, facts, cancel)) {
             out.width = facts.width;
             out.height = facts.height;
             out.video_tracks = (int)facts.tracks.size();
         }
     }
-    if (!cancel.load() && is_pano360_path(path)) {
+    if (!cancel.load() && app::is_pano360_path(path)) {
         const app::Pano360Probe pano =
             app::probe_pano360(ffmpeg_exe, path, cancel);
         out.pano360 = pano.layout;
         out.pano360_unsupported = pano.unsupported;
     }
+    if (!cancel.load() && out.video_tracks == 1)
+        out.unstitched = app::kandao_unstitched(path, out.width, out.height);
+    if (!cancel.load()) out.lut = app::detect_log_lut(path);
     out.done = true;
     return out;
 }

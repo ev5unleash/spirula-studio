@@ -1,7 +1,5 @@
-// PPISP (9-channel) bilateral-grid samplers (Vulkan backend), mirroring
-// kernels/bilagrid/BilagridPpispSampleFwd_kernel.cuh, BilagridPpispSampleBwd_kernel.cuh,
-// BilagridPpispUniformSampleFwd_kernel.cuh and
-// BilagridPpispUniformSampleBwdV1_kernel.cuh (uniform + PATCHED + PACKED).
+// PPISP (9-channel) bilateral-grid samplers (Vulkan backend), mirroring the
+// kernels/bilagrid/BilagridPpisp*_kernel.cuh ones (uniform + PATCHED + PACKED).
 //
 // Per-cell PPISP math comes from the canonical shaders/ppisp.slang
 // (apply_exposure + apply_color_correction_ppisp); the backward uses Slang
@@ -10,10 +8,11 @@
 // backprops every term) — rounding differs, parity is tolerance-based.
 //
 // Spec constants (IDs by declaration order — dispatches must pass ALL):
-//   0: kValueQuant  1: kPatched  2: kCoordsGrad  3: kPacked
+//   0: kValueQuant  1: kPatched  2: kCoordsGrad  3: kPacked  4: kRgbFmt  5: kOutFmt
 
 #include "int64_compat.slang"
 #include "bilagrid_common.slang"
+#include "rgb_format.slang"
 
 #define CudaDeviceExport ForceInline
 #include "shaders/ppisp.slang"
@@ -27,6 +26,12 @@ const int kPatched = 0;
 const int kCoordsGrad = 0;
 [SpecializationConstant]
 const int kPacked = 0;
+// The image formats (core/PixelFormat.h), fixed per pipeline: read per load
+// from the params, they cost the v1 grid kernel ~15%.
+[SpecializationConstant]
+const int kRgbFmt = 0;
+[SpecializationConstant]
+const int kOutFmt = 0;
 
 // exposure(ci=0) + color params (ci=1..8: b.x b.y r.x r.y g.x g.y n.x n.y)
 [ForceInline]
@@ -241,8 +246,8 @@ struct BpUniformParams {
     float* fp32;
     uint* q16;
     float2* vbounds;
-    float* rgb;
-    float* output;
+    uint* rgb;
+    uint* output;
     int* offsets;
     int* grid_indices;
     int N, L, H, W, m, h, w, h0, w0;
@@ -279,15 +284,16 @@ void _bp_pix(int idx, BpUniformParams p, out int ni, out int g_id,
 void bilagrid_ppisp_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                         uniform BpUniformParams p) {
     uint idx = (wg.y * p.wgs_per_row + wg.x) * 256 + tid;
-    if (idx >= p.total) return;
+    // No early return: rgb_store3's float16 pairs need every lane.
+    bool active = idx < p.total;
     int ni, g_id, g_off3;
     float gx, gy;
-    _bp_pix(int(idx), p, ni, g_id, g_off3, gx, gy);
+    _bp_pix(int(active ? idx : 0u), p, ni, g_id, g_off3, gx, gy);
     BgReader r = {p.fp32, p.q16, p.vbounds};
 
-    float sr = p.rgb[g_off3 + 0];
-    float sg = p.rgb[g_off3 + 1];
-    float sb = p.rgb[g_off3 + 2];
+    float sr = rgb_load1(p.rgb, g_off3 + 0, uint(kRgbFmt));
+    float sg = rgb_load1(p.rgb, g_off3 + 1, uint(kRgbFmt));
+    float sb = rgb_load1(p.rgb, g_off3 + 2, uint(kRgbFmt));
     float gz = kC2G_r * sr + kC2G_g * sg + kC2G_b * sb;
     gz = min(max(gz, 0.0f), 1.0f);
     float x = gx * float(p.W - 1);
@@ -304,9 +310,10 @@ void bilagrid_ppisp_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         _bp_set_param(exposure, cp, ci, bg_trilerp(kValueQuant != 0, r, c, ci));
 
     float3 rgb = _bp_transform(float3(sr, sg, sb), exposure, cp);
-    p.output[g_off3 + 0] = bg_finite(rgb.x) ? rgb.x : 0.5f;
-    p.output[g_off3 + 1] = bg_finite(rgb.y) ? rgb.y : 0.5f;
-    p.output[g_off3 + 2] = bg_finite(rgb.z) ? rgb.z : 0.5f;
+    float3 out_rgb = float3(bg_finite(rgb.x) ? rgb.x : 0.5f,
+                            bg_finite(rgb.y) ? rgb.y : 0.5f,
+                            bg_finite(rgb.z) ? rgb.z : 0.5f);
+    rgb_store3(p.output, idx, out_rgb, uint(kOutFmt), active);
 }
 
 // ---------------------------------------------------------------------------
@@ -315,9 +322,9 @@ void bilagrid_ppisp_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
 
 static const int kBpFootX = kBgV1BlockX + 2;  // 10
 static const int kBpFootY = kBgV1BlockY + 2;  // 10
-static const int kBpFootZ = 3;
+static const int kBpFootZ = 4;
 static const int kBpChans = 9;
-static const int kBpCells = kBpFootX * kBpFootY * kBpFootZ;  // 300
+static const int kBpCells = kBpFootX * kBpFootY * kBpFootZ;
 
 groupshared float _bp_shmem[kBpFootZ * kBpFootY * kBpFootX * kBpChans];
 
@@ -330,7 +337,7 @@ struct BpV1GridParams {
     float* fp32;
     uint* q16;
     float2* vbounds;
-    float* rgb;
+    uint* rgb;
     float* v_output;
     float* v_bilagrid;
     int* offsets;
@@ -350,12 +357,14 @@ void bilagrid_ppisp_bwd_v1_grid(uint3 bid: SV_GroupID, uint ltid: SV_GroupThread
     uint3 t = uint3(ltid % 8u, ltid / 8u, 0u);
     // Block-uniform decode BEFORE any per-thread early return (the preload
     // barrier below must be reached by all 64 threads).
+    // Two-plane dispatch must match backend/vulkan/kernels/Bilagrid.cpp.
+    const int layers = (p.L + 1) / 2;
     int block_z_total =
-        kPatched != 0 ? p.N * p.m_batch_stride * p.L : p.N * p.L;
+        kPatched != 0 ? p.N * p.m_batch_stride * layers : p.N * layers;
     if (int(bid.z) >= block_z_total) return;
 
     int idx_block = int(bid.z);
-    int zi = idx_block % p.L; idx_block /= p.L;
+    int zi = 2 * (idx_block % layers); idx_block /= layers;
     int m_batch_i = 0;
     if (kPatched != 0) {
         m_batch_i = idx_block % p.m_batch_stride;
@@ -398,9 +407,11 @@ void bilagrid_ppisp_bwd_v1_grid(uint3 bid: SV_GroupID, uint ltid: SV_GroupThread
                       p.mult_y % kBgV1BlockY != 0);
     if (!inside && slow_path) return;
 
-    float accum[kBpChans];
+    float accum[2][kBpChans];
     [ForceUnroll]
-    for (int ci = 0; ci < kBpChans; ci++) accum[ci] = 0.0f;
+    for (int dz = 0; dz < 2; dz++)
+    [ForceUnroll]
+    for (int ci = 0; ci < kBpChans; ci++) accum[dz][ci] = 0.0f;
 
     if (inside) {
         int mi_begin = kPatched != 0 ? m_batch_i : 0;
@@ -437,15 +448,15 @@ void bilagrid_ppisp_bwd_v1_grid(uint3 bid: SV_GroupID, uint ltid: SV_GroupThread
                     x = float(wi) / float(p.w - 1) * float(p.W - 1);
                     y = float(hi) / float(p.h - 1) * float(p.H - 1);
                 }
-                float sr = p.rgb[g_off + 0];
-                float sg = p.rgb[g_off + 1];
-                float sb = p.rgb[g_off + 2];
+                float sr = rgb_load1(p.rgb, g_off + 0, uint(kRgbFmt));
+                float sg = rgb_load1(p.rgb, g_off + 1, uint(kRgbFmt));
+                float sb = rgb_load1(p.rgb, g_off + 2, uint(kRgbFmt));
                 float z = kC2G_r * sr + kC2G_g * sg + kC2G_b * sb;
                 z = min(max(z, 0.0f), 1.0f) * float(p.L - 1);
 
                 BgCells c = bg_cells_uniform(0, p.L, p.H, p.W, kBpChans, x, y,
                                              z);
-                if (zi != c.z0 && zi != c.z1) continue;
+                if (zi != c.z0 && zi != c.z1 && zi + 1 != c.z0 && zi + 1 != c.z1) continue;
 
                 // Every grid gradient this pixel gives is linear in its
                 // incoming one, so a zero one -- a masked pixel, mostly --
@@ -492,28 +503,32 @@ void bilagrid_ppisp_bwd_v1_grid(uint3 bid: SV_GroupID, uint ltid: SV_GroupThread
                 _bp_transform_bwd(float3(sr, sg, sb), exposure, cp, v_out,
                                   v_rgb, v_e, v_cp);
 
-                float accum_t = bg_v1_accum_t(xi, yi, zi, c);
                 [ForceUnroll]
-                for (int ci = 0; ci < kBpChans; ci++)
-                    accum[ci] += accum_t * _bp_get_param(v_e, v_cp, ci);
+                for (int dz = 0; dz < 2; dz++) {
+                    if (zi + dz >= p.L || (zi + dz != c.z0 && zi + dz != c.z1)) continue;
+                    float accum_t = bg_v1_accum_t(xi, yi, zi + dz, c);
+                    [ForceUnroll]
+                    for (int ci = 0; ci < kBpChans; ci++)
+                        accum[dz][ci] += accum_t * _bp_get_param(v_e, v_cp, ci);
+                }
             }
         }
     }
 
-    int out_idx_start = (((ni * p.L + zi) * p.H + yi) * p.W + xi) * kBpChans;
-
-    if (slow_path) {
+    [ForceUnroll]
+    for (int dz = 0; dz < 2; dz++) {
+        if (zi + dz >= p.L) continue;
+        int out_idx_start = (((ni * p.L + zi + dz) * p.H + yi) * p.W + xi) * kBpChans;
         [ForceUnroll]
         for (int ci = 0; ci < kBpChans; ci++) {
-            if (bg_finite(accum[ci]) && accum[ci] != 0.0f)
-                atomic_add_f32(&p.v_bilagrid[out_idx_start + ci], accum[ci]);
+            if (slow_path) {
+                if (bg_finite(accum[dz][ci]) && accum[dz][ci] != 0.0f)
+                    atomic_add_f32(&p.v_bilagrid[out_idx_start + ci], accum[dz][ci]);
+            } else {
+                bg_block_add_64(&p.v_bilagrid[out_idx_start + ci], accum[dz][ci], ltid);
+            }
         }
-        return;
     }
-
-    [ForceUnroll]
-    for (int ci = 0; ci < kBpChans; ci++)
-        bg_block_add_64(&p.v_bilagrid[out_idx_start + ci], accum[ci], ltid);
 }
 
 // ---------------------------------------------------------------------------
@@ -524,7 +539,7 @@ struct BpV1RgbParams {
     float* fp32;
     uint* q16;
     float2* vbounds;
-    float* rgb;
+    uint* rgb;
     float* v_output;
     float* v_rgb;
     int* offsets;
@@ -544,7 +559,7 @@ void bilagrid_ppisp_bwd_v1_rgb(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
 
     BpUniformParams u;
     u.fp32 = p.fp32; u.q16 = p.q16; u.vbounds = p.vbounds;
-    u.rgb = p.rgb; u.output = p.v_output;
+    u.rgb = p.rgb;
     u.offsets = p.offsets; u.grid_indices = p.grid_indices;
     u.N = p.N; u.L = p.L; u.H = p.H; u.W = p.W;
     u.m = p.m; u.h = p.h; u.w = p.w; u.h0 = p.h0; u.w0 = p.w0;
@@ -555,9 +570,9 @@ void bilagrid_ppisp_bwd_v1_rgb(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     _bp_pix(int(idx), u, ni, g_id, g_off3, gx, gy);
     BgReader r = {p.fp32, p.q16, p.vbounds};
 
-    float sr = p.rgb[g_off3 + 0];
-    float sg = p.rgb[g_off3 + 1];
-    float sb = p.rgb[g_off3 + 2];
+    float sr = rgb_load1(p.rgb, g_off3 + 0, uint(kRgbFmt));
+    float sg = rgb_load1(p.rgb, g_off3 + 1, uint(kRgbFmt));
+    float sb = rgb_load1(p.rgb, g_off3 + 2, uint(kRgbFmt));
     float3 v_out = float3(p.v_output[g_off3 + 0], p.v_output[g_off3 + 1],
                           p.v_output[g_off3 + 2]);
 
@@ -582,9 +597,23 @@ void bilagrid_ppisp_bwd_v1_rgb(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
 
     float exposure = 0.0f;
     ColorPPISPParams cp = {float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f)};
+    float corners[8][9];
     [ForceUnroll]
-    for (int ci = 0; ci < 9; ci++)
-        _bp_set_param(exposure, cp, ci, bg_trilerp(kValueQuant != 0, r, c, ci));
+    for (int corner = 0; corner < 8; corner++) {
+        [ForceUnroll]
+        for (int ci = 0; ci < 9; ci++)
+            corners[corner][ci] = bg_read(kValueQuant != 0, r, c.o[corner] + ci);
+    }
+    [ForceUnroll]
+    for (int ci = 0; ci < 9; ci++) {
+        float c00 = corners[0][ci] * (1.0f - c.fx) + corners[1][ci] * c.fx;
+        float c01 = corners[2][ci] * (1.0f - c.fx) + corners[3][ci] * c.fx;
+        float c10 = corners[4][ci] * (1.0f - c.fx) + corners[5][ci] * c.fx;
+        float c11 = corners[6][ci] * (1.0f - c.fx) + corners[7][ci] * c.fx;
+        float c0 = c00 * (1.0f - c.fy) + c01 * c.fy;
+        float c1 = c10 * (1.0f - c.fy) + c11 * c.fy;
+        _bp_set_param(exposure, cp, ci, c0 * (1.0f - c.fz) + c1 * c.fz);
+    }
 
     float3 v_rgb;
     float v_e;
@@ -600,7 +629,7 @@ void bilagrid_ppisp_bwd_v1_rgb(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         float trilerp = 0.0f;
         [ForceUnroll]
         for (int ci = 0; ci < 9; ci++)
-            trilerp += bg_read(kValueQuant != 0, r, c.o[corner] + ci) *
+            trilerp += corners[corner][ci] *
                        _bp_get_param(v_e, v_cp, ci);
         gz_grad += d8[corner] * float(p.L - 1) * trilerp;
     }
@@ -626,7 +655,7 @@ struct BpV2Params {
     float* fp32;
     uint* q16;
     float2* vbounds;
-    float* rgb;
+    uint* rgb;
     float* v_output;
     float* v_bilagrid;
     float* v_rgb;
@@ -652,9 +681,9 @@ void bilagrid_ppisp_bwd_v2(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     int g_off3 = ((ni * p.h + hi) * p.w + wi) * 3;
     BgReader r = {p.fp32, p.q16, p.vbounds};
 
-    float sr = p.rgb[g_off3 + 0];
-    float sg = p.rgb[g_off3 + 1];
-    float sb = p.rgb[g_off3 + 2];
+    float sr = rgb_load1(p.rgb, g_off3 + 0, uint(kRgbFmt));
+    float sg = rgb_load1(p.rgb, g_off3 + 1, uint(kRgbFmt));
+    float sb = rgb_load1(p.rgb, g_off3 + 2, uint(kRgbFmt));
     float3 v_out = float3(p.v_output[g_off3 + 0], p.v_output[g_off3 + 1],
                           p.v_output[g_off3 + 2]);
 

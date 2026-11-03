@@ -2,6 +2,9 @@
 
 #include "app/gui/MaskPrompt.h"
 
+#include "app/gui/Layout.h"
+#include "app/gui/ModelCache.h"
+#include "app/gui/ProgressView.h"
 #include "app/gui/Ui.h"
 #include "i18n/catalog/Dataset.h"
 
@@ -14,15 +17,22 @@ namespace gui {
 
 namespace {
 
-// The English terms. Chosen for what SAM 3 actually responds to -- a concrete
-// countable noun, singular, optionally qualified -- rather than for what reads
-// best in a menu.
-//
-// Nothing here names the black area outside a fisheye circle. It is not an
-// object, the model does not find it under any wording, and it is in the same
-// place in every frame anyway, which makes it app::FrameMask's job.
+// GuiApp.cpp's kOk and kErr, so the picker reads the same on both screens.
+const ImVec4 kPickerOk(0.35f, 0.85f, 0.45f, 1.0f);
+const ImVec4 kPickerErr(1.0f, 0.42f, 0.42f, 1.0f);
+
+// Terms stay in English for SAM 3; labels follow the interface language.
 const std::vector<MaskSubject>& subjects_impl() {
     static const std::vector<MaskSubject> v = {
+        // By role as well: "person" alone misses part of a crowd of passers-by.
+        {&dmsg::subj_tourist,         "tourist"},
+        {&dmsg::subj_visitor,         "visitor"},
+        {&dmsg::subj_photographer,    "photographer"},
+        {&dmsg::subj_pedestrian,      "pedestrian"},
+        {&dmsg::subj_child,           "child"},
+        {&dmsg::subj_guard,           "security guard"},
+        {&dmsg::subj_worker,          "worker"},
+        {&dmsg::subj_cyclist,         "cyclist"},
         {&dmsg::subj_person,          "person"},
         {&dmsg::subj_hand,            "hand"},
         {&dmsg::subj_shoe,            "shoe"},
@@ -33,12 +43,19 @@ const std::vector<MaskSubject>& subjects_impl() {
         {&dmsg::subj_vehicle,         "vehicle"},
         {&dmsg::subj_license_plate,   "license plate"},
         {&dmsg::subj_sky,             "sky"},
+        {&dmsg::subj_cloud,           "cloud"},
+        {&dmsg::subj_water,           "water"},
+        {&dmsg::subj_wave,            "wave"},
         {&dmsg::subj_shadow,          "shadow of person"},
-        // {&dmsg::subj_water,           "water"},
         // {&dmsg::subj_reflection,      "reflection"},
         {&dmsg::subj_camera,          "camera"},
         {&dmsg::subj_tripod,          "tripod"},
         {&dmsg::subj_backpack,        "backpack"},
+        {&dmsg::subj_handbag,         "handbag"},
+        {&dmsg::subj_umbrella,        "umbrella"},
+        {&dmsg::subj_stroller,        "stroller"},
+        {&dmsg::subj_selfie_stick,    "selfie stick"},
+        {&dmsg::subj_phone,           "phone held up"},
         {&dmsg::subj_helmet,          "helmet"},
         {&dmsg::subj_watermark,       "watermark"},
     };
@@ -47,6 +64,9 @@ const std::vector<MaskSubject>& subjects_impl() {
 
 const std::vector<MaskSubject>& exceptions_impl() {
     static const std::vector<MaskSubject> v = {
+        {&dmsg::subj_painting,        "painting"},
+        {&dmsg::subj_poster,          "poster"},
+        {&dmsg::subj_screen,          "screen"},
         {&dmsg::subj_person_painting, "person in a painting"},
         {&dmsg::subj_statue,          "statue"},
         {&dmsg::subj_mannequin,       "mannequin"},
@@ -170,6 +190,172 @@ bool draw_subject_palette(std::string& prompt, std::string& negative,
 
     ImGui::TreePop();
     return edited;
+}
+
+bool draw_margin_slider(float& dilate_ratio, float& shrink_ratio, bool keep, float width,
+                        bool inline_label) {
+    float& ratio = keep ? shrink_ratio : dilate_ratio;
+    float margin_pct = ratio * 100.0f;
+    const spirula::i18n::Msg& label = keep ? dmsg::mask_dilate_keep : dmsg::mask_dilate_remove;
+    bool changed = false;
+    if (inline_label) {
+        ImGui::SetNextItemWidth(width);
+        changed = ui::SliderFloat(label, &margin_pct, 0.0f, 50.0f, "%.0f%%");
+    } else {
+        ui::Text(label);
+        ImGui::SetNextItemWidth(width);
+        changed = ui::SliderFloatRaw("##dilate", &margin_pct, 0.0f, 50.0f, "%.0f%%");
+    }
+    if (changed) ratio = margin_pct / 100.0f;
+    ui::help_on_hover(keep ? dmsg::mask_shrink_help : dmsg::mask_dilate_help);
+    return changed;
+}
+
+// One colour per object, so a dot on the image and a row in the list are
+// obviously the same thing. Red is reserved for negative clicks.
+unsigned int mask_object_color(int object) {
+    static const ImU32 kColors[] = {
+        IM_COL32(80, 220, 110, 255),  IM_COL32(90, 170, 245, 255),
+        IM_COL32(245, 200, 70, 255),  IM_COL32(200, 130, 245, 255),
+        IM_COL32(80, 225, 220, 255),  IM_COL32(245, 150, 90, 255),
+    };
+    const int n = (int)(sizeof(kColors) / sizeof(kColors[0]));
+    return kColors[((object % n) + n) % n];
+}
+
+void draw_mask_objects(MaskSettings& settings, long long frame, const std::string& camera,
+                       const std::string& source, bool& edited) {
+    ui::Text(dmsg::objects_to_click);
+    ui::help_on_hover(dmsg::objects_to_click_help);
+
+    for (int o = 0; o < settings.object_count; ++o) {
+        ImGui::PushID(o);
+        int here = 0, elsewhere = 0;
+        for (const app::MaskClick& c : settings.clicks)
+            if (c.source == source && c.object == o)
+                (c.frame == frame && c.camera == camera ? here : elsewhere)++;
+
+        const ImU32 col = mask_object_color(o);
+        ImGui::ColorButton("##col", ImGui::ColorConvertU32ToFloat4(col),
+                           ImGuiColorEditFlags_NoTooltip |
+                               ImGuiColorEditFlags_NoDragDrop,
+                           ImVec2(12, 12));
+        ImGui::SameLine();
+        const std::string label =
+            (here || elsewhere)
+                ? spirula::i18n::format(dmsg::object_with_clicks,
+                                        {o + 1, here, elsewhere})
+                : spirula::i18n::format(dmsg::object_no_clicks, {o + 1});
+        // PushID(o) above already separates the rows, so the label carries no
+        // ID of its own.
+        if (ui::RadioButtonRaw(label.c_str(), settings.current_object == o))
+            settings.current_object = o;
+        if (here || elsewhere) {
+            ImGui::SameLine();
+            if (ui::SmallButton(dmsg::object_clear)) {
+                auto& v = settings.clicks;
+                v.erase(std::remove_if(v.begin(), v.end(),
+                                       [&](const app::MaskClick& c) {
+                                           return c.source == source && c.object == o;
+                                       }),
+                        v.end());
+                edited = true;
+            }
+        }
+        ImGui::PopID();
+    }
+
+    if (ui::SmallButton(dmsg::object_another)) {
+        settings.current_object = settings.object_count++;
+    }
+    ui::help_on_hover(dmsg::object_another_help);
+    if (settings.object_count > 1) {
+        ImGui::SameLine();
+        if (ui::SmallButton(dmsg::object_clear_all)) {
+            auto& v = settings.clicks;
+            v.erase(std::remove_if(v.begin(), v.end(),
+                                   [&](const app::MaskClick& c) { return c.source == source; }),
+                    v.end());
+            settings.object_count = 1;
+            settings.current_object = 0;
+            edited = true;
+        }
+    }
+}
+
+void draw_mask_model_picker(std::string& model_id, std::string* detector_id,
+                            FileDownload& download,
+                            const std::function<void()>& request_download) {
+    // "(download)" after whatever is not on disk yet, the blurb on hover.
+    auto item = [](const ::spirula::i18n::Msg& label, const ::spirula::i18n::Msg& blurb,
+                   bool cached, bool selected) {
+        const std::string text =
+            cached ? std::string(label.get())
+                   : spirula::i18n::format(dmsg::mask_model_needs_download, {label.get()});
+        const bool picked = ui::SelectableRaw(text, selected);
+        if (ImGui::IsItemHovered()) ui::SetTooltipWrapped(blurb);
+        return picked;
+    };
+    int model_idx = 0;
+    const auto& catalog = model_catalog();
+    for (size_t i = 0; i < catalog.size(); i++)
+        if (model_id == catalog[i].id) model_idx = (int)i;
+    ImGui::SetNextItemWidth(px(260.0f));
+    if (ui::BeginCombo(dmsg::mask_model, catalog[model_idx].label->get())) {
+        for (size_t i = 0; i < catalog.size(); i++) {
+            if (!detector_id && catalog[i].kind != MaskModelKind::Sam) continue;
+            if (item(*catalog[i].label, *catalog[i].blurb, model_is_cached(catalog[i]),
+                     (int)i == model_idx))
+                model_id = catalog[i].id;
+        }
+        ImGui::EndCombo();
+    }
+    const ModelEntry* entry = find_model(model_id);
+    if (entry) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + px(560.0f));
+        ui::TextDisabled(*entry->blurb);
+        ImGui::PopTextWrapPos();
+    }
+    const TextDetector* detector = nullptr;
+    if (entry && detector_id && takes_detector(*entry)) {
+        detector = find_detector(*detector_id);
+        if (!detector) {
+            detector = &text_detectors().front();
+            *detector_id = detector->id;
+        }
+        ImGui::SetNextItemWidth(px(260.0f));
+        if (ui::BeginCombo(dmsg::mask_text_detector, detector->label->get())) {
+            for (const TextDetector& d : text_detectors())
+                if (item(*d.label, *d.blurb, detector_is_cached(d), &d == detector))
+                    *detector_id = d.id;
+            ImGui::EndCombo();
+        }
+        ui::help_on_hover(dmsg::mask_text_detector_help);
+        detector = find_detector(*detector_id);
+    }
+    const bool cached = entry && model_is_cached(*entry) &&
+                        (!detector || detector_is_cached(*detector));
+    const bool downloading = download.state() == FileDownload::State::Running;
+    switch (mask_picker_row(entry != nullptr, cached, downloading)) {
+        case PickerRow::GetModel:
+            if (ui::Button(dmsg::mask_get_model)) request_download();
+            ImGui::SameLine();
+            ui::TextDisabled(dmsg::mask_one_time_download);
+            break;
+        case PickerRow::Downloading:
+            // The overlay is a byte count from curl, not a sentence.
+            download_bar(download, download.status());
+            ImGui::SameLine();
+            if (ui::Button(dmsg::stop)) download.cancel();
+            break;
+        case PickerRow::Ready:
+            ui::TextColored(kPickerOk, dmsg::mask_model_ready);
+            break;
+        case PickerRow::None:
+            break;
+    }
+    if (download.state() == FileDownload::State::Failed)
+        ui::TextColoredWrappedRaw(kPickerErr, download.status());
 }
 
 }  // namespace gui

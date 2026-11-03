@@ -330,9 +330,6 @@ int main() {
             {123.5f, 456.25f, false, 3, 77, 0.45f,
              "input/photos", "cam1"});
         prep.mask_model_path = "models/sam.safetensors";
-        prep.mask_model_name = "sam-test";
-        prep.force_external_masking = true;
-        prep.python_exe = "python-test";
         std::string freeze_error;
         check(app::worker::freeze_prep_job(prep, root.u8string(), freeze_error),
               "freezes prep inputs and workspace to absolute paths");
@@ -391,10 +388,6 @@ int main() {
                   decoded.mask_detect_every == prep.mask_detect_every &&
                   decoded.mask_memory_frames == prep.mask_memory_frames &&
                   decoded.mask_model_path == prep.mask_model_path &&
-                  decoded.mask_model_name == prep.mask_model_name &&
-                  decoded.force_external_masking ==
-                      prep.force_external_masking &&
-                  decoded.python_exe == prep.python_exe &&
                   got_input.path == want_input.path &&
                   got_input.is_video == want_input.is_video &&
                   got_input.subdir == want_input.subdir &&
@@ -436,14 +429,10 @@ int main() {
                   got_click->source == want_click.source &&
                   got_click->camera == want_click.camera,
               "prep payload roundtrips every execution option");
-        check(payload.find("\"selection_schema_version\":1") != std::string::npos,
-              "prep payload writes the selection schema marker");
         check(payload.find("\"minimum_sharpness\":12.5") != std::string::npos &&
                   payload.find("\"rescue_frames\":4") != std::string::npos,
               "prep payload writes the acceptance and rescue policy");
         std::string legacy_payload = payload;
-        legacy_payload = replace_once(legacy_payload,
-                                      ",\"selection_schema_version\":1", "");
         legacy_payload = replace_once(legacy_payload, "\"pano360\":", "\"eac360\":");
         legacy_payload = replace_once(legacy_payload, "\"packing\":1,", "");
         legacy_payload = replace_once(legacy_payload, ",\"margin\":24", "");
@@ -471,16 +460,6 @@ int main() {
         check(legacy_policy.selection.minimum_sharpness == 0.0f &&
                   legacy_policy.selection.rescue_frames == 0,
               "legacy worker payload defaults absent acceptance policy");
-        bool unsupported_selection_schema = false;
-        try {
-            app::worker::deserialize_prep_job(
-                replace_once(payload, "\"selection_schema_version\":1",
-                             "\"selection_schema_version\":2"));
-        } catch (const std::exception&) {
-            unsupported_selection_schema = true;
-        }
-        check(unsupported_selection_schema,
-              "prep payload rejects an unsupported selection schema");
         bool oversized_rescue = false;
         try {
             app::worker::deserialize_prep_job(
@@ -491,10 +470,6 @@ int main() {
         }
         check(oversized_rescue,
               "prep payload rejects an oversized rescue window");
-        std::string masking_error;
-        check(app::worker::reject_external_masking(decoded, masking_error) &&
-                  masking_error.find("external Python") != std::string::npos,
-              "scheduled prep rejects external Python masking");
 
         app::worker::Result published;
         published.outcome = "partial";

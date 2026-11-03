@@ -1,12 +1,15 @@
 // SplatViewer.cpp -- see SplatViewer.h.
 
 #include "app/gui/SplatViewer.h"
+#include "app/gui/SceneFrame.h"
 
 #include "backend/api/BackendRuntime.h"
 #include "checkpoint/Resume.h"
 #include "checkpoint/SplatPly.h"
 #include "config/TrainConfig.h"
 #include "data/DatasetParser.h"
+#include "data/SparseEdit.h"
+#include "dense/Generation.h"
 #include "engine/Engine.h"
 #include "i18n/catalog/Gui.h"
 #include "app/TrainerCore.h"
@@ -28,52 +31,6 @@ TorchTensorView tv(std::vector<float>& v, std::vector<int64_t> shape) {
     return {(uint64_t)(uintptr_t)v.data(), (uint32_t)sizeof(float), std::move(shape)};
 }
 
-// Where the model is and how big it is, robustly -- a port of the standalone
-// web viewer's ssv_fit_sphere + fitModel (viewer/src/viewer.cpp,
-// viewer/js/main.js), so a file framed here and the same file framed there
-// open on the same view.
-//
-// A trained scene has floaters: a handful of splats parked far outside
-// anything a camera saw. A bounding box is therefore useless -- it puts the
-// viewer a kilometre away looking at a dot -- and the median is what is left.
-// `radius` comes back as the web viewer's model radius, twice the MEDIAN
-// distance from the centre.
-template <typename T>
-void scene_extent(const std::vector<T>& xyz, int64_t n,
-                  float center[3], float& radius) {
-    center[0] = center[1] = center[2] = 0.0f;
-    radius = 1.0f;
-    if (n <= 0) return;
-    // Subsampled above a million points, as the web viewer does: a median does
-    // not get more accurate for being taken over more of the same cloud.
-    const int64_t step = std::max<int64_t>(1, n / (1 << 20));
-    std::vector<float> tmp;
-    tmp.reserve((size_t)(n / step + 1));
-    for (int d = 0; d < 3; d++) {
-        tmp.clear();
-        for (int64_t i = 0; i < n; i += step) tmp.push_back((float)xyz[(size_t)i * 3 + d]);
-        std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2, tmp.end());
-        center[d] = tmp[tmp.size() / 2];
-    }
-    tmp.clear();
-    for (int64_t i = 0; i < n; i += step) {
-        const float dx = (float)xyz[(size_t)i * 3 + 0] - center[0];
-        const float dy = (float)xyz[(size_t)i * 3 + 1] - center[1];
-        const float dz = (float)xyz[(size_t)i * 3 + 2] - center[2];
-        tmp.push_back(dx * dx + dy * dy + dz * dz);
-    }
-    std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2, tmp.end());
-    radius = 2.0f * std::sqrt(std::max(tmp[tmp.size() / 2], 1e-24f));
-    radius = std::max(radius, 1e-6f);
-}
-
-// One client unit, in model units: the distance the web viewer's fitSphere
-// puts the camera at for that radius (r / tan(fov/2) * 1.25, at the 90-degree
-// field of view this viewport opens with). The client navigates at distance 1
-// from the origin, exactly as it does over a dataset's normalized frame, so
-// this scalar IS the framing.
-float view_distance_for(float radius) { return 1.25f * radius; }
-
 }  // namespace
 
 
@@ -93,6 +50,7 @@ void SplatViewer::open(const std::string& path, int scene_slot,
     }
     _num_splats = 0;
     _sh_degree = 0;
+    _sb_lobes = 0;
     _engine_mutex = engine_mutex;
     _pending_slot = scene_slot;
     _state = State::Loading;
@@ -133,6 +91,21 @@ ViewerRenderConfig SplatViewer::render_config() {
     std::lock_guard<std::mutex> lk(_mu);
     return _cfg;
 }
+std::string SplatViewer::dataset_dir() {
+    std::lock_guard<std::mutex> lk(_mu);
+    return _dataset_dir;
+}
+
+// normalized = (model - centre) / unit: the inverse of the similarity
+// render_config() hands the render worker.
+void SplatViewer::to_view_frame(float out[12]) const {
+    const float inv = _unit > 1e-20f ? 1.0f / _unit : 1.0f;
+    const float t[12] = {inv, 0, 0, -inv * _center[0],
+                         0, inv, 0, -inv * _center[1],
+                         0, 0, inv, -inv * _center[2]};
+    for (int i = 0; i < 12; i++) out[i] = t[i];
+}
+
 std::string SplatViewer::scene_key() {
     std::lock_guard<std::mutex> lk(_mu);
     return _file + ":" + std::to_string(_num_splats.load());
@@ -213,10 +186,8 @@ void SplatViewer::run(std::string path) {
         _unit = unit;
     };
     try {
-        // A mesh is not a checkpoint, so it is resolved before
-        // find_splat_ply (which looks for step-*.ckpt directories) gets a
-        // chance to misread the path. A .ply only counts as a mesh when its
-        // header declares faces -- otherwise it is a splat or point cloud.
+        path = spirula::dense::verified_dense_file(path);
+        // PLY faces distinguish meshes from point clouds before checkpoint lookup.
         if (meshing::is_mesh_path(path) &&
             (fs::path(path).extension() != ".ply" ||
              meshing::ply_is_mesh(path))) {
@@ -258,8 +229,58 @@ void SplatViewer::run(std::string path) {
             _num_splats = nv;
             _num_faces = nf;
             _sh_degree = 0;
+            _sb_lobes = 0;
             log(format(msg::viewer_loaded_mesh,
                        {(long long)nv, (long long)nf}));
+            _state = State::Ready;
+            return;
+        }
+
+        // Probed before find_splat_ply, which would read the directory as a
+        // run; a .ply is left to the readers below.
+        std::error_code dir_ec;
+        const std::string recon =
+            fs::path(path).extension() == ".ply"
+                ? std::string()
+                : spirula::resolve_sparse_dir(path);
+        if (!recon.empty()) {
+            const std::string& dataset = recon;
+            log(format(msg::viewer_reading, {dataset}));
+            DatasetParserConfig dcfg;
+            // Poses and points, not pixels: a reconstruction is worth opening
+            // even when its images are somewhere else.
+            dcfg.require_image_files = false;
+            // A picked Metashape file is the one meant, among its siblings.
+            const std::string ext = fs::path(path).extension().string();
+            if (ext == ".psx" || ext == ".PSX") dcfg.metashape_psx = path;
+            if (ext == ".xml" || ext == ".XML") dcfg.metashape_xml = path;
+            ParsedDataset ds = parse_dataset(dataset, dcfg, "");
+            PostSplitCameras post = bake_post_split(ds, false, false);
+            const int64_t n = ds.points.num();
+            float center[3] = {0, 0, 0};
+            float unit = ds.train_frame_scale;
+            {
+                double A[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                for (int i = 0; i < 16; i++) A[i] = ds.train_to_normalized[i];
+                center[0] = (float)A[3];
+                center[1] = (float)A[7];
+                center[2] = (float)A[11];
+                unit = std::sqrt((float)(A[0]*A[0] + A[4]*A[4] + A[8]*A[8]));
+                if (!(unit > 1e-20f)) unit = 1.0f;
+            }
+            set_frame(center, unit);
+            {
+                std::lock_guard<std::mutex> lk(_mu);
+                _points = std::move(ds);
+                _post = std::move(post);
+                _dataset_dir = dataset;
+                _file = dataset;
+            }
+            _kind = Kind::Points;
+            _num_splats = n;
+            _sh_degree = 0;
+            _sb_lobes = 0;
+            log(format(msg::viewer_loaded_points, {(long long)n}));
             _state = State::Ready;
             return;
         }
@@ -297,6 +318,7 @@ void SplatViewer::run(std::string path) {
             _kind = Kind::Points;
             _num_splats = n;
             _sh_degree = 0;
+            _sb_lobes = 0;
             log(format(msg::viewer_loaded_points, {(long long)n}));
             _state = State::Ready;
             return;
@@ -306,10 +328,7 @@ void SplatViewer::run(std::string path) {
         spirula::SplatCloud c = spirula::read_splat_ply(ply);
         if (c.num <= 0) return fail(msg::viewer_no_splats.get());
 
-        // The run this file came out of, when it is still next to it: what
-        // primitive its splats are, and how they are rasterized. A PLY says
-        // nothing about either, and rendering a Mip or 3DGUT model as vanilla
-        // 3DGS is wrong in a way that looks like a bad reconstruction.
+        // PLY omits the primitive and rasterization settings stored in config.json.
         TrainConfig cfg;
         const fs::path cfg_path = fs::path(run_dir) / "config.json";
         std::error_code ec;
@@ -339,7 +358,7 @@ void SplatViewer::run(std::string path) {
 
         ViewerRenderConfig vc;
         vc.primitive = cfg.primitive;
-        vc.packed = cfg.packed || cfg.use_bvh;
+        vc.packed = cfg.packed;
         vc.sh_degree_warmup_every = 1;
         // Median and distortion buffers are training diagnostics computed from
         // regularizers this file has none of, so the viewer does not offer
@@ -374,7 +393,7 @@ void SplatViewer::run(std::string path) {
                     "thread; restart the application or choose another GPU");
 #endif
             std::lock_guard<std::mutex> lk(*_engine_mutex);
-            const int64_t K = c.dim_sh() - 1;
+            const int64_t K = c.coeffs();
             // Claimed before the upload, not after: an upload that throws part
             // way still leaves buffers for close() to free.
             _scene_slot = _pending_slot;
@@ -385,7 +404,7 @@ void SplatViewer::run(std::string path) {
                           tv(c.scales,      {c.num, 3}),
                           tv(c.opacities,   {c.num, 1}),
                           tv(c.features_dc, {c.num, 3}),
-                          tv(c.features_sh, {c.num, K, 3}));
+                          tv(c.features_sh, {c.num, K, 3}), c.sb_lobes);
             const bool cs_on = color.splat_on();
             auto vec = [](const spirula::Mat3f& m) {
                 return std::vector<float>(m.begin(), m.end());
@@ -399,11 +418,17 @@ void SplatViewer::run(std::string path) {
 
         _num_splats = c.num;
         _sh_degree = c.sh_degree;
+        _sb_lobes = c.sb_lobes;
         {
             std::lock_guard<std::mutex> lk(_mu);
             _cfg = vc;
         }
-        log(format(msg::viewer_loaded, {(long long)c.num, (long long)c.sh_degree}));
+        if (c.sb_lobes > 0)
+            log(format(msg::viewer_loaded_sb, {(long long)c.num,
+                                               (long long)c.sh_degree,
+                                               (long long)c.sb_lobes}));
+        else
+            log(format(msg::viewer_loaded, {(long long)c.num, (long long)c.sh_degree}));
         _state = State::Ready;
     } catch (const std::exception& e) {
         fail(e.what());

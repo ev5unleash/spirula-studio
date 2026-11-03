@@ -31,6 +31,7 @@
 
 #include "core/SourcePath.h"
 #include "core/VulkanDeviceSelection.h"
+#include "core/VulkanMemoryBudget.h"
 
 namespace nn {
 namespace vk {
@@ -60,6 +61,7 @@ struct ContextOptions {
     bool        validation = false;   // or $SS_VK_VALIDATION=1
     bool        profile = false;      // or $SS_PROFILE=1
     bool        want_video = false;   // request the video-decode queue family
+    bool        want_encode = false;  // and the video-encode one (spirula encode)
 };
 
 class Context {
@@ -103,6 +105,7 @@ public:
 
     const VkPhysicalDeviceMemoryProperties& memoryProps() const { return mem_props_; }
     const VkPhysicalDeviceLimits&           limits()      const { return limits_; }
+    spirula::vkmemory::Budget memoryBudget() const;
 
     // Feature flags resolved at device creation.
     bool     hasSubgroupSizeControl() const { return subgroup_size_control_; }
@@ -134,6 +137,17 @@ public:
     VkQueue     videoQueue()              const { return video_queue_; }
     bool        hasVideoCodec(VkVideoCodecOperationFlagBitsKHR op) const;
     const std::string& videoUnavailableReason() const { return video_reason_; }
+    // The same for encode, asked for with ContextOptions::want_encode.
+    bool        hasVideoEncode()          const { return encode_queue_family_ != UINT32_MAX; }
+    uint32_t    encodeQueueFamily()       const { return encode_queue_family_; }
+    VkQueue     encodeQueue()             const { return encode_queue_; }
+    uint32_t    encodeCodecs()            const { return encode_codec_ops_; }
+    const std::string& encodeUnavailableReason() const { return encode_reason_; }
+
+    // A transfer-only queue family (a DMA engine) where the device has one;
+    // UINT32_MAX otherwise, or with SS_NN_TRANSFER_QUEUE=0. vk/Transfer.h.
+    uint32_t    transferFamily()          const { return transfer_family_; }
+    VkQueue     transferQueue()           const { return transfer_queue_; }
 
     // Loaded per-device entry points for the extensions we use dynamically.
     // (Vulkan-Headers ships the prototypes but not all loaders export them.)
@@ -169,6 +183,12 @@ private:
     uint32_t  video_queue_family_ = UINT32_MAX;
     uint32_t  video_codec_ops_ = 0;
     std::string video_reason_ = "not requested";
+    VkQueue   encode_queue_ = VK_NULL_HANDLE;
+    uint32_t  encode_queue_family_ = UINT32_MAX;
+    uint32_t  encode_codec_ops_ = 0;
+    std::string encode_reason_ = "not requested";
+    VkQueue   transfer_queue_ = VK_NULL_HANDLE;
+    uint32_t  transfer_family_ = UINT32_MAX;
 
     VkPhysicalDeviceMemoryProperties mem_props_{};
     VkPhysicalDeviceLimits           limits_{};
@@ -177,6 +197,7 @@ private:
     bool     subgroup_size_control_ = false;
     uint32_t preferred_subgroup_ = 32;
     bool     profiling_ = false;
+    bool     memory_budget_ = false;
 
     bool        int64_ = false;
     bool        coopmat_ = false;

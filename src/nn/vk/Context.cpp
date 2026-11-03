@@ -142,29 +142,78 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     return VK_FALSE;
 }
 
+#if defined(SS_HAVE_VIDEO) && defined(__linux__)
+void appendEnvToken(const char* name, const char* token) {
+    const char* cur = std::getenv(name);
+    std::string v = cur ? cur : "";
+    if (("," + v + ",").find("," + std::string(token) + ",") != std::string::npos)
+        return;
+    if (!v.empty()) v += ',';
+    v += token;
+    setenv(name, v.c_str(), 1);
+}
+
+// Mesa hides Vulkan Video on RADV (25.2) and on older ANV behind these debug
+// flags, read in vkCreateInstance, before the driver can be identified. Each
+// driver ignores the other's variable.
+void enableMesaVideo() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        appendEnvToken("RADV_PERFTEST", "video_decode");
+        appendEnvToken("RADV_PERFTEST", "video_encode");
+        appendEnvToken("ANV_DEBUG", "video-decode");
+        appendEnvToken("ANV_DEBUG", "video-encode");
+    });
+}
+#endif
+
 VkInstance createInstance(bool validation, VkDebugUtilsMessengerEXT* messenger) {
+#if defined(SS_HAVE_VIDEO) && defined(__linux__)
+    enableMesaVideo();
+#endif
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "ssam";
     app.apiVersion = VK_API_VERSION_1_3;  // request 1.3, we only *require* 1.2
 
     std::vector<const char*> layers;
     std::vector<const char*> exts;
+    bool layer_settings = false;
     if (validation) {
+        const char* kLayer = "VK_LAYER_KHRONOS_validation";
         uint32_t n = 0;
         vkEnumerateInstanceLayerProperties(&n, nullptr);
         std::vector<VkLayerProperties> props(n);
         vkEnumerateInstanceLayerProperties(&n, props.data());
         for (auto& p : props)
-            if (std::strcmp(p.layerName, "VK_LAYER_KHRONOS_validation") == 0)
-                layers.push_back("VK_LAYER_KHRONOS_validation");
-        if (layers.empty())
+            if (std::strcmp(p.layerName, kLayer) == 0) layers.push_back(kLayer);
+        if (layers.empty()) {
             NN_LOG_WARN("[vk] validation requested but the layer is not installed\n");
-        else
+        } else {
             exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            n = 0;
+            vkEnumerateInstanceExtensionProperties(kLayer, &n, nullptr);
+            std::vector<VkExtensionProperties> lext(n);
+            vkEnumerateInstanceExtensionProperties(kLayer, &n, lext.data());
+            for (auto& e : lext)
+                if (std::strcmp(e.extensionName, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME) == 0)
+                    layer_settings = true;
+            if (layer_settings) exts.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
+        }
     }
 
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+
+    // NVIDIA 595 follows vkCmdDecodeVideoKHR's codec pNext again inside
+    // vkQueueSubmit. Handle wrapping hands the driver a copy freed when the
+    // record call returns, so a validated decode segfaults at its first submit.
+    const VkBool32 no_wrap = VK_FALSE;
+    VkLayerSettingEXT wrap_setting{"VK_LAYER_KHRONOS_validation", "unique_handles",
+                                   VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &no_wrap};
+    VkLayerSettingsCreateInfoEXT lsci{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
+    lsci.settingCount = 1;
+    lsci.pSettings = &wrap_setting;
+    if (layer_settings) ici.pNext = &lsci;
 
     // A driver implementing only a subset of Vulkan (MoltenVK, the sole driver
     // on macOS) stays hidden from vkEnumeratePhysicalDevices unless the
@@ -305,6 +354,7 @@ struct Configured {
     bool        validation = false;
     bool        profile = false;
     bool        want_video = false;
+    bool        want_encode = false;
 };
 Configured            g_configured;
 Context*              g_ctx = nullptr;
@@ -363,6 +413,7 @@ void Context::configure(const ContextOptions& opts) {
         g_configured.validation = g_configured.validation || opts.validation;
         g_configured.profile = g_configured.profile || opts.profile;
         g_configured.want_video = g_configured.want_video || opts.want_video;
+        g_configured.want_encode = g_configured.want_encode || opts.want_encode;
         return;
     }
     if (g_configured.set)
@@ -374,6 +425,7 @@ void Context::configure(const ContextOptions& opts) {
     g_configured.validation = g_configured.validation || opts.validation;
     g_configured.profile = g_configured.profile || opts.profile;
     g_configured.want_video = g_configured.want_video || opts.want_video;
+    g_configured.want_encode = g_configured.want_encode || opts.want_encode;
 }
 
 std::string Context::configured_selector() {
@@ -422,6 +474,7 @@ Context& Context::get(const ContextOptions& opts) {
         applied.validation = applied.validation || g_configured.validation;
         applied.profile = applied.profile || g_configured.profile;
         applied.want_video = applied.want_video || g_configured.want_video;
+        applied.want_encode = applied.want_encode || g_configured.want_encode;
 
         // Constructed locally and published only on success: an initialization
         // failure must not leave a half-built singleton behind, and the next
@@ -434,6 +487,7 @@ Context& Context::get(const ContextOptions& opts) {
             g_configured.validation = opts.validation;
             g_configured.profile = opts.profile;
             g_configured.want_video = opts.want_video;
+            g_configured.want_encode = opts.want_encode;
         }
         g_ctx = ctx.release();
     }
@@ -495,6 +549,10 @@ void Context::pickPhysicalDevice(const ContextOptions& opts) {
     vkGetPhysicalDeviceMemoryProperties(physical_, &mem_props_);
 }
 
+spirula::vkmemory::Budget Context::memoryBudget() const {
+    return memory_budget_ ? spirula::vkmemory::queryBudget(physical_) : spirula::vkmemory::Budget{};
+}
+
 void Context::createDevice(const ContextOptions& opts) {
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nq, nullptr);
@@ -536,6 +594,8 @@ void Context::createDevice(const ContextOptions& opts) {
     };
 
     std::vector<const char*> exts;
+    memory_budget_ = has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (memory_budget_) exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     // Mandatory where advertised: the spec forbids creating a device from a
     // portability physical device without it. Spelled out rather than using
     // the macro, which is behind VK_ENABLE_BETA_EXTENSIONS.
@@ -550,7 +610,8 @@ void Context::createDevice(const ContextOptions& opts) {
         p2.pNext = &sp;
         vkGetPhysicalDeviceProperties2(physical_, &p2);
         // Pin the widest size the device offers that our 64-wide-X kernels can
-        // still fill; Intel/ANV's varying width is the failure this avoids.
+        // still fill; Intel/ANV's varying width is the failure this avoids. On
+        // RDNA2, 64 against 32: SAM 2 + GDINO 6% faster, MoGe 1.3% slower.
         preferred_subgroup_ = std::min<uint32_t>(sp.maxSubgroupSize, 64u);
         preferred_subgroup_ = std::max<uint32_t>(preferred_subgroup_, sp.minSubgroupSize);
         NN_LOG_DEBUG("[vk] subgroup size pinned to %u (range %u..%u)\n",
@@ -575,6 +636,8 @@ void Context::createDevice(const ContextOptions& opts) {
     // module is first acquired -- so leaving the flag false is enough to keep
     // the capability off the device entirely.
 #ifdef VK_KHR_cooperative_matrix
+    const char* coop_env = spirula::env("NN_COOPMAT");
+    const bool coop_forced_on = coop_env && std::strcmp(coop_env, "1") == 0;
     if (!envFlagDefaultOn("NN_COOPMAT")) {
         coopmat_reason_ = "disabled by SS_NN_COOPMAT=0";
     } else if (!has(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
@@ -585,6 +648,12 @@ void Context::createDevice(const ContextOptions& opts) {
         VkPhysicalDeviceVulkan12Features p12{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         pcm.pNext = &p12;
+#ifdef VK_EXT_shader_atomic_float
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fatomic{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+        const bool has_atomic_float = has(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+        if (has_atomic_float) p12.pNext = &fatomic;
+#endif
         VkPhysicalDeviceFeatures2 pf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         pf2.pNext = &pcm;
         vkGetPhysicalDeviceFeatures2(physical_, &pf2);
@@ -595,11 +664,23 @@ void Context::createDevice(const ContextOptions& opts) {
         pp2.pNext = &pcmp;
         vkGetPhysicalDeviceProperties2(physical_, &pp2);
 
+        // Pre-RDNA3 AMD lacks WMMA; driver emulates cooperative matrix in
+        // software, producing NaNs and ~250x slowdown. Native fadd starts at RDNA3.
+        const bool is_amd = pp2.properties.vendorID == 0x1002;
+#ifdef VK_EXT_shader_atomic_float
+        const bool amd_has_matrix_hw = has_atomic_float && fatomic.shaderBufferFloat32AtomicAdd;
+#else
+        const bool amd_has_matrix_hw = false;
+#endif
+        const bool amd_emulated_coop = is_amd && !amd_has_matrix_hw;
+
         // Reported in the order the shader would trip over them.
         if (!pcm.cooperativeMatrix)
             coopmat_reason_ = "cooperativeMatrix feature not supported";
         else if (!(pcmp.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT))
             coopmat_reason_ = "cooperative matrix is not supported in compute shaders";
+        else if (!coop_forced_on && amd_emulated_coop)
+            coopmat_reason_ = "AMD pre-RDNA3 GPU lacks hardware matrix cores (driver cooperative matrix is emulated and unstable)";
         else if (!p12.shaderFloat16)
             coopmat_reason_ = "no shaderFloat16";
         else if (!p12.vulkanMemoryModel || !p12.vulkanMemoryModelDeviceScope)
@@ -679,6 +760,79 @@ void Context::createDevice(const ContextOptions& opts) {
         }
     }
 
+    // ---- video encode -----------------------------------------------------
+    // Only `spirula encode` asks: a device every other tool creates has no
+    // use for an encode queue.
+#if defined(SS_HAVE_VIDEO) && defined(VK_KHR_video_encode_queue)
+    if (opts.want_encode) {
+        if (!has(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) ||
+            !has(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME)) {
+            encode_reason_ = "driver does not expose VK_KHR_video_encode_queue";
+        } else {
+            for (uint32_t i = 0; i < nq; ++i) {
+                if (!(qf2[i].queueFamilyProperties.queueFlags &
+                      VK_QUEUE_VIDEO_ENCODE_BIT_KHR))
+                    continue;
+                encode_queue_family_ = i;
+                encode_codec_ops_ = qvid[i].videoCodecOperations;
+                break;
+            }
+            if (!has(VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME))
+                encode_codec_ops_ &= ~(uint32_t)VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+            if (!has(VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME))
+                encode_codec_ops_ &= ~(uint32_t)VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+            uint32_t keep = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR |
+                            VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+#ifdef VK_KHR_video_encode_av1
+            // AV1 is a device feature as well as an extension.
+            if (has(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME)) {
+                VkPhysicalDeviceVideoEncodeAV1FeaturesKHR fav1{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR};
+                VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                q.pNext = &fav1;
+                vkGetPhysicalDeviceFeatures2(physical_, &q);
+                if (fav1.videoEncodeAV1) keep |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+            }
+#endif
+            encode_codec_ops_ &= keep;
+            if (encode_queue_family_ == UINT32_MAX) {
+                encode_reason_ = "no queue family advertises VIDEO_ENCODE";
+            } else if (encode_codec_ops_ == 0) {
+                encode_reason_ = "video-encode queue exists but no H.264, H.265 or AV1 encode";
+                encode_queue_family_ = UINT32_MAX;
+            } else {
+                encode_reason_.clear();
+                if (std::find_if(exts.begin(), exts.end(), [](const char* e) {
+                        return std::strcmp(e, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) == 0;
+                    }) == exts.end())
+                    exts.push_back(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME);
+                exts.push_back(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME);
+                if (encode_codec_ops_ & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR)
+                    exts.push_back(VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME);
+                if (encode_codec_ops_ & VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR)
+                    exts.push_back(VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME);
+#ifdef VK_KHR_video_encode_av1
+                if (encode_codec_ops_ & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)
+                    exts.push_back(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME);
+#endif
+            }
+        }
+    }
+#endif
+
+    // A transfer-only family is the copy engine: work on it runs beside the
+    // compute queue rather than between its dispatches.
+    if (envFlagDefaultOn("NN_TRANSFER_QUEUE"))
+        for (uint32_t i = 0; i < nq; ++i) {
+            const VkQueueFlags f = qf2[i].queueFamilyProperties.queueFlags;
+            if ((f & VK_QUEUE_TRANSFER_BIT) &&
+                !(f & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) &&
+                i != video_queue_family_ && i != encode_queue_family_) {
+                transfer_family_ = i;
+                break;
+            }
+        }
+
     // ---- queues ---------------------------------------------------------
     const float prio = 1.0f;
     std::vector<VkDeviceQueueCreateInfo> qcis;
@@ -690,6 +844,15 @@ void Context::createDevice(const ContextOptions& opts) {
         qcis.push_back(q);
         if (video_queue_family_ != UINT32_MAX && video_queue_family_ != queue_family_) {
             q.queueFamilyIndex = video_queue_family_;
+            qcis.push_back(q);
+        }
+        if (encode_queue_family_ != UINT32_MAX && encode_queue_family_ != queue_family_ &&
+            encode_queue_family_ != video_queue_family_) {
+            q.queueFamilyIndex = encode_queue_family_;
+            qcis.push_back(q);
+        }
+        if (transfer_family_ != UINT32_MAX) {
+            q.queueFamilyIndex = transfer_family_;
             qcis.push_back(q);
         }
     }
@@ -729,7 +892,18 @@ void Context::createDevice(const ContextOptions& opts) {
     // Decoded pictures are multi-planar YCbCr images. We never sample them --
     // the planes are copied to buffers and unpacked in a shader -- but creating
     // an image in one of those formats is gated on this feature.
-    if (video_queue_family_ != UINT32_MAX) f11.samplerYcbcrConversion = VK_TRUE;
+    if (video_queue_family_ != UINT32_MAX || encode_queue_family_ != UINT32_MAX)
+        f11.samplerYcbcrConversion = VK_TRUE;
+
+#if defined(SS_HAVE_VIDEO) && defined(VK_KHR_video_encode_av1)
+    VkPhysicalDeviceVideoEncodeAV1FeaturesKHR fav1{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR};
+    if (encode_codec_ops_ & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) {
+        fav1.videoEncodeAV1 = VK_TRUE;
+        fav1.pNext = chain;
+        chain = &fav1;
+    }
+#endif
 
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT fsg{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
@@ -756,6 +930,10 @@ void Context::createDevice(const ContextOptions& opts) {
     if (video_queue_family_ != UINT32_MAX)
         vkGetDeviceQueue(device_, video_queue_family_,
                          video_queue_family_ == queue_family_ ? 0 : 0, &video_queue_);
+    if (encode_queue_family_ != UINT32_MAX)
+        vkGetDeviceQueue(device_, encode_queue_family_, 0, &encode_queue_);
+    if (transfer_family_ != UINT32_MAX)
+        vkGetDeviceQueue(device_, transfer_family_, 0, &transfer_queue_);
 
 }
 

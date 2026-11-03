@@ -4,9 +4,9 @@
 
 #include "app/gui/ColmapRunner.h"
 
-#include "app/ReconStamp.h"
 
 #include "core/Env.h"
+#include "core/ModelMirror.h"
 
 #include "i18n/catalog/Log.h"
 #include "app/AppPaths.h"
@@ -33,61 +33,6 @@ namespace lmsg = spirula::i18n::msg::log;
 namespace gui {
 
 namespace {
-app::DatasetPrepSinks make_prep_sinks(RunProgress& progress, RunFilms films) {
-    app::DatasetPrepSinks sinks;
-    sinks.log = [&progress](app::Stage stage, const std::string& line, bool detail) {
-        progress.note(static_cast<Stage>(stage), line, detail);
-    };
-    sinks.enter = [&progress](app::Stage stage, const std::string& text) {
-        progress.enter(static_cast<Stage>(stage), text);
-    };
-    sinks.count = [&progress](app::Stage stage, int64_t done, int64_t total) {
-        progress.count(static_cast<Stage>(stage), done, total);
-    };
-    sinks.fraction = [&progress](app::Stage stage, float value) {
-        progress.fraction(static_cast<Stage>(stage), value);
-    };
-    sinks.detail = [&progress](app::Stage stage, const std::string& text) {
-        progress.detail(static_cast<Stage>(stage), text);
-    };
-    sinks.frame = [films](const app::PrepFrame& frame) {
-        FilmReel* reel = frame.mask_path.empty() ? films.frames : films.masks;
-        if (!reel) return;
-        FilmFrame f;
-        f.name = frame.name;
-        f.image_path = frame.image_path;
-        f.mask_path = frame.mask_path;
-        reel->add(f, reel->wants() ? frame.rgb : nullptr, frame.width,
-                  frame.height, frame.mask);
-    };
-    sinks.scan_reset = [&progress](std::vector<app::PrepScanRow> source) {
-        std::vector<ScanRow> rows;
-        rows.reserve(source.size());
-        for (app::PrepScanRow& item : source)
-            rows.push_back({std::move(item.name), item.video, item.frames});
-        progress.scan_reset(std::move(rows));
-    };
-    sinks.scan_open = [&progress](size_t row) { progress.scan_open(row); };
-    sinks.scan_step = [&progress](size_t row, const app::FramePosition& at,
-                                  int64_t of, float cost) {
-        progress.scan_step(row, at, of, cost);
-    };
-    sinks.scan_spans = [&progress](
-                           size_t row,
-                           const std::vector<app::FrameSegmentSpan>& spans) {
-        progress.scan_spans(row, spans);
-    };
-    sinks.scan_plan = [&progress](size_t row, const app::FramePlan& plan,
-                                  int64_t frames) {
-        progress.scan_plan(row, plan, frames);
-    };
-    sinks.scan_decision = [&progress](
-                              size_t row,
-                              const app::FrameSelectionDecision& decision) {
-        progress.scan_decision(row, decision);
-    };
-    return sinks;
-}
 
 // NOT std::filesystem::remove_all -- on the torch build libtorch.so
 // interposes an ABI-incompatible copy (see app/README.md gotchas).
@@ -150,9 +95,9 @@ struct SizeGroup {
 };
 
 std::vector<SizeGroup> size_groups(
-        const std::vector<DatasetPrep::ImageSize>& images, bool per_folder) {
+        const std::vector<app::DatasetPrep::ImageSize>& images, bool per_folder) {
     std::vector<SizeGroup> out;
-    for (const DatasetPrep::ImageSize& im : images) {
+    for (const app::DatasetPrep::ImageSize& im : images) {
         std::string folder;
         if (per_folder) {
             const size_t slash = im.name.find_last_of('/');
@@ -297,15 +242,25 @@ void ColmapRunner::take_reconstruction(ColmapJob& job) {
     // Everything from "Cameras" down in ColmapJob: what feature extraction and
     // everything after it reads. The inputs, the workspace and the video
     // settings are the run and stay as they were started.
-    const std::vector<PrepInput> inputs = job.inputs;
+    const std::vector<app::PrepInput> inputs = job.inputs;
     const std::string workspace = job.workspace;
     const bool resume = job.resume;
     const app::FrameSelectionSettings selection = job.selection;
+    const bool skip_blurry = job.skip_blurry;
+    const float blur_px = job.blur_px;
+    const bool blur_neighbour = job.blur_neighbour;
+    const int similar_bits = job.similar_bits;
+    const bool keep_skipped = job.keep_skipped;
     job = _live;
     job.inputs = inputs;
     job.workspace = workspace;
     job.resume = resume;
     job.selection = selection;
+    job.skip_blurry = skip_blurry;
+    job.blur_px = blur_px;
+    job.blur_neighbour = blur_neighbour;
+    job.similar_bits = similar_bits;
+    job.keep_skipped = keep_skipped;
 }
 
 void ColmapRunner::take_geometry(ColmapJob& job) {
@@ -313,11 +268,17 @@ void ColmapRunner::take_geometry(ColmapJob& job) {
     job.geometry = _live.geometry;
 }
 
-void ColmapRunner::take_masking(PrepJob& prep) {
+void ColmapRunner::take_dense(ColmapJob& job) {
+    std::lock_guard<std::mutex> lk(_mu);
+    job.dense = _live.dense;
+}
+
+void ColmapRunner::take_masking(app::PrepJob& prep) {
     std::lock_guard<std::mutex> lk(_mu);
     prep.mask_enable = _live.mask_enable;
     prep.mask_prompt = _live.mask_prompt;
     prep.mask_negative_prompt = _live.mask_negative_prompt;
+    prep.mask_feature_prompt = _live.mask_feature_prompt;
     prep.mask_keep_subject = _live.mask_keep_subject;
     prep.mask_max_image_size = _live.mask_max_image_size;
     prep.mask_dilate_ratio = _live.mask_dilate_ratio;
@@ -329,10 +290,10 @@ void ColmapRunner::take_masking(PrepJob& prep) {
     prep.mask_clicks = _live.mask_clicks;
     prep.image_gamut = _live.image_gamut;
     prep.image_is_linear = _live.image_is_linear;
+    prep.image_exposure = _live.image_exposure;
     prep.mask_model_path = _live.mask_model_path;
-    prep.mask_model_name = _live.mask_model;
-    prep.force_external_masking = _live.force_external_masking;
-    prep.python_exe = _live.python_exe;
+    prep.mask_detector_path = _live.mask_detector_path;
+    prep.mask_detector_threshold = _live.mask_detector_threshold;
 }
 
 void ColmapRunner::cancel() { _cancel = true; }
@@ -383,13 +344,11 @@ bool ColmapRunner::check_colmap_version(const ColmapJob& job, std::string& err) 
         return false;
     }
     int major = -1, minor = -1;
-    run_process({job.colmap_exe, "help"}, "",
-                [&](const std::string& l) {
-                    if (major >= 0) return;
-                    const char* p = std::strstr(l.c_str(), "COLMAP ");
-                    if (p) std::sscanf(p, "COLMAP %d.%d", &major, &minor);
-                },
-                _cancel);
+    run_process({job.colmap_exe, "help"}, "", [&](const std::string& l) {
+        if (major >= 0) return;
+        const char* p = std::strstr(l.c_str(), "COLMAP ");
+        if (p) std::sscanf(p, "COLMAP %d.%d", &major, &minor);
+    }, _cancel);
     if (major < 0) {
         log("warning: could not detect the COLMAP version; continuing anyway");
         return true;
@@ -436,11 +395,18 @@ std::string ColmapRunner::resolve_vocab_tree(const ColmapJob& job) {
     }
     fs::path tmp = dst;
     tmp += ".part";
-    int rc = exec({"curl", "-L", "-f", "--progress-bar",
-                   "-o", tmp.string(), kVocabTreeUrl});
+    int rc = 1;
+    for (const std::string& url : {std::string(kVocabTreeUrl),
+                                   spirula::model_mirror_url(kVocabTreeName)}) {
+        rc = exec({"curl", "-L", "-f", "--progress-bar", "--connect-timeout", "30",
+                   "--speed-limit", "1024", "--speed-time", "60",
+                   "-o", tmp.string(), url});
+        if (rc == 0 || rc == kCancelled) break;
+        fs::remove(tmp, ec);
+        log("vocabulary tree download from " + url + " failed");
+    }
     if (rc != 0) {
         fs::remove(tmp, ec);
-        log("vocabulary tree download failed");
         return "";
     }
     fs::rename(tmp, dst, ec);
@@ -450,57 +416,56 @@ std::string ColmapRunner::resolve_vocab_tree(const ColmapJob& job) {
 double ColmapRunner::model_reproj_error(const ColmapJob& job,
                                         const std::string& model) {
     double err = 1e30;
-    run_process({job.colmap_exe, "model_analyzer", "--path", model}, "",
-                [&](const std::string& l) {
-                    const char* key = "Mean reprojection error:";
-                    size_t p = l.find(key);
-                    if (p == std::string::npos) return;
-                    try { err = std::stod(l.substr(p + std::strlen(key))); }
-                    catch (...) {}
-                },
-                _cancel);
+    run_process({job.colmap_exe, "model_analyzer", "--path", model}, "", [&](const std::string& l) {
+        const char* key = "Mean reprojection error:";
+        size_t p = l.find(key);
+        if (p == std::string::npos) return;
+        try { err = std::stod(l.substr(p + std::strlen(key))); }
+        catch (...) {}
+    }, _cancel);
     return err;
 }
 
-// What the model is made of, in a stable order, for the stamp left beside it
-// (ReconStamp.h). Not COLMAP's own command line -- this path spends several of
-// them; what matters is that the same panel produces the same list.
-static std::vector<std::string> colmap_recon_args(const ColmapJob& job) {
-    auto num = [](double v) {
-        char b[32];
-        std::snprintf(b, sizeof b, "%g", v);
-        return std::string(b);
-    };
-    auto flag = [](bool v) { return std::string(v ? "1" : "0"); };
-    return {
-        "--camera-model", job.camera_model,
-        "--camera-mode", std::to_string(job.camera_mode),
-        "--camera-params", job.camera_params,
-        "--focal-factor", num(job.init_focal_factor),
-        "--features", job.feature_type == 1 ? "aliked" : "sift",
-        "--lightglue", flag(job.lightglue),
-        "--quality", std::to_string(job.quality),
-        "--matcher", std::to_string(job.matcher),
-        "--loop-closure", flag(job.seq_loop_closure),
-        "--overlap", std::to_string(job.seq_overlap),
-        "--quadratic-overlap", flag(job.seq_quadratic_overlap),
-        "--max-features", std::to_string(job.max_num_features),
-        "--max-image-size", std::to_string(job.max_image_size),
-        "--affine-shape", flag(job.estimate_affine_shape),
-        "--ba-gpu", flag(job.ba_use_gpu),
-        "--extra-params", std::to_string(job.mapper_extra_params),
-        "--min-matches", std::to_string(job.min_num_matches),
-        "--max-ratio", num(job.match_max_ratio),
-        "--min-inliers", std::to_string(job.min_inliers_per_pair),
-        "--abs-pose-inliers", std::to_string(job.abs_pose_min_num_inliers),
-        "--abs-pose-inlier-ratio", num(job.abs_pose_min_inlier_ratio),
-        "--abs-pose-error", num(job.abs_pose_max_error),
-        "--merge-models", flag(job.merge_models),
-        "--final-ba", flag(job.final_bundle_adjust),
-        "--vocab-tree", job.vocab_tree_path,
-        "--masks", flag(job.mask_enable && job.mask_features),
-        "--mask-prompt", job.mask_enable ? job.mask_prompt : std::string(),
-    };
+app::PrepJob ColmapRunner::prep_job(const ColmapJob& job) {
+    app::PrepJob pj;
+    pj.inputs = job.inputs;
+    pj.workspace = job.workspace;
+    pj.resume = job.resume;
+    pj.photo_import = job.photo_import;
+    // The one frozen GUI choice, so this run's built-in frame extraction and
+    // masking use the same GPU as everything else. COLMAP's own device
+    // routing is untouched.
+    pj.device = job.device;
+    pj.selection = job.selection;
+    pj.skip_blurry = job.skip_blurry;
+    pj.blur_px = job.blur_px;
+    pj.blur_neighbour = job.blur_neighbour;
+    pj.similar_bits = job.similar_bits;
+    pj.keep_skipped = job.keep_skipped;
+    pj.auto_rotate = job.auto_rotate;
+    pj.pano = job.pano;
+    pj.ffmpeg_exe = job.ffmpeg_exe;
+    pj.force_external_decode = job.force_external_decode;
+    pj.image_gamut = job.image_gamut;
+    pj.image_is_linear = job.image_is_linear;
+    pj.image_exposure = job.image_exposure;
+    pj.mask_enable = job.mask_enable;
+    pj.mask_prompt = job.mask_prompt;
+    pj.mask_negative_prompt = job.mask_negative_prompt;
+    pj.mask_feature_prompt = job.mask_feature_prompt;
+    pj.mask_keep_subject = job.mask_keep_subject;
+    pj.mask_max_image_size = job.mask_max_image_size;
+    pj.mask_dilate_ratio = job.mask_dilate_ratio;
+    pj.mask_threshold = job.mask_threshold;
+    pj.mask_nms = job.mask_nms;
+    pj.mask_memory = job.mask_memory;
+    pj.mask_detect_every = job.mask_detect_every;
+    pj.mask_memory_frames = job.mask_memory_frames;
+    pj.mask_clicks = job.mask_clicks;
+    pj.mask_model_path = job.mask_model_path;
+    pj.mask_detector_path = job.mask_detector_path;
+    pj.mask_detector_threshold = job.mask_detector_threshold;
+    return pj;
 }
 
 void ColmapRunner::run(ColmapJob job) {
@@ -515,22 +480,9 @@ void ColmapRunner::run(ColmapJob job) {
         fs::create_directories(ws);
 
         // Resume reuses what the last run completed, or a clean folder is
-        // insisted on; a model already there is reused whoever made it, and the
-        // input's own images are not leftovers (see SfmRunner).
-        const WorkspaceState prior = probe_workspace(ws.string(), job.inputs);
-        // The model, as the settings that make it, against the ones the model
-        // already there was made with -- which only answers anything for a
-        // stamp these settings wrote (SfmJob::settings_built_model).
-        app::ReconStamp now;
-        now.present = true;
-        now.engine = "colmap";
-        now.args = colmap_recon_args(job);
-        const std::string changed =
-            app::recon_stamp_change(app::read_recon_stamp(ws.string()), now);
-        const bool rebuild_for_settings = job.settings_built_model && !changed.empty();
-        bool reuse_model = prior.model && !job.redo_model && !rebuild_for_settings;
-        if (prior.model && !job.redo_model && rebuild_for_settings)
-            log(spirula::i18n::format(lmsg::sfm_settings_changed, {changed}));
+        // insisted on; the input's own images are not leftovers (see
+        // SfmRunner). Each step asks the plan when it is reached.
+        const app::WorkspaceState prior = app::probe_workspace(ws.string(), job.inputs);
         if (prior.resumable() && !job.resume)
             return fail("the workspace already contains an unfinished run "
                         "(database.db / extracted frames / masks); enable "
@@ -539,50 +491,42 @@ void ColmapRunner::run(ColmapJob job) {
         if (prior.resumable())
             log("Resuming previous run in " + ws.string() +
                 " (completed stages are reused)");
-        if (reuse_model)
-            log(spirula::i18n::format(lmsg::sfm_reusing_model, {ws.string()}));
+        app::PrepJob pj = prep_job(job);
+        const app::DatasetRecord rec = read_plan_record(ws.string(), pj);
+        const PlanRequest req = job.request;
+        DatasetPlan plan = plan_dataset(plan_job(job, pj), prior, rec, req);
+        if (!req.redo_frames && !plan[app::Step::Frames].can_keep)
+            return fail(spirula::i18n::msg::dataset::rerun_section_help.get());
+        app::StepRecorder record(ws.string(), rec);
+        auto say = [&](app::Step s) {
+            for (const std::string& l : plan_log_lines(s, plan[s], ws.string())) log(l);
+        };
+        pj.redo_frames = plan[app::Step::Frames].act == Act::Redo;
+        pj.make_frames = makes(plan[app::Step::Frames].act);
+        pj.sort_frames = plan[app::Step::Frames].sort;
+        say(app::Step::Frames);
+        if (makes(plan[app::Step::Frames].act)) record.begin(app::Step::Frames, frames_fields(pj));
 
         std::string err;
-        if (!reuse_model && !check_colmap_version(job, err)) return fail(err);
-
         // ---- 1. frames and masks (shared with the built-in SfM path) -------
-        PrepResult prep;
+        app::PrepResult prep;
         {
-            PrepJob pj;
-            pj.inputs = job.inputs;
-            pj.workspace = job.workspace;
-            pj.resume = job.resume;
-            pj.redo_frames = job.redo_frames;
-            pj.redo_masks = job.redo_masks;
-            pj.photo_import = job.photo_import;
-            // The one frozen GUI choice, so this run's built-in frame
-            // extraction and masking use the same GPU as everything else.
-            // COLMAP's own device routing is untouched.
-            pj.device = job.device;
-            pj.selection = job.selection;
-            pj.pano = job.pano;
-            pj.ffmpeg_exe = job.ffmpeg_exe;
-            pj.force_external_decode = job.force_external_decode;
-            pj.mask_enable = job.mask_enable;
-            pj.mask_prompt = job.mask_prompt;
-            pj.mask_negative_prompt = job.mask_negative_prompt;
-            pj.mask_keep_subject = job.mask_keep_subject;
-            pj.mask_max_image_size = job.mask_max_image_size;
-            pj.mask_dilate_ratio = job.mask_dilate_ratio;
-            pj.mask_threshold = job.mask_threshold;
-            pj.mask_nms = job.mask_nms;
-            pj.mask_memory = job.mask_memory;
-            pj.mask_detect_every = job.mask_detect_every;
-            pj.mask_memory_frames = job.mask_memory_frames;
-            pj.mask_clicks = job.mask_clicks;
-            pj.mask_model_path = job.mask_model_path;
-            pj.mask_model_name = job.mask_model;
-            pj.force_external_masking = job.force_external_masking;
-            pj.python_exe = job.python_exe;
-
-            DatasetPrep dp(_cancel, make_prep_sinks(_prog, _films));
-            if (!dp.run(pj, prep, err, [this](PrepJob& p) { take_masking(p); }))
-                return fail(err);
+            app::DatasetPrep dp(_cancel, make_prep_sinks(_prog, _films));
+            auto refresh = [&](app::PrepJob& p) {
+                take_masking(p);
+                plan = plan_dataset(plan_job(job, p), prior, rec, req, &plan, app::Step::Masks);
+                apply_masks_plan(plan[app::Step::Masks], p);
+                say(app::Step::Masks);
+                if (makes(plan[app::Step::Masks].act))
+                    record.begin(app::Step::Masks, masks_fields(p));
+                pj = p;
+            };
+            auto done = [&](app::Stage s, const app::PrepJob&) {
+                if (s == app::Stage::Frames) record.finish(app::Step::Frames, prep.captures);
+                else record.finish(app::Step::Masks);
+            };
+            pj.recorded_captures = recorded_captures(ws.string(), pj);
+            if (!dp.run(pj, prep, err, refresh, done)) return fail(err);
         }
         const std::string images = prep.image_dir;
         const std::string image_dir_cfg = prep.image_dir_cfg;
@@ -590,17 +534,21 @@ void ColmapRunner::run(ColmapJob job) {
         const bool have_masks = !prep.mask_dir.empty();
         const std::string mask_dir_cfg = prep.mask_dir_cfg;
         _mask_flipped = prep.mask_dir_flipped;
-        // Frames this run replaced: the database indexes the old ones by name
-        // and would match a keypoint table against a picture that has changed.
-        if (prep.frames_rebuilt) {
-            job.redo_model = true;
-            reuse_model = false;
-            std::error_code fec;
-            fs::remove(ws / "database.db", fec);
-        }
+        take_reconstruction(job);
         if (prep.per_folder_cameras && job.camera_mode == 0) {
             log(lmsg::one_camera_per_folder.get());
             job.camera_mode = 1;
+        }
+        plan = plan_dataset(plan_job(job, pj), prior, rec, req, &plan, app::Step::Model);
+        say(app::Step::Model);
+        const bool reuse_model = !makes(plan[app::Step::Model].act);
+        if (!reuse_model && !check_colmap_version(job, err)) return fail(err);
+        // feature_extractor skips every image the database already holds, so a
+        // model being replaced -- over new frames or new settings -- starts
+        // from an empty one.
+        if (plan[app::Step::Model].act == Act::Redo) {
+            std::error_code fec;
+            fs::remove(ws / "database.db", fec);
         }
 
         // Everything COLMAP does, skipped whole for a run pointed at a
@@ -654,7 +602,7 @@ void ColmapRunner::run(ColmapJob job) {
             size_t folders = 0;
             if (job.camera_mode == 0 || job.camera_mode == 1) {
                 groups = size_groups(
-                    DatasetPrep::image_sizes(images, prep.mask_dir),
+                    app::DatasetPrep::image_sizes(images, prep.mask_dir),
                     job.camera_mode == 1);
                 std::set<std::string> seen;
                 for (const SizeGroup& g : groups) seen.insert(g.folder);
@@ -666,10 +614,7 @@ void ColmapRunner::run(ColmapJob job) {
                                           {(long long)groups.size()}));
 
             // ---- 3. feature extraction -----------------------------------------
-            take_reconstruction(job);
-            // Live edits and the per-folder camera fix-up land after the reuse
-            // question was asked; the stamp has to record what actually ran.
-            now.args = colmap_recon_args(job);
+            record.begin(app::Step::Model, model_fields(job, pj));
             set_stage(Stage::Features,
                       aliked ? lmsg::stage_colmap_features_aliked.get()
                              : lmsg::stage_colmap_features.get());
@@ -696,9 +641,26 @@ void ColmapRunner::run(ColmapJob job) {
                 shared.push_back("--SiftExtraction.estimate_affine_shape");
                 shared.push_back("1");
             }
-            if (have_masks && job.mask_features) {
+            // COLMAP reads one mask tree, so the feature-only masks are
+            // intersected into a copy when training's are wanted there too.
+            std::string colmap_masks = have_masks && job.mask_features ? prep.mask_dir : "";
+            const fs::path both = ws / ".colmap_masks";
+            remove_tree(both);
+            if (!prep.feature_mask_dir.empty()) {
+                if (colmap_masks.empty()) {
+                    colmap_masks = prep.feature_mask_dir;
+                } else {
+                    std::string err;
+                    if (app::intersect_mask_trees(images, colmap_masks, prep.mask_dir_flipped,
+                                                  prep.feature_mask_dir, both.string(),
+                                                  &_cancel, err) < 0)
+                        return fail("could not write " + err);
+                    colmap_masks = both.string();
+                }
+            }
+            if (!colmap_masks.empty()) {
                 shared.push_back("--ImageReader.mask_path");
-                shared.push_back(prep.mask_dir);
+                shared.push_back(colmap_masks);
             }
             int rc = 0;
             std::vector<std::vector<std::string>> passes;
@@ -706,7 +668,7 @@ void ColmapRunner::run(ColmapJob job) {
                 std::vector<std::string> fe = shared;
                 int W = 0, H = 0;
                 if (job.camera_params.empty() && job.init_focal_factor > 0)
-                    DatasetPrep::first_image_dims(images, W, H);
+                    app::DatasetPrep::first_image_dims(images, W, H);
                 add_camera_params(fe, W, H);
                 if (job.camera_mode == 0) {
                     fe.push_back("--ImageReader.single_camera");
@@ -740,12 +702,13 @@ void ColmapRunner::run(ColmapJob job) {
                 if (rc == kCancelled) return fail("cancelled");
                 if (rc != 0) return fail("colmap feature_extractor failed (see log)");
             }
+            remove_tree(both);
 
             // ---- 4. matching -----------------------------------------------------
             // An explicit choice: the GUI presets sequential for video and
             // exhaustive for photos. The vocabulary tree is SIFT-only.
             bool any_video = false;
-            for (const PrepInput& in : job.inputs) any_video = any_video || in.is_video;
+            for (const app::PrepInput& in : job.inputs) any_video = any_video || in.is_video;
             int matcher = job.matcher;
             if (matcher < 1 || matcher > 3)
                 matcher = any_video ? 2 : (n_images <= 400 ? 1 : 3);
@@ -885,11 +848,12 @@ void ColmapRunner::run(ColmapJob job) {
                 return ms;
             };
             // The mapper only writes models on completion, so any existing
-            // one is from a FINISHED run -- reuse it. An interrupted mapper
-            // leaves nothing and simply reruns.
+            // one is from a FINISHED mapper -- reused when this run is finishing
+            // an interrupted one, thrown away when it is replacing the model.
+            if (plan[app::Step::Model].act == Act::Redo)
+                for (const auto& m : enumerate_models()) remove_tree(m.second);
             std::vector<std::pair<int64_t, fs::path>> models;
-            if (job.resume && !job.redo_model && !rebuild_for_settings &&
-                !(models = enumerate_models()).empty()) {
+            if (job.resume && !(models = enumerate_models()).empty()) {
                 log("Resume: " + std::to_string(models.size()) +
                     " existing model(s) under sparse/; skipping the mapper "
                     "(delete sparse/ to re-reconstruct)");
@@ -1006,22 +970,44 @@ void ColmapRunner::run(ColmapJob job) {
 
         write_unregistered_list(ws, images);
 
-        if (!reuse_model) app::write_recon_stamp(ws.string(), now);
+        if (!reuse_model) record.finish(app::Step::Model);
+
+        take_dense(job);
+        plan = plan_dataset(plan_job(job, pj), prior, rec, req, &plan, app::Step::Dense);
+        verify_dense_reuse(plan,ws.string(),_cancel);
+        say(app::Step::Dense);
+        if (makes(plan[app::Step::Dense].act)) {
+            record.begin(app::Step::Dense, dense_fields(job.dense), {"roma.ply"});
+            std::string error;
+            auto dense = job.dense;
+            if (dense.config.mask_dir == "masks" && !prep.mask_dir_cfg.empty()) {
+                dense.config.mask_dir = prep.mask_dir_cfg;
+                dense.config.invert_masks = dense.config.invert_masks != prep.mask_dir_flipped;
+            }
+            if (!run_dense_step(dense, ws.string(), images, _prog, _cancel, error)) return fail(error);
+            record.finish(app::Step::Dense);
+        }
 
         // ---- depth and normals ---------------------------------------------
         take_geometry(job);
-        if (job.geometry.enable) {
+        plan = plan_dataset(plan_job(job, pj), prior, rec, req, &plan, app::Step::Geometry);
+        say(app::Step::Geometry);
+        if (makes(plan[app::Step::Geometry].act)) {
+            const GeometryJob g = geometry_for_plan(job.geometry, plan[app::Step::Geometry]);
+            record.begin(app::Step::Geometry, geometry_fields(job.geometry),
+                         geometry_made(plan[app::Step::Geometry], rec));
             std::string gerr;
-            if (!run_geometry_step(job.geometry, ws.string(), images, _prog,
-                                   _films.geometry, _cancel, gerr))
+            if (!run_geometry_step(g, ws.string(), images, _prog, _films.geometry,
+                                   _cancel, gerr))
                 return fail(gerr);
+            record.finish(app::Step::Geometry);
         }
 
         // No marker file is written: the image dir is handed to the GUI
         // in-memory for the immediate open; on later re-opens the parser
         // default applies (video datasets use images/ anyway) and photo-in-
         // place datasets need data.image_dir set in the dataparser options.
-        if (reads_photos_in_place(job.inputs, job.photo_import))
+        if (app::reads_photos_in_place(job.inputs, job.photo_import))
             log(spirula::i18n::format(lmsg::photos_referenced_in_place,
                                       {image_dir_cfg}));
 

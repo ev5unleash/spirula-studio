@@ -2,8 +2,11 @@
 
 #include "app/FrameMotion.h"
 
+#include "core/HardwareThreads.h"
+
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <thread>
 
@@ -225,6 +228,24 @@ Poly clip_to_frame(const Poly& in, float w, float h) {
     return a;
 }
 
+// What the frame carried over by `A` leaves behind: the share of it that left
+// the frame, or of the frame it no longer covers, whichever is larger. A camera
+// backing away loses nothing and still sees a scene it has not seen.
+float model_coverage(const float A[6], float w, float h) {
+    Poly moved;
+    for (int k = 0; k < 4; k++) {
+        const float x = (k == 1 || k == 2) ? w : 0.0f;
+        const float y = (k >= 2) ? h : 0.0f;
+        apply_affine(A, x, y, moved.x[k], moved.y[k]);
+    }
+    moved.n = 4;
+    const float a_moved = poly_area(moved);
+    const float a_shared = poly_area(clip_to_frame(moved, w, h));
+    const float lost = a_moved > 0 ? 1.0f - a_shared / a_moved : 1.0f;
+    const float fresh = 1.0f - a_shared / (w * h);
+    return std::min(1.0f, std::max(lost, fresh));
+}
+
 struct Vec3 {
     float x = 0, y = 0, z = 0;
 };
@@ -365,9 +386,9 @@ struct MotionTracker::Impl {
     bool sphere() const { return o.view != MotionView::Planar; }
     float rad_per_pixel() const;
     bool to_direction(float x, float y, Vec3& d) const;
-    float step_cost(const Pair& p) const;
+    float step_cost(const Pair& p, MotionStep& out) const;
     float sphere_cost(const Pair& p) const;
-    float planar_cost(const Pair& p) const;
+    float planar_cost(const Pair& p, MotionStep& out) const;
 };
 
 // How far apart two neighbouring grey pixels point, which is the floor every
@@ -453,7 +474,7 @@ float MotionTracker::Impl::sphere_cost(const Pair& p) const {
            std::max(o.out_fov, 0.25f);
 }
 
-float MotionTracker::Impl::planar_cost(const Pair& p) const {
+float MotionTracker::Impl::planar_cost(const Pair& p, MotionStep& out) const {
     const int n = (int)p.ax.size();
     if (n < 16) return -1.0f;
     const float thr = 0.004f * diag + 0.5f;
@@ -497,29 +518,25 @@ float MotionTracker::Impl::planar_cost(const Pair& p) const {
     }
     const float parallax = percentile(res, 0.75f) / diag;
 
-    // What the model says left the frame, and what came in: a camera backing
-    // away loses nothing and still sees a scene it has not seen.
     const float w = (float)o.width, h = (float)o.height;
-    Poly moved;
-    for (int k = 0; k < 4; k++) {
-        const float x = (k == 1 || k == 2) ? w : 0.0f;
-        const float y = (k >= 2) ? h : 0.0f;
-        float u, v;
-        apply_affine(best, x, y, u, v);
-        moved.x[k] = u;
-        moved.y[k] = v;
-    }
-    moved.n = 4;
-    const float a_moved = poly_area(moved);
-    const float a_shared = poly_area(clip_to_frame(moved, w, h));
-    const float lost = a_moved > 0 ? 1.0f - a_shared / a_moved : 1.0f;
-    const float fresh = 1.0f - a_shared / (w * h);
-    const float coverage = std::min(1.0f, std::max(lost, fresh));
-    return coverage + kParallaxWeight * parallax;
+    // The same affine over a unit-square frame, which is what a plan composes.
+    out.turn[0] = best[0];
+    out.turn[1] = best[1] * h / w;
+    out.turn[2] = best[2] / w;
+    out.turn[3] = best[3] * w / h;
+    out.turn[4] = best[4];
+    out.turn[5] = best[5] / h;
+    out.drift = kParallaxWeight * parallax;
+    return model_coverage(best, w, h) + out.drift;
 }
 
-float MotionTracker::Impl::step_cost(const Pair& p) const {
-    return sphere() ? sphere_cost(p) : planar_cost(p);
+float MotionTracker::Impl::step_cost(const Pair& p, MotionStep& out) const {
+    if (!sphere()) return planar_cost(p, out);
+    // A rotation of the sphere carries no coverage, so the whole of the cost
+    // is a residual and the step composes to nothing.
+    const float c = sphere_cost(p);
+    out.drift = c > 0 ? c : 0.0f;
+    return c;
 }
 
 MotionTracker::MotionTracker(const MotionOptions& options) : impl_(new Impl{}) {
@@ -554,7 +571,7 @@ void MotionTracker::track(const uint8_t* gray, FramePosition position) {
         // of has the GPU busy and the cores idle.
         const size_t n = s.gx.size();
         const int threads = std::max(
-            1, std::min((int)std::thread::hardware_concurrency(), (int)(n / 64)));
+            1, std::min((int)spirula::hardware_threads(), (int)(n / 64)));
         std::vector<Impl::Pair> part((size_t)threads);
         const size_t span = (n + threads - 1) / (size_t)threads;
         auto run = [&](int t) {
@@ -579,9 +596,12 @@ void MotionTracker::track(const uint8_t* gray, FramePosition position) {
             p.bx.insert(p.bx.end(), q.bx.begin(), q.bx.end());
             p.by.insert(p.by.end(), q.by.begin(), q.by.end());
         }
-        const float c = s.step_cost(p);
+        MotionStep ms;
+        const float c = s.step_cost(p, ms);
         if (c < 0) s.weak++;
-        s.step.push_back({position, c});
+        ms.end = position;
+        ms.cost = c;
+        s.step.push_back(ms);
     }
     // A discontinuity starts a new reference frame. It is deliberately not
     // measured against the last picture of the preceding segment.
@@ -603,7 +623,13 @@ void MotionTracker::finish() {
         if (step.cost >= 0) good.push_back(step.cost);
     const float fill = good.empty() ? 0.0f : percentile(good, 0.5f);
     for (MotionStep& step : s.step)
-        if (step.cost < 0) step.cost = fill;
+        if (step.cost < 0) {
+            const FramePosition end = step.end;
+            step = MotionStep{};    // nothing to compose through
+            step.end = end;
+            step.cost = fill;
+            step.drift = fill;
+        }
 }
 
 const std::vector<MotionStep>& MotionTracker::steps() const { return impl_->step; }
@@ -640,46 +666,82 @@ struct PlanSegment {
     uint32_t segment = 0;
     int64_t first_ordinal = 0;
     std::vector<const MotionStep*> steps;
-    std::vector<double> sum;
     int64_t min_gap = 1, max_gap = 1;
 };
 
+// One video's segments, built once so that bisecting the step re-walks
+// arithmetic only.
 struct PlanTrack {
-    size_t input = 0;
+    const MotionPlanInput* in = nullptr;
+    size_t input = 0;               // which of the caller's inputs this is
     std::vector<PlanSegment> segments;
+    double total = 0;
     int64_t want = 1;
     int max_frames = 0;
 };
+
+// One number means the same thing in two videos only when the same model
+// measured it against the same angle -- and a sphere's, with no coverage term
+// in it at all, never means what a flat capture's does.
+bool same_scale(const MotionPlanInput& a, const MotionPlanInput& b) {
+    return a.view == b.view && std::fabs(a.out_fov - b.out_fov) < 1e-4f;
+}
+
+// The steps since the last kept frame, carried forward one at a time. The
+// coverage of what they compose to, not the sum of each one's, is what a
+// wobble that comes back has to cost nothing.
+struct Since {
+    double turn[6] = {1, 0, 0, 0, 1, 0};
+    double drift = 0;
+};
+
+void advance(Since& s, const MotionStep& m) {
+    const double b[6] = {s.turn[0], s.turn[1], s.turn[2],
+                         s.turn[3], s.turn[4], s.turn[5]};
+    s.turn[0] = m.turn[0] * b[0] + m.turn[1] * b[3];
+    s.turn[1] = m.turn[0] * b[1] + m.turn[1] * b[4];
+    s.turn[2] = m.turn[0] * b[2] + m.turn[1] * b[5] + m.turn[2];
+    s.turn[3] = m.turn[3] * b[0] + m.turn[4] * b[3];
+    s.turn[4] = m.turn[3] * b[1] + m.turn[4] * b[4];
+    s.turn[5] = m.turn[3] * b[2] + m.turn[4] * b[5] + m.turn[5];
+    s.drift += m.drift;
+}
+
+double since_cost(const Since& s) {
+    const float A[6] = {(float)s.turn[0], (float)s.turn[1], (float)s.turn[2],
+                        (float)s.turn[3], (float)s.turn[4], (float)s.turn[5]};
+    return model_coverage(A, 1.0f, 1.0f) + s.drift;
+}
 
 FramePlan walk_segment(const PlanSegment& t, int window, double step,
                        int64_t limit) {
     FramePlan got;
     int64_t last = -1;
-    double last_sum = 0;
+    Since cur, prev;            // composed up to sample i, and up to i - 1
     for (size_t i = 0; i < t.steps.size(); i++) {
+        prev = cur;
+        advance(cur, *t.steps[i]);
         const FramePosition at = t.steps[i]->end;
         if (at.ordinal - t.first_ordinal < window - 1) continue;
         size_t pick = i;
         if (last >= 0) {
             if (at.ordinal - last < t.min_gap) continue;
-            if (t.sum[i] - last_sum < step &&
-                at.ordinal - last < t.max_gap)
-                continue;
+            const double now = since_cost(cur);
+            if (now < step && at.ordinal - last < t.max_gap) continue;
             // The step falls BETWEEN two samples, and always taking the one
             // past it lands the whole plan late.
-            if (i > 0 && t.sum[i] - last_sum > step) {
+            if (i > 0 && now > step) {
                 const FramePosition previous = t.steps[i - 1]->end;
                 if (previous.ordinal > last &&
                     previous.ordinal - last >= t.min_gap &&
                     previous.ordinal - t.first_ordinal >= window - 1 &&
-                    (t.sum[i] - last_sum) - step >
-                        step - (t.sum[i - 1] - last_sum))
+                    now - step > step - since_cost(prev))
                     pick = i - 1;
             }
         }
         got.frames.push_back(t.steps[pick]->end);
         last = t.steps[pick]->end.ordinal;
-        last_sum = t.sum[pick];
+        cur = Since{};
         i = pick;   // the sample stepped over is still the next candidate
         if (limit > 0 && (int64_t)got.size() >= limit) break;
     }
@@ -701,18 +763,19 @@ std::vector<FrameSegmentSpan> input_spans(const MotionPlanInput& m) {
 
 PlanTrack make_track(size_t input, const MotionPlanInput& m, float range) {
     PlanTrack t;
+    t.in = &m;
     t.input = input;
     t.max_frames = m.max_frames;
-    const int64_t source_frames = m.frames > 0
-                                      ? m.frames
-                                      : [&] {
-                                            int64_t n = 0;
-                                            for (const FrameSegmentSpan& span : input_spans(m))
-                                                n += std::max<int64_t>(
-                                                    0, span.last_ordinal -
-                                                           span.first_ordinal + 1);
-                                            return n;
-                                        }();
+    const int64_t source_frames = m.span > 0   ? m.span
+                                  : m.frames > 0 ? m.frames
+                                                 : [&] {
+                                                       int64_t n = 0;
+                                                       for (const FrameSegmentSpan& span : input_spans(m))
+                                                           n += std::max<int64_t>(
+                                                               0, span.last_ordinal -
+                                                                      span.first_ordinal + 1);
+                                                       return n;
+                                                   }();
     t.want = std::max<int64_t>(1, source_frames / m.skip);
     if (m.max_frames > 0) t.want = std::min<int64_t>(t.want, m.max_frames);
 
@@ -728,12 +791,7 @@ PlanTrack make_track(size_t input, const MotionPlanInput& m, float range) {
                 step.end.ordinal <= span.last_ordinal)
                 segment.steps.push_back(&step);
         if (segment.steps.empty()) continue;
-        segment.sum.resize(segment.steps.size());
-        double run = 0;
-        for (size_t i = 0; i < segment.steps.size(); i++) {
-            run += std::max(0.0f, segment.steps[i]->cost);
-            segment.sum[i] = run;
-        }
+        for (const MotionStep* s : segment.steps) t.total += std::max(0.0f, s->cost);
         // Never closer than one sharpness window: two windows that overlap can
         // choose the same frame, and one of the two kept frames then vanishes.
         segment.min_gap = std::max<int64_t>(
@@ -769,50 +827,64 @@ std::vector<FramePlan> plan_by_motion(
     if (range < 1.0f) range = 1.0f;
 
     std::vector<PlanTrack> tracks;
-    double total = 0;
-    int64_t want = 0;
     for (size_t i = 0; i < in.size(); i++) {
         const MotionPlanInput& m = in[i];
         if (m.steps.empty() || m.skip < 1) continue;
         PlanTrack t = make_track(i, m, range);
         if (t.segments.empty()) continue;
-        for (const PlanSegment& segment : t.segments)
-            if (!segment.sum.empty()) total += segment.sum.back();
-        want += t.want;
         tracks.push_back(std::move(t));
     }
     if (tracks.empty()) return out;
 
-    auto walk_all = [&](double step) {
-        std::vector<FramePlan> got(in.size());
-        int64_t n = 0;
-        for (const PlanTrack& track : tracks) {
-            FramePlan plan = walk_track(track, in[track.input], step);
-            n += (int64_t)plan.size();
-            got[track.input] = std::move(plan);
-        }
-        return std::make_pair(n, std::move(got));
-    };
+    // Each scale is planned against the frames its own inputs would have had,
+    // so a budget moves between videos only where the numbers moving it are
+    // the same measurement.
+    std::vector<bool> done(tracks.size(), false);
+    for (size_t first = 0; first < tracks.size(); first++) {
+        if (done[first]) continue;
+        std::vector<PlanTrack*> pool;
+        double total = 0;
+        int64_t want = 0;
+        for (size_t k = first; k < tracks.size(); k++)
+            if (!done[k] && same_scale(*tracks[k].in, *tracks[first].in)) {
+                done[k] = true;
+                pool.push_back(&tracks[k]);
+                total += tracks[k].total;
+                want += tracks[k].want;
+            }
 
-    // Bisected rather than total/want, because a burst of motion swallows
-    // several steps' budget in one sample and spends one frame of it. The floor
-    // is what stops a still capture being answered with every frame of itself.
-    const double floor_step = 0.01;
-    double lo = floor_step, hi = std::max(floor_step * 2.0, total);
-    auto best = walk_all(lo);
-    if (best.first > want) {
-        for (int it = 0; it < 32; it++) {
-            const double mid = 0.5 * (lo + hi);
-            auto got = walk_all(mid);
-            if (got.first > want) {
-                lo = mid;
-            } else {
-                hi = mid;
-                best = std::move(got);
+        auto walk_all = [&](double step) {
+            std::vector<FramePlan> got(pool.size());
+            int64_t n = 0;
+            for (size_t k = 0; k < pool.size(); k++) {
+                got[k] = walk_track(*pool[k], *pool[k]->in, step);
+                n += (int64_t)got[k].size();
+            }
+            return std::make_pair(n, std::move(got));
+        };
+
+        // Bisected rather than total/want, because a burst of motion swallows
+        // several steps' budget in one sample and spends one frame of it. The
+        // floor stops a still capture being answered with every frame of itself.
+        const double floor_step = 0.01;
+        double lo = floor_step, hi = std::max(floor_step * 2.0, total);
+        auto best = walk_all(lo);
+        if (best.first > want) {
+            for (int it = 0; it < 32; it++) {
+                const double mid = 0.5 * (lo + hi);
+                auto got = walk_all(mid);
+                if (got.first > want) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                    best = std::move(got);
+                }
             }
         }
+        for (size_t k = 0; k < pool.size(); k++)
+            out[pool[k]->input] = std::move(best.second[k]);
     }
-    return std::move(best.second);
+    return out;
 }
 
 std::vector<int64_t> plan_by_motion(const std::vector<float>& cost,
@@ -831,7 +903,9 @@ std::vector<int64_t> plan_by_motion(const std::vector<float>& cost,
         in.steps.reserve(n);
         for (size_t i = 0; i < n; i++) {
             last = std::max(last, ends[i]);
-            in.steps.push_back({{0, ends[i]}, cost[i]});
+            // Nothing to compose through: the cost is all drift.
+            in.steps.push_back({{0, ends[i]}, cost[i], {1, 0, 0, 0, 1, 0},
+                                std::max(0.0f, cost[i])});
         }
         // The flat API historically measured windows from ordinal zero.
         in.spans.push_back({0, 0, last});

@@ -17,6 +17,7 @@
 // typed status, from the event stream or from the snapshot the child writes.
 
 #include "app/DatasetPrep.h"
+#include "app/gui/DatasetPlan.h"
 #include "core/Env.h"
 #include "app/gui/SfmProgress.h"
 #ifdef SS_TOOL_SFM
@@ -25,6 +26,7 @@
 #endif
 #include "app/gui/FilmReel.h"
 #include "app/gui/GeometryRunner.h"
+#include "app/gui/LidarStep.h"
 #include "app/gui/PrepProgress.h"
 #include "i18n/catalog/Dataset.h"
 #include <cstdint>
@@ -36,19 +38,6 @@
 #include <vector>
 
 namespace gui {
-using app::CameraGroup;
-using app::DatasetPrep;
-using app::MaskClick;
-using app::PhotoImport;
-using app::PrepInput;
-using app::PrepCapture;
-using app::kRigFirstShared;
-using app::kRigOwn;
-using app::kRigShared;
-using app::PrepJob;
-using app::PrepResult;
-using app::SubCamera;
-using app::WorkspaceState;
 
 // The camera models the dataset parser and renderer can also consume,
 // EQUIRECTANGULAR included (ColmapParser reads model 17, 2:1 aspect checked).
@@ -84,6 +73,33 @@ inline bool sfm_model_is_fisheye(const std::string& m) {
     return m == "opencv-fisheye" || m == "thin-prism-fisheye";
 }
 
+// What `spirula sfm` spells each of SfmJob's choices as, in index order.
+inline const char* const kSfmQuality[] = {"low", "medium", "high", "extreme"};
+inline const char* const kSfmDataType[] = {"individual", "video", "internet"};
+inline const char* const kSfmCameraMode[] = {"single", "folder", "image"};
+inline const char* const kSfmPairs[] = {"auto", "exhaustive", "sequential",
+                                        "prefilter"};
+inline const char* const kSfmMapper[] = {"flat", "bottom-up"};
+inline const char* const kSfmFeatures[] = {"sift", "aliked-n16rot", "aliked-n32",
+                                           "loma-b128", "loma-b"};
+inline const char* const kSfmMetricGps[] = {"none", "horizontal", "full", "auto"};
+inline const char* const kSfmSensorGauge[] = {"none", "up", "auto"};
+inline const char* const kSfmExifAttitude[] = {"none", "up", "auto"};
+
+template <int N>
+const char* sfm_pick(const char* const (&table)[N], int i, int fallback = 0) {
+    return table[(i >= 0 && i < N) ? i : fallback];
+}
+
+// The matcher combo is two entries -- brute force, or "the learned matcher for
+// this frontend" -- because a learned matcher only reads the descriptors it
+// was trained on. Which one that is follows --features.
+inline const char* sfm_matcher_for(int features, int matcher) {
+    if (features == 0 || matcher != 1) return "bruteforce";
+    const std::string f = sfm_pick(kSfmFeatures, features);
+    return f.rfind("loma", 0) == 0 ? sfm_pick(kSfmFeatures, features) : "lightglue";
+}
+
 // SS_SFM_SUBPROCESS=1 starts a session with the escape hatch below on.
 inline bool sfm_subprocess_default() {
     const char* v = spirula::env("SFM_SUBPROCESS");
@@ -92,19 +108,18 @@ inline bool sfm_subprocess_default() {
 
 struct SfmJob {
     // ---- shared with ColmapRunner's path ----
-    PrepJob prep;
+    app::PrepJob prep;
     // ... and so is this: the depth and normal maps are written after the
     // reconstruction, from the dataset it produced, whichever engine made it.
     GeometryJob geometry;
+    // Laser scans the model is aligned with; they replace the geometry step.
+    LidarJob lidar;
+    DenseJob dense;
 
     // ---- reconstruction ----
-    // Replace the model in the output folder. A run left to itself REUSES one,
-    // which is how a finished dataset gets masks and geometry without a rebuild.
-    bool redo_model = false;
-    // Did these settings write the stamp beside that model (ReconStamp.h)?
-    // Only then does a difference from it mean the user asked for a different
-    // model; a panel pointed at a dataset it did not build is at its defaults.
-    bool settings_built_model = false;
+    // What the user asked to redo or keep; the plan (DatasetPlan.h) decides
+    // the rest, step by step, against what the workspace records.
+    PlanRequest request;
     // Keep feature detection out of the masked areas too, not only training.
     // Off still writes the masks -- worth it where what they cover holds still
     // and carries the finer detail the cameras converge on.
@@ -119,6 +134,9 @@ struct SfmJob {
     // so a capture that comes back on itself links across the seam instead of
     // breaking into one model per unbroken run of frames.
     bool loop_closure = true;
+    // Pair selection only: also match each image with its neighbours in file
+    // order, the converse of the above.
+    bool prefilter_sequential = false;
     float init_focal_px = 0.0f;       // 0 = guess from EXIF / image size
     // Starting distortion, "k1,k2,..." in the lens model's own order; empty
     // starts at zero.
@@ -139,22 +157,23 @@ struct SfmJob {
     // 0 flat, 1 bottom-up. Flat for every capture, whatever its size: there is
     // no automatic switch, here or in `spirula sfm`.
     int mapper = 0;
-    // 0 SIFT, 1 ALIKED-n16rot, 2 ALIKED-n32. The learned ones fetch a
-    // checkpoint on first use and run on their own resolution ladder, so the
-    // quality preset means something different for each -- which is why this
-    // is a frontend choice and not a quality level.
+    // An index into kSfmFeatures. A frontend choice, not a quality level: the
+    // learned ones run on their own resolution ladder, so the quality preset
+    // means something different for each.
     int features = 0;
     // 0 brute force, 1 LightGlue. Only meaningful with a learned frontend, and
     // an order of magnitude slower per pair -- the panel greys it out for SIFT
     // and the CLI refuses the combination outright.
     int matcher = 0;
-    // Scale and heading from the photographs' EXIF GPS: 0 off, 1 (the default)
-    // latitude and longitude, 2 with altitude. 1 leaves the tilt to the
-    // cameras, which a city capture's altitude is too biased to give.
-    int metric_gps = 1;
-    // The video's own IMU and GPS track: 0 off, 1 orientation only, 2 (the
-    // default) orientation and whatever metric scale passes its own checks.
+    // Any GPS, video or EXIF: 0 off, 1 latitude and longitude, 2 with altitude,
+    // 3 (default) the CLI's `auto`. Saved in presets, so `auto` is appended.
+    int metric_gps = 3;
+    // The video's own IMU: 0 off, 1 orientation only, 2 (the default)
+    // orientation and the accelerometer's scale where it passes its checks.
     int sensor_gauge = 2;
+    // The camera attitude a drone writes into each photo: 0 off, 1 orientation
+    // only, 2 (the default) orientation and north.
+    int exif_attitude = 2;
     // Keep features/, matches.bin and .resume/ after a finished run. On by
     // default and remembered between sessions: they are what makes a cancelled
     // or failed reconstruction resumable (sfm/core/Resume.h).
@@ -177,8 +196,11 @@ struct SfmJob {
     // what those detectors and models were trained on. Empty = Rec.709/sRGB.
     std::string image_gamut;
     std::optional<bool> image_is_linear;
-    // false: the sparse point cloud stays sRGB (train with
-    // convert-initial-point-cloud-color on). true: written in the images' space.
+    // What the detectors and models see, brightened in linear light: "", "auto"
+    // or stops (core/ColorSpace.h). Training reads the files as they are.
+    std::string image_exposure;
+    // false: the sparse point cloud stays sRGB (train with point-color-gamut
+    // Rec.709). true: written in the images' space, the trainer's default.
     bool point_color_in_image_space = false;
 
     // Extra flags typed by the user, appended verbatim. The escape hatch for
@@ -187,6 +209,14 @@ struct SfmJob {
     // flags into the GUI.
     std::string extra_args;
 };
+
+// Whether a sequential window can run, and so whether `overlap` means
+// anything: named, or what "auto" resolves to for a short video, or taken
+// alongside pair selection.
+inline bool sequential_window_applies(const SfmJob& j) {
+    return j.pairs == 2 || (j.pairs == 0 && j.data_type == 1) ||
+           ((j.pairs == 0 || j.pairs == 3) && j.prefilter_sequential);
+}
 
 // Files created by the bounded GUI fan-out. They are artifacts of one run,
 // not dataset settings.
@@ -204,7 +234,7 @@ struct SfmFeaturePlanArtifacts {
 // the optional mask root required by the worker.
 bool sfm_make_feature_plan(const std::vector<std::string>& model_args,
                            const std::string& device_selector,
-                           const PrepResult& prep, uint32_t requested_shards,
+                           const app::PrepResult& prep, uint32_t requested_shards,
                            const std::string& plan_dir,
                            SfmFeaturePlanArtifacts& out,
                            std::string& error);
@@ -215,6 +245,7 @@ bool sfm_collect_feature_results(const std::string& plan_path,
                                  const std::vector<std::string>& result_roots,
                                  const std::string& feature_dir,
                                  std::string& error);
+
 
 // What a learned frontend still has to fetch, in order; empty for SIFT with
 // brute force, and empty once both artifacts are cached.
@@ -232,24 +263,29 @@ public:
         const SfmJob& job, std::string& manifest_payload,
         const std::string& feature_plan = {});
     std::vector<std::string> scheduler_args(
-        const SfmJob& job, const PrepResult& prep,
+        const SfmJob& job, const app::PrepResult& prep,
         std::string& manifest_payload,
         const std::string& feature_plan = {});
     std::vector<std::string> feature_plan_model_args(
-        const SfmJob& job, const PrepResult& prep);
+        const SfmJob& job, const app::PrepResult& prep);
     std::vector<std::string> stamp_args(const SfmJob& job,
-                                        const PrepResult& prep);
+                                        const app::PrepResult& prep);
     // `films` are the screen's picture reels, null for a caller with no
     // screen; they outlive the run.
     void start(const SfmJob& job, RunFilms films = {});
     // A leader-verified sparse model is already in the workspace. Continue
     // only with the normal geometry and GUI completion path.
-    void start_remote_completion(const SfmJob& job, const PrepResult& prep,
+    void start_remote_completion(const SfmJob& job, const app::PrepResult& prep,
                                  RunFilms films = {});
     void update(const SfmJob& job);
     void cancel();
 
     State state() const { return _state.load(); }
+    // The frames are out and the run is waiting to be told they are the ones
+    // wanted (PrepJob::review_frames). The settings that sort them are read
+    // when it is told.
+    bool reviewing() const { return _reviewing.load(); }
+    void continue_review() { _review_go = true; }
     // Which step the run is on, how far through, and its lines -- everything
     // the dataset screen draws.
     RunProgress& steps() { return _prog; }
@@ -289,6 +325,9 @@ public:
     // leaving the dataset screen, or closing the app. A no-op while a run is
     // going, and for a job that asked to keep them.
     void sweep_intermediates();
+    // Never sweeps them: the matches were edited by hand, and a run that
+    // matched again would throw the edit away.
+    void keep_intermediates();
     // Done, but under half the images registered (or a high reprojection
     // error). The dataset is usable; the user should know it has gaps.
     bool partial() const { return _partial.load(); }
@@ -298,11 +337,13 @@ public:
 
 private:
     void run(SfmJob job);
-    void run_remote_completion(SfmJob job, PrepResult prep);
+    void run_remote_completion(SfmJob job, app::PrepResult prep);
     // The three parts of update(), applied where the run reaches them.
     void take_reconstruction(SfmJob& job);
-    void take_masking(PrepJob& prep);
+    void take_masking(app::PrepJob& prep);
+    void take_selection(app::PrepJob& prep);
     void take_geometry(SfmJob& job);
+    void take_dense(SfmJob& job);
     void log(const std::string& line, bool detail = true);
     void set_stage(Stage st, const std::string& s);
     // Where the run is: polled from the child's status.bin, or handed over
@@ -311,23 +352,24 @@ private:
     void apply_status(const RunStatus& st);
 #ifdef SS_TOOL_SFM
     // The panel's per-input lens and focal rows, as the file the run reads.
-    sfm::Manifest build_manifest(const SfmJob& job, const PrepResult& prep);
-    static std::vector<sfm::RigDef> build_rigs(const PrepJob& prep);
+    sfm::Manifest build_manifest(const SfmJob& job, const app::PrepResult& prep);
+    static std::vector<sfm::SequenceDef> build_sequences(const SfmJob& job);
+    static std::vector<sfm::RigDef> build_rigs(const app::PrepJob& prep,
+                                               const app::PrepResult* res = nullptr);
 #endif
     std::vector<std::string> recon_args(const SfmJob& job,
-                                        const PrepResult& prep, bool masks_final);
-    // Model flags shared by the workspace stamp and both launch paths. The
-    // frozen execution selector is appended only when launching, so changing
-    // GPUs does not invalidate a completed model.
+                                        const app::PrepResult& prep, bool masks_final);
 
     std::thread _worker;
     std::atomic<State> _state{State::Idle};
     std::atomic<bool> _cancel{false};
+    std::atomic<bool> _reviewing{false}, _review_go{false};
     std::atomic<bool> _partial{false};
     std::atomic<bool> _not_metric{false};
     // The child said how it ended, so the exit code need not be interpreted.
     bool _have_status = false;
     int64_t _status_mtime = 0;
+    MappingWork _map_work;
     RunProgress _prog;
     RunFilms _films;
     std::mutex _mu;

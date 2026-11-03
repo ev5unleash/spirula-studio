@@ -15,13 +15,13 @@ GUI acceptance remain unverified because this checkout has no model weights or
 bounded capture fixtures and no GUI launch was performed.
 
 The external compatibility tail is intentionally not implemented. COLMAP is
-not installed, the external Python masking dependencies are unavailable, and
-the installed ffmpeg path has no application-level GPU routing in this plan.
-Do not describe external COLMAP/Python work as honoring the native selector.
+not installed, and the installed ffmpeg path has no application-level GPU
+routing in this plan. Do not describe external COLMAP work as honoring the
+native selector.
 
 ## Goal and scope
 
-Make the selected GPU control **built-in SfM, masking, and geometry**, in the GUI and native CLI. Selection means the physical device that executes the work, not merely the name shown by the training picker. Complete and verify this native milestone before implementing external COLMAP/Python routing.
+Make the selected GPU control **built-in SfM, masking, and geometry**, in the GUI and native CLI. Selection means the physical device that executes the work, not merely the name shown by the training picker. Complete and verify this native milestone before implementing external COLMAP routing.
 
 | Native milestone | Required coverage |
 |---|---|
@@ -29,7 +29,7 @@ Make the selected GPU control **built-in SfM, masking, and geometry**, in the GU
 | Masking | SAM 2 and SAM 3; GUI preview and dataset masking; native segment, track, mask, extract, and GPU-backed video paths |
 | Geometry | MoGe-2 and Metric3D v2; GUI preview, dataset-run child process, and CLI |
 | Supporting integration | Existing Vulkan training choice, early preview/capability probing, native decoder sharing of NN, and runtime teardown/recreation |
-| Separate compatibility tail | External COLMAP and the existing external Python masking path; their flags, device namespaces, visibility rules, and fallback policy |
+| Separate compatibility tail | External COLMAP; its flags, device namespaces, visibility rules, and fallback policy |
 
 Not included: multi-GPU execution, one GPU assignment per stage, hot switching, merging the three Vulkan runtimes, model/kernel changes, a new Python dependency, a new recovery system, or CUDA validation. Keep patented decoding disabled by default. External ffmpeg hardware-acceleration routing is not added by this plan; preserve the existing ffmpeg fallback.
 
@@ -39,18 +39,18 @@ The implementation sources, rather than older architecture plans, establish this
 
 | Area | Evidence and consequence |
 |---|---|
-| GUI picker | `src/app/gui/GuiApp.cpp`, `draw_train_settings` (around 5473â€“5503), calls only `backend::device_select(i)`. It lives on the training screen, has no Auto row, and does not save a choice. `launch_training` sets `_device_locked` around line 901, after preprocessing can already have used a GPU. |
+| GUI picker | `src/app/gui/GuiApp.cpp`, `draw_train_settings` (around 5473–5503), calls only `backend::device_select(i)`. It lives on the training screen, has no Auto row, and does not save a choice. `launch_training` sets `_device_locked` around line 901, after preprocessing can already have used a GPU. |
 | Backend Vulkan | `src/backend/vulkan/VulkanContext.cpp`, `enumerate_devices`, `resolve_device_index`, and `device_select`, use raw Vulkan enumeration ordinals, including disabled unusable rows. Precedence is explicit backend selection, then `SS_VK_DEVICE`, then automatic ranking. The ordinal is assumed to remain stable between separate instances. |
-| NN | `src/nn/vk/Context.cpp:299â€“308,342â€“403` owns a lazy process singleton. Numeric `SS_VK_DEVICE` overwrites an explicit option index; a name environment value overwrites the option name but does not defeat a nonnegative option index. Once initialized, later options are ignored. The three native selectors do not share an identity or a single automatic decision. |
+| NN | `src/nn/vk/Context.cpp:299–308,342–403` owns a lazy process singleton. Numeric `SS_VK_DEVICE` overwrites an explicit option index; a name environment value overwrites the option name but does not defeat a nonnegative option index. Once initialized, later options are ignored. The three native selectors do not share an identity or a single automatic decision. |
 | NN failure path | `Context::get` assigns `g_ctx` before calling `init(opts)`. An initialization exception leaves a non-null, partially initialized singleton, and the next call returns it. This must be corrected as part of making selection errors recoverable. |
-| SfM | `src/sfm/SfmConfig.cpp:471â€“476` fans an integer device into all stage options. `src/sfm/vk/VkContext.h`, `choosePhysical`, independently uses that ordinal or the first discrete device; it does not read `SS_VK_DEVICE`. |
+| SfM | `src/sfm/SfmConfig.cpp:471–476` fans an integer device into all stage options. `src/sfm/vk/VkContext.h`, `choosePhysical`, independently uses that ordinal or the first discrete device; it does not read `SS_VK_DEVICE`. |
 | Learned SfM | `src/sfm/feature/Extractor.cpp` and `LearnedMatcher.cpp` load ALIKED/LoMa/LightGlue through NN without applying their copied device fields. Setting SfM `--device` therefore does not select the learned models' GPU. |
 | BA selection errors | `src/sfm/ba/Solver.h`, `cachedDeviceCaps` and `BundleSolver::init`, cache capabilities by ordinal. A failed device lookup can become empty capabilities and then a CPU arithmetic fallback, rather than a selection error. |
-| Masking | `src/sam/Masking.cpp:176â€“182` places `MaskOptions.device` into `ModelParams.device_match`: a numeric track selector becomes a name substring. `sam_main.cpp` separately parses segment selectors and does not apply its video selector; `sam_extract.cpp` instead changes the process environment before decoding. These are different implementations of the same option. |
+| Masking | `src/sam/Masking.cpp:176–182` places `MaskOptions.device` into `ModelParams.device_match`: a numeric track selector becomes a name substring. `sam_main.cpp` separately parses segment selectors and does not apply its video selector; `sam_extract.cpp` instead changes the process environment before decoding. These are different implementations of the same option. |
 | Native job propagation | `src/app/gui/SfmRunner.cpp`, `recon_args`, omits `--device`; the same arguments feed `SfmInProcess.cpp` and the self-child path. `GeometryRunner.cpp` also omits it. `SegmentPanel`, `DatasetPrep`, and `GeometryPanel` do not receive the training choice. |
 | Premature first use | With `SS_HAVE_VIDEO`, `DatasetPrep::backends()` caches a call to `VideoPipeline::availability()`, which creates the NN context. Video preview/open can also use NN before model loading. Merely presenting preprocessing capabilities can therefore consume the first-use decision. |
 | Teardown | `nn::shutdown()` destroys stream, pipelines, pools, allocations, and context. Dataset preparation invokes it at job end; preview panels can retain the context after unloading weights. A later context generation currently selects afresh. The training backend has a different, process-lifetime context. |
-| External processes | `Subprocess.cpp` uses an inherited environment (`CreateProcess` with a null environment block, or `execvp`). `ColmapRunner` and the Python masking launch in `DatasetPrep` provide no explicit GPU routing. COLMAP's existing `ba_use_gpu` boolean is not a device selection. |
+| External processes | `Subprocess.cpp` uses an inherited environment (`CreateProcess` with a null environment block, or `execvp`). `ColmapRunner` provides no explicit GPU routing. COLMAP's existing `ba_use_gpu` boolean is not a device selection. |
 
 `backend::DeviceInfo`, `nn::DeviceInfo`, and the private SfM context expose no device UUID today. In a CUDA build the existing training picker enumerates CUDA devices, not Vulkan devices; its integer must never be forwarded as a native Vulkan index.
 
@@ -71,11 +71,11 @@ The current GUI settings, training recovery marker, checkpoint configuration, an
 Use one small shared request/resolution implementation, not a device-manager framework:
 
 1. **Precedence:** an explicit CLI option or GUI choice, then nonempty `spirula::env("VK_DEVICE")`, then Auto. An explicit Auto choice also overrides the environment. An already-frozen in-process request is an invariant: a conflicting later explicit request is an error, not a new winner.
-2. Retain `--device` for native CLIs. Support a raw Vulkan ordinal, a unique case-insensitive name substring, and a canonical `uuid:<32 hex digits>` selector through that option. Preserve SfM's documented `-1` Auto spelling and accept `auto` consistently. Do not introduce a competing `--gpu` flag or a second selector parser.
-3. Parse whole values and reject malformed numbers, overflow, unsupported negative values, absent devices, and ambiguous matches. An empty environment value is absent, not device zero. Numeric input is a transient lookup, not stored identity.
+2. Retain `--device` for native CLIs. Support a raw Vulkan ordinal, a case-insensitive name substring, and a canonical `uuid:<32 hex digits>` selector through that option. Preserve SfM's documented `-1` Auto spelling and accept `auto` consistently. Do not introduce a competing `--gpu` flag or a second selector parser.
+3. Parse whole values and reject malformed numbers, overflow, unsupported negative values, and absent devices. A name matching several devices, or a UUID reported by several records (one driver loaded through two ICD manifests), takes the first match and prints a warning. An empty environment value is absent, not device zero. Numeric input is a transient lookup, not stored identity.
 4. Resolve to the Vulkan physical **device UUID** plus a diagnostic name. Keep ordinal and reported memory as display information only. Each runtime resolves that UUID in its own instance and verifies the selected physical device; do not transfer `VkPhysicalDevice` or `VkDevice` handles between runtimes.
-5. Auto uses shared rankingâ€”discrete, integrated, remaining usable devices, then VRAMâ€”with the entry point's applicable capability checks. Resolve Auto once for the invocation/application choice and pass the resulting identity to all participating runtimes. A later stage cannot independently rerank and move the work elsewhere. Keep capability probes local to their runtime; training's `usable` flag is not proof that NN or SfM can use a device.
-6. An explicit missing/unusable identity fails with the requested device and the failing workload/requirement. A missing or non-unique UUID cannot fall back to an ordinal or a similar name. Do not silently select another GPU.
+5. Auto uses shared ranking—discrete, integrated, remaining usable devices, then VRAM—with the entry point's applicable capability checks. Resolve Auto once for the invocation/application choice and pass the resulting identity to all participating runtimes. A later stage cannot independently rerank and move the work elsewhere. Keep capability probes local to their runtime; training's `usable` flag is not proof that NN or SfM can use a device.
+6. An explicit missing/unusable identity fails with the requested device and the failing workload/requirement. A missing UUID cannot fall back to an ordinal or a similar name. Do not silently select another GPU.
 7. Preserve supported same-device algorithm fallbacks, including NN's non-cooperative kernels and SfM's established CPU/scalar BA fallback. Validate the device request before considering those fallbacks, so an invalid index cannot masquerade as unsupported arithmetic. Existing CPU execution is not proof that GPU routing worked.
 
 UUID is used to correlate the current native run and its children, not promised as a permanent hardware serial number. Vulkan documents topology/driver caveats for persistent use. Re-resolve any recovered request and require reselection when its identity is unavailable; never silently retarget it. See [Vulkan device identity properties](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html).
@@ -95,7 +95,7 @@ UUID is used to correlate the current native run and its children, not promised 
 
 ## Implementation phases
 
-### Phase A â€” Shared selection and safe first use
+### Phase A — Shared selection and safe first use
 
 **Ownership:** a narrowly scoped host-only Vulkan selection helper under `src/core/` (proposed `VulkanDeviceSelection.h`, with a source file only if needed); `src/nn/Device.{h,cpp}`; `src/nn/vk/Context.{h,cpp}`; Vulkan backend enumeration/selection; `src/sfm/vk/VkContext.h`.
 
@@ -108,7 +108,7 @@ UUID is used to correlate the current native run and its children, not promised 
 
 **Acceptance:** listing does not initialize NN/backend; explicit input beats conflicting environment input; reordered enumeration and duplicate names cannot redirect a UUID request; an invalid request fails without publishing NN state; a corrected request can initialize and execute a tiny real NN operation after a failed attempt. Same-device reuse works; a conflicting live request fails. Each recreation honors its first real caller's feature options while preserving the configured physical identity.
 
-### Phase B â€” Complete the three native workflows
+### Phase B — Complete the three native workflows
 
 The following lanes share Phase A's resolved-device contract. They may run concurrently with disjoint ownership; the shared GUI and catalog integration stays serialized in Phase C.
 
@@ -126,14 +126,13 @@ The following lanes share Phase A's resolved-device contract. They may run concu
 
 #### B2. Masking and its decode boundary
 
-**Files:** `src/sam/Masking.{h,cpp}`, `Sam.h`, `pipeline/Session.cpp`, `src/app/cli/sam_main.cpp`, `sam_extract.cpp`, `src/app/FrameExtract.{h,cpp}`, `src/app/gui/DatasetPrep.{h,cpp}`, `SegmentPanel.{h,cpp}`, `PreviewFrames.cpp`, and the existing video availability call boundary.
+**Files:** `src/sam/Masking.{h,cpp}`, `Sam.h`, `pipeline/Session.cpp`, `src/app/cli/sam_main.cpp`, `sam_extract.cpp`, `src/app/FrameExtract.{h,cpp}`, `src/app/DatasetPrep.{h,cpp}`, `SegmentPanel.{h,cpp}`, `PreviewFrames.cpp`, and the existing video availability call boundary.
 
 - Feed GUI preview and dataset jobs the immutable native selection before frame decoding, capability probing, or `Masker::init`.
 - Replace the separate segment/track/extract selector conversions with the shared parser. Numeric `sam track --device N` must mean index N, not a substring of a GPU name. Apply the selector for GPU-backed `sam video` too.
 - Remove selection-specific `SS_VK_DEVICE` mutation in `sam_extract`; configure the native request before any decoder or model first use. Leave unrelated validation/profiling behavior unchanged.
 - Have Session/model reuse compare effective physical identity, not two textual spellings of the same selector. Default model allocation and trackers inherit the configured device.
 - Preserve both SAM families, existing prompt/tracking semantics, and model unloading. Native video and masking share the selected NN device where decoding is built in. The normal ffmpeg decode fallback remains available on a device without video support.
-- Keep external Python masking unchanged in this lane; the UI must not claim that it honors the native selector yet.
 
 **Acceptance:** actual SAM 2 visual and SAM 3 text/visual masks run on the chosen UUID in preview and batch paths; tracking spans multiple frames. Segment, track, extract, and GPU-backed video agree on numeric/name/UUID semantics. Preview followed by a dataset job, NN shutdown, and another preview retains the choice. A decode capability probe cannot select a different device first.
 
@@ -148,7 +147,7 @@ The following lanes share Phase A's resolved-device contract. They may run concu
 
 **Acceptance:** GUI preview, dataset child, and CLI execute real MoGe-2 and Metric3D v2 inference on the requested UUID and produce aligned depth/normal outputs. A conflicting inherited environment cannot change the child GPU. `geometry --check` alone does not count: it is a host camera-math check.
 
-### Phase C â€” GUI cutover and native acceptance
+### Phase C — GUI cutover and native acceptance
 
 **Ownership:** shared `src/app/gui/GuiApp.{h,cpp}`, common application job integration, shared i18n catalogs/help, and build/documentation integration. Serialize edits to these files after the native lanes merge.
 
@@ -160,21 +159,20 @@ The following lanes share Phase A's resolved-device contract. They may run concu
 6. Report the actual resolved UUID/name at workload startup through existing log facilities. Verify identity at every context creation, including later SfM worker contexts; avoid per-kernel logging or a new telemetry system. A copied argv value or one process-global name banner is insufficient evidence.
 7. Run the native acceptance matrix below. After it passes, update the existing subsystem/app/backend documentation that describes independent selection and environment precedence; remove throwaway smoke artifacts. Do not create an unrelated documentation or recovery subsystem.
 
-**Native completion gate:** all three built-in workflows obey one selection in their real GUI/CLI surfaces, lifecycle/error cases pass, and native child routing is explicit. This gate can ship without external COLMAP or Python device routing. Mark external routing as independent in interface/help text rather than implying an app-wide guarantee it does not yet provide.
+**Native completion gate:** all three built-in workflows obey one selection in their real GUI/CLI surfaces, lifecycle/error cases pass, and native child routing is explicit. This gate can ship without external COLMAP device routing. Mark external routing as independent in interface/help text rather than implying an app-wide guarantee it does not yet provide.
 
-### Phase D â€” External compatibility tail
+### Phase D — External compatibility tail
 
-This is a separately reviewable follow-on, not a hidden prerequisite of Phases Aâ€“C.
+This is a separately reviewable follow-on, not a hidden prerequisite of Phases A–C.
 
-**Files:** `src/app/gui/ColmapRunner.{h,cpp}`, external Python launch in `DatasetPrep.cpp`, `src/app/gui/Subprocess.{h,cpp}`, and `reference/scripts/mask.py` only if its existing CLI needs an explicit device option.
+**Files:** `src/app/gui/ColmapRunner.{h,cpp}` and `src/app/Subprocess.{h,cpp}`.
 
-1. Inventory the actual launched COLMAP/Python GPU operations and supported versions. Check the installed command's help for GPU index/use flags; do not assume the same option names across COLMAP releases. Extraction, matching, and GPU BA are separate operations. Preserve existing fisheye/CPU algorithm decisions.
+1. Inventory the actual launched COLMAP GPU operations and supported versions. Check the installed command's help for GPU index/use flags; do not assume the same option names across COLMAP releases. Extraction, matching, and GPU BA are separate operations. Preserve existing fisheye/CPU algorithm decisions.
 2. Define a compatibility mapping from native physical identity to the external runtime's identity/visible ordinal. Never pass a Vulkan integer straight to CUDA. Match a queried identity where supported; otherwise require an explicitly labeled external-runtime device override. Names alone are not sufficient on a machine with identical GPUs.
 3. Account for the caller's existing visibility restrictions and ordinal remapping. Scope any environment override to the specific child process; leave the parent and unrelated children unchanged. Extend the existing `run_process` environment support only as much as these launch sites require, on Windows and POSIX.
 4. For COLMAP, emit only supported device flags at each GPU operation and retain its CPU controls. A boolean such as `ba_use_gpu` cannot establish which GPU ran BA. Verify against the supported installed versions, not solely the latest web documentation.
-5. For external Python masking, apply the selected external device before the framework initializes it. Reuse the existing script/interpreter path; do not add Python to the native build, import reference tooling into native execution, or bundle model/framework dependencies.
-6. If the selected native device has no supported external-runtime counterpart, report that explicitly and offer the existing native path or an explicit external/CPU choice where that tool supports one. Do not silently choose the first NVIDIA GPU, select CPU, or override user visibility restrictions while claiming the original GPU was honored.
-7. Verify external routing separately on the supported COLMAP/Python installations: actual selected device, existing visibility filters, invalid/missing mappings, unavailable framework/backend, and child-environment isolation. No new CUDA backend validation project is part of this tail.
+5. If the selected native device has no supported external-runtime counterpart, report that explicitly and offer the existing native path or an explicit external/CPU choice where that tool supports one. Do not silently choose the first NVIDIA GPU, select CPU, or override user visibility restrictions while claiming the original GPU was honored.
+6. Verify external routing separately on the supported COLMAP installations: actual selected device, existing visibility filters, invalid/missing mappings, unavailable framework/backend, and child-environment isolation. No new CUDA backend validation project is part of this tail.
 
 Reference: [COLMAP CLI documentation](https://colmap.github.io/cli.html). The installed executable's help remains authoritative for its supported flags.
 
@@ -203,7 +201,7 @@ Use the corresponding `build_develop.bash` on Linux. Main owns shared build/chec
 | Check | Required observable result |
 |---|---|
 | Selection without allocation | Opening the selector/listing GPUs does not initialize a logical device or lock the GUI. Empty Auto/default behavior and explicit Auto are distinct from an accidental index-zero parse. |
-| Resolver edge cases | A focused native self-check covers ordinal reordering, ambiguous names, missing UUID, malformed/out-of-range input, and explicit-versus-environment precedence. Assert the selected identity/error, not parser plumbing. |
+| Resolver edge cases | A focused native self-check covers ordinal reordering, shared names and duplicate UUIDs, missing UUID, malformed/out-of-range input, and explicit-versus-environment precedence. Assert the selected identity/error, not parser plumbing. |
 | NN failure and reuse | Failed initialization leaves no context/resources published; a subsequent valid request performs a tiny actual compute/upload/download successfully. Same-device reuse succeeds, a different live request fails, and shutdown/recreation retains the configured identity. Cover the first-use video option. |
 | Classical SfM | A small SIFT extraction/matching run and a bounded mapper/BA case actually use the non-default GPU; inspect actual context UUIDs. Exercise direct BA invalid-selection handling and bottom-up/shared contexts, not only a host `--check`. |
 | Learned SfM | Run ALIKED/LightGlue and LoMa extraction/matching with explicit selection conflicting with `SS_VK_DEVICE`. Both NN and any SfM GPU BA contexts report the selected identity; inspect valid reconstruction/feature output. |
