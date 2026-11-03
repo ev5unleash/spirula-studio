@@ -67,6 +67,7 @@ Each entry is at most 120 words: change, authority, result, evidence, rollback.
 | 2026-11-03 | **Track B: CLOSE** (stage-1 kill criterion: B2's `training_time` is 0.4% lower than N-1's, not ≥10%). B2 costs 496 ms per update, 248 ms per image, the same per image as native (249 ms); the 60-update profiles agree (2.0× per update). The earlier 20% per-image gain did not reproduce on this base. No fallback (it is for a quality FAIL) and no B4 (it needs a PASS). Informational only: B2-1 was inside all six primary margins against N-1/N-2. Evidence: runs `N-1`, `B2-1`, `checks/prof-*`. |
 | 2026-11-03 | **Track BR: CLOSE** (precondition: both B and R must PASS; B closed). **Track C: CLOSE** (Phase 2 precondition: Track B must PASS; B closed). The camera-parallel prototype was not rebuilt or run. |
 | 2026-11-03 | Track R passes stage 1 (R/N = 0.777 on `6fd345`). Stage 2: R-2 on `6fd345`, R-3 on `94f229`, then N-3 on `94f229` with a filler native N-4 on `6fd345` so both cards stay busy. N-4 enters the quality decision only as one of the noise guard's two extra native runs. |
+| 2026-11-03 | **Track R: ADOPT** (`--progressive-resolution 1`, upstream defaults). Quality rule, R-1..3 against N-1..3: PASS. All six primary metrics inside their margins (PSNR +0.009 dB, cc_PSNR −0.003 dB, SSIM +0.0003, cc_SSIM +0.0006, L1 −0.05%, cc_L1 +0.16%); secondary at most 6/108 views per metric, worst view −1.15 dB cc_PSNR; noise guard clear (native PSNR range 0.047 dB). Shell wall, same card: `94f229` R-3 6,030 s vs N-1/N-3 mean 7,645 s (−21.1%); `6fd345` R-1/R-2 mean 6,389 s vs N-2 8,240 s (−22.5%). `training_time` ratios 0.782 and 0.770. All exits 0, 108 finite views each. No fallback needed. GPU so far: about 17 h. Evidence: runs `N-1..3`, `R-1..3`, `R-stage2-gate.json`. |
 
 **Defaults** (proposed by the planner, approved by the owner 2026-11-02):
 - **Execution base:** clean commit `18be06c` on a new branch `investigation/parallel-training`.
@@ -272,7 +273,7 @@ Status: **CLOSED** 2026-11-03 at stage 1: B2's `training_time` was 0.4% lower th
 
 ### Track R: progressive resolution (already in upstream)
 
-Status: IN PROGRESS. Stage 1 passed (R/N = 0.777); stage 2 running.
+Status: **ADOPTED** 2026-11-03: quality PASS on 3+3 runs, shell wall 21–23% lower on both cards (ledger).
 - **Hypothesis:** training at reduced resolution early, with a matched splat budget, keeps final quality with ≥10%
   less wall time. [DashGaussian](https://arxiv.org/abs/2503.18402) reports about 46% on other backbones. No code is
   needed.
