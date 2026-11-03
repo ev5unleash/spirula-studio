@@ -115,10 +115,10 @@ VideoProjection video_projection(const std::string& path);
 
 // The log profile a camera original was recorded in, from the maker's own
 // metadata -- never the colour tags, which say BT.709 or BT.2020 on log too.
-// `log`: "dji-d-log", "dji-d-log-m", "gp-log", "s-log3-cine", "v-log" or "".
+// `log`: "dji-d-log", "dji-d-log-m", "gp-log", "i-log", "s-log3-cine", "v-log" or "".
 struct VideoLogProfile {
     std::string log;
-    std::string camera;   // DJI: the dvtm proto; GoPro: the 360 projection
+    std::string camera;   // DJI: dvtm proto; GoPro: 360 projection; Insta360: model
 };
 VideoLogProfile video_log_profile(const std::string& path);
 

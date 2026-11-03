@@ -163,12 +163,13 @@ tagged BT.709 or BT.2020 like everything else.
 | maker | marker | read on |
 |---|---|---|
 | DJI | `djmd` sample 0, protobuf `ColorMode.color_mode`: 2 D-Log, 19 D-Log M | `dvtm_ac204` (Action 5 Pro) and `dvtm_oq101` (Osmo 360) at 2.4.1; `dvtm_AVATA360` / `dvtm_eagle4_wa530` at 2.2.4.1. Any other proto is not guessed |
+| Insta360 | trailer record 1, field 22 `gamma_mode` = `I_Log`, field 26.2 file-group index = 0 (original) | X6 v1.2.36; `standard` and `flat` are not I-Log. Other models and proxies are not guessed |
 | GoPro | `udta/GPMF`, DEVC with DVID 1, `PTCL` = `LOG` | only with a 360 projection: the MAX 2's is the one technical LUT. `FLAT` is a log curve too, not this one |
 | Sony | top-level `meta`, NonRealTimeMeta `CaptureGammaEquation` | `s-log3-cine`, or `s-log3` with `S-Gamut3-Cine` primaries |
 | Panasonic | `com.panasonic.Semi-Pro.metadata.xml`, `CaptureGamma` | `V-Log` (V-Log L is another curve) |
 
-Insta360 writes `gamma_mode` in its trailer, but the string an I-Log clip
-carries has not been seen, so it is not read; Fujifilm's VideoRecordingMode
+Insta360 X6 I-Log originals select `insta360-ilog`; other Insta360 models and
+proxies remain manual until their metadata is checked. Fujifilm's VideoRecordingMode
 sits in a makernote under `udta/MVTG` that nothing here parses yet. Canon,
 Nikon, GP-Log2 and the Osmo Action 6 are picked by hand. The DJI paths come
 from `telemetry-parser`'s protos and Action 5 Pro clips; the Avata 360 one is

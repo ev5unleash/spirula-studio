@@ -1047,6 +1047,23 @@ static void test_log_profile() {
     check(log_profile_of(dji("dvtm_wm265e.proto", false, 19)).log.empty(),
           "log: a proto whose layout was never read is not guessed");
 
+    auto insta = [](const char* camera, const char* gamma, const Bytes& group) {
+        const Bytes meta = cat({pb_str(2, camera), pb_str(22, gamma), pb_bytes(26, group)});
+        return cat({movie({}, {}), insta_trailer(meta, {}, {})});
+    };
+    p = log_profile_of(insta("Insta360 X6", "I_Log", pb_v(2, 0)));
+    check(p.log == "i-log" && p.camera == "Insta360 X6", "log: X6 I-Log original");
+    check(log_profile_of(insta("Insta360 X6", "standard", pb_v(2, 0))).log.empty(),
+          "log: X6 standard is not I-Log");
+    check(log_profile_of(insta("Insta360 X4", "flat", pb_v(2, 0))).log.empty(),
+          "log: X4 flat is not I-Log");
+    check(log_profile_of(insta("Insta360 X5", "I_Log", pb_v(2, 0))).log.empty(),
+          "log: X5 I-Log is not guessed");
+    check(log_profile_of(insta("Insta360 X6", "I_Log", pb_v(2, 1))).log.empty(),
+          "log: X6 I-Log proxy is not guessed");
+    check(log_profile_of(insta("Insta360 X6", "I_Log", {})).log.empty(),
+          "log: X6 I-Log without a file-group index is not guessed");
+
     auto gopro = [](const char* ptcl, bool pano) {
         Bytes dvid;
         put_be32(dvid, 1);

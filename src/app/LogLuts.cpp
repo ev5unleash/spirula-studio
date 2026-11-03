@@ -195,6 +195,7 @@ std::string detect_log_lut(const std::string& video) {
         p.camera == "dvtm_AVATA360.proto" || p.camera == "dvtm_eagle4_wa530.proto";
     const char* id = p.log == "dji-d-log-m" ? (dji_2025 ? "dji-dlog-m-2025" : "dji-dlog-m")
                      : p.log == "dji-d-log"   ? "dji-dlog"
+                     : p.log == "i-log"       ? "insta360-ilog"
                      : p.log == "gp-log"      ? "gopro-gplog"
                      : p.log == "s-log3-cine" ? "sony-slog3"
                      : p.log == "v-log"       ? "panasonic-vlog"

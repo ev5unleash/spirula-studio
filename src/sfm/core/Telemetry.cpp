@@ -1099,7 +1099,8 @@ constexpr const char* kInstaMagic = "8db42d694ccc418790edff439fe026bf";
 constexpr size_t kInstaHeader = 32 + 4 + 4 + 32;
 
 struct InstaMeta {
-    std::string camera, serial, firmware;
+    std::string camera, serial, firmware, gamma_mode;
+    uint64_t file_group_index = UINT64_MAX;
     int64_t first_frame_ts = 0;
     double readout = 0;
     double gyro_ts = 0;
@@ -1118,8 +1119,14 @@ void insta_meta(const uint8_t* p, size_t n, InstaMeta& m) {
             case 2: m.camera = pb_string(&f); break;
             case 3: m.firmware = pb_string(&f); break;
             case 20: m.fps = (int)f.varint; break;
+            case 22: m.gamma_mode = pb_string(&f); break;
             case 24: m.first_frame_ts = (int64_t)f.varint; break;
             case 25: m.readout = f.f64(); break;
+            case 26:
+                if (f.wire == 2) pb_each(f.data, f.len, [&](const PbField& g) {
+                    if (g.number == 2 && g.wire == 0) m.file_group_index = g.varint;
+                });
+                break;
             case 28: m.gyro_ts = f.f64(); break;
             case 29: m.has_gyro_ts = f.varint != 0; break;
             case 36: m.first_gps_ts = (int64_t)f.varint; break;
@@ -1697,7 +1704,17 @@ VideoLogProfile video_log_profile(const std::string& path) {
     Movie mv;
     bool is_mp4 = false;
     std::string error;
-    if (!src.open(path) || !read_movie(src, mv, is_mp4, error)) return out;
+    if (!src.open(path)) return out;
+    uint64_t extra_size = 0;
+    if (insta_detect(src) && insta_extra_size(src, extra_size)) {
+        const InstaMeta meta = insta_read_meta(src, insta_records(src, extra_size));
+        if (meta.camera == "Insta360 X6" && meta.gamma_mode == "I_Log" && meta.file_group_index == 0) {
+            out.log = "i-log";
+            out.camera = meta.camera;
+        }
+        return out;
+    }
+    if (!read_movie(src, mv, is_mp4, error)) return out;
 
     const std::string xml(mv.file_meta.begin(), mv.file_meta.end());
     const std::string gamma = xml_item(xml, "CaptureGammaEquation");
