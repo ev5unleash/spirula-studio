@@ -14,7 +14,7 @@ the [investigation report](training-investigation-report.md) and its [portfolio 
 Execution handoff
 Goal: Find which ways of parallelizing Spirula training give real gains: more trainings per day, and/or one training
   reaching native quality sooner. Test each proposed path to a decision without beating a dead horse.
-Active phase: Phase 1 (screens); Phase 0 is done.
+Active phase: Phase 1 (screens): Track R stage 2, then Tracks T and S. Phase 0 is done; B, BR and C are closed.
 Done when: tracks H, B, R, BR, S, T and C each have a terminal ledger entry (ADOPT, CLOSE with the named kill
   criterion, or BLOCKED with the named blocker), and the Phase 3 summary is written in this file.
 Acceptance and evidence: the quality, speed and validity rules under "Ground rules"; one folder per run under the
@@ -27,7 +27,7 @@ Prerequisites: none; 0.6 needs owner actions only if the two cards do not match.
 Stop and ask Evan: GPU or engineering budget exhausted; any change to a margin, threshold, kill criterion or arm
   recipe; an authority or policy gap; a host change beyond 0.6; a problem still unsolved after the escalation
   ladder (two failed attempts per rung: task -> expert -> expert-max).
-Readiness: READY. Phase 0 is done; 0.6 ended MATCHED, so no owner action is pending.
+Readiness: READY. 0.6 ended MATCHED, so no owner action is pending.
 ```
 
 ## Owner decisions, 2026-11-02
@@ -58,10 +58,15 @@ Each entry is at most 120 words: change, authority, result, evidence, rollback.
 | 2026-11-02 | Verification of decisions 5–8: incremental Vulkan build (GUI on) passed; headless suite 38/38 passed, including `agent_leader_test` with workers reporting an NVIDIA GPU for feature, reconstruction and training; `sfm_bounded_schur_test` passed on an RTX 3060 (vendor 0x10de). Font coverage and the comment budget pass. `check_i18n.sh` and `check_private_paths.sh` fail only on pre-existing lines this change did not touch. Not exercised: the GUI worker lists and a real remote worker. |
 | 2026-11-02 | Owner: fix the older notes and project memory; git identity ev5unleash <ev5unleash@gmail.com>, set repo-local. Older notes now state the amended policy (`HANDOFF.md`, the device-scheduling, dataset-creation, headless-testing, headless-debugging and remote-worker notes, plus the report packet's overview, readiness chapter and source README); supersession banners added to the report and readiness chapter; packet `--verify-only` still passes. Project memory names this plan and the amended policy. Commits: worktree WIP `b2aa6aaf`, policy `91a2eea7`, then the report packet with this plan. No push. |
 | 2026-11-02 | Owner: reuse the earlier dataset; 0.4 done (see 0.4). The old "2880² inputs" note was wrong: 537 views are 3840², and mixed sizes keep FPBO. Owner: admit remote workers on a Vulkan test, not a name. The leader (`SupportsReconstructionBuild`, `SupportsTrainingBuild`) and the GUI's training and reconstruction worker lists required "vulkan" in the GPU name, which real device names lack; they now rely on the Reconstruction and Training capabilities, which a worker advertises only after its Vulkan probe approves a device (`approved_devices`). `agent_leader_test` now reports "NVIDIA GeForce RTX 3060": it failed before the fix (neither worker became eligible) and passes after; headless suite 38/38. Not exercised: a real remote worker, the GUI lists. |
-| 2026-11-03 | 0.3 done. Worktree on `investigation/parallel-training` at `18be06c` (path in the run index). Vulkan dev build (GUI off, backend tests on) passed; exe SHA-256 `510e0d611c58e39f865d52dff9a99daf40f76ecb29a3ce1e180ab2df4e38b11e`. Headless suite 16/17: `b1_merge_contract` fails on the unmodified base ("missing or mismatched saved config"; its fixture writes `{}` as `config.json` and expects the default-config hash). B1 is a closed path and no arm runs B1 code, so the base is accepted as is; cause not investigated. Track S items must not add failures. Rollback: remove the worktree and branch. |
+| 2026-11-03 | 0.3, first attempt: worktree on `investigation/parallel-training` at `18be06c` (path in the run index). Vulkan dev build (GUI off, backend tests on) passed; exe SHA-256 `510e0d611c58e39f865d52dff9a99daf40f76ecb29a3ce1e180ab2df4e38b11e`. Headless suite 16/17, so the gate is **not green**: `b1_merge_contract` fails on the unmodified base. Root cause: its fixture writes `{}` as `config.json`, and `config_from_json` reads a missing `scene_center` as `none` (legacy runs) while the default is `auto`, so the config hash cannot match. A test-fixture defect; `spirula.exe` does not link the test. Correction attempt 1 (fixture writes `scene_center: auto`) waits for the first window with no timing run. Phase 1 started on the strength of this; see the next 0.3 entry. |
 | 2026-11-03 | 0.5 done. `reference/python/quality_gate.py` now implements the ground-rule quality rule: ordered `eval_views`, finiteness and view-count validity; fixed primary margins on the mean of run means; the per-view secondary rule; the noise guard; per-card `training_time` ratios (`path@card`). Exit 0 PASS, 1 FAIL, 2 INVALID, 3 INCONCLUSIVE. Self-check on throwaway synthetic files built from a real 108-view `metrics.json`: pass, PSNR fail, L1 fail, NaN, reordered views, a 3.5 dB worst view and a noisy native arm each gave the expected verdict; files deleted. Rollback: revert the file. |
 | 2026-11-03 | 0.6, Track H: **MATCHED** (terminal). `uuid:94f229…` is `nvidia-smi` index 1 (bus 02), `uuid:6fd345…` index 0 (bus 01). Native, 2,000 steps: solo 195.9 vs 197.0 ms/update (0.6% apart); both at once, median busy SM clock 1,597 vs 1,515 MHz (5.4% apart). Both cards run at a 100 W power limit (default 170 W) on PCIe 4.0 x8, power-capped, `6fd345` 12 °C warmer; left unchanged (host change excluded). The 780 MHz stall did not recur. Either card may be used for timing; Track C stays eligible. GPU: about 0.7 h. Evidence: runs `H-*` in the evidence root. |
 | 2026-11-03 | 0.7 done. Recipes frozen as listed in 0.7 (`B2` in full there). Checks on `6fd345`: N, B2, R, BR and R0 each started and ran 40+ updates with the recipe exactly in `config.json` and no other difference from N. A 60-update `SS_PROFILE=1` B2 run rasterized `cameras=2` on every update (N: `cameras=1`) and ran the `fpbo.fpbo` kernel once per update, with no FPBO-off warning. Exposures: B2's 15,000 updates cover about 29,969 images (488 batches per 975-image epoch); N's 30,000 cover 30,000. GPU: about 0.25 h. |
+| 2026-11-03 | 0.3 done (correction attempt 1). `b1_merge_contract`'s fixture now writes `{"scene_center":"auto"}` (commit `8f814de9` on the base branch). Only that test target was rebuilt; `spirula.exe` SHA-256 is unchanged (`510e0d61…`), so the runs already made stand. Headless suite 17/17. Runs record `8f814de9` as their commit from here on; the exe hash is the binding identity. |
+| 2026-11-03 | Stage 1. `training_time` s (shell wall s): `94f229` N-1 7,472 (7,690), B2-1 7,441 (7,649); `6fd345` N-2 8,029 (8,240), R-1 6,242 (6,437). B2/N = 0.996; R/N = 0.777. Native per update is 249 ms on `94f229` and 268 ms on `6fd345` (7% apart over a full run, against 0.6% in the 2,000-step qualification; `6fd345` runs 12 °C hotter and thermally throttles), so timing stays same-card as the rules require. All four runs exited 0 with 108 finite views. GPU so far: about 9.3 h. |
+| 2026-11-03 | **Track B: CLOSE** (stage-1 kill criterion: B2's `training_time` is 0.4% lower than N-1's, not ≥10%). B2 costs 496 ms per update, 248 ms per image, the same per image as native (249 ms); the 60-update profiles agree (2.0× per update). The earlier 20% per-image gain did not reproduce on this base. No fallback (it is for a quality FAIL) and no B4 (it needs a PASS). Informational only: B2-1 was inside all six primary margins against N-1/N-2. Evidence: runs `N-1`, `B2-1`, `checks/prof-*`. |
+| 2026-11-03 | **Track BR: CLOSE** (precondition: both B and R must PASS; B closed). **Track C: CLOSE** (Phase 2 precondition: Track B must PASS; B closed). The camera-parallel prototype was not rebuilt or run. |
+| 2026-11-03 | Track R passes stage 1 (R/N = 0.777 on `6fd345`). Stage 2: R-2 on `6fd345`, R-3 on `94f229`, then N-3 on `94f229` with a filler native N-4 on `6fd345` so both cards stay busy. N-4 enters the quality decision only as one of the noise guard's two extra native runs. |
 
 **Defaults** (proposed by the planner, approved by the owner 2026-11-02):
 - **Execution base:** clean commit `18be06c` on a new branch `investigation/parallel-training`.
@@ -125,7 +130,7 @@ Each entry is at most 120 words: change, authority, result, evidence, rollback.
 
 ## Phase 0: prerequisites
 
-Status: DONE 2026-11-03 (ledger). 0.6 ended MATCHED.
+Status: DONE 2026-11-03 (ledger); 0.6 ended MATCHED.
 
 **0.1 Policy (P0). Done 2026-11-02.** Option (a): `AGENTS.md` now deprecates only CUDA and supports Vulkan on any
 vendor, NVIDIA included (decision 5).
@@ -137,7 +142,7 @@ the linked worktrees. Local commits, no push:
 - **This checkout:** the policy change is `91a2eea7`; the report packet, this plan and the gate doc follow it on
   `continue/device-job-scheduling-headless`.
 
-**0.3 Execution base (agent). Done 2026-11-03;** `b1_merge_contract` fails on the base (ledger).
+**0.3 Execution base (agent). Done 2026-11-03** after a test-fixture fix (ledger).
 - **Create the base.** Run `git worktree add <path> -b investigation/parallel-training 18be06c`. That commit is
   upstream/master `9a24f099` plus fork commits, and it has the features this plan relies on:
   - the `progressive_resolution*` options;
@@ -231,7 +236,7 @@ the linked worktrees. Local commits, no push:
 
 ## Phase 1: screens
 
-Status: IN PROGRESS. Stage-1 pairs started 2026-11-03: `94f229` runs N-1 then B2-1; `6fd345` runs N-2 then R-1.
+Status: IN PROGRESS. Stage 1 done 2026-11-03 (B closed, R continues); Track R stage 2 running.
 
 **Order of runs:**
 1. **Stage-1 pairs**, sequentially on each card:
@@ -246,7 +251,7 @@ Tracks T and S each take short slots on the healthy card.
 
 ### Track B: two cameras per update on one GPU
 
-Status: NOT STARTED.
+Status: **CLOSED** 2026-11-03 at stage 1: B2's `training_time` was 0.4% lower than native's, not ≥10% (ledger).
 - **Hypothesis:** at half the updates and √2 learning rates, B2 matches native quality with ≥10% less wall time.
   - **Prior timing:** about 20% less time per image on a 3060 with fixed inputs (196 vs 156 ms; one input differs).
   - **Prior quality:** one unpaired from-scratch run stayed inside all six mean margins: PSNR −0.019 dB, cc_PSNR
@@ -267,7 +272,7 @@ Status: NOT STARTED.
 
 ### Track R: progressive resolution (already in upstream)
 
-Status: NOT STARTED.
+Status: IN PROGRESS. Stage 1 passed (R/N = 0.777); stage 2 running.
 - **Hypothesis:** training at reduced resolution early, with a matched splat budget, keeps final quality with ≥10%
   less wall time. [DashGaussian](https://arxiv.org/abs/2503.18402) reports about 46% on other backbones. No code is
   needed.
@@ -279,7 +284,7 @@ Status: NOT STARTED.
 
 ### Track BR: stacking B and R
 
-Status: NOT STARTED; runs only if both B and R PASS.
+Status: **CLOSED** 2026-11-03: Track B did not pass (ledger).
 - **Test:** three `BR` runs, judged by the quality rule against native.
 - **Result:** ADOPT if the wall time is ≥10% lower than the better of B and R; otherwise adopt the better single
   candidate.
@@ -326,7 +331,7 @@ Status: NOT STARTED.
 
 ## Phase 2: single-job multi-GPU (Track C)
 
-Status: NOT STARTED.
+Status: **CLOSED** 2026-11-03: Track B did not pass, so the precondition fails (ledger).
 - **Preconditions:** 0.6 ends MATCHED, and Track B PASSES (two cameras per update is acceptable). Otherwise CLOSE.
 - **Trade-off:** two cards that each render one camera use more total GPU time than one card rendering both (estimated
   1.07–1.33× native GPU-seconds, against about 0.8× for B2 on one card). C helps one job finish sooner; Track T gives
