@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Finite fixture batch for strict failed-copy recovery. Parent runs explicitly.
+
+Uses the actual CLI argument/protocol through a fixture-only Python wrapper.
+The wrapper stops v1 after its real payload-copy/metadata loops, before archive
+inventory, to faithfully retain the failure-stage layout. No production paths
+are supplied to the fixture CLI. All fixture evidence is retained.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).absolute().parent
+spec = importlib.util.spec_from_file_location('fixture_v1_helpers', HERE / 'smoke_archive_campaign.py')
+helpers = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helpers)
+
+WRAPPER = r'''import importlib.util, pathlib, sys
+sys.dont_write_bytecode = True
+mode, target = sys.argv[1:3]
+sys.argv = [target] + sys.argv[3:]
+assert '--fixture-root' in sys.argv and '--fixture-token' in sys.argv
+spec = importlib.util.spec_from_file_location('isolated_fixture_cli', target)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+if mode == 'copy-stop':
+    original_inventory = m.inventory
+    fixture_root = pathlib.Path(sys.argv[sys.argv.index('--fixture-root') + 1])
+    def stopped_inventory(root, *args, **kwargs):
+        if m.samepath(root, fixture_root / 'archive-parent' / 'payload'):
+            raise RuntimeError('FIXTURE_ONLY_STOP_AFTER_PAYLOAD_COPY_BEFORE_ARCHIVE_INVENTORY')
+        return original_inventory(root, *args, **kwargs)
+    m.inventory = stopped_inventory
+elif mode == 'directory-counter-drift':
+    original_info = m.v1.Windows.info
+    counter = [0]
+    def changing_directory_storage(self, handle):
+        result = original_info(self, handle)
+        if result['attributes'] & 0x10:
+            counter[0] += 1
+            result['size'] = counter[0] % 2 * 4096
+            result['allocation_bytes'] = counter[0] % 2 * 4096
+        return result
+    m.v1.Windows.info = changing_directory_storage
+elif mode.startswith('reject-'):
+    original_check = m.StrictGuards.check
+    fixture_root = pathlib.Path(sys.argv[sys.argv.index('--fixture-root') + 1])
+    target_path = fixture_root / 'archive-parent' / 'payload' / 'nested' / 'deeper'
+    if mode.startswith('reject-file-'):
+        target_path = target_path / 'evidence.bin'
+    def changed_safety_field(self, path, expected=None):
+        if m.v1.samepath(path, target_path):
+            previous = dict(expected or self.baselines[m.v1.norm(path)])
+            if mode == 'reject-directory-id':
+                previous['id'] = previous['id'][:2] + [previous['id'][2] + 1]
+            elif mode == 'reject-directory-finalpath':
+                previous['final_path'] += '-different'
+            elif mode == 'reject-directory-type':
+                previous['attributes'] ^= 0x10
+            elif mode == 'reject-directory-creation':
+                previous['creation_ticks'] += 10000
+            elif mode == 'reject-directory-write':
+                previous['write_ticks'] += 10000
+            elif mode == 'reject-directory-attrs':
+                previous['attributes'] ^= 0x2
+            elif mode == 'reject-directory-links':
+                previous['links'] += 1
+            elif mode == 'reject-file-size':
+                previous['size'] += 4096
+            elif mode == 'reject-file-allocation':
+                previous['allocation_bytes'] += 4096
+            else:
+                raise AssertionError('Unknown fixture field mode')
+            return original_check(self, path, previous)
+        return original_check(self, path, expected)
+    m.StrictGuards.check = changed_safety_field
+else:
+    assert mode == 'normal'
+raise SystemExit(m.main())
+'''
+
+
+def sha_file(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def payload_snapshot(root):
+    # Full tiny-fixture bytes plus stable metadata. Access times intentionally
+    # omitted because verification reads may legitimately update them.
+    result = {}
+    for path in [root] + sorted(root.rglob('*')):
+        st = path.stat(follow_symlinks=False)
+        rel = path.relative_to(root).as_posix()
+        result[rel] = {'directory': path.is_dir(), 'inode': st.st_ino,
+                       'creation_ns': st.st_ctime_ns, 'mtime_ns': st.st_mtime_ns,
+                       'attributes': st.st_file_attributes,
+                       'sha256': None if path.is_dir() else sha_file(path)}
+    return result
+
+
+def call(f, command, mode='normal', receipt=None, copy=False):
+    root = f['root']
+    target = HERE / ('archive_campaign.py' if copy else 'archive_campaign_r2.py')
+    argv = [sys.executable, str(root / 'fixture-cli-wrapper.py'), mode, str(target), command,
+            '--fixture-root', str(root), '--fixture-token', f['token'], '--approval-sha256', f['approval']]
+    if not copy:
+        argv += ['--source-manifest-sha256', f['manifest_sha'], '--copy-started-sha256', f['started_sha'],
+                 '--failure-receipt-sha256', f['failure_sha'], '--failure-receipt-name', f['failure_name']]
+    if receipt:
+        argv += ['--verified-receipt-sha256', receipt]
+    run = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
+    evidence = {'argv': argv, 'returncode': run.returncode, 'stdout': run.stdout, 'stderr': run.stderr}
+    f['calls'].append(evidence)
+    (root / ('r2-cli-%02d.json' % len(f['calls']))).write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+    reply = json.loads(run.stdout.strip().splitlines()[-1])
+    return run.returncode, reply
+
+
+def copied_failure():
+    f = helpers.fixture()
+    root = f['root']
+    (root / 'source' / 'nested' / 'deeper').mkdir()
+    (root / 'source' / 'nested' / 'deeper' / 'empty').mkdir()
+    (root / 'source' / 'nested' / 'deeper' / 'evidence.bin').write_bytes(b'deep existing copied evidence\x00\xff')
+    (root / 'fixture-cli-wrapper.py').write_text(WRAPPER, encoding='utf-8')
+    code, reply = call(f, 'copy-verify', mode='copy-stop', copy=True)
+    assert code != 0 and not reply['ok'] and 'FIXTURE_ONLY_STOP_AFTER_PAYLOAD_COPY' in reply['error'], reply
+    f['failure_name'] = Path(reply['failure_receipt']).name
+    f['failure_sha'] = sha_file(root / 'operation' / f['failure_name'])
+    f['manifest_sha'] = sha_file(root / 'operation' / 'source-manifest.json')
+    f['started_sha'] = sha_file(root / 'operation' / 'copy-started.json')
+    assert helpers.snapshot(root / 'source') == helpers.snapshot(root / 'archive-parent' / 'payload')
+    assert set(p.name for p in (root / 'archive-parent').iterdir()) == {'payload'}
+    return f
+
+
+def main():
+    if os.name != 'nt':
+        raise SystemExit('Windows-only fixtures')
+    fixtures, cases, failure = [], [], None
+    report = HERE / ('smoke-r2-batch-' + uuid.uuid4().hex + '.json')
+    try:
+        for case in ('recover-existing-nested-copy', 'directory-counter-drift',
+                     'archive-corrupt', 'archive-missing', 'source-corrupt', 'source-missing',
+                     'unlisted-source', 'unlisted-directory',
+                     'reject-directory-id', 'reject-directory-finalpath', 'reject-directory-type',
+                     'reject-directory-creation', 'reject-directory-write', 'reject-directory-attrs',
+                     'reject-directory-links', 'reject-file-size', 'reject-file-allocation'):
+            f = copied_failure()
+            fixtures.append(f)
+            root = f['root']
+            if case == 'archive-corrupt':
+                (root / 'archive-parent' / 'payload' / 'a.bin').write_bytes(b'corrupt')
+            elif case == 'archive-missing':
+                (root / 'archive-parent' / 'payload' / 'a.bin').unlink()
+            elif case == 'source-corrupt':
+                path = root / 'source' / 'a.bin'
+                before_stat, data = path.stat(), path.read_bytes()
+                path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                os.utime(path, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+            elif case == 'source-missing':
+                (root / 'source' / 'a.bin').unlink()
+            elif case == 'unlisted-source':
+                (root / 'source' / 'unlisted.bin').write_bytes(b'unlisted')
+            elif case == 'unlisted-directory':
+                (root / 'archive-parent' / 'payload' / 'unlisted-empty-directory').mkdir()
+            source_before = payload_snapshot(root / 'source')
+            archive_before = payload_snapshot(root / 'archive-parent')
+            original_failure = (root / 'operation' / f['failure_name']).read_bytes()
+            mode = case if case.startswith('reject-') or case == 'directory-counter-drift' else 'normal'
+            code, reply = call(f, 'verify-existing', mode=mode)
+            assert source_before == payload_snapshot(root / 'source'), 'Recovery changed source'
+            assert archive_before == payload_snapshot(root / 'archive-parent'), 'Recovery changed archive'
+            assert original_failure == (root / 'operation' / f['failure_name']).read_bytes()
+            if case in ('recover-existing-nested-copy', 'directory-counter-drift'):
+                assert code == 0 and reply['ok'], reply
+                code, deleted = call(f, 'delete-verified', receipt=reply['verified_receipt_sha256'])
+                assert code == 0 and deleted['ok'], deleted
+                assert not (root / 'source').exists()
+                assert archive_before == payload_snapshot(root / 'archive-parent')
+            else:
+                assert code != 0 and not reply['ok'], reply
+                assert not (root / 'operation' / 'recovered-verified-r2.json').exists()
+                if case.startswith('reject-'):
+                    assert 'field_differences' in reply['error'], reply
+                # One-shot refusal: no second verification or deletion is run.
+                assert (root / 'operation' / 'recovery-started-r2.json').is_file()
+            cases.append({'case': case, 'status': 'PASS', 'root': str(root)})
+        for case in ('delete-archive-corrupt', 'delete-source-missing', 'delete-unlisted-source'):
+            f = copied_failure()
+            fixtures.append(f)
+            root = f['root']
+            code, recovered = call(f, 'verify-existing')
+            assert code == 0 and recovered['ok'], recovered
+            if case == 'delete-archive-corrupt':
+                (root / 'archive-parent' / 'payload' / 'a.bin').write_bytes(b'corrupted-after-verification')
+            elif case == 'delete-source-missing':
+                (root / 'source' / 'a.bin').unlink()
+            else:
+                (root / 'source' / 'unlisted-after-verification.bin').write_bytes(b'must remain')
+            source_before = payload_snapshot(root / 'source')
+            archive_before = payload_snapshot(root / 'archive-parent')
+            code, refused = call(f, 'delete-verified', receipt=recovered['verified_receipt_sha256'])
+            assert code != 0 and not refused['ok'], refused
+            assert source_before == payload_snapshot(root / 'source'), 'Deletion refusal changed source'
+            assert archive_before == payload_snapshot(root / 'archive-parent'), 'Deletion refusal changed archive'
+            assert not (root / 'operation' / 'delete-started-r2.json').exists()
+            cases.append({'case': case, 'status': 'PASS', 'root': str(root)})
+    except Exception as exc:
+        failure = repr(exc)
+    result = {'schema': 2, 'finished_ns': time.time_ns(), 'cases': cases, 'failure': failure,
+              'fixtures_retained': [str(f['root']) for f in fixtures], 'passed': failure is None,
+              'completed_unchanged_source_archive_cases': len(cases), 'no_automatic_cleanup': True}
+    with open(report, 'x', encoding='utf-8') as stream:
+        json.dump(result, stream, indent=2)
+        stream.write('\n')
+    print(json.dumps({'report': str(report), **result}, sort_keys=True))
+    return 1 if failure else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

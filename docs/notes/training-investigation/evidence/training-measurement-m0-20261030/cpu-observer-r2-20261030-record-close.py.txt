@@ -1,0 +1,125 @@
+"""Record the completed CPU packet, immutable provenance and output accounting."""
+import datetime
+import hashlib
+import json
+import marshal
+from pathlib import Path
+
+ROOT = Path('<HOST_PATH>')
+PREFIX = 'cpu-observer-r2-20261030'
+PLAN = Path('<HOST_PATH>')
+HANDOFF = ROOT / 'PRIVATE-HANDOFF.txt'
+CLOSE = ROOT / (PREFIX + '-close.json')
+
+
+def binding(path):
+    path = Path(path).resolve(strict=True)
+    with path.open('rb') as stream:
+        sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return {'path': str(path), 'bytes': path.stat().st_size, 'sha256': sha}
+
+
+def load(suffix):
+    return json.loads((ROOT / (PREFIX + suffix)).read_text(encoding='utf-8'))
+
+
+def record_close():
+    if CLOSE.exists():
+        raise RuntimeError('closure is immutable; no overwrite')
+    parent = load('-parent-result.json')
+    batch = load('-fixture-batch.result.json')
+    production = load('-fixture-production_flags_census.result.json')
+    control = load('-fixture-normal_retained_lifecycle.result.json')
+    frozen = load('-parent-frozen.json')
+    baseline = load('-preserved-evidence.json')
+    checks = {}
+    for key in ('parent', 'preparation', 'script', 'helper', 'executable', 'manifest', 'authority', 'consumption', 'preserved_evidence'):
+        current = binding(frozen[key]['path'])
+        checks['frozen_' + key] = current['sha256'] == frozen[key]['sha256']
+    checks['preserved_17_files'] = len(baseline['files']) == 17 and all(
+        binding(row['path'])['sha256'] == row['sha256'] for row in baseline['files'])
+    checks['eight_cases_passed'] = len(batch['cases']) == 8 and all(row['passed'] for row in batch['cases'])
+    checks['parent_and_batch_complete'] = (parent['status'] == batch['status'] == 'CPU_DIAGNOSTICS_COMPLETE_NOT_ADMISSION')
+    job = parent['outer_job']
+    checks['retained_closure'] = (job['reconciled'] and job['active_processes'] == 0 and
+        not job['required_owned_cleanup'] and len(job['retained_member_waits']) == job['total_processes'] and
+        all(row['wait_result'] == 0 and row['exit_code'] is not None for row in job['retained_member_waits']))
+    checks['fixture_wall'] = parent['wall_s_before_parent_receipt'] < 60
+    cache = Path(frozen['helper']['path']).parent / '__pycache__' / 'owned_job.cpython-314.pyc'
+    cache_record = {'deleted': False, 'scope': 'Post-execution consistency, not a pre-execution cache binding'}
+    if cache.exists():
+        st = cache.stat()
+        marker = (ROOT / (PREFIX + '-parent-started.json')).stat()
+        payload = cache.read_bytes()
+        cached = marshal.loads(payload[16:])
+        source = Path(frozen['helper']['path']).read_bytes()
+        cache_record.update(binding(cache))
+        cache_record.update(created_before_run=st.st_birthtime_ns < marker.st_mtime_ns,
+            last_written_before_run=st.st_mtime_ns < marker.st_mtime_ns,
+            compiled_code_matches_frozen_source=(cached == compile(source, cached.co_filename, 'exec', dont_inherit=True, optimize=0)))
+        checks['reused_helper_cache_source_consistency'] = cache_record['compiled_code_matches_frozen_source']
+    files = sorted(p for p in ROOT.glob(PREFIX + '*') if p.is_file())
+    artifacts = [binding(path) for path in files]
+    documents = [binding(PLAN), binding(HANDOFF)]
+    control_paths = [p for p in ROOT.iterdir() if p.is_file() and
+        (p.name.startswith(('a0', 'autonomy-', PREFIX)) or p.name == 'PRIVATE-HANDOFF.txt')] + [PLAN]
+    base_control = sum(p.stat().st_size for p in control_paths)
+    base_new = sum(row['bytes'] for row in artifacts)
+    base_non_source = sum(p.stat().st_size for p in files if p.suffix != '.py')
+    result = {'schema': 'cpu-observer-r2-close/v1',
+        'status': 'CPU_DIAGNOSTICS_COMPLETE_NOT_ADMISSION' if all(checks.values()) else 'STOPPED_TERMINAL_PROVENANCE_OR_ACCOUNTING_FAILURE',
+        'closed_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'authority_ended': True, 'a0_admitted': False, 'm1_ready': False,
+        'consumption': {'new_repairs': 1, 'new_fixture_batches': 1, 'new_fixture_cases_completed': 8,
+            'new_production_captures': 1, 'historical_repairs': 1, 'historical_fixture_batches': 1,
+            'cumulative_repairs': 2, 'cumulative_fixture_batches': 2,
+            'additional_a0_audits': 0, 'total_historical_a0_audits': 1, 'retries': 0},
+        'command_wall_upper_bound_s': {'historical_nonrefundable': 550, 'new_preparation_binding': 180,
+            'new_fixture': 60, 'new_closure': 90, 'new_total': 330, 'cumulative': 880,
+            'cumulative_ceiling': 1200, 'unallocated_no_retry_authority': 320,
+            'meaning': 'Conservative nonrefundable reservations; not measured runtime'},
+        'observed_walls_s': {'fixture_before_receipt': batch['wall_s_before_receipt'],
+            'outer_before_receipt': parent['wall_s_before_parent_receipt']},
+        'outer_ownership': {'total_processes': job['total_processes'], 'active_processes': job['active_processes'],
+            'reconciled': job['reconciled'], 'forced_cleanup': job['required_owned_cleanup'],
+            'retained_member_waits': job['retained_member_waits']},
+        'production_census': {'outcome': production['diagnostic_outcome'], 'classification': production['classification'],
+            'creationflags': production['production_flags'], 'identities': production['raw_sample']['identities'],
+            'signature_queried': False, 'allowlist_widened': False},
+        'console_inheriting_control': {'passed': control['passed'], 'classification': control['classification'],
+            'observer_descendants': control['raw_sample']['observer_descendants']},
+        'historical_a0r1': {'child_identity': 'UNKNOWN', 'direct_child_mismatch_cause': 'UNKNOWN',
+            'observer_actual_exit': 'UNKNOWN', 'fresh_capture_reproduced_old_direct_child_mismatch': False},
+        'zero_scope_actions': {'packet_roots': 0, 'a0_audits': 0, 'shipping_implementation': 0, 'builds': 0,
+            'native_spirula_invocations': 0, 'device_queries': 0, 'gpu_telemetry': 0, 'training_updates': 0,
+            'checkpoints': 0, 'evaluations': 0},
+        'reused_helper_cache': cache_record, 'verification': checks, 'artifacts_excluding_this_receipt': artifacts,
+        'final_documents': documents, 'byte_accounting': {},
+        'remaining_authority': 'NONE: no repair, fixture/census replay, A0 audit or downstream continuation',
+        'next_decision': 'Separately authorize CPU-only launcher-policy/A0 integration in actual Orchestrator context; required200ms coverage/final bindings and finite A0 grant remain missing'}
+    for unused in range(16):
+        text = json.dumps(result, indent=2, allow_nan=False) + '\n'
+        size = len(text.encode())
+        accounting = {'receipt_bytes': size, 'fixture_and_all_new_non_source_control_bytes': base_non_source + size,
+            'fixture_cap': 1048576, 'new_prefix_artifact_bytes': base_new + size,
+            'new_artifacts_plus_full_plan_handoff_bytes': base_new + size + sum(row['bytes'] for row in documents),
+            'new_artifact_cap': 8388608, 'cumulative_control_bytes': base_control + size,
+            'control_cap': 67108864, 'new_prefix_files_including_receipt': len(files) + 1,
+            'control_files_including_receipt': len(control_paths) + 1, 'new_directories_created': 0}
+        if accounting == result['byte_accounting']:
+            break
+        result['byte_accounting'] = accounting
+    else:
+        raise RuntimeError('accounting fixed point failed')
+    if (accounting['fixture_and_all_new_non_source_control_bytes'] > 1048576 or
+            accounting['new_artifacts_plus_full_plan_handoff_bytes'] > 8388608 or
+            accounting['cumulative_control_bytes'] > 67108864):
+        raise RuntimeError('terminal output cap exceeded')
+    with CLOSE.open('xb') as stream:
+        stream.write(text.encode())
+    print(json.dumps({'closure': str(CLOSE), 'sha256': binding(CLOSE)['sha256'], 'status': result['status'],
+        'verification': checks, 'byte_accounting': accounting, 'reused_helper_cache': cache_record}))
+    return result
+
+
+CPU_R2_CLOSURE = record_close()

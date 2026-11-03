@@ -1,0 +1,82 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+ROOT = Path('<HOST_PATH>')
+EVIDENCE = Path('<HOST_PATH>')
+BEFORE = json.loads((EVIDENCE / 'before.json').read_text(encoding='utf-8'))
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT).decode('utf-8').strip()
+
+
+def paths(*args):
+    raw = subprocess.check_output(['git', *args], cwd=ROOT)
+    return {p.decode('utf-8') for p in raw.split(b'\0') if p}
+
+
+def policy():
+    expected = BEFORE['policy_blob']
+    for spec in ('HEAD:AGENTS.md', ':AGENTS.md'):
+        if git('rev-parse', spec) != expected:
+            raise RuntimeError(f'Protected policy blob differs: {spec}')
+    data = (ROOT / 'AGENTS.md').read_bytes()
+    fingerprint = BEFORE['inventory']['AGENTS.md']
+    if len(data) != fingerprint['bytes'] or hashlib.sha256(data).hexdigest() != fingerprint['sha256']:
+        raise RuntimeError('Protected policy bytes differ from the original working tree')
+    if git('diff', '--', 'AGENTS.md'):
+        raise RuntimeError('Protected worktree policy differs from index')
+
+
+def main():
+    if git('rev-parse', 'HEAD') != BEFORE['head']:
+        raise RuntimeError('HEAD moved since preservation; stop and reconcile')
+    if git('rev-parse', 'MERGE_HEAD') != BEFORE['target']:
+        raise RuntimeError('Unexpected merge target')
+    policy()
+    reviewed = json.loads((EVIDENCE / 'reviewed-resolution-paths.json').read_text(encoding='utf-8'))
+    pending = paths('diff', '--name-only', '-z') | paths('ls-files', '--others', '--exclude-standard', '-z')
+    if not pending.issubset(set(reviewed)):
+        raise RuntimeError(json.dumps({'unreviewed': sorted(pending - set(reviewed))}))
+    for name in reviewed:
+        relative = Path(name)
+        if relative.is_absolute() or '..' in relative.parts or name == 'AGENTS.md':
+            raise RuntimeError(f'Invalid resolution path: {name}')
+    if pending:
+        subprocess.run(['git', 'add', '-A', '--', *sorted(pending)], cwd=ROOT, check=True)
+    if git('ls-files', '-u'):
+        raise RuntimeError('Unmerged index entries remain')
+    policy()
+    privacy_command = ['<HOST_PATH> Files/Git/bin/bash.exe', 'tools/check_private_paths.sh']
+    with (EVIDENCE / 'private-paths.log').open('wb') as log:
+        privacy = subprocess.run(privacy_command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+    if privacy.returncode:
+        raise RuntimeError(f'Private-path gate failed ({privacy.returncode}); inspect private-paths.log')
+    message = 'Merge upstream/master at 9a24f099; preserve fork investigation'
+    detail = ('Preserve fork-owned AGENTS.md exactly (blob ' + BEFORE['policy_blob'] + ').\n'
+              'Integrate shared headless workflows and native Vulkan interfaces without CUDA.\n'
+              'The pre-existing investigation work remains separately preserved for reapplication.')
+    command = ['git', '-c', 'user.name=<USER>', '-c', 'user.email=ev5unleash@gmail.com',
+               'commit', '-m', message, '-m', detail]
+    with (EVIDENCE / 'merge-commit.log').open('wb') as log:
+        result = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise RuntimeError(f'Merge commit failed ({result.returncode}); inspect merge-commit.log')
+    policy()
+    head = git('rev-parse', 'HEAD')
+    parents = git('show', '-s', '--format=%P', 'HEAD').split()
+    if parents != [BEFORE['head'], BEFORE['target']]:
+        raise RuntimeError(f'Unexpected merge parents: {parents}')
+    for ancestor in parents:
+        subprocess.run(['git', 'merge-base', '--is-ancestor', ancestor, head], cwd=ROOT, check=True)
+    result = {'merge_commit': head, 'parents': parents, 'policy_blob': BEFORE['policy_blob'],
+              'policy_sha256': BEFORE['inventory']['AGENTS.md']['sha256'],
+              'resolution_paths': reviewed, 'preexisting_work_stash': BEFORE['stash']}
+    (EVIDENCE / 'merge-commit-result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()

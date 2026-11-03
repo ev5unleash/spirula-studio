@@ -1,0 +1,50 @@
+import ctypes
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+base = Path(__file__).resolve().parent
+spec_path = Path(sys.argv[1]).resolve()
+spec = json.loads(spec_path.read_text(encoding='utf-8'))
+event_path = base / (spec['label'] + '-native-launch.json')
+original = subprocess.Popen
+
+def anchor():
+    k = ctypes.windll.kernel32
+    f, before, after = ctypes.c_longlong(), ctypes.c_longlong(), ctypes.c_longlong()
+    if not k.QueryPerformanceFrequency(ctypes.byref(f)) or not k.QueryPerformanceCounter(ctypes.byref(before)):
+        raise RuntimeError('CPU QPC unavailable')
+    utc = datetime.now(timezone.utc).isoformat()
+    if not k.QueryPerformanceCounter(ctypes.byref(after)):
+        raise RuntimeError('CPU QPC unavailable')
+    return {'qpc_frequency': f.value, 'qpc_before': before.value, 'utc_between': utc, 'qpc_after': after.value}
+
+class ObservedPopen(original):
+    def __init__(self, args, *positional, **kwargs):
+        native = isinstance(args, (list, tuple)) and Path(str(args[0])).name.lower() == 'g1_native_proof.exe'
+        before = anchor() if native else None
+        super().__init__(args, *positional, **kwargs)
+        if native:
+            receipt = {'diagnostic_only': True, 'ineligible_for_acceptance': True,
+                       'label': spec['label'], 'native_pid': self.pid, 'command': list(args),
+                       'before_popen': before, 'after_popen': anchor(),
+                       'meaning': 'native creation is bracketed by CPU observations; not GPU training start'}
+            try:
+                with event_path.open('x', encoding='utf-8') as h:
+                    json.dump(receipt, h, indent=2)
+                    h.write('\n')
+            except BaseException:
+                self.terminate()
+                try:
+                    self.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.kill()
+                    self.wait(timeout=10)
+                raise
+
+subprocess.Popen = ObservedPopen
+sys.argv = [str(base / 'run_native.py'), str(spec_path)]
+runpy.run_path(str(base / 'run_native.py'), run_name='__main__')

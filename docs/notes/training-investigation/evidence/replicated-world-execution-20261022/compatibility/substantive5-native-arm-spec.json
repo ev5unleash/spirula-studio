@@ -1,0 +1,1 @@
+{"label":"substantive5-native-arm","state":"C1-native-default","command":["<HOST_PATH>","source-run-arm-check"],"timeout_seconds":120,"log_cap_bytes":2097152,"preparation_repairs_used":6,"substantive_repairs_used":5,"source_snapshot":true,"protect_source":true}

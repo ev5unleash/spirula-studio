@@ -1,0 +1,50 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from run_native import HERE, WORK, identity
+
+if len(sys.argv) != 3 or sys.argv[1] not in ('first', 'second'):
+    raise SystemExit('Usage: execute_world_ordinary_inspections.py first|second BUILD_LABEL')
+leg, build = sys.argv[1:]
+commands_path = HERE / 'w4-world-ordinary-inspections.json'
+commands = json.loads(commands_path.read_text(encoding='utf-8'))['commands']
+bound_path = HERE / (build + '.bound.json')
+bound = json.loads(bound_path.read_text(encoding='utf-8'))
+selected = [row for row in commands if row['label'].startswith('w4-world-ordinary-' + leg + '-')]
+if len(selected) != 2:
+    raise SystemExit('Expected exactly checkpoint and sampling inspections for selected leg')
+for row in selected:
+    for name, expected in bound['native_source_files'].items():
+        actual = identity(WORK / name) if (WORK / name).is_file() else None
+        if actual != expected:
+            raise SystemExit('Bound native source changed: ' + name)
+    for name, expected in bound['binaries'].items():
+        if identity(WORK / 'build_vulkan' / name) != expected:
+            raise SystemExit('Bound native binary changed: ' + name)
+    script = Path(row['command'][1])
+    script_identity = identity(script)
+    spec = {
+        'label': row['label'], 'state': 'W4-ordinary-checkpoint-inspection',
+        'command': row['command'], 'environment': {},
+        'timeout_seconds': 1200, 'log_cap_bytes': 8 * 1024 * 1024,
+        'preparation_repairs_used': 14, 'substantive_repairs_used': 15,
+        'protect_source': True,
+        'manifest_sha256': identity(commands_path)['sha256'],
+        'bound_build': str(bound_path), 'bound_build_sha256': identity(bound_path)['sha256'],
+        'inspection_script': str(script), 'inspection_script_identity': script_identity,
+    }
+    spec_path = HERE / (row['label'] + '-spec.json')
+    if spec_path.exists():
+        raise SystemExit('Inspection invocation already exists; no implicit retry: ' + row['label'])
+    spec_path.write_text(json.dumps(spec, indent=2), encoding='utf-8')
+    result = subprocess.run([sys.executable, str(HERE / 'run_native.py'), str(spec_path)])
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    receipt = json.loads((HERE / (row['label'] + '.json')).read_text(encoding='utf-8'))
+    if receipt['exit_code'] != 0 or receipt['timed_out'] or receipt['log_cap_exceeded'] or receipt.get('log_reader_incomplete') or receipt.get('protected_source_unchanged') is not True or receipt.get('source_changes_during_run'):
+        raise SystemExit('Invalid inspection receipt: ' + row['label'])
+    if identity(script) != script_identity:
+        raise SystemExit('Inspection script changed during execution: ' + str(script))
+    print('Passed ' + row['label'], flush=True)

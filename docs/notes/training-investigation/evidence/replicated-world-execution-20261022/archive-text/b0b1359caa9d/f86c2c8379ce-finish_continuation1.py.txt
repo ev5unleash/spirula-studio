@@ -1,0 +1,90 @@
+import json
+from pathlib import Path
+import subprocess
+import zipfile
+
+from run_native import HERE, ROOT, WORK, identity, record, snapshot, utc
+
+receipt_path = HERE / 'continuation1-closeout.json'
+assert not receipt_path.exists(), 'Continuation already closed'
+bound = json.loads((HERE / 'continuation1-build.bound.json').read_text())
+assert all(identity(WORK / name) == expected for name, expected in bound['native_source_files'].items())
+assert all(identity(WORK / 'build_vulkan' / name) == expected for name, expected in bound['binaries'].items())
+protected = json.loads((ROOT / 'protected-source.json').read_text())['identities']
+assert all(identity(Path(name)) == expected for name, expected in protected.items())
+prior = json.loads((HERE / 'closeout.json').read_text())
+index = Path(subprocess.check_output(['git', 'rev-parse', '--git-path', 'index'], cwd=WORK, text=True).strip())
+if not index.is_absolute():
+    index = WORK / index
+assert identity(index) == json.loads((HERE / 'initial-static-checks.json').read_text())['real_index_before']
+head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=WORK, text=True).strip()
+assert head == prior['head']
+resources = json.loads((HERE / 'continuation1-terminal-resources.stdout.log').read_text(encoding='utf-8-sig'))
+assert not resources['native_processes'], resources['native_processes']
+invocation = json.loads((HERE / 'preparation4-c2-ingestion.json').read_text())
+assert invocation['exit_code'] == 1 and not invocation['timed_out'] and not invocation['log_cap_exceeded']
+output = Path('<HOST_PATH>')
+rows = [json.loads(line) for line in (output / 'image-strip-ingestion-fixture.jsonl').read_text().splitlines()]
+assert len(rows) == 3 and rows[-1]['type'] == 'image_strip_ingestion_failure'
+assert rows[-1]['case'] == 'u8_nomask' and rows[-1]['dispatched_forks'] == 1
+assert rows[-1]['joins'] == 0 and rows[-1]['input_audits'] == 0 and rows[-1]['accepted'] is False
+files = [path for path in output.rglob('*') if path.is_file()]
+output_bytes = sum(path.stat().st_size for path in files)
+assert output_bytes <= 67108864 and not any(path.name == 'state.tar' for path in files)
+with zipfile.ZipFile(HERE / 'continuation1-failed-fixture.zip', 'x', zipfile.ZIP_DEFLATED) as archive:
+    for path in files:
+        archive.write(path, path.relative_to(output).as_posix())
+source = snapshot(HERE / 'continuation1-source.json')
+changed = prior['changed_source_paths']
+with zipfile.ZipFile(HERE / 'continuation1-source-and-notes.zip', 'x', zipfile.ZIP_DEFLATED) as archive:
+    for name in changed:
+        archive.write(WORK / name, name)
+with (HERE / 'continuation1-worktree.patch').open('wb') as stream:
+    subprocess.run(['git', 'diff', '--binary', 'HEAD'], cwd=WORK, stdout=stream, check=True)
+helpers = [HERE / name for name in ['run_native.py', 'resources.ps1', 'execute_manifest.py',
+                                  'prepare_continuation1.py', 'finish_continuation1.py']]
+cache = HERE / '__pycache__'
+cache_files = list(cache.glob('*.pyc')) if cache.exists() else []
+helper_identities = {path.relative_to(HERE).as_posix(): identity(path) for path in helpers + cache_files}
+helper_archive = HERE / 'continuation1-helper-evidence.zip'
+with zipfile.ZipFile(helper_archive, 'x', zipfile.ZIP_DEFLATED) as archive:
+    for path in helpers + cache_files:
+        archive.write(path, path.relative_to(HERE).as_posix())
+with zipfile.ZipFile(helper_archive) as archive:
+    assert set(archive.namelist()) == set(helper_identities) and archive.testzip() is None
+for path in helpers + cache_files:
+    path.unlink()
+if cache.exists():
+    cache.rmdir()
+result = {
+    'utc': utc(), 'state': 'W7-continuation1', 'W7_closeout_complete': True,
+    'campaign_disposition': 'correctness-budget-exhausted/incomplete', 'head': head,
+    'preparation_repairs_used': 4, 'original_preparation_allowance_used': 3,
+    'authorized_preparation_extension_used': 1, 'authorized_preparation_extension_remaining': 0,
+    'C2A_replacement_invocations_used': 1, 'C2A_replacement_invocations_remaining': 0,
+    'substantive_repairs_used': 2, 'substantive_repairs_remaining': 0, 'budgets_reset': False,
+    'failure': 'Worker eng.appearance.post.transient acquisition requires tile-isect phase; open phase was none.',
+    'C2A_case': 'u8_nomask', 'dispatched_forks': 1, 'joins': 0, 'input_audits': 0,
+    'completed_updates': 0, 'checkpoint_publications': 0,
+    'bypassed_not_passed': ['C2B', 'C3', 'W0', 'W1', 'W2', 'W3', 'W4', 'W5', 'W6'],
+    'native_source_and_five_binaries_match_continuation_binding': True,
+    'protected_source_unchanged': True, 'index_unchanged': True, 'owned_native_jobs_remaining': 0,
+    'native_default_smoke_reused': str(HERE / 'terminal-native-arm.json'),
+    'native_default_dependency_closure': 'No compiled/codegen/test or binary change since passing native-default smoke; no rerun.',
+    'original_closed_receipt_preserved': str(HERE / 'closeout.json'),
+    'retained_binary_archive': str(HERE / 'terminal-c2a-preparation' / 'binaries.zip'),
+    'failed_fixture_retained': str(output), 'failed_fixture_file_count': len(files),
+    'failed_fixture_bytes': output_bytes,
+    'failed_fixture_archive': {'path': str(HERE / 'continuation1-failed-fixture.zip'), **identity(HERE / 'continuation1-failed-fixture.zip')},
+    'helper_archive': {'path': str(helper_archive), **identity(helper_archive)},
+    'removed_owned_helpers': helper_identities,
+    'source_archive': str(HERE / 'continuation1-source-and-notes.zip'),
+    'implementation_status': 'Unqualified diagnostic compatibility; replicated-world route remains unimplemented/untested.',
+    'quality_or_speed_claim': False,
+    'next_prerequisite': 'Explicit additional correctness-repair allowance for worker pool-phase/lifetime contract; then affected fixed compatibility reruns, without weakening gates.',
+}
+receipt_path.write_text(json.dumps(result, indent=2), encoding='utf-8')
+record({'state': 'W7-continuation1', 'action': 'terminal_closeout', 'receipt': str(receipt_path),
+        'preparation_repairs_used': 4, 'substantive_repairs_used': 2, 'budgets_reset': False,
+        'disposition': result['campaign_disposition']})
+print(json.dumps(result, indent=2))

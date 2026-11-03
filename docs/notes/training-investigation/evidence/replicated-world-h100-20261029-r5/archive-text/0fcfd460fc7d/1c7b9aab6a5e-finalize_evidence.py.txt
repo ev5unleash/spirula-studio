@@ -1,0 +1,89 @@
+import hashlib
+import json
+from pathlib import Path
+from datetime import datetime, timezone
+from zipfile import ZipFile, ZIP_DEFLATED
+
+R = Path('<HOST_PATH>')
+H = Path('<HOST_PATH>')
+W = Path('<HOST_PATH>')
+L = Path('<HOST_PATH>')
+
+def identity(path):
+    data = Path(path).read_bytes()
+    return {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+
+def publish(path, value):
+    with Path(path).open('x', encoding='utf-8', newline='\n') as stream:
+        json.dump(value, stream, indent=2, allow_nan=False)
+        stream.write('\n')
+    assert load(path) == value
+
+reconciliation_path = H / 'offline-consumption-reconciliation.json'
+reconciliation_identity = identity(reconciliation_path)
+assert reconciliation_identity == {'bytes': 8758, 'sha256': '2518177fd6358448c85cf20100b53d80a379e77ec6e33b0e74b6960b013e1b5e'}
+rec = load(reconciliation_path)['reconciliation']
+assert (rec['cumulative_completed_lower_bound'], rec['cumulative_conservative_upper_bound']) == (64, 73)
+assert rec['unknown_interrupted_completion'] and not rec['native_resume_authorized']
+for path, expected in rec['bindings'].items():
+    assert identity(path) == expected, path
+ledger_rows = [json.loads(line) for line in L.read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+append_events = [row for row in ledger_rows if row.get('action') == 'offline_consumption_reconciliation' and row.get('receipt_identity') == reconciliation_identity]
+assert len(append_events) == 1
+fixture = load(H / 'cpu-smoke-001/result.json')
+assert fixture['passed'] and fixture['native_gpu_invocations'] == 0
+assert all(case['all_readers_joined'] and not case['closed_stream_errors'] for case in fixture['cases'])
+cost = load(R / 'cost-analysis.json')
+assert cost['offline_only'] and cost['evidence_disagreements'] == []
+assert not any(cost['claims'].values())
+assert identity(R / 'close.json')['sha256'] == '1ecfa3a3679bef0cb840ac2cfebfd2afce127c03885133f3ac2c3b0ccf703c86'
+
+r5_sources = ['owned_job.py', 'supplemental_admission.py', 'supplemental_cpu_smoke.py', 'h100_driver.py', 'runner_cpu_validation.py', 'check_watchdog_admission.py', 'prepare_binding.py', 'analyze_cost.py', 'capture_wer_record.ps1', 'finalize_evidence.py']
+hardening_sources = ['interrupted_helpers.py', 'h100_driver.py', 'cpu_fault_fixture.py', 'accounting_reconciliation.py']
+members = {f'r5/{name}': R / name for name in r5_sources}
+members.update({f'hardening/{name}': H / name for name in hardening_sources})
+member_identities = {name: identity(path) for name, path in members.items()}
+disposable = ['runner_cpu_validation.py', 'check_watchdog_admission.py', 'prepare_binding.py', 'analyze_cost.py', 'capture_wer_record.ps1', 'finalize_evidence.py']
+bound_paths = {str(Path(path)).casefold() for path in load(R / 'supplemental_admission.json')['files']}
+bound_paths.update(str(Path(path)).casefold() for path in rec['bindings'])
+assert all(str(R / name).casefold() not in bound_paths for name in disposable)
+bytecode = [R / '__pycache__/supplemental_admission.cpython-314.pyc', R / '__pycache__/owned_job.cpython-314.pyc']
+assert all(str(path).casefold() not in bound_paths for path in bytecode)
+bytecode_identities = {str(path): identity(path) for path in bytecode}
+
+evidence_names = ['authorization.json', 'manifest.frozen.json', 'manifest.seal.json', 'supplemental_admission.json', 'supplemental-cpu-smoke.json', 'cpu-validation.json', 'h0-watchdog-admission.json', 'h100-r5-h1.gate.json', 'h100-r5-h1.packet.json', 'h100-r5-h2.gate.json', 'h100-r5-h2.packet.json', 'h100-r5-h2-native-a.result.json', 'h100-r5-h2-world1472.result.json', 'close.json', 'cost-analysis.json', 'wer-record-5349.xml', 'attempt-ledger.jsonl']
+evidence = {name: identity(R / name) for name in evidence_names}
+docs = {name: identity(W / name) for name in ['docs/notes/multi-gpu-replicated-world-execution-plan.md', 'docs/testing.md', 'src/backend/vulkan/README.md']}
+archive_path = R / 'r5-source-provenance.zip'
+parent_path = R / 'parent-continuation-close.json'
+hardening_close = H / 'close.json'
+assert not any(path.exists() for path in [archive_path, parent_path, hardening_close])
+with ZipFile(archive_path, 'x', ZIP_DEFLATED) as archive:
+    for name, path in members.items():
+        archive.write(path, name)
+with ZipFile(archive_path) as archive:
+    assert set(archive.namelist()) == set(members)
+    for name, expected in member_identities.items():
+        data = archive.read(name)
+        assert {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()} == expected
+archive_record = {'path': str(archive_path), 'identity': identity(archive_path), 'members': member_identities, 'round_trip_verified': True}
+for name in disposable:
+    assert identity(R / name) == member_identities[f'r5/{name}']
+    (R / name).unlink()
+for path in bytecode:
+    assert identity(path) == bytecode_identities[str(path)]
+    path.unlink()
+(R / '__pycache__').rmdir()
+assert all(not (R / name).exists() for name in disposable)
+assert all(identity(path) == expected for path, expected in rec['bindings'].items())
+assert all(identity(W / name) == expected for name, expected in docs.items())
+
+now = datetime.now(timezone.utc).isoformat()
+common = {'utc': now, 'native_gpu_invocations_by_offline_work': 0, 'native_resume_authorized': False, 'caps_reset': False, 'retroactive_pass': False, 'archive': archive_record, 'reconciliation': {'path': str(reconciliation_path), 'identity': reconciliation_identity, 'historical_append_count': 1, 'append_event': append_events[0], 'historical_ledger_after': identity(L)}, 'cpu_fault_fixture': {'path': str(H / 'cpu-smoke-001/result.json'), 'identity': identity(H / 'cpu-smoke-001/result.json'), 'passed': True, 'real_child_prefixes': [20, 23], 'stdout_bytes_each': 262157, 'stderr_bytes_each': 262157, 'readers_joined': True, 'closed_stream_errors': []}, 'scoped_review': {'agent': 'HardeningSafety', 'findings': [], 'scope': 'static prospective hardening and reconciliation, not native/GPU runtime'}, 'retained_implementation_sources': {name: identity(H / name) for name in hardening_sources}}
+publish(hardening_close, {'schema': 'replicated_world_offline_runner_hardening_close_v1', 'status': 'CPU_VERIFIED_NATIVE_DISABLED', **common})
+parent = {'schema': 'h100_r5_parent_continuation_close_v1', 'status': 'FAILED_OR_INCONCLUSIVE_STOPPED', **common, 'campaign_evidence': evidence, 'original_closed_reported_updates_preserved': 41, 'accounting_seed_41_forbidden': True, 'accounting': {'completed_updates_lower_bound': 64, 'completed_updates_upper_bound': 73, 'additional_interrupted_completion_unknown': [0, 9], 'measurement': 'LOWER_BOUND_NOT_FULL_MEASUREMENT', 'cpu_proofs': 1, 'completed_references': 2, 'reference_attempts': 2, 'reference_completion_unknown': 0, 'checkpoints': 1, 'primary_native_invocations': 11, 'workers': 8, 'classified_helpers': 7, 'historical_r2_excess': 1, 'historical_r2_excess_identity': 'UNKNOWN', 'remaining_update_budget_interval': [256, 265], 'remaining_cpu_proofs': 12, 'remaining_checkpoints': 9, 'remaining_references': 0}, 'gates': {'H0': 'PASSED_RETAINED_UNCHANGED_NATIVE_SOURCE', 'H1': 'PASSED_OWNER_APPROVED_SUPPLEMENT_PLUS_FRESH_INVALID_EXTENT', 'H2': 'FAILED_OR_INCONCLUSIVE_STOPPED', 'H3': 'NOT_EXECUTED'}, 'forced_native_cleanup': {'performed': True, 'command': 'taskkill /PID 2352 /T /F', 'utc': '2026-10-29T14:38:04.853949+00:00', 'returncode': 0, 'retained_exits': {'2352': 1, '15980': 1, '13376': 1}, 'finisher_required_owned_cleanup_false_does_not_negate_tree_kill': True}, 'fault': {'event_record': 5349, 'event_id': 1001, 'event_name': 'RADAR_PRE_LEAK_64', 'utc': '2026-10-29T14:38:03.9846560Z', 'publisher_pid_not_target': 4988, 'target_process_identity': 'UNKNOWN', 'report_attachments': 'THREE_EXACT_PATHS_UNAVAILABLE_STOREPATH_NULL', 'proven_crash_leak_or_gpu_reset': False, 'absence_of_leak_proven': False, 'gate_preserved_failed': True, 'script_policy': 'PS1 launch refused; exact read-only event retrieved inline; execution policy unchanged'}, 'safety': {'h1_watchdog_post_seconds': 60.7076173, 'h1_samples_per_card': 1665, 'h2_watchdog_post_seconds': 60.0347914, 'h2_samples_per_card': 3494, 'watchdogs_clean_exit_zero': True, 'new_dump_observed': False, 'sample_gaps_over_200ms': 0, 'sampler_errors': [], 'h2_sampler_owned_stop_exit_code': 1, 'retained_requested_enforced_watts': 100, 'historical_D5_exonerated': False}, 'qualified_speedup': False, 'meaningful_training_goal_complete': False, 'native_remains_default': True, 'original_W6': 'FAILED', 'postclosure_document_identities': docs, 'old_manifest_reusable': False, 'removed_temporary_sources_after_verified_archive': disposable, 'removed_owned_bytecode': bytecode_identities, 'bound_supplemental_sources_and_evidence_retained': True, 'hardening_close_identity': identity(hardening_close), 'no_commits_pushes_new_worktrees_deployments': True}
+publish(parent_path, parent)
+print(json.dumps({'parent_close': str(parent_path), 'parent_identity': identity(parent_path), 'hardening_close': str(hardening_close), 'hardening_identity': identity(hardening_close), 'archive_identity': archive_record['identity'], 'archive_members': len(members), 'removed_temporary_sources': len(disposable), 'reconciliation_appended_once': True, 'updates': [64, 73], 'native_resume_authorized': False}, indent=2))

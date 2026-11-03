@@ -1,0 +1,261 @@
+"""Retained S1 evidence producer: bounded read-only COLMAP records, no native runtime."""
+import collections
+import contextlib
+import ctypes
+from ctypes import wintypes as W
+import hashlib
+import io
+import json
+import math
+import msvcrt
+import os
+from pathlib import Path
+import struct
+import time
+from datetime import datetime, timezone
+
+LEDGER = Path(__file__).parent
+BINDING = LEDGER / 'bindings.prepared.json'
+CONFIG = LEDGER / 'config-proofs-p22-r1' / 'U0.effective-config.json'
+OUTPUT = LEDGER / 'storage-s1-colmap-inspection-20261030.json'
+started = time.monotonic()
+started_utc = datetime.now(timezone.utc).isoformat()
+deadline = started + 1100.0
+receipt = {'schema': 1, 'status': 'STARTED', 'started_utc': started_utc,
+           'authority': 'Owner-approved read-only hash-verified S1 COLMAP inspection only; mapped retained model permitted; no wider network/native/device/build/test/output-root/deletion authority.',
+           'network_scope': [], 'model_bindings': [], 'native_invocations': 0,
+           'device_queries': 0, 'storage_admitted': False,
+           'S2_S3_S4_resolved': False}
+
+def check_time():
+    if time.monotonic() >= deadline:
+        raise TimeoutError('bounded S1 inspection deadline reached')
+
+def digest_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+def local_json(path):
+    data = path.read_bytes()
+    return json.loads(data), {'path': str(path), 'bytes': len(data), 'sha256': digest_bytes(data)}
+
+api = ctypes.WinDLL('kernel32', use_last_error=True)
+api.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, ctypes.c_void_p, W.DWORD, W.DWORD, W.HANDLE]
+api.CreateFileW.restype = W.HANDLE
+api.CloseHandle.argtypes = [W.HANDLE]
+api.CloseHandle.restype = W.BOOL
+
+@contextlib.contextmanager
+def guarded_reader(path):
+    check_time()
+    # FILE_SHARE_READ only: refuse concurrent writers/deletion while bytes are bound.
+    handle = api.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x08000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        api.CloseHandle(handle)
+        raise
+    with os.fdopen(fd, 'rb') as stream:
+        yield stream
+
+class Cursor:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+    def read(self, fmt):
+        n = struct.calcsize('<' + fmt)
+        if self.pos + n > len(self.data):
+            raise ValueError('truncated COLMAP field at byte ' + str(self.pos))
+        value = struct.unpack_from('<' + fmt, self.data, self.pos)
+        self.pos += n
+        return value[0] if len(value) == 1 else value
+    def skip(self, n):
+        if n < 0 or self.pos + n > len(self.data):
+            raise ValueError('truncated COLMAP feature track at byte ' + str(self.pos))
+        self.pos += n
+    def cstring(self):
+        end = self.data.find(b'\0', self.pos)
+        if end < 0:
+            raise ValueError('unterminated COLMAP image name')
+        name = self.data[self.pos:end]
+        self.pos = end + 1
+        return name.decode('utf-8', errors='strict')
+    def finish(self):
+        if self.pos != len(self.data):
+            raise ValueError('unconsumed trailing COLMAP bytes: ' + str(len(self.data) - self.pos))
+
+MODELS = {0: ('SIMPLE_PINHOLE', 3), 1: ('PINHOLE', 4), 2: ('SIMPLE_RADIAL', 4),
+          3: ('RADIAL', 5), 4: ('OPENCV', 8), 5: ('OPENCV_FISHEYE', 8),
+          6: ('FULL_OPENCV', 12), 7: ('FOV', 5), 8: ('SIMPLE_RADIAL_FISHEYE', 4),
+          9: ('RADIAL_FISHEYE', 5), 10: ('THIN_PRISM_FISHEYE', 12),
+          11: ('RAD_TAN_THIN_PRISM_FISHEYE', 16), 12: ('SIMPLE_DIVISION', 4),
+          13: ('DIVISION', 5), 14: ('SIMPLE_FISHEYE', 3), 15: ('FISHEYE', 4),
+          16: ('EUCM', 6), 17: ('EQUIRECTANGULAR', 2)}
+
+try:
+    if OUTPUT.exists():
+        raise FileExistsError('create-only S1 receipt already exists')
+    binding, receipt['inventory_binding'] = local_json(BINDING)
+    config_proof, receipt['config_proof_binding'] = local_json(CONFIG)
+    config = config_proof['config']
+    root = Path(binding['dataset']['root'])
+    if config['data_format'] != 'colmap' or config['colmap_recon_dir'] is not None:
+        raise ValueError('S1 script only covers retained automatic COLMAP model selection')
+    if config['warp_to_pinhole'] is not False or config['warp_spherical_to_pinhole'] is not True:
+        raise ValueError('unexpected warp controls')
+    if config['eval_mode'] != 'fraction' or config['train_split_fraction'] != 0.9:
+        raise ValueError('unexpected split controls')
+    # Bind the retained mapped alias to the existing authoritative UNC input.
+    drive_root = Path(config['data'])
+    root_stat = root.stat()
+    alias_stat = drive_root.stat()
+    if not os.path.samestat(root_stat, alias_stat):
+        raise ValueError('retained config mapped path and bound UNC root identity differ')
+    receipt['dataset_alias'] = {'config_path': str(drive_root), 'bound_unc_root': str(root),
+                                'same_stat_identity': True, 'device': root_stat.st_dev, 'inode': root_stat.st_ino}
+    model = root / 'sparse' / '0'
+    expected = {}
+    for entry in binding['dataset']['files']:
+        p = Path(entry['path'])
+        if p.parent == model:
+            expected[p.name] = entry
+    if set(expected) != {'cameras.bin', 'images.bin', 'points3D.bin', 'gauge.txt'}:
+        raise ValueError('retained model member set differs from bounded source inspection')
+    # Only the source model-selection parents are enumerated, never datasets/images/share roots.
+    discovery = []
+    for parent in (root / 'sparse', root / 'colmap' / 'sparse'):
+        check_time()
+        receipt['network_scope'].append(str(parent))
+        if not parent.exists():
+            discovery.append({'path': str(parent), 'exists': False, 'children': []})
+            continue
+        with os.scandir(parent) as entries:
+            children = sorted((e.name, e.is_dir(follow_symlinks=False), e.is_symlink()) for e in entries)
+        discovery.append({'path': str(parent), 'exists': True, 'children': children})
+        allowed = [('0', True, False)] if parent == root / 'sparse' else []
+        if children != allowed:
+            raise ValueError('unexpected model-selection child; no wider candidate inspection authorized')
+    receipt['model_selection_parents'] = discovery
+    receipt['network_scope'].append(str(model))
+    with os.scandir(model) as entries:
+        members = sorted((e.name, e.is_file(follow_symlinks=False), e.is_symlink()) for e in entries)
+    if members != sorted((name, True, False) for name in expected):
+        raise ValueError('current model member set differs from retained inventory')
+    receipt['model_member_set_matches_retained'] = True
+    data = {}
+    with contextlib.ExitStack() as stack:
+        for name in sorted(expected):
+            path = model / name
+            receipt['network_scope'].append(str(path))
+            stream = stack.enter_context(guarded_reader(path))
+            before = os.fstat(stream.fileno())
+            blob = stream.read(expected[name]['bytes'] + 1)
+            after = os.fstat(stream.fileno())
+            actual = {'path': str(path), 'bytes': len(blob), 'sha256': digest_bytes(blob),
+                      'file_id': before.st_ino, 'device': before.st_dev,
+                      'stable_stat': (before.st_ino, before.st_dev, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_dev, after.st_size, after.st_mtime_ns),
+                      'share_mode': 'FILE_SHARE_READ only, handles retained together through parse'}
+            receipt['model_bindings'].append(actual)
+            if actual['bytes'] != expected[name]['bytes'] or actual['sha256'] != expected[name]['sha256'] or not actual['stable_stat']:
+                raise ValueError('model content/identity mismatch: ' + name)
+            data[name] = blob
+            check_time()
+        cur = Cursor(data['cameras.bin'])
+        camera_records = cur.read('Q')
+        cameras = {}
+        camera_duplicate_ids = []
+        for _ in range(camera_records):
+            check_time()
+            camera_id, model_id = cur.read('ii')
+            width, height = cur.read('QQ')
+            if model_id not in MODELS:
+                raise ValueError('unknown COLMAP camera model ' + str(model_id))
+            model_name, nparams = MODELS[model_id]
+            params = list(cur.read(str(nparams) + 'd'))
+            if camera_id in cameras:
+                camera_duplicate_ids.append(camera_id)
+            cameras[camera_id] = {'camera_id': camera_id, 'model_id': model_id,
+                                  'model': model_name, 'width': width, 'height': height, 'params': params}
+        cur.finish()
+        cur = Cursor(data['images.bin'])
+        image_records = cur.read('Q')
+        images = {}
+        image_duplicate_ids = []
+        total_observations = 0
+        for _ in range(image_records):
+            check_time()
+            image_id = cur.read('i')
+            qvec = cur.read('4d')
+            tvec = cur.read('3d')
+            camera_id = cur.read('i')
+            name = cur.cstring()
+            observations = cur.read('Q')
+            cur.skip(observations * 24)
+            total_observations += observations
+            if camera_id not in cameras:
+                raise ValueError('image references missing camera ' + str(camera_id))
+            if image_id in images:
+                image_duplicate_ids.append(image_id)
+            images[image_id] = {'camera_id': camera_id, 'name': name,
+                                'finite_pose': all(math.isfinite(v) for v in qvec + tvec)}
+        cur.finish()
+        if camera_duplicate_ids or image_duplicate_ids:
+            raise ValueError('duplicate IDs require separate native-map adjudication')
+        names = collections.Counter(im['name'] for im in images.values())
+        models = collections.Counter(cameras[im['camera_id']]['model'] for im in images.values())
+        if 'EQUIRECTANGULAR' in models:
+            face_factor = 6
+        else:
+            # With warp_to_pinhole=false, no non-equirectangular native camera splits.
+            face_factor = 1
+        registered = len(images)
+        # Deliberately use the looser all-registered bound, not a float-rounding-sensitive subset proof.
+        receipt['parsed'] = {'camera_header_records': camera_records, 'unique_camera_ids': len(cameras),
+                             'cameras': list(cameras.values()), 'image_header_records': image_records,
+                             'unique_registered_image_ids': registered, 'unique_names': len(names),
+                             'duplicate_name_records': sum(v - 1 for v in names.values()),
+                             'duplicate_camera_ids': camera_duplicate_ids, 'duplicate_image_ids': image_duplicate_ids,
+                             'image_records_by_camera_model': dict(models),
+                             'observations_skipped_structurally': total_observations,
+                             'finite_pose_records': sum(im['finite_pose'] for im in images.values()),
+                             'camera_bytes_consumed': len(data['cameras.bin']), 'image_bytes_consumed': cur.pos,
+                             'no_trailing_or_truncated_records': True,
+                             'registered_name_set_sha256': digest_bytes(json.dumps(sorted(names), ensure_ascii=False, separators=(',', ':')).encode('utf-8'))}
+        receipt['S1'] = {'status': 'CLOSED_CONSERVATIVE_SOURCE_BOUND',
+                         'registered_input_upper_bound': registered,
+                         'native_train_subset_upper_bound': registered,
+                         'max_face_factor_under_exact_models_and_warp': face_factor,
+                         'train_postsplit_M_upper_bound': registered * face_factor,
+                         'evaluation_postsplit_upper_bound_per_arm': registered * face_factor,
+                         'basis': 'Hash-bound complete model parsing; missing-image/outlier/subset filters only remove registered records. Native fraction selection is a subset. Exact live filters/EXIF/image existence were not executed; conservative bound uses all unique registered records. No models split when none are EQUIRECTANGULAR and warp_to_pinhole=false.',
+                         'exact_native_training_count': None, 'exact_native_heldout_count': None,
+                         'native_view_order_and_seed_proven': False}
+        for actual in receipt['model_bindings']:
+            check_time()
+        receipt['status'] = 'S1_CLOSED_HASH_VERIFIED_MODEL_BOUND_ONLY'
+    _, final_binding = local_json(BINDING)
+    _, final_config = local_json(CONFIG)
+    if final_binding != receipt['inventory_binding'] or final_config != receipt['config_proof_binding']:
+        raise ValueError('local authority binding changed during inspection')
+    receipt['limitations'] = ['Not a native parser/runtime run; no image/EXIF/pointcloud/outlier/evaluation replay.',
+                              'points3D.bin and gauge.txt hash-bound but not structurally parsed; these transforms/filter inputs cannot add registered frame records.',
+                              'No full dataset rehash or image/model-cache scan; only explicitly scoped model members and model-selection parents inspected.',
+                              'Bound applies to this hash-bound model, exact warp config and unchanged model selection; freshness/rebinding is a later admission prerequisite.',
+                              'S2-S4 remain unresolved; no complete storage admission or M1 authority.']
+except BaseException as exc:
+    receipt['status'] = 'FAILED_OR_INCONCLUSIVE_STOPPED'
+    receipt['error'] = type(exc).__name__ + ': ' + str(exc)
+finally:
+    receipt['elapsed_seconds'] = time.monotonic() - started
+    receipt['finished_utc'] = datetime.now(timezone.utc).isoformat()
+    # Exclusive creation preserves every old result and cannot overwrite a receipt.
+    with OUTPUT.open('x', encoding='utf-8', newline='\n') as output:
+        json.dump(receipt, output, indent=2, ensure_ascii=False, allow_nan=False)
+        output.write('\n')
+    print(json.dumps({'receipt': str(OUTPUT), 'status': receipt['status'],
+                      'elapsed_seconds': receipt['elapsed_seconds'], 'S1': receipt.get('S1'),
+                      'parsed_summary': {k:v for k,v in receipt.get('parsed', {}).items() if k != 'cameras'},
+                      'error': receipt.get('error')}, indent=2))
+if receipt['status'] != 'S1_CLOSED_HASH_VERIFIED_MODEL_BOUND_ONLY':
+    raise SystemExit(1)

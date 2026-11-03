@@ -1,0 +1,32 @@
+import hashlib, json, zipfile
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+archive = root / 'planning-helper-evidence.zip'
+assert not archive.exists()
+names = ['consult.py', 'validate_plan.py', 'finalize_plan.py']
+hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as bundle:
+    for name in names:
+        bundle.write(root / name, name)
+with zipfile.ZipFile(archive) as bundle:
+    assert bundle.testzip() is None
+    assert all(hashlib.sha256(bundle.read(name)).hexdigest() == digest for name, digest in hashes.items())
+validation = json.loads((root / 'validation.json').read_text(encoding='utf-8'))
+assert validation['status'] == 'passed'
+retained = ['joint-brief.md', 'source-facts.md', 'review-brief.md', 'proposed-section.md', 'adjudication.md', 'validation.json']
+retained += [expert + '-' + stage + suffix for expert in ('astra', 'fable') for stage in ('draft', 'review') for suffix in ('.md', '.stderr', '-receipt.json')]
+plan = Path('<HOST_PATH>')
+lines = plan.read_text(encoding='utf-8').splitlines()
+start = lines.index('## Autonomous execution graph') + 1
+end = lines.index('## Proof obligations')
+result = {'status': 'planning complete; no implementation/build/GPU execution',
+          'consultations': validation['consultations'], 'public_files': validation['public_files'],
+          'plan_graph_lines': [start, end], 'helper_archive': archive.name,
+          'helper_archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+          'helper_inventory': hashes, 'archive_roundtrip': 'passed',
+          'retained_evidence': {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in retained},
+          'frozen_review_packet_directories': ['packet-astra-review', 'packet-fable-review'],
+          'cleanup_remaining': 'Remove the three archived disposable helper scripts only; preserve all evidence and existing worktree.'}
+(root / 'closeout-index.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+print(json.dumps({key: result[key] for key in ('status', 'plan_graph_lines', 'helper_archive', 'helper_archive_sha256', 'archive_roundtrip', 'cleanup_remaining')}, indent=2))

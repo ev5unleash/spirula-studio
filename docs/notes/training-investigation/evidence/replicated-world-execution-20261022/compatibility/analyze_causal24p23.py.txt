@@ -1,0 +1,198 @@
+import csv
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import statistics
+
+base = Path(__file__).resolve().parent
+stem = 'd4p23-world-causal'
+manifest = json.loads((base / f'{stem}-manifest.json').read_text(encoding='utf-8'))
+meta = json.loads((base / f'{stem}-sampler.json').read_text(encoding='utf-8'))
+anchor = meta['qpc_utc_before']
+frequency = int(anchor['qpc_frequency'])
+anchor_tick = (anchor['qpc_before'] + anchor['qpc_after']) / 2
+anchor_utc = datetime.fromisoformat(anchor['utc_between'])
+errors = []
+
+def fields(line):
+    return dict(re.findall(r'([a-zA-Z_][a-zA-Z_0-9]*)=([^\s]+)', line))
+
+def normalized_uuid(value):
+    return value.lower().replace('gpu-', '').replace('uuid:', '').replace('-', '')
+
+def qpc_utc(ticks):
+    return anchor_utc + timedelta(seconds=(ticks - anchor_tick) / frequency)
+
+def stats(values):
+    return {'min': min(values), 'mean': statistics.mean(values),
+            'median': statistics.median(values), 'max': max(values)} if values else None
+
+samples = []
+for row in csv.reader((base / f'{stem}-samples.csv').open(encoding='utf-8')):
+    if len(row) != len(meta['fields']):
+        errors.append('malformed hardware sample')
+        continue
+    r = dict(zip(meta['fields'], (value.strip() for value in row)))
+    r['utc'] = datetime.strptime(r['timestamp'], '%Y/%m/%d %H:%M:%S.%f').replace(
+        tzinfo=timezone(timedelta(seconds=meta['local_utc_offset_seconds']))).astimezone(timezone.utc)
+    if float(r['power.limit']) != 130:
+        errors.append('sampled power cap differs from130W')
+    samples.append(r)
+
+end_anchor = meta['qpc_utc_after']
+end_mid = (end_anchor['qpc_before'] + end_anchor['qpc_after']) / 2
+anchor_drift = (datetime.fromisoformat(end_anchor['utc_between']) - qpc_utc(end_mid)).total_seconds()
+if int(end_anchor['qpc_frequency']) != frequency or abs(anchor_drift) > .1:
+    errors.append('QPC/UTC clock bridge changed; fine phase/telemetry correlation invalid')
+
+all_results = []
+for arm in manifest['sequence']:
+    label = arm['label']
+    receipt = json.loads((base / f'{label}.json').read_text(encoding='utf-8'))
+    out = (base / f'{label}.stdout.log').read_text(encoding='utf-8', errors='replace')
+    err = (base / f'{label}.stderr.log').read_text(encoding='utf-8', errors='replace')
+    steps = [fields(line) for line in out.splitlines() if line.startswith('IMAGE_STRIP_SOURCE_RUN_STEP ')]
+    if len(steps) != 32 or any(r['loss_finite'] != '1' for r in steps):
+        errors.append(label + ': actual32 finite completed updates missing')
+    if (receipt['exit_code'] != 0 or receipt['protected_source_unchanged'] is not True
+            or receipt['source_changes_during_run']):
+        errors.append(label + ': invalid native/source receipt')
+    traces = []
+    memories = []
+    for line in err.splitlines():
+        if '[world-causal-timeline]' in line:
+            r = fields(line)
+            if any(int(r[k]) != v for k, v in [('schema', 1), ('complete', 1), ('incomplete', 0),
+                      ('overflow', 0), ('dropped', 0), ('clock_failed', 0), ('phases', 3)]):
+                errors.append(label + ': incomplete timeline')
+            if int(r['qpc_frequency']) != frequency:
+                errors.append(label + ': QPC frequencies differ')
+            entries = [item.split(',') for item in r['entries'].strip('[]').split(';') if item]
+            r['events'] = {(name, int(phase)): int(ticks) for name, seq, phase, ticks in entries}
+            ticks = [int(item[3]) for item in entries]
+            if (len(entries) != int(r['count']) or len(entries) != int(r['expected_count'])
+                    or [int(item[1]) for item in entries] != list(range(len(entries)))
+                    or ticks != sorted(ticks)):
+                errors.append(label + ': invalid ordered timeline coverage')
+            traces.append(r)
+        elif '[world-causal-memory]' in line:
+            r = fields(line)
+            if r.get('overflow') == '1':
+                errors.append(label + ': memory receipt overflow')
+            memories.append(r)
+    candidates = arm['arm'] == 'Candidate'
+    if (candidates and (sum(r['role'] == 'Root' for r in traces) != 32
+                       or sum(r['role'] == 'Worker' for r in traces) != 32)) or (not candidates and traces):
+        errors.append(label + ': actual role timeline count mismatch')
+    if not memories:
+        errors.append(label + ': no memory receipts')
+    identity_keys = ['attempt', 'request', 'generation', 'step']
+    paired = {}
+    for r in traces:
+        key = tuple(r[k] for k in identity_keys)
+        if r['role'] in paired.setdefault(key, {}):
+            errors.append(label + ': duplicate role/request identity')
+        paired[key][r['role']] = r
+    for roles in paired.values():
+        if set(roles) != {'Root', 'Worker'}:
+            errors.append(label + ': unmatched cross-process request')
+            continue
+        root, worker = roles['Root']['events'], roles['Worker']['events']
+        checks = [(root['request_publish_begin', 0], worker['request_wait_end', 0]),
+                  (worker['result_publish_begin', 0], root['result_wait_end', 0])]
+        for phase in (1, 2, 3):
+            checks += [(worker['collective_statistics_publish_begin', phase], root['collective_worker_wait_end', phase]),
+                       (root['collective_sum_publish_begin', phase], worker['collective_ack_wait_end', phase])]
+        if any(a > b for a, b in checks):
+            errors.append(label + ': violated cross-process publication bracket')
+    grouped_memory = {}
+    for r in memories:
+        if r.get('overflow') != '0':
+            continue
+        key = (r['pid'], r['context'], r['context_owned_begin'], r['stage'], r['semantic'])
+        target = grouped_memory.setdefault('|'.join(key), {'receipts': 0, 'backing_variants': set()})
+        target['receipts'] += 1
+        target['backing_variants'].add((r['active'], r['resolved'], r['mapclassification'],
+                                      r['heap'], r['rawflags'], r['hostvisible'], r['importedhost'],
+                                      r['offset_valid'], r['category']))
+    for value in grouped_memory.values():
+        value['backing_variants'] = sorted(value['backing_variants'])
+    span_definitions = {
+        'Root': {'step': ('step_begin', 'request_complete'),
+                 'snapshot': ('snapshot_begin', 'mapping_begin'),
+                 'mapping_to_publish': ('mapping_begin', 'request_publish_end'),
+                 'local': ('local_begin', 'local_completion_fence_end'),
+                 'final_local_fence_wait': ('local_completion_fence_begin', 'local_completion_fence_end'),
+                 'result_wait': ('result_wait_begin', 'result_wait_end'),
+                 'consume_merge': ('result_consume_begin', 'consume_merge_fence_end'),
+                 'postjoin_to_final_fence': ('postjoin_to_final_fence_begin', 'postjoin_to_final_fence_end')},
+        'Worker': {'request_to_complete': ('request_wait_end', 'request_complete'),
+                   'prepare': ('prepare_begin', 'prepare_end'),
+                   'input_upload': ('upload_begin', 'upload_fence_end'),
+                   'local': ('local_begin', 'local_completion_fence_end'),
+                   'result': ('result_begin', 'result_publish_end')}}
+    spans = {}
+    for role in ('Root', 'Worker'):
+        rows = sorted((r for r in traces if r['role'] == role), key=lambda r: int(r['request']))
+        spans[role] = {}
+        for start, end, window in [(8, 20, 'early9_20'), (20, 32, 'late21_32')]:
+            values = {}
+            for name, (a, b) in span_definitions[role].items():
+                values[name] = stats([(r['events'][b, 0] - r['events'][a, 0]) * 1000 / frequency
+                                     for r in rows[start:end]])
+            for kind in ['native_fence', 'download_fence', 'sum_upload_fence']:
+                values['collective_' + kind] = stats([sum(
+                    r['events']['collective_' + kind + '_end', phase] -
+                    r['events']['collective_' + kind + '_begin', phase] for phase in (1, 2, 3))
+                    * 1000 / frequency for r in rows[start:end]])
+            wait = 'worker_wait' if role == 'Root' else 'ack_wait'
+            values['collective_peer_wait'] = stats([sum(
+                r['events']['collective_' + wait + '_end', phase] -
+                r['events']['collective_' + wait + '_begin', phase] for phase in (1, 2, 3))
+                * 1000 / frequency for r in rows[start:end]])
+            spans[role][window] = values
+    arm_end = datetime.fromisoformat(receipt['utc'])
+    arm_start = arm_end - timedelta(seconds=receipt['elapsed_seconds'])
+    hardware = {}
+    for device in sorted({r['uuid'] for r in samples}):
+        selected = [r for r in samples if r['uuid'] == device and arm_start <= r['utc'] <= arm_end
+                    and float(r['utilization.gpu']) >= 30]
+        hardware[device] = {'busy_samples': len(selected),
+            'scope': 'whole native process interval, rolling utilization>=30; not independent samples',
+            'reason_masks': sorted({r['clocks_event_reasons.active'] for r in selected}),
+            'metrics': {f: stats([float(r[f]) for r in selected]) for f in
+                        ['clocks.current.sm', 'power.draw', 'power.limit', 'temperature.gpu',
+                         'fan.speed', 'utilization.gpu', 'memory.used']}}
+        root_rows = sorted((r for r in traces if r['role'] == 'Root'), key=lambda r: int(r['request']))
+        hardware[device]['trace_scoped_windows'] = {}
+        for start, end, name in [(8, 20, 'early9_20'), (20, 32, 'late21_32')]:
+            if not root_rows:
+                continue
+            begin = qpc_utc(root_rows[start]['events']['step_begin', 0])
+            finish = qpc_utc(root_rows[end - 1]['events']['request_complete', 0])
+            scoped = [r for r in selected if begin <= r['utc'] <= finish]
+            hardware[device]['trace_scoped_windows'][name] = {
+                'scope': 'actual Root CPU request window; rolling utilization>=30, not independent samples',
+                'busy_samples': len(scoped),
+                'reason_masks': sorted({r['clocks_event_reasons.active'] for r in scoped}),
+                'metrics': {f: stats([float(r[f]) for r in scoped]) for f in
+                            ['clocks.current.sm', 'power.draw', 'temperature.gpu',
+                             'fan.speed', 'utilization.gpu', 'memory.used']}}
+    all_results.append({'label': label, 'arm': arm['arm'], 'actual_updates': len(steps),
+                        'timeline_counts': {role: sum(r['role'] == role for r in traces) for role in ['Root', 'Worker']},
+                        'memory_receipts': len(memories), 'memory_groups': grouped_memory,
+                        'cpu_spans_ms': spans, 'hardware': hardware})
+result = {'diagnostic_only': True, 'ineligible_for_acceptance': True, 'errors': errors,
+          'qpc_utc_anchor_drift_seconds': anchor_drift, 'hardware_sample_count': len(samples),
+          'all_power_caps_130w': bool(samples) and all(float(r['power.limit']) == 130 for r in samples), 'arms': all_results,
+          'limits': 'CPU spans overlap and are completion/wait evidence, not GPU execution durations; memory flags do not prove residency; observer-perturbed timings never qualify speed.'}
+with (base / f'{stem}-analysis.json').open('x', encoding='utf-8') as handle:
+    json.dump(result, handle, indent=2)
+    handle.write('\n')
+print(json.dumps({'diagnostic_only': True, 'errors': errors,
+                  'updates': sum(a['actual_updates'] for a in all_results),
+                  'sample_count': len(samples), 'qpc_utc_anchor_drift_seconds': anchor_drift,
+                  'result': str(base / f'{stem}-analysis.json')}, indent=2))
+if errors:
+    raise SystemExit('diagnostic evidence incomplete; do not claim causality or acceptance')

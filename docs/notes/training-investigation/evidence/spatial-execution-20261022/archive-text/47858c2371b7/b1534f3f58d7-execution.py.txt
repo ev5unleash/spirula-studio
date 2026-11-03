@@ -1,0 +1,84 @@
+import argparse, datetime, hashlib, json, os, shutil, subprocess, time
+from pathlib import Path
+ROOT=Path(__file__).resolve().parent
+REPO=Path('<HOST_PATH>')
+SOURCE=Path('<HOST_PATH>')
+DATA=Path('<HOST_PATH>')
+REF=Path('<HOST_PATH>')
+A='uuid:6fd345f7412111720f865c1655e51660'
+B='uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9'
+PROCESS=['powershell.exe','-NoProfile','-Command',"Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(spirula|g1_native_proof|raster_bench|fpbo_bench)(<UNC_PATH>)?$' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress"]
+def sha(path):
+    h=hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for b in iter(lambda:f.read(8*1024*1024),b''): h.update(b)
+    return h.hexdigest()
+def fact(args): return subprocess.run(args,capture_output=True,text=True,check=True).stdout.strip()
+def save(name,value): (ROOT/name).write_text(json.dumps(value,indent=2),encoding='utf-8')
+def now(): return datetime.datetime.now(datetime.timezone.utc).isoformat()
+def env(): return {k:v for k,v in os.environ.items() if not k.upper().startswith(('SS_','SSPLAT_','CUDA'))}
+def telemetry():
+    p=fact(PROCESS)
+    return {'utc':now(),'processes':json.loads(p) if p else [],'gpu':fact(['nvidia-smi','--query-gpu=uuid,name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu,pstate','--format=csv,noheader']),'free_bytes':{d:shutil.disk_usage(d+':/').free for d in ('C','Y')}}
+def checks():
+    r=json.loads(REF.read_text())
+    entries={'state':(SOURCE/'state.tar',r['source_state_sha256']),'config':(SOURCE/'config.json',r['source_config_file_sha256']),'input847':(DATA/'images/original-1/cam1/01548.jpg',r['fixed_input_jpeg_sha256']),'input484':(DATA/'images/original-1/cam0/00001.jpg','f474c845d8a732b84a2a2196de30b85babf96cf15fdbb038c095e0f2932d2c62')}
+    entries.update({n:(DATA/'sparse/0'/n,s) for n,s in r['model_sha256'].items()})
+    out={n:{'path':str(p),'sha256':sha(p),'expected':s} for n,(p,s) in entries.items()}
+    assert all(v['sha256']==v['expected'] for v in out.values()),out
+    return out
+p=argparse.ArgumentParser(); p.add_argument('action',choices=['preflight','build','arm-check','profile']); p.add_argument('--label'); p.add_argument('--row',action='store_true'); p.add_argument('--selector',default='auto'); p.add_argument('--scope-knob'); args=p.parse_args()
+ledger_path=ROOT/'phase-ledger.json'
+ledger=json.loads(ledger_path.read_text()) if ledger_path.exists() else {'created_utc':now(),'state':'S0','repair_cycles_used':0,'attempts':{},'owned_pids':[],'queue':['S0','S1','S2','S3','S4','S5','S6','S7']}
+def persist(): save('phase-ledger.json',ledger)
+if args.action=='preflight':
+    assert not (ROOT/'preflight.json').exists()
+    t=telemetry()
+    if t['processes']:
+        time.sleep(60); t=telemetry()
+    assert not t['processes'],t
+    growth=12*1024**3
+    assert t['free_bytes']['C']-growth>=10*1024**3,t
+    identities=checks()
+    binary=REPO/'build_vulkan/g1_native_proof.exe'
+    cfg=json.loads((SOURCE/'config.json').read_text())
+    record={'utc':now(),'worktree':str(REPO),'head':fact(['git','-C',str(REPO),'rev-parse','HEAD']),'inputs':identities,'telemetry':t,'planned_growth_bytes':growth,'post_growth_floor_bytes':10*1024**3,'source_config':cfg,'binary_sha256':{n:sha(REPO/'build_vulkan'/n) for n in ('spirula.exe','g1_native_proof.exe','CMakeCache.txt')},'inherited_experiment_variables':{k:v for k,v in os.environ.items() if k.upper().startswith(('SS_','SSPLAT_'))},'arm_order':['obs1-native','obs1-row','obs2-row','obs2-native'],'window':'updates9-20; 21-32 context; 8 warmups','selector':'auto native, admitted row policy determined by source before runs','idle_policy':'No foreign trainer/proof processes; desktop contexts retained; check each batch; one60s recheck only if occupied','profile_inventory':'Earlier eight-update aggregate and off-selector records lack matching scoped optimized-native windows; no optional hotspot runs needed. Collect only two scoped pairs.'}
+    save('preflight.json',record)
+    ledger.update(state='S1',preflight='preflight.json');persist()
+    print(json.dumps({'inputs_unchanged':True,'free_bytes':t['free_bytes'],'head':record['head'],'next':'S1 scoped extension'},indent=2))
+elif args.action=='build':
+    label=args.label or 'profiler-build'
+    assert not (ROOT/(label+'-receipt.json')).exists()
+    command=['cmd.exe','/d','/c',str(ROOT/'build.cmd')]
+    start=time.monotonic()
+    with (ROOT/(label+'.log')).open('w',encoding='utf-8') as f: result=subprocess.run(command,cwd=REPO,env=env(),stdout=f,stderr=subprocess.STDOUT)
+    save(label+'-receipt.json',{'utc':now(),'command':command,'exit_code':result.returncode,'elapsed_s':time.monotonic()-start})
+    if result.returncode: ledger['build_failure']=label
+    persist(); print(label,result.returncode);raise SystemExit(result.returncode)
+elif args.action=='arm-check':
+    command=[str(REPO/'build_vulkan/g1_native_proof.exe'),'source-run-arm-check']
+    r=subprocess.run(command,cwd=REPO,env=env(),capture_output=True,text=True)
+    save('arm-check-receipt.json',{'command':command,'exit_code':r.returncode,'stdout':r.stdout,'stderr':r.stderr});print(r.stdout);raise SystemExit(r.returncode)
+elif args.action=='profile':
+    assert args.label and args.scope_knob
+    label=args.label
+    assert not (ROOT/(label+'-launch.json')).exists()
+    ledger['attempts'][label]=ledger['attempts'].get(label,0)+1;persist()
+    t=telemetry()
+    if t['processes']: time.sleep(60);t=telemetry()
+    assert not t['processes'],t
+    assert t['free_bytes']['C']>=12*1024**3,t
+    identities=checks()
+    environment=env();environment.update(SS_PPISP_REDUCTION='staged',SS_PROFILE='1',SS_BILAGRID_BWD=args.selector)
+    environment[args.scope_knob]='1'
+    command=[str(REPO/'build_vulkan/g1_native_proof.exe'),'image-strip-source-run','--resume',str(SOURCE),'--device',A,'--output',str(ROOT/label),'--updates','32','--input-index','847','--completion-blocks']
+    if args.row: command+=['--worker-device',B]
+    binaries={n:sha(REPO/'build_vulkan'/n) for n in ('spirula.exe','g1_native_proof.exe')}
+    save(label+'-launch.json',{'utc':now(),'command':command,'cwd':str(REPO),'environment':{k:v for k,v in environment.items() if k.startswith('SS_')},'binaries':binaries,'protected_inputs':identities,'before':t,'role':'row' if args.row else 'native'})
+    start=time.monotonic()
+    with (ROOT/(label+'.log')).open('w',encoding='utf-8') as f:
+        child=subprocess.Popen(command,cwd=REPO,env=environment,stdout=f,stderr=subprocess.STDOUT)
+        ledger['owned_pids']=[child.pid];persist();rc=child.wait()
+    ledger['owned_pids']=[];persist()
+    save(label+'-receipt.json',{'utc':now(),'exit_code':rc,'elapsed_s':time.monotonic()-start,'after':telemetry(),'binaries':binaries})
+    print(label,rc);raise SystemExit(rc)

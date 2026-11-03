@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""One-shot verification of an existing failed copy; never copies payload.
+
+Only directory size/allocation are raw diagnostics, not stability invariants.
+Every regular-file field and directory identity/time/type/attribute/link guard
+remains strict. Recovery receipts live only in the private operation directory;
+the failed archive and original evidence are not modified.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).absolute().parent
+V1_SHA = '90a3c88e6c3a94b3e53c9ebea1e293c9a72d154e2580c329d3cb034f0fa41505'
+FAILURE_NAME = 'operation-failure-6ec9c995c18743ed9732c12d0eef13c4.json'
+# Import definitions only after independently checking original implementation.
+raw = (HERE / 'archive_campaign.py').read_bytes()
+if hashlib.sha256(raw).hexdigest() != V1_SHA:
+    raise RuntimeError('Original v1 tool identity changed')
+spec = importlib.util.spec_from_file_location('archive_campaign_v1', HERE / 'archive_campaign.py')
+v1 = importlib.util.module_from_spec(spec)
+exec(compile(raw, str(HERE / 'archive_campaign.py'), 'exec'), v1.__dict__)
+OriginalGuards = v1.Guards
+OriginalStable = v1.stable
+DIRECTORY_STORAGE_POLICY = 'directory-size-and-allocation-diagnostic-only; all-other-v1-checks-retained'
+
+
+def stable(info):
+    result = OriginalStable(info)
+    if info['attributes'] & 0x10:
+        result.pop('size')
+        result.pop('allocation_bytes')
+    return result
+
+
+# In-memory r2 policy only; the hash-pinned v1 file is never rewritten.
+v1.stable = stable
+
+
+class StrictGuards(OriginalGuards):
+    def check(self, p, expected=None):
+        h = self.handles[v1.norm(p)]
+        current = v1.WIN.info(h)
+        previous = expected or self.baselines[v1.norm(p)]
+        # Only the two directory storage counters are diagnostic. Their raw
+        # values remain in every expected/observed catalog and error record.
+        if stable(current) != stable(previous):
+            left, right = stable(previous), stable(current)
+            fields = {k: {'expected': left.get(k), 'observed': right.get(k)}
+                      for k in sorted(set(left) | set(right)) if left.get(k) != right.get(k)}
+            raise RuntimeError('Guarded identity/stat changed: ' + json.dumps(
+                {'path': str(p), 'field_differences': fields, 'expected': previous, 'observed': current}, sort_keys=True))
+        return super().check(p, previous)
+
+
+v1.Guards = StrictGuards
+
+
+def strict_equal(a, b, label):
+    if v1.identity_catalog(a) != v1.identity_catalog(b):
+        details = {'label': label, 'root_expected': a['root'], 'root_observed': b['root'],
+                   'missing_files': sorted(set(a['files']) - set(b['files'])),
+                   'extra_files': sorted(set(b['files']) - set(a['files'])),
+                   'missing_directories': sorted(set(a['directories']) - set(b['directories'])),
+                   'extra_directories': sorted(set(b['directories']) - set(a['directories'])), 'differences': []}
+        for kind in ('files', 'directories'):
+            for rel in sorted(set(a[kind]) & set(b[kind])):
+                left, right = a[kind][rel], b[kind][rel]
+                if kind == 'files':
+                    if left['sha256'] != right['sha256']:
+                        details['differences'].append({'kind': kind, 'relative': rel, 'field': 'sha256', 'expected': left['sha256'], 'observed': right['sha256']})
+                    left, right = left['stat'], right['stat']
+                left, right = stable(left), stable(right)
+                for key in sorted(set(left) | set(right)):
+                    if key != 'access_ticks' and left.get(key) != right.get(key):
+                        details['differences'].append({'kind': kind, 'relative': rel, 'field': key,
+                                                       'expected': left.get(key), 'observed': right.get(key)})
+        raise RuntimeError('Strict catalog changed: ' + json.dumps(details, sort_keys=True))
+
+
+def equal_payload(source, archive):
+    try:
+        v1.equal_payload(source, archive)
+    except RuntimeError as exc:
+        differences = []
+        for kind in ('files', 'directories'):
+            for rel in sorted(set(source[kind]) & set(archive[kind])):
+                left, right = source[kind][rel], archive[kind][rel]
+                if kind == 'files':
+                    if left['sha256'] != right['sha256']:
+                        differences.append({'relative': rel, 'field': 'sha256', 'expected': left['sha256'], 'observed': right['sha256']})
+                    left, right = left['stat'], right['stat']
+                fields = ('size', 'creation_ticks', 'write_ticks', 'attributes') if kind == 'files' else ('creation_ticks', 'write_ticks', 'attributes')
+                for field in fields:
+                    if left[field] != right[field]:
+                        differences.append({'kind': kind, 'relative': rel, 'field': field, 'expected': left[field], 'observed': right[field]})
+        raise RuntimeError('Payload verification failed: ' + json.dumps(
+            {'original_error': str(exc), 'field_differences': differences,
+             'missing_files': sorted(set(source['files']) - set(archive['files'])),
+             'extra_files': sorted(set(archive['files']) - set(source['files'])),
+             'missing_directories': sorted(set(source['directories']) - set(archive['directories'])),
+             'extra_directories': sorted(set(archive['directories']) - set(source['directories']))}, sort_keys=True)) from exc
+
+
+def pins(args, b):
+    for value in (args.source_manifest_sha256, args.failure_receipt_sha256, args.copy_started_sha256):
+        v1.valid_sha(value)
+    failure_name = args.failure_receipt_name
+    v1.require(v1.re.fullmatch(r'operation-failure-[0-9a-f]{32}\.json', failure_name) is not None, 'Unsafe failure receipt basename')
+    if b['mode'] == 'production':
+        v1.require(failure_name == FAILURE_NAME, 'Only the original failed production attempt is admitted')
+    return {'approval.json': {'path': str(b['approval_path']), 'sha256': b['approval_sha']},
+            'source-manifest.json': {'path': str(b['op'] / 'source-manifest.json'), 'sha256': args.source_manifest_sha256},
+            'copy-started.json': {'path': str(b['op'] / 'copy-started.json'), 'sha256': args.copy_started_sha256},
+            'failure': {'path': str(b['op'] / failure_name), 'sha256': args.failure_receipt_sha256}}
+
+
+def load_authority(b, authority, guards):
+    documents = {}
+    identities = {}
+    for key, item in authority.items():
+        path = Path(item['path'])
+        documents[key], _ = v1.read_bound(path, item['sha256'], guards)
+        identities[key] = v1.artifact_identity(guards.handles[v1.norm(path)])
+    v1.require(documents['source-manifest.json']['schema'] == 1, 'Unsupported source manifest schema')
+    v1.require(documents['source-manifest.json']['binding'] == v1.plain_binding(b), 'Original source manifest binding differs')
+    v1.require(documents['copy-started.json']['binding'] == v1.plain_binding(b), 'Original copy-started binding differs')
+    failure = documents['failure']
+    v1.require(failure['command'] == 'copy-verify' and failure['ok'] is False and
+               failure['source_deletion_attempted_only_by_delete_verified'] is False,
+               'Original artifact is not an undeleted failed copy attempt')
+    v1.require(v1.samepath(failure['failure_receipt'], authority['failure']['path']), 'Original failure receipt relocated/renamed')
+    v1.require(not os.path.lexists(b['op'] / 'verified.json') and not os.path.lexists(b['op'] / 'delete-started.json'), 'v1 success/deletion evidence conflicts with failed-copy recovery')
+    v1.require(not os.path.lexists(b['op'] / 'relocation-closure.json'), 'Original source already relocated')
+    return documents['source-manifest.json']['source_catalog'], identities
+
+
+def archive_parent(b, guards, expected=None):
+    dst = b['dest']
+    guards.ancestors(dst)
+    h = guards.open(dst.parent, directory=True)
+    info = v1.WIN.info(h)
+    if expected is not None:
+        v1.require(v1.stable(info) == v1.stable(expected), 'Strict archive-parent identity/stat changed: ' + json.dumps(
+            {'expected': expected, 'observed': info}, sort_keys=True))
+    # v1 failed before publishing ANY archive-side manifest or receipt.
+    v1.require(set(os.listdir(dst.parent)) == {dst.name}, 'Unexpected artifact in failed archive parent')
+    return info
+
+
+def write_self_bound_receipt(path, receipt):
+    import msvcrt
+    with open(path, 'x+b') as stream:
+        receipt['receipt_artifact_identity'] = v1.artifact_identity(msvcrt.get_osfhandle(stream.fileno()))
+        data = v1.encoded(receipt)
+        v1.require(len(data) <= v1.MAX_JSON, 'Recovery receipt exceeds bounded JSON size')
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    v1.WIN.check(v1.WIN.k.SetFileAttributesW(str(path), 0x1))
+    return v1.digest_bytes(data)
+
+
+def verify_existing(b, authority):
+    op, src, dst = b['op'], b['source'], b['dest']
+    with StrictGuards() as proof_guard, StrictGuards() as source_guard, StrictGuards() as archive_guard:
+        original, identities = load_authority(b, authority, proof_guard)
+        # Exclusive marker consumes the single recovery attempt, even if a
+        # subsequent unexplained strict guard fails. No retry/recopy route.
+        v1.exclusive_json(op / 'recovery-started-r2.json', {'schema': 2, 'started_ns': time.time_ns(),
+                          'binding': v1.plain_binding(b), 'authority': authority, 'v1_tool_sha256': V1_SHA})
+        parent = archive_parent(b, archive_guard)
+        source = v1.inventory(src, source_guard)
+        strict_equal(original, source, 'original source manifest versus current full source')
+        if b['expected_bytes'] is not None:
+            v1.require(source['logical_bytes'] == b['expected_bytes'], 'Production byte total differs')
+        archive = v1.inventory(dst, archive_guard)
+        equal_payload(source, archive)
+        strict_equal(source, v1.inventory(src, source_guard), 'repeated full source')
+        strict_equal(archive, v1.inventory(dst, archive_guard), 'repeated independent archive')
+        archive_parent(b, archive_guard, parent)
+        # Re-read all original pinned evidence under retained identity guards.
+        _, repeated_identities = load_authority(b, authority, proof_guard)
+        v1.require(identities == repeated_identities, 'Original proof artifact identity changed')
+        receipt = {'schema': 2, 'kind': 'STRICT_EXISTING_FAILED_COPY_RECOVERED', 'binding': v1.plain_binding(b),
+                   'verified_ns': time.time_ns(), 'original_authority': authority, 'authority_artifact_identities': identities,
+                   'v1_tool_sha256': V1_SHA, 'source_manifest_sha256': authority['source-manifest.json']['sha256'],
+                   'source_catalog': source, 'archive_catalog': archive, 'archive_parent_identity': parent,
+                   'original_failed_status_preserved': True, 'payload_or_archive_writes': False,
+                   'directory_storage_policy': DIRECTORY_STORAGE_POLICY, 'scope_exclusions': b['excluded'],
+                   'limitations': v1.LIMITATIONS}
+        path = op / 'recovered-verified-r2.json'
+        sha = write_self_bound_receipt(path, receipt)
+        return {'verified_receipt': str(path), 'verified_receipt_sha256': sha,
+                'logical_bytes': source['logical_bytes'], 'file_count': source['file_count'],
+                'source_removed': False, 'payload_or_archive_writes': False}
+
+
+def load_recovery(b, authority, sha, guards):
+    path = b['op'] / 'recovered-verified-r2.json'
+    receipt, _ = v1.read_bound(path, sha, guards)
+    v1.require(receipt['schema'] == 2 and receipt['kind'] == 'STRICT_EXISTING_FAILED_COPY_RECOVERED', 'Not a recovery verification receipt')
+    v1.require(receipt['binding'] == v1.plain_binding(b) and receipt['original_authority'] == authority, 'Recovery binding/authority mismatch')
+    v1.require(receipt['v1_tool_sha256'] == V1_SHA, 'Recovery original tool pin differs')
+    v1.require(receipt['directory_storage_policy'] == DIRECTORY_STORAGE_POLICY, 'Recovery comparison policy differs')
+    v1.require(v1.artifact_identity(guards.handles[v1.norm(path)]) == receipt['receipt_artifact_identity'], 'Recovery receipt replaced or renamed')
+    original, identities = load_authority(b, authority, guards)
+    v1.require(identities == receipt['authority_artifact_identities'], 'Original proof artifacts replaced or renamed')
+    strict_equal(original, receipt['source_catalog'], 'recovery source versus original manifest')
+    archive_parent(b, guards, receipt['archive_parent_identity'])
+    return receipt
+
+
+def delete_verified(b, authority, sha):
+    v1.valid_sha(sha)
+    op, src, dst = b['op'], b['source'], b['dest']
+    v1.require(not (op / 'delete-started-r2.json').exists(), 'r2 deletion is one-shot')
+    before = v1.WIN.capacity(src.parent)
+    closure = {'schema': 2, 'binding': v1.plain_binding(b), 'verified_receipt_sha256': sha,
+               'original_authority': authority, 'started_ns': time.time_ns(), 'source_free_before': before,
+               'status': 'REFUSED_OR_PARTIAL', 'source_root_removed': False, 'scope_exclusions': b['excluded'],
+               'limitations': v1.LIMITATIONS, 'original_failed_status_preserved': True}
+    removed, removed_dirs, journal, error = [], [], None, None
+    try:
+        with StrictGuards() as proof_guard, StrictGuards() as source_guard, StrictGuards() as archive_guard:
+            receipt = load_recovery(b, authority, sha, proof_guard)
+            expected_source, expected_archive = receipt['source_catalog'], receipt['archive_catalog']
+            archive_parent(b, archive_guard, receipt['archive_parent_identity'])
+            current_source = v1.inventory(src, source_guard, deleting=True)
+            current_archive = v1.inventory(dst, archive_guard)
+            strict_equal(expected_source, current_source, 'predelete full source')
+            strict_equal(expected_archive, current_archive, 'predelete independent archive')
+            equal_payload(current_source, current_archive)
+            if b['expected_bytes'] is not None:
+                v1.require(current_source['logical_bytes'] == b['expected_bytes'], 'Production byte total differs')
+            strict_equal(current_source, v1.inventory(src, source_guard, deleting=True), 'immediate predelete source rehash')
+            strict_equal(current_archive, v1.inventory(dst, archive_guard), 'immediate predelete archive rehash')
+            archive_parent(b, archive_guard, receipt['archive_parent_identity'])
+            load_recovery(b, authority, sha, proof_guard)
+            v1.exclusive_json(op / 'delete-started-r2.json', {'started_ns': time.time_ns(), 'verified_receipt_sha256': sha})
+            journal = open(op / 'deletion-journal-r2.jsonl', 'xb', buffering=0)
+            closure.update({'source_manifest_sha256': receipt['source_manifest_sha256'],
+                            'logical_bytes': current_source['logical_bytes'], 'file_count': current_source['file_count'],
+                            'directory_count_including_root': current_source['directory_count_including_root'],
+                            'source_observed_file_allocation_bytes': sum(x['stat']['allocation_bytes'] for x in current_source['files'].values()),
+                            'archive_observed_file_allocation_bytes': sum(x['stat']['allocation_bytes'] for x in current_archive['files'].values()),
+                            'full_source_and_archive_hashes_revalidated': True})
+            def record(value):
+                journal.write((json.dumps(value, sort_keys=True) + '\n').encode())
+                os.fsync(journal.fileno())
+            for rel, item in current_source['files'].items():
+                p = v1.join(src, rel)
+                for ancestor in p.parents:
+                    if v1.norm(ancestor) in source_guard.handles:
+                        h = source_guard.handles[v1.norm(ancestor)]
+                        v1.require(v1.WIN.info(h)['id'] == source_guard.baselines[v1.norm(ancestor)]['id'], 'Ancestor identity changed')
+                        v1.require(not getattr(os.lstat(ancestor), 'st_file_attributes', 0) & v1.REPARSE, 'Unsafe ancestor')
+                source_guard.check(p, item['stat'])
+                v1.WIN.no_streams(p, False)
+                record({'event': 'intent', 'relative': rel, 'sha256': item['sha256'], 'stat': item['stat']})
+                v1.WIN.mark_delete(source_guard.handles[v1.norm(p)])
+                source_guard.close_one(p)
+                v1.require(not os.path.lexists(p), 'File deletion not observed')
+                removed.append(rel)
+                record({'event': 'removed', 'relative': rel, 'observed_ns': time.time_ns()})
+            for rel in sorted(current_source['directories'], key=lambda r: (r.count('/') + bool(r), r), reverse=True):
+                p = src if not rel else v1.join(src, rel)
+                h = source_guard.handles[v1.norm(p)]
+                info = v1.WIN.info(h)
+                v1.require(info['id'] == current_source['directories'][rel]['id'] and
+                           info['final_path'] == current_source['directories'][rel]['final_path'], 'Directory identity changed')
+                v1.require(not os.listdir(p), 'Unexpected directory contents; partial removal stopped')
+                v1.WIN.no_streams(p, True)
+                record({'event': 'directory-intent', 'relative': rel})
+                v1.WIN.mark_delete(h)
+                source_guard.close_one(p)
+                v1.require(not os.path.lexists(p), 'Directory removal not observed')
+                removed_dirs.append(rel)
+                record({'event': 'directory-removed', 'relative': rel})
+            closure['source_root_removed'] = True
+            strict_equal(expected_archive, v1.inventory(dst, archive_guard), 'postdelete archive full readback')
+            archive_parent(b, archive_guard, receipt['archive_parent_identity'])
+            closure['archive_post_delete_revalidated'] = True
+            closure['status'] = 'REMOVED_R2_VERIFIED_SOURCE_ARCHIVE_RETAINED'
+    except Exception as exc:
+        error = repr(exc)
+        closure['error'] = error
+    finally:
+        if journal is not None:
+            journal.close()
+        closure['deleted_file_count'], closure['deleted_directory_count'] = len(removed), len(removed_dirs)
+        closure['deleted_logical_bytes'] = sum(receipt['source_catalog']['files'][r]['stat']['size'] for r in removed) if removed else 0
+        closure['finished_ns'] = time.time_ns()
+        try:
+            after = v1.WIN.capacity(src.parent)
+            closure['source_free_after'] = after
+            closure['observed_volume_free_delta'] = after['volume_free'] - before['volume_free']
+            closure['observed_available_delta'] = after['available_to_caller'] - before['available_to_caller']
+            closure['allocation_note'] = 'Observed free-space delta; not exclusive attribution to removal.'
+        except Exception as exc:
+            closure['free_after_error'] = repr(exc)
+        if (op / 'deletion-journal-r2.jsonl').exists():
+            with open(op / 'deletion-journal-r2.jsonl', 'rb') as stream:
+                closure['deletion_journal_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        path = op / ('relocation-closure-r2.json' if error is None else 'deletion-refusal-or-partial-r2-%s.json' % uuid.uuid4().hex)
+        closure_sha = v1.exclusive_json(path, closure)
+    v1.require(error is None, 'r2 deletion refused or partial: %s; closure=%s sha256=%s' % (error, path, closure_sha))
+    return {'closure': str(path), 'closure_sha256': closure_sha, 'status': closure['status'],
+            'deleted_file_count': len(removed), 'deleted_logical_bytes': closure['deleted_logical_bytes']}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['verify-existing', 'delete-verified'])
+    parser.add_argument('--approval-sha256', required=True)
+    parser.add_argument('--source-manifest-sha256', required=True)
+    parser.add_argument('--failure-receipt-sha256', required=True)
+    parser.add_argument('--copy-started-sha256', required=True)
+    parser.add_argument('--failure-receipt-name', default=FAILURE_NAME)
+    parser.add_argument('--verified-receipt-sha256')
+    parser.add_argument('--fixture-root')
+    parser.add_argument('--fixture-token')
+    args = parser.parse_args()
+    v1.WIN = v1.Windows()
+    b = None
+    try:
+        b = v1.bindings(args)
+        authority = pins(args, b)
+        if args.command == 'verify-existing':
+            v1.require(args.verified_receipt_sha256 is None, 'Deletion receipt pin is not valid during verification')
+            result = verify_existing(b, authority)
+        else:
+            result = delete_verified(b, authority, args.verified_receipt_sha256)
+        print(json.dumps({'ok': True, **result}, sort_keys=True))
+        return 0
+    except Exception as exc:
+        result = {'ok': False, 'command': args.command, 'error': repr(exc), 'observed_ns': time.time_ns(),
+                  'original_failed_status_preserved': True}
+        if b is not None:
+            try:
+                path = b['op'] / ('operation-failure-r2-%s.json' % uuid.uuid4().hex)
+                result['failure_receipt'] = str(path)
+                v1.exclusive_json(path, result)
+            except Exception as artifact_error:
+                result['failure_record_error'] = repr(artifact_error)
+        print(json.dumps(result, sort_keys=True))
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

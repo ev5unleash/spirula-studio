@@ -1,0 +1,1 @@
+worker: could not publish result to <HOST_PATH>

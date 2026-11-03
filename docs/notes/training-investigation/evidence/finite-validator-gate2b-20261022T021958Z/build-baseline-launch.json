@@ -1,0 +1,1 @@
+{"command":["cmd.exe","/d","/c","<HOST_PATH>"],"cwd":"<HOST_PATH>","utc":"2026-10-22T02:23:56.131825+00:00","overrides":{"VK_SDK_PATH":"<HOST_PATH>"},"timeout_s":1200}

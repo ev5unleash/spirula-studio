@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""One finite Windows fixture batch. Write-only delivery; parent runs explicitly.
+
+Retains every fixture and CLI stdout/stderr as evidence; no automatic cleanup.
+Only the tool's fixed fixture source is deleted in the successful normal case.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+TOOL = Path(__file__).with_name('archive_campaign.py')
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def snapshot(root):
+    result = {}
+    for base, dirs, files in os.walk(root, followlinks=False):
+        rel = Path(base).relative_to(root).as_posix()
+        result['dir:' + rel] = None
+        for name in files:
+            p = Path(base) / name
+            result['file:' + p.relative_to(root).as_posix()] = sha(p.read_bytes())
+        for name in dirs:
+            p = Path(base) / name
+            if p.is_symlink():
+                result['link:' + p.relative_to(root).as_posix()] = os.readlink(p)
+    return result
+
+
+def fixture():
+    root = Path(tempfile.gettempdir()) / ('archive-campaign-fixture-' + uuid.uuid4().hex)
+    root.mkdir()  # Parent creates sole fixture authority/root; tool never does.
+    token = uuid.uuid4().hex + uuid.uuid4().hex
+    data = (json.dumps({'schema': 1, 'fixture_root': str(root), 'token': token}, sort_keys=True) + '\n').encode()
+    (root / 'fixture-authority.json').write_bytes(data)
+    (root / 'operation').mkdir()
+    source = root / 'source'
+    source.mkdir()
+    (source / 'empty').mkdir()
+    (source / 'nested').mkdir()
+    (source / 'nested' / 'empty-too').mkdir()
+    (source / 'a.bin').write_bytes(b'normal data\x00\xff\n')
+    (source / 'nested' / 'b.txt').write_bytes(b'fixture evidence\n')
+    return {'root': root, 'token': token, 'approval': sha(data), 'calls': []}
+
+
+def invoke(f, command, receipt=None):
+    argv = [sys.executable, str(TOOL), command, '--fixture-root', str(f['root']),
+            '--fixture-token', f['token'], '--approval-sha256', f['approval']]
+    if receipt is not None:
+        argv += ['--verified-receipt-sha256', receipt]
+    run = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
+    entry = {'argv': argv, 'returncode': run.returncode, 'stdout': run.stdout, 'stderr': run.stderr}
+    f['calls'].append(entry)
+    number = len(f['calls'])
+    (f['root'] / ('cli-%02d.json' % number)).write_text(json.dumps(entry, indent=2), encoding='utf-8')
+    try:
+        reply = json.loads(run.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise AssertionError('CLI did not return JSON: ' + repr(entry))
+    return run.returncode, reply
+
+
+def copied(f):
+    code, reply = invoke(f, 'copy-verify')
+    assert code == 0 and reply['ok'], reply
+    assert (f['root'] / 'source' / 'empty').is_dir()
+    assert (f['root'] / 'archive-parent' / 'payload' / 'nested' / 'empty-too').is_dir()
+    assert snapshot(f['root'] / 'source') == snapshot(f['root'] / 'archive-parent' / 'payload')
+    return reply['verified_receipt_sha256']
+
+
+def refused_delete(f, receipt):
+    before = snapshot(f['root'] / 'source')
+    code, reply = invoke(f, 'delete-verified', receipt)
+    assert code != 0 and not reply['ok'], reply
+    assert (f['root'] / 'source').is_dir()
+    assert before == snapshot(f['root'] / 'source'), 'Refusal changed fixture source'
+    return reply
+
+
+def main():
+    if os.name != 'nt':
+        raise SystemExit('Windows-only fixture protocol')
+    results = []
+    all_fixtures = []
+    report = TOOL.parent / ('smoke-batch-' + uuid.uuid4().hex + '.json')
+    failure = None
+    try:
+        f = fixture()
+        all_fixtures.append(f)
+        pin = copied(f)
+        expected_archive = snapshot(f['root'] / 'archive-parent' / 'payload')
+        code, reply = invoke(f, 'delete-verified', pin)
+        assert code == 0 and reply['ok'], reply
+        assert not (f['root'] / 'source').exists()
+        assert expected_archive == snapshot(f['root'] / 'archive-parent' / 'payload')
+        results.append({'case': 'normal-copy-verify-delete-with-empty-directories', 'status': 'PASS', 'root': str(f['root'])})
+
+        for case in ('source-content-change', 'archive-corruption', 'unlisted-source-file'):
+            f = fixture()
+            all_fixtures.append(f)
+            pin = copied(f)
+            if case == 'source-content-change':
+                (f['root'] / 'source' / 'a.bin').write_bytes(b'CHANGED data\x00\xff\n')
+            elif case == 'archive-corruption':
+                (f['root'] / 'archive-parent' / 'payload' / 'a.bin').write_bytes(b'CORRUPT data\x00\xff\n')
+            else:
+                (f['root'] / 'source' / 'unlisted.txt').write_bytes(b'must stay intact\n')
+            refused_delete(f, pin)
+            results.append({'case': case, 'status': 'PASS', 'root': str(f['root'])})
+
+        f = fixture()
+        all_fixtures.append(f)
+        (f['root'] / 'archive-parent').mkdir()
+        sentinel = f['root'] / 'archive-parent' / 'sentinel.txt'
+        sentinel.write_bytes(b'do not merge\n')
+        before = snapshot(f['root'] / 'source')
+        code, reply = invoke(f, 'copy-verify')
+        assert code != 0 and not reply['ok'], reply
+        assert before == snapshot(f['root'] / 'source')
+        assert sentinel.read_bytes() == b'do not merge\n'
+        assert not (f['root'] / 'archive-parent' / 'payload').exists()
+        results.append({'case': 'preexisting-destination-parent', 'status': 'PASS', 'root': str(f['root'])})
+
+        f = fixture()
+        all_fixtures.append(f)
+        target = f['root'] / 'link-target'
+        target.mkdir()
+        (target / 'retained.txt').write_bytes(b'not in campaign\n')
+        try:
+            os.symlink(target, f['root'] / 'source' / 'unsafe-link', target_is_directory=True)
+        except OSError as exc:
+            # Only Windows privilege-not-held is an unavailable capability.
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+            results.append({'case': 'source-symlink', 'status': 'UNAVAILABLE_PRIVILEGE', 'error': repr(exc), 'root': str(f['root'])})
+        else:
+            before = snapshot(f['root'] / 'source')
+            code, reply = invoke(f, 'copy-verify')
+            assert code != 0 and not reply['ok'], reply
+            assert before == snapshot(f['root'] / 'source')
+            assert not (f['root'] / 'archive-parent').exists()
+            assert (target / 'retained.txt').read_bytes() == b'not in campaign\n'
+            results.append({'case': 'source-symlink', 'status': 'PASS', 'root': str(f['root'])})
+    except Exception as exc:
+        failure = repr(exc)
+    output = {'schema': 1, 'finished_ns': time.time_ns(), 'cases': results, 'failure': failure,
+              'fixtures_retained': [str(f['root']) for f in all_fixtures],
+              'all_available_cases_passed': failure is None, 'no_automatic_fixture_cleanup': True}
+    with open(report, 'x', encoding='utf-8') as stream:
+        json.dump(output, stream, indent=2)
+        stream.write('\n')
+    print(json.dumps({'report': str(report), **output}, sort_keys=True))
+    return 1 if failure is not None else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

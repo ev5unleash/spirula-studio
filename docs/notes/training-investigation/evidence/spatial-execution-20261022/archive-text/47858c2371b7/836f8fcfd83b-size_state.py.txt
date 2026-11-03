@@ -1,0 +1,27 @@
+import ast, json, math, tarfile
+from pathlib import Path
+R=Path(__file__).resolve().parent
+S=Path('<HOST_PATH>')
+cfg=json.loads((S/'config.json').read_text())
+rows=[]; metadata={}
+with tarfile.open(S/'state.tar','r:') as t:
+    for m in t:
+        if not m.isfile(): continue
+        row={'name':m.name,'bytes':m.size}
+        f=t.extractfile(m)
+        if m.name.endswith('.npy'):
+            magic=f.read(8)
+            if magic[:6]==b'\x93NUMPY':
+                n=int.from_bytes(f.read(2 if magic[6]==1 else 4),'little')
+                header=ast.literal_eval(f.read(n).decode('latin1').strip())
+                row.update(header)
+        elif m.name.endswith('.json'):
+            metadata[m.name]=json.load(f)
+        rows.append(row)
+keys=['sh_degree','sh_value_bits','sh_optim_bits','non_sh_optim_bits','bilagrid_shape','bilagrid_type','bilagrid_value_bits','bilagrid_optim_bits','bilagrid_use_adagrad','num_iterations','max_splats','use_fused_proj_bwd_optim','quantize_grad']
+selected={k:v for k,v in cfg.items() if k in keys or any(s in k for s in ('sh_degree','quant','bilagrid','fused_proj'))}
+M=1_000_000; K=int(cfg.get('sh_degree',3))*(int(cfg.get('sh_degree',3))+2); Q=math.ceil(M/256); F=256*Q*2*math.ceil(3*K/2)
+formulas={'capacity':M,'stored_non_dc_sh_K':K,'fp32_world_bytes':M*(56+12*K),'fp32_authority_world_adam_grad_bytes':4*M*(56+12*K),'fpbo_padded_sh_cells':F,'fpbo_splat_blocks':Q,'quantized_world_value_bytes_if_sh8':56*M+F+8*Q,'fpbo_nonsh16_sh8_adam_allocated_bytes':56*M+2*F+96*Q,'fp32_world_gradient_return_bytes':M*(56+12*K),'six_quantized_gradient_payload_bytes_if_per_splat_bounds':28*M+3*M*K+48*Q,'fp32_gradient_merge_two_returns_plus_merged_bytes':3*M*(56+12*K),'worker_no_optimizer_world_plus_fp32_grad_lower_component_bytes':M*(56+12*K)+56*M+F+8*Q,'disclaimer':'Source-derived component formulas only; not measured peak residency. Actual allocator arena/image/sort/raster/appearance scratch must be added; transport encoding choice unimplemented.'}
+result={'config_fields':selected,'metadata':metadata,'serialized_arrays':rows,'serialized_payload_bytes':sum(x['bytes'] for x in rows),'candidate_component_formulas':formulas,'physical_device_bytes':12*1024**3,'scope':'One CPU-only sizing probe; read protected state and config only; no GPU/build/checkpoint writes.'}
+(R/'state-sizing.json').write_text(json.dumps(result,indent=2))
+print(json.dumps({'serialized_members':len(rows),'serialized_payload_bytes':result['serialized_payload_bytes'],'config_fields':selected,'formulas':formulas},indent=2))

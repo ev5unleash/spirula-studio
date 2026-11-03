@@ -1,0 +1,37 @@
+"""Archive only this activation's disposable source-proof helpers."""
+import hashlib
+from pathlib import Path
+import zipfile
+
+
+def archive_helpers(S, root):
+    root = Path(root)
+    names = ('source_checks.py', 'seal_sources.py', 'source-proof-compound/image.bin')
+    payloads = {name: S.read_bounded(root / name, 32768) for name in names}
+    archive_path = root / 'source-proof-helpers.zip'
+    output = zipfile.ZipFile(archive_path, 'x', compression=zipfile.ZIP_DEFLATED)
+    primary = None
+    try:
+        for name, payload in payloads.items():
+            output.writestr(name, payload)
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        S.close_stream(output, primary)
+    source = zipfile.ZipFile(archive_path, 'r')
+    primary = None
+    try:
+        if source.namelist() != list(names):
+            raise RuntimeError('helper archive member mismatch')
+        for name, payload in payloads.items():
+            if source.read(name) != payload:
+                raise RuntimeError('helper archive byte verification failed')
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        S.close_stream(source, primary)
+    return {'archive': S.bind(archive_path), 'byte_readback_verified': True,
+            'members': {name: {'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
+                        for name, payload in payloads.items()}}

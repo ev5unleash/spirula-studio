@@ -1,0 +1,84 @@
+C0 source delivery: UNEXERCISED / NOT ADMITTED
+
+New sources:
+  c0_supervisor.py
+  c0_parent.py
+This handoff:
+  c0-source-handoff.txt
+All are inside the new activation packet. No retained historical file was edited.
+
+Invocation contract (NOT performed during source delivery):
+Use the actual retained activation Eval PID 13364, with live OMP parent 12448.
+Do not use a new shell, unrelated Eval, historical PID, or standalone parent CLI.
+Before importing private sources set sys.dont_write_bytecode = True.
+Load c0_supervisor.py with importlib.util.spec_from_file_location/exec_module,
+then call:
+  supervisor.prepare('<IDENTITY>',
+      '<HOST_PATH>')
+This creates c0-frozen.json create-only; it launches nothing. It revalidates
+native FILETIME creation identities against activation WMI timestamps, exact
+caller/OMP command lines, session receipt, executable hashes and console state.
+The complete inherited environment, source hashes, ten cases, limits, roles,
+empty console-helper allowance and supervisor command are frozen.
+Then import c0_parent.py in that SAME live Eval and call:
+  parent.run('<HOST_PATH>')
+The parent creates the single c0-batch-consumed.json BEFORE launch and refuses
+reuse. Record the implementation consumption in the main activation ledger
+before any eventual launch; this source delivery does not rewrite that ledger.
+
+Frozen supervisor executable command (must be launched by parent.run, not shell):
+  "<HOST_PATH> Files\Python314\python.exe" -B "<HOST_PATH>" batch "<HOST_PATH>"
+Actual canonical path spelling is generated from the bound current interpreter
+and resolved source path, not copied from this illustrative Windows spelling.
+The manifest's argv is authoritative. All child commands use fixed role,
+manifest, case and actual parent PID; each exact command is durably frozen
+before its launch. Creation flags are CREATE_SUSPENDED 0x4, console inheriting,
+DEVNULL stdio, no shell, no CREATE_NO_WINDOW, no permitted helper. Suspended
+identity is checked before attach/resume. The outer Eval owns the supervisor
+job; supervisor directly owns both observer and worker jobs; the descendant
+fixture's worker owns its exact declared CPU leaf. Unknown commands/images,
+missing identity, unreconciled notifications and forced cleanup never pass.
+
+Ten actual CPU behavior cases:
+1 normal_blocking_ready: validated real ready sample before CPU hashing worker.
+2 real_parser_failure: actual argparse unrecognized-option parse exits worker 2.
+3 early_observer_exit: observer exits 23 before ready; parent refuses work.
+4 stale_gap_read_error: real delayed sample and 1.25s observation gap, plus actual
+  OS directory-read failure through bounded JSON loader; no fake timestamps.
+5 missing_sample: actual absence of ready/sample causes bounded ready timeout.
+6 descendant: real owned CPU leaf, sampled as additional descendant and refused;
+  exact predeclared command/ownership preserved, then graceful reconciliation.
+7 low_space: actual fresh disk sample versus an explicit demand of observed
+  free+1, proving policy refusal without filling disk or faking free bytes.
+8 real_writer_overflow: 4096 actual durably written bytes; actual next-byte
+  append rejected by the SAME bounded_append used by supervisor record writes.
+9 publication_worker_shutdown: real worker publication, exit and retained-job
+  reconciliation before final WORK and new final observation.
+10 observer_shutdown_seal: actual early-stop probe while worker is live is
+  refused, then final WORK/new sample, observer exit/reconciliation and bounded
+  retrospective seal. Seal interval includes observer reconciliation.
+
+Limits and boundaries:
+One implementation, one create-only batch, exactly ten cases, no retry.
+120s outer interval, 90s before cleanup, 30s reserved cleanup, 2MiB run artifacts,
+200ms sample target, 1s freshness/gap limit, 2s readiness/seal limits. Each case
+has its own observation interval; no whole-batch/recursive self-monitoring claim.
+Observer acquires host/identity samples throughout worker/publication/closure,
+then requires a fresh sample after final WORK and worker closure. Only control
+acknowledgment and retrospective closure/seal follow; no later case WORK output
+belongs to the closed interval. All negative fixtures are marked NOT ADMITTED.
+Failure evidence is preserved create-only; unknown ownership or forced cleanup
+is terminal, never a passing negative fixture and never an automatic repair.
+
+Unproved requirements:
+No syntax check, import, fixture, process launch, build, native/device/GPU query
+or test was performed for these sources. No runnable/admission claim is made.
+Actual console/helper topology, suspended-command spelling, nested Windows job
+membership/notifications, current session continuity, 200ms sample cost, bounded
+artifact growth, runtime caps and seal duration require the one admitted actual
+context batch. Physical allocation/fsync latency is not guaranteed by source.
+A0 and all C1/C2/native/device gates remain unpassed. Checkpoint live-set/source
+lifetimes, native writer enforcement, durable bulk growth, all rolling release
+proofs and partial-publication/rejection consumers are NOT established by these
+CPU supervisor fixtures and remain required before any retirement permission.
+Historical r4 remains unqualified and untouched; no old counter was reset.

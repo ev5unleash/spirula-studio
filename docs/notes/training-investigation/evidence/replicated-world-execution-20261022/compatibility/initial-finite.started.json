@@ -1,0 +1,1 @@
+{"utc":"2026-10-23T13:25:08.456409+00:00","state":"C0","action":"invocation_start","label":"initial-finite","spec":"<HOST_PATH>","spec_sha256":"d92b1db0483df8ec7718cbba1b9295b301b771aec858dd6a08d373caaedaf949","command":["<HOST_PATH>","image-strip-finite-check"],"environment":{},"preparation_repairs_used":3,"substantive_repairs_used":0,"budgets_reset":false}

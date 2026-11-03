@@ -1,0 +1,32 @@
+from pathlib import Path
+import json,math
+ROOT=Path(__file__).parent
+EXPECTED={'source_state_sha256':'5fe2f8d190c3cb5ce8a08541ae0262ce79a14ee7deee448aba9ce6dffef2bc54','source_config_sha256':'ce38fc8c449bbae7f7412989b0290cbf976bf5fbb6d232d66f7d2c4f78499d61','effective_config_sha256':'ce38fc8c449bbae7f7412989b0290cbf976bf5fbb6d232d66f7d2c4f78499d61','source_step':10000,'horizon':30000,'target_completed_step':10032,'planned_logical_updates':32,'input_index':847,'width':2880,'height':2880,'decoded_rgb_bytes':24883200,'decoded_rgb_sha256':'8a588ea44d007652ca5f92ce8a5f2d0c62f78544e8f903505b06ca488abd92bf'}
+report={'arms':{},'limits':['one non-counterbalanced three-arm screen','fixed-input diagnostic, not ordinary-sampler or quality qualification','block timing includes completion drains; complete wall includes setup/save','exact measured variants retained; prior trace timings are not controls']}
+for arm in ['native32','current-strip32','candidate-strip32']:
+    assert (ROOT/(arm+'-exit.txt')).read_text().strip()=='0'
+    rows=[json.loads(x) for x in (ROOT/arm/'image-strip-source-run.jsonl').read_text(encoding='utf-8').splitlines()]
+    scope=next(r for r in rows if r['type']=='image_strip_run_scope')
+    for k,v in EXPECTED.items():assert scope[k]==v,(arm,k,scope.get(k),v)
+    assert scope['authority']=='uuid:6fd345f7412111720f865c1655e51660'
+    assert scope['worker']==('' if arm=='native32' else 'uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9')
+    steps=[r for r in rows if r['type']=='image_strip_run_step']
+    assert [r['completed_step'] for r in steps]==list(range(10001,10033))
+    assert [r['logical_updates'] for r in steps]==list(range(1,33))
+    assert all(r['input_index']==847 and r['losses_finite'] and r['counts_valid'] and r['projected']>0 and r['intersections']>=0 for r in steps)
+    assert all(all(math.isfinite(v) for v in r['losses'].values()) for r in steps)
+    blocks=next(r['completion_blocks'] for r in rows if r['type']=='image_strip_completion_blocks')
+    assert blocks['completed_updates']==32 and blocks['warm_updates']==8
+    assert [(b['first_update'],b['last_update'],b['updates']) for b in blocks['blocks']]==[(9,20,12),(21,32,12)]
+    result=next(r for r in rows if r['type']=='image_strip_run_result')
+    assert result['accepted'] and result['completion_blocks_accepted'] and result['native_completed_step']==10032 and result['logical_updates']==32
+    ckpt=Path(result['final_full_checkpoint'])
+    assert ckpt.name=='step-000010032.ckpt' and (ckpt/'state.tar').is_file() and (ckpt/'config.json').is_file()
+    report['arms'][arm]={'scope':scope,'blocks':blocks,'ms_per_update':[b['seconds']/b['updates']*1000 for b in blocks['blocks']],'result':result,'macro_log2':[s['macro_log2'] for s in steps],'projected':[s['projected'] for s in steps],'intersections':[s['intersections'] for s in steps],'endpoint_file_bytes':{p.name:p.stat().st_size for p in [ckpt/'state.tar',ckpt/'config.json']}}
+a=report['arms'];report['actual_policy_equal']=a['native32']['macro_log2']==a['current-strip32']['macro_log2']==a['candidate-strip32']['macro_log2']
+report['current_vs_native_ratio']=[x/y for x,y in zip(a['current-strip32']['ms_per_update'],a['native32']['ms_per_update'])]
+report['candidate_vs_native_ratio']=[x/y for x,y in zip(a['candidate-strip32']['ms_per_update'],a['native32']['ms_per_update'])]
+report['candidate_vs_current_ratio']=[x/y for x,y in zip(a['candidate-strip32']['ms_per_update'],a['current-strip32']['ms_per_update'])]
+report['full_path_s']={k:v['result']['full_path_wall_s'] for k,v in a.items()}
+(ROOT/'assessment.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+print(json.dumps({'ms_per_update':{k:v['ms_per_update'] for k,v in a.items()},'actual_policy_equal':report['actual_policy_equal'],'policies':{k:v['macro_log2'] for k,v in a.items()},'candidate_vs_native_ratio':report['candidate_vs_native_ratio'],'candidate_vs_current_ratio':report['candidate_vs_current_ratio'],'full_path_s':report['full_path_s']},indent=2))

@@ -1,0 +1,252 @@
+"""Execute a fixed private campaign, one fresh run_native process per row. No retries."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+from run_native import HERE, WORK, identity
+
+SOURCE = Path('<HOST_PATH>')
+PROOF_BUDGET = {'gpu_processes': 0, 'full_updates': 0, 'checkpoint_publications': 0}
+
+
+def proof_row(label, checkpoint):
+    return {'label': label, 'checkpoint': str(checkpoint), 'output': str(HERE / (label + '.proof.json'))}
+
+
+def campaign_proofs(manifest, path):
+    arms = [r for r in manifest['sequence'] if r['arguments'][0] == 'image-strip-source-run'
+            and not r.get('negative_contract') and r.get('checkpoint_publications', 0) > 0]
+    rows = []
+    if arms:
+        rows.append(proof_row(path.stem + '-source-config-proof', SOURCE))
+        for arm in arms:
+            cp = Path(arm['output_directory']) / 'session' / ('step-%09d.ckpt' % (10000 + arm['expected_completed_updates']))
+            rows.append(proof_row(arm['label'] + '-checkpoint-config-proof', cp))
+        meta = manifest['auxiliary_cpu_config_proofs']
+        if not (meta['process_invocations'] == len(rows) and meta['source_configs'] == 1
+                and meta['checkpoint_configs'] == len(arms) and meta['execution_order'] == 'after_all_gpu_arms'
+                and meta['gpu_totals_included'] is False):
+            raise ValueError('Auxiliary CPU config proof accounting mismatch')
+    return rows
+
+
+def proof_command(row):
+    return [str(WORK / 'build_vulkan' / 'g1_native_proof.exe'), 'resume-config-proof',
+            '--resume', row['checkpoint'], '--output', row['output']]
+
+
+def fresh_proof(row):
+    for suffix in ('-spec.json', '.started.json', '.json', '.stdout.log', '.stderr.log', '.proof-bound.json'):
+        if (HERE / (row['label'] + suffix)).exists():
+            raise ValueError('Consumed auxiliary proof label: ' + row['label'])
+    if Path(row['output']).exists():
+        raise ValueError('Auxiliary proof output must be fresh: ' + row['output'])
+
+
+def run_config_proof(row, manifest_path, bound_path, helpers):
+    fresh_proof(row)
+    validate_bound(bound_path)
+    policy = load(manifest_path)
+    spec = dict(label=row['label'], state='native-resume-config-proof', command=proof_command(row),
+                environment={}, timeout_seconds=1200, log_cap_bytes=8 * 1024 * 1024,
+                preparation_repairs_used=policy['preparation_repairs_used'],
+                substantive_repairs_used=policy['substantive_repairs_used'], protect_source=True,
+                manifest_sha256=identity(manifest_path)['sha256'], bound_build=str(bound_path),
+                bound_build_sha256=identity(bound_path)['sha256'], campaign_helpers=helpers,
+                auxiliary_cpu_budget=PROOF_BUDGET, checkpoint_config_identity=identity(Path(row['checkpoint']) / 'config.json'))
+    spec_path = HERE / (row['label'] + '-spec.json')
+    spec_path.write_text(json.dumps(spec, indent=2) + '\n', encoding='utf-8')
+    result = subprocess.run([sys.executable, str(HERE / 'run_native.py'), str(spec_path)])
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    artifacts = [Path(row['output'])] + [HERE / (row['label'] + suffix)
+                 for suffix in ('-spec.json', '.started.json', '.json', '.stdout.log', '.stderr.log')]
+    with (HERE / (row['label'] + '.proof-bound.json')).open('x', encoding='utf-8') as stream:
+        json.dump({str(p): identity(p) for p in artifacts}, stream, indent=2)
+        stream.write('\n')
+    return verify_config_proof(row, manifest_path, bound_path, helpers)
+
+
+def resolve_helper_bindings(helpers, helper_archive=None):
+    """Resolve recorded content identities; archived code is evidence, never executed."""
+    bindings = {}
+    for name, expected in helpers.items():
+        if not name or Path(name).name != name or '/' in name or '\\' in name:
+            raise ValueError('Helper identity must name an exact basename')
+        current = HERE / name
+        chosen = current if current.is_file() and identity(current) == expected else None
+        if chosen is None and helper_archive is not None:
+            archived = Path(helper_archive) / name
+            if archived.is_file() and identity(archived) == expected:
+                chosen = archived
+        if chosen is None:
+            raise ValueError('Bound helper content unavailable or changed: ' + name)
+        bindings[name] = {'path': str(chosen.resolve()), 'identity': identity(chosen),
+                          'selection': 'current' if chosen == current else 'explicit_archive'}
+    return bindings
+
+
+def verify_config_proof(row, manifest_path, bound_path, helpers, helper_archive=None):
+    from inspect_native_checkpoint import verified_config_proof
+    validate_bound(bound_path)
+    spec_path = HERE / (row['label'] + '-spec.json')
+    spec = load(spec_path)
+    start = load(HERE / (row['label'] + '.started.json'))
+    receipt = load(HERE / (row['label'] + '.json'))
+    policy = load(manifest_path)
+    checks = [
+        start['spec_sha256'] == identity(spec_path)['sha256'],
+        spec['manifest_sha256'] == identity(manifest_path)['sha256'],
+        spec['bound_build'] == str(bound_path) and spec['bound_build_sha256'] == identity(bound_path)['sha256'],
+        spec['command'] == start['command'] == proof_command(row),
+        spec['environment'] == start['environment'] == {},
+        spec['auxiliary_cpu_budget'] == PROOF_BUDGET,
+        spec['protect_source'] is True and receipt['protected_source_unchanged'] is True,
+        spec['preparation_repairs_used'] == start['preparation_repairs_used'] == policy['preparation_repairs_used'],
+        spec['substantive_repairs_used'] == start['substantive_repairs_used'] == policy['substantive_repairs_used'],
+        spec['campaign_helpers'] == helpers,
+        spec['checkpoint_config_identity'] == identity(Path(row['checkpoint']) / 'config.json'),
+        spec['label'] == start['label'] == receipt['label'] == row['label'],
+        spec['state'] == start['state'] == receipt['state'] == 'native-resume-config-proof',
+        start['action'] == 'invocation_start' and receipt['action'] == 'invocation_result',
+        receipt['exit_code'] == 0 and receipt['timed_out'] is False and receipt['log_cap_exceeded'] is False,
+        receipt['log_reader_incomplete'] is False and not receipt['source_changes_during_run'],
+        spec['timeout_seconds'] == 1200 and spec['log_cap_bytes'] == receipt['log_cap_bytes'] == 8 * 1024 * 1024,
+        receipt['log_bytes'] <= receipt['log_cap_bytes'],
+    ]
+    if not all(checks):
+        raise ValueError('Invalid auxiliary native config proof binding/receipt: ' + row['label'])
+    helper_bindings = resolve_helper_bindings(helpers, helper_archive)
+    for key in ('stdout', 'stderr'):
+        if Path(receipt[key]).resolve() != (HERE / (row['label'] + '.' + key + '.log')).resolve():
+            raise ValueError('Proof log path mismatch')
+        if not Path(receipt[key]).is_file():
+            raise ValueError('Proof log missing')
+    artifacts = [Path(row['output'])] + [HERE / (row['label'] + suffix)
+                 for suffix in ('-spec.json', '.started.json', '.json', '.stdout.log', '.stderr.log')]
+    if load(HERE / (row['label'] + '.proof-bound.json')) != {str(p): identity(p) for p in artifacts}:
+        raise ValueError('Native config proof artifact binding changed')
+    proof = verified_config_proof(row['output'], Path(row['checkpoint']))
+    return {'label': row['label'], 'proof_path': row['output'], 'proof_identity': identity(Path(row['output'])),
+            'receipt': receipt, 'native_config_proof': proof, 'auxiliary_cpu_budget': PROOF_BUDGET,
+            'helper_bindings': helper_bindings}
+
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def validate_bound(path):
+    bound = load(path)
+    for name, expected in bound['native_source_files'].items():
+        actual = identity(WORK / name) if (WORK / name).is_file() else None
+        if actual != expected:
+            raise ValueError('Bound source changed: ' + name)
+    for name, expected in bound['binaries'].items():
+        if identity(WORK / 'build_vulkan' / name) != expected:
+            raise ValueError('Bound binary changed: ' + name)
+    return bound
+
+
+def validate_feature_contract(manifest):
+    name = manifest['contract_path']
+    if not isinstance(name, str) or Path(name).name != name or '/' in name or '\\' in name:
+        raise ValueError('Feature contract must name an exact private basename')
+    path = HERE / name
+    if identity(path) != manifest['contract_identity']:
+        raise ValueError('Frozen feature contract identity changed')
+    contract = load(path)
+    if not (manifest['wire_version'] == contract['wire_version'] == 15
+            and manifest['world_schema'] == contract['world_schema'] == 2):
+        raise ValueError('Current campaign requires wire15/world schema2')
+    return {'path': str(path), 'identity': identity(path)}
+
+
+def command(row):
+    return [str(WORK / 'build_vulkan' / row['executable']), *row['arguments']]
+
+
+def environment(manifest, row):
+    return {} if row.get('gpu') is False else {**manifest['common_environment'], **row.get('environment', {})}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('manifest')
+    p.add_argument('build_label')
+    args = p.parse_args()
+    path = HERE / args.manifest
+    manifest = load(path)
+    bound_path = HERE / (args.build_label + '.bound.json')
+    validate_bound(bound_path)
+    validate_feature_contract(manifest)
+    manifest_hash = identity(path)['sha256']
+    helpers = {name: identity(HERE / name) for name in ('execute_world_campaign.py', 'evaluate_world_campaign.py', 'run_native.py', 'inspect_native_checkpoint.py')}
+    proofs = campaign_proofs(manifest, path)
+    for proof in proofs:
+        fresh_proof(proof)
+    # Preflight the ENTIRE submission before consuming its first label.
+    for row in manifest['sequence']:
+        for suffix in ('-spec.json', '.started.json', '.json'):
+            if (HERE / (row['label'] + suffix)).exists():
+                raise ValueError('Already consumed label: ' + row['label'])
+        if Path(row['output_directory']).exists():
+            raise ValueError('Output must be fresh: ' + row['output_directory'])
+    for row in manifest['sequence']:
+        validate_bound(bound_path)
+        if identity(path)['sha256'] != manifest_hash or any(identity(HERE / name) != expected for name, expected in helpers.items()):
+            raise ValueError('Submission/helper changed during campaign')
+        expected = row.get('expected_exit_code', 0)
+        negative = row.get('negative_contract')
+        if expected != 0:
+            arguments = row['arguments']
+            same_gpu = (arguments[0] == 'image-strip-source-run'
+                        and '--device' in arguments and '--worker-device' in arguments
+                        and arguments[arguments.index('--device') + 1] == arguments[arguments.index('--worker-device') + 1])
+            if not (negative and same_gpu and expected == negative['exit_code'] == 1):
+                raise ValueError('Unsupported exit contract')
+        control_artifacts = {}
+        control = row.get('fresh_native_control')
+        if control:
+            control_receipt = load(HERE / (control['label'] + '.json'))
+            if control_receipt['exit_code'] != 0 or control_receipt['protected_source_unchanged'] is not True:
+                raise ValueError('Fresh native control did not pass')
+            metadata = Path(control['metadata'])
+            control_artifacts = {str(p): identity(p) for p in (metadata, metadata.with_suffix('.bin'))}
+            actual = load(metadata)
+            if actual['completed_updates'] != 1 or actual['accepted_updates'] != 1 or actual['map_sha256'] != control_artifacts[str(metadata.with_suffix('.bin'))]['sha256']:
+                raise ValueError('Fresh native control map contract failed')
+        spec = dict(label=row['label'], state=row['stage'], command=command(row), environment=environment(manifest, row),
+                    timeout_seconds=1200, log_cap_bytes=row['log_cap_bytes'], preparation_repairs_used=manifest['preparation_repairs_used'], substantive_repairs_used=manifest['substantive_repairs_used'],
+                    protect_source=True, manifest_sha256=manifest_hash, bound_build=str(bound_path), bound_build_sha256=identity(bound_path)['sha256'],
+                    campaign_helpers=helpers, negative_contract=negative, fresh_native_control_artifacts=control_artifacts,
+                    disk_admission=[{'path':'<HOST_PATH>', 'planned_growth_bytes':8589934592, 'reserve_bytes':10737418240},
+                                    {'path':'<HOST_PATH>', 'planned_growth_bytes':154618822656, 'reserve_bytes':10737418240}])
+        spec_path = HERE / (row['label'] + '-spec.json')
+        spec_path.write_text(json.dumps(spec, indent=2) + '\n', encoding='utf-8')
+        result = subprocess.run([sys.executable, str(HERE / 'run_native.py'), str(spec_path)])
+        if result.returncode != expected:
+            raise SystemExit(result.returncode or 'Unexpected successful exit')
+        receipt = load(HERE / (row['label'] + '.json'))
+        if receipt['exit_code'] != expected or receipt['timed_out'] or receipt['log_cap_exceeded'] or receipt['log_reader_incomplete'] or receipt['protected_source_unchanged'] is not True:
+            raise ValueError('Invalid run receipt: ' + row['label'])
+        output = Path(row['output_directory'])
+        if negative:
+            if output.exists() or negative['stderr_required'] not in Path(receipt['stderr']).read_text(encoding='utf-8', errors='replace'):
+                raise ValueError('Same-GPU refusal did not match pre-session contract')
+        elif row.get('gpu') is not False:
+            if not output.is_dir():
+                raise ValueError('Missing output')
+            files = [f for f in output.rglob('*') if f.is_file()]
+            if sum(f.stat().st_size for f in files) > row['output_cap_bytes'] or sum(f.name == 'state.tar' for f in files) != row['checkpoint_publications']:
+                raise ValueError('Output/checkpoint cap contract violated')
+        print('Completed ' + row['label'], flush=True)
+    # The complete GPU packet has finished. Never put CPU proof work between arms.
+    for proof in proofs:
+        run_config_proof(proof, path, bound_path, helpers)
+        print('Completed auxiliary CPU proof ' + proof['label'], flush=True)
+
+
+if __name__ == '__main__':
+    main()

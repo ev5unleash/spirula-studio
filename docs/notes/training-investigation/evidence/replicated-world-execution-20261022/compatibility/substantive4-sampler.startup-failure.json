@@ -1,0 +1,1 @@
+{"label":"substantive4-sampler","classification":"preparation","ordinal":5,"failure":"CreateProcess WinError2: cmake is not on the parent process PATH.","native_process_started":false,"optimizer_updates":0,"remedy":"Use CMAKE_COMMAND absolute path from the successful build CMakeCache.txt.","source_or_gate_changes":false}

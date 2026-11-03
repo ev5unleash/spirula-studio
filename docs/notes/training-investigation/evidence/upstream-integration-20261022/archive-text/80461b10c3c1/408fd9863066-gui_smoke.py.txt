@@ -1,0 +1,679 @@
+"""Capture a fresh Spirula window; mechanical evidence only, not a visual pass.
+
+Windows / Python 3.14 / standard library only. No arguments are passed to Spirula.
+The source-reviewed NO_AUTO_FETCH policy is not a firewall or a network monitor.
+Only the launched window may be restored, fitted to its work area, and activated;
+the previous foreground may be restored without moving any foreign window.
+"""
+
+import argparse
+import ctypes
+from ctypes import wintypes
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+import zlib
+
+
+POLICY_REVIEW = {
+    "GuiMain.cpp:151-159": "set_no_auto_fetch() precedes GUI startup and sets SS_NO_AUTO_FETCH=1.",
+    "nn/io/Fetch.cpp:108-120": "ensure_file checks env_on(NO_AUTO_FETCH) before invoking curl.",
+    "gui/ModelCache.cpp:242-267": "Explicit FileDownload starts enforce license consent; they do not consult NO_AUTO_FETCH.",
+    "gui/GuiApp.cpp:1889-1928,3572-3575,3937-3939,4457-4475": "Downloads require an initiated batch, an existing download, or an explicit UI action/consent.",
+    "app/AppPaths.cpp:47-72": "Windows config/cache roots come from APPDATA and LOCALAPPDATA.",
+    "scope": "Fresh isolated state, no dataset/checkpoint arguments or in-app input. Only own-window restore/fit/activation, conditional prior-foreground restoration, and WM_CLOSE. No network-deny, model-loading, or visual-correctness assertion.",
+}
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def png_rgb(width, height, bgra):
+    row_size = width * 3
+    raw = bytearray((row_size + 1) * height)
+    for y in range(height):
+        source = bgra[y * width * 4:(y + 1) * width * 4]
+        start = y * (row_size + 1) + 1
+        end = start + row_size
+        raw[start:end:3] = source[2::4]
+        raw[start + 1:end:3] = source[1::4]
+        raw[start + 2:end:3] = source[0::4]
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+class BitmapHeader(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BitmapInfo(ctypes.Structure):
+    _fields_ = [("bmiHeader", BitmapHeader), ("bmiColors", wintypes.DWORD * 1)]
+
+
+class MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+class WindowApi:
+    def __init__(self):
+        self.user = ctypes.WinDLL("user32", use_last_error=True)
+        self.gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.enum_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        specifications = [
+            (self.user, "EnumWindows", [self.enum_callback, wintypes.LPARAM], wintypes.BOOL),
+            (self.user, "GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+            (self.user, "IsWindow", [wintypes.HWND], wintypes.BOOL),
+            (self.user, "IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
+            (self.user, "IsIconic", [wintypes.HWND], wintypes.BOOL),
+            (self.user, "GetClientRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+            (self.user, "GetWindowRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+            (self.user, "GetWindowTextLengthW", [wintypes.HWND], ctypes.c_int),
+            (self.user, "GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            (self.user, "GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            (self.user, "GetDC", [wintypes.HWND], wintypes.HDC),
+            (self.user, "ReleaseDC", [wintypes.HWND, wintypes.HDC], ctypes.c_int),
+            (self.user, "PrintWindow", [wintypes.HWND, wintypes.HDC, wintypes.UINT], wintypes.BOOL),
+            (self.user, "PostMessageW", [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM], wintypes.BOOL),
+            (self.user, "SendMessageTimeoutW", [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)], ctypes.c_ssize_t),
+            (self.user, "GetForegroundWindow", [], wintypes.HWND),
+            (self.user, "SetForegroundWindow", [wintypes.HWND], wintypes.BOOL),
+            (self.user, "ShowWindowAsync", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+            (self.user, "SetWindowPos", [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.BOOL),
+            (self.user, "ClientToScreen", [wintypes.HWND, ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+            (self.user, "GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+            (self.user, "GetWindow", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+            (self.user, "MonitorFromWindow", [wintypes.HWND, wintypes.DWORD], wintypes.HANDLE),
+            (self.user, "GetMonitorInfoW", [wintypes.HANDLE, ctypes.POINTER(MonitorInfo)], wintypes.BOOL),
+            (self.user, "GetThreadDpiAwarenessContext", [], ctypes.c_void_p),
+            (self.user, "GetAwarenessFromDpiAwarenessContext", [ctypes.c_void_p], ctypes.c_int),
+            (self.user, "GetWindowLongPtrW", [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t),
+            (self.user, "GetWindowRgn", [wintypes.HWND, wintypes.HANDLE], ctypes.c_int),
+            (self.user, "OpenInputDesktop", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+            (self.user, "CloseDesktop", [wintypes.HANDLE], wintypes.BOOL),
+            (self.user, "GetThreadDesktop", [wintypes.DWORD], wintypes.HANDLE),
+            (self.user, "GetUserObjectInformationW", [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+            (self.kernel, "GetCurrentThreadId", [], wintypes.DWORD),
+            (self.gdi, "CreateRectRgn", [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], wintypes.HANDLE),
+            (self.gdi, "CreateCompatibleDC", [wintypes.HDC], wintypes.HDC),
+            (self.gdi, "CreateDIBSection", [wintypes.HDC, ctypes.POINTER(BitmapInfo), wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD], wintypes.HANDLE),
+            (self.gdi, "SelectObject", [wintypes.HDC, wintypes.HANDLE], wintypes.HANDLE),
+            (self.gdi, "DeleteObject", [wintypes.HANDLE], wintypes.BOOL),
+            (self.gdi, "DeleteDC", [wintypes.HDC], wintypes.BOOL),
+            (self.gdi, "GdiFlush", [], wintypes.BOOL),
+            (self.gdi, "BitBlt", [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD], wintypes.BOOL),
+        ]
+        for dll, name, arguments, result in specifications:
+            function = getattr(dll, name)
+            function.argtypes = arguments
+            function.restype = result
+        self.prior_foreground = self.user.GetForegroundWindow()
+        self.dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+        self.dwm.DwmFlush.argtypes = []
+        self.dwm.DwmFlush.restype = wintypes.LONG
+
+    def dpi_awareness(self):
+        function = getattr(self.user, "SetProcessDpiAwarenessContext", None)
+        if function is not None:
+            function.argtypes = [ctypes.c_void_p]
+            function.restype = wintypes.BOOL
+            if function(ctypes.c_void_p(-4)):
+                return "per-monitor-v2"
+        function = self.user.SetProcessDPIAware
+        function.argtypes = []
+        function.restype = wintypes.BOOL
+        return "system-aware" if function() else "unchanged (request refused or already configured)"
+
+    def owned(self, hwnd, pid):
+        if not hwnd or not self.user.IsWindow(hwnd):
+            return False
+        owner = wintypes.DWORD()
+        self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        return owner.value == pid
+
+    def require_owned(self, hwnd, pid):
+        if not self.owned(hwnd, pid):
+            raise RuntimeError("Window is no longer owned by the launched process")
+
+    def windows(self, pid):
+        found = []
+
+        @self.enum_callback
+        def collect(hwnd, unused):
+            if not self.owned(hwnd, pid) or not self.user.IsWindowVisible(hwnd):
+                return True
+            if self.user.IsIconic(hwnd):
+                return True
+            client = wintypes.RECT()
+            outer = wintypes.RECT()
+            if not self.user.GetClientRect(hwnd, ctypes.byref(client)):
+                return True
+            if not self.user.GetWindowRect(hwnd, ctypes.byref(outer)):
+                return True
+            width, height = client.right - client.left, client.bottom - client.top
+            if width <= 0 or height <= 0:
+                return True
+            title = ctypes.create_unicode_buffer(self.user.GetWindowTextLengthW(hwnd) + 1)
+            self.user.GetWindowTextW(hwnd, title, len(title))
+            name = ctypes.create_unicode_buffer(256)
+            self.user.GetClassNameW(hwnd, name, len(name))
+            found.append({"hwnd": int(hwnd), "pid": pid, "title": title.value,
+                          "class": name.value, "client_size": [width, height],
+                          "window_rect": [outer.left, outer.top, outer.right, outer.bottom]})
+            return True
+
+        if not self.user.EnumWindows(collect, 0):
+            raise RuntimeError("EnumWindows failed: " + str(ctypes.get_last_error()))
+        found.sort(key=lambda window: window["client_size"][0] * window["client_size"][1], reverse=True)
+        return found
+
+    def responsive(self, hwnd, pid):
+        self.require_owned(hwnd, pid)
+        returned = ctypes.c_size_t()
+        return bool(self.user.SendMessageTimeoutW(hwnd, 0, 0, 0, 0x23, 2000, ctypes.byref(returned)))
+
+    def work_area(self, hwnd):
+        monitor = self.user.MonitorFromWindow(hwnd, 2)
+        information = MonitorInfo()
+        information.cbSize = ctypes.sizeof(information)
+        if not monitor or not self.user.GetMonitorInfoW(monitor, ctypes.byref(information)):
+            raise RuntimeError("Cannot establish owned-window monitor work area")
+        work = information.rcWork
+        return [work.left, work.top, work.right, work.bottom]
+
+    def prepare_onscreen(self, hwnd, pid, cancelled):
+        self.require_owned(hwnd, pid)
+        if cancelled.is_set():
+            raise RuntimeError("Capture cancelled before window preparation")
+        self.user.ShowWindowAsync(hwnd, 9)  # SW_RESTORE, only our HWND.
+        work = self.work_area(hwnd)
+        rectangle = wintypes.RECT()
+        if not self.user.GetWindowRect(hwnd, ctypes.byref(rectangle)):
+            raise RuntimeError("Cannot inspect owned window before fitting work area")
+        width = min(rectangle.right - rectangle.left, work[2] - work[0])
+        height = min(rectangle.bottom - rectangle.top, work[3] - work[1])
+        if width <= 16 or height <= 16:
+            raise RuntimeError("Monitor work area cannot contain a useful client capture")
+        x = max(work[0], min(rectangle.left, work[2] - width))
+        y = max(work[1], min(rectangle.top, work[3] - height))
+        moved = [x, y, x + width, y + height] != [
+            rectangle.left, rectangle.top, rectangle.right, rectangle.bottom]
+        if moved:
+            self.require_owned(hwnd, pid)
+            if not self.user.SetWindowPos(hwnd, None, x, y, width, height, 0x4014):
+                raise RuntimeError("Could not fit own window into work area")
+        self.require_owned(hwnd, pid)
+        activation_requested = bool(self.user.SetForegroundWindow(hwnd))
+        deadline = time.monotonic() + 2.0
+        last_error = None
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            try:
+                self.onscreen_guard(hwnd, pid, cancelled)
+                if self.dwm.DwmFlush() < 0:
+                    raise RuntimeError("DwmFlush failed")
+                return {"own_window_fitted": moved, "activation_request_returned": activation_requested}
+            except RuntimeError as error:
+                last_error = str(error)
+                time.sleep(0.05)
+        raise RuntimeError("Cannot prove safe onscreen capture: " + str(last_error))
+
+    def input_desktop_guard(self, hwnd):
+        desktop = self.user.OpenInputDesktop(0, False, 0x1)  # DESKTOP_READOBJECTS only.
+        if not desktop:
+            raise RuntimeError("Interactive input desktop is unavailable: " + str(ctypes.get_last_error()))
+
+        def desktop_name(handle):
+            name = ctypes.create_unicode_buffer(256)
+            required = wintypes.DWORD()
+            if not handle or not self.user.GetUserObjectInformationW(
+                    handle, 2, name, ctypes.sizeof(name), ctypes.byref(required)):
+                raise RuntimeError("Cannot establish window/helper/input desktop identity")
+            return name.value
+
+        try:
+            thread = self.user.GetWindowThreadProcessId(hwnd, None)
+            names = [desktop_name(desktop),
+                     desktop_name(self.user.GetThreadDesktop(thread)),
+                     desktop_name(self.user.GetThreadDesktop(self.kernel.GetCurrentThreadId()))]
+            if not names[0] or names[1:] != [names[0], names[0]]:
+                raise RuntimeError("Owned window and capture thread are not on the interactive input desktop")
+            return {"input_desktop": names[0], "window_and_helper_on_input_desktop": True}
+        finally:
+            self.user.CloseDesktop(desktop)
+
+    def onscreen_guard(self, hwnd, pid, cancelled):
+        self.require_owned(hwnd, pid)
+        if cancelled.is_set():
+            raise RuntimeError("Capture cancelled")
+        if self.user.GetAncestor(hwnd, 2) != hwnd:
+            raise RuntimeError("Capture HWND is not a top-level window")
+        foreground = self.user.GetForegroundWindow()
+        desktop = self.input_desktop_guard(hwnd)
+        if not self.user.IsWindowVisible(hwnd) or self.user.IsIconic(hwnd):
+            raise RuntimeError("Owned window is hidden or minimized")
+        awareness = self.user.GetAwarenessFromDpiAwarenessContext(
+            self.user.GetThreadDpiAwarenessContext())
+        if awareness != 2:
+            raise RuntimeError("Cannot prove physical-pixel coordinates without per-monitor DPI awareness")
+        ctypes.set_last_error(0)
+        style = self.user.GetWindowLongPtrW(hwnd, -20)
+        if not style and ctypes.get_last_error():
+            raise RuntimeError("Cannot establish owned-window opacity style")
+        if style & (0x80000 | 0x20):
+            raise RuntimeError("Layered or transparent owned window is not safe for desktop crop")
+        region = self.gdi.CreateRectRgn(0, 0, 0, 0)
+        if not region:
+            raise RuntimeError("Cannot inspect owned-window shape")
+        try:
+            if self.user.GetWindowRgn(hwnd, region) != 0:
+                raise RuntimeError("Custom-shaped owned window is not safe for rectangular desktop crop")
+        finally:
+            self.gdi.DeleteObject(region)
+        rectangle = wintypes.RECT()
+        if not self.user.GetClientRect(hwnd, ctypes.byref(rectangle)):
+            raise RuntimeError("Cannot inspect owned client rectangle")
+        origin = wintypes.POINT(rectangle.left, rectangle.top)
+        corner = wintypes.POINT(rectangle.right, rectangle.bottom)
+        if (not self.user.ClientToScreen(hwnd, ctypes.byref(origin)) or
+                not self.user.ClientToScreen(hwnd, ctypes.byref(corner))):
+            raise RuntimeError("Cannot map owned client to screen coordinates")
+        # Exclude client-edge rounding and all non-client decorations.
+        inset = 8
+        crop = [origin.x + inset, origin.y + inset, corner.x - inset, corner.y - inset]
+        if crop[2] <= crop[0] or crop[3] <= crop[1]:
+            raise RuntimeError("Owned client is too small for privacy-inset capture")
+        work = self.work_area(hwnd)
+        if not (work[0] <= origin.x < corner.x <= work[2] and
+                work[1] <= origin.y < corner.y <= work[3]):
+            raise RuntimeError("Entire owned client is not contained in one monitor work area")
+        # Reject every visible top-level rectangle above ours, including transparent
+        # or same-PID overlays. No foreign titles or pixels are collected.
+        above = self.user.GetWindow(hwnd, 3)  # GW_HWNDPREV.
+        visited = set()
+        count = 0
+        above_rectangles = []
+        while above:
+            if above in visited:
+                raise RuntimeError("Unstable window z-order")
+            visited.add(above)
+            if self.user.IsWindowVisible(above) and not self.user.IsIconic(above):
+                other = wintypes.RECT()
+                if not self.user.GetWindowRect(above, ctypes.byref(other)):
+                    raise RuntimeError("Cannot establish rectangle of a window above ours")
+                count += 1
+                above_rectangles.append({"hwnd": int(above),
+                                         "rect": [other.left, other.top, other.right, other.bottom]})
+                if (other.left < crop[2] and other.right > crop[0] and
+                        other.top < crop[3] and other.bottom > crop[1]):
+                    raise RuntimeError("A visible window above ours intersects the proposed client crop")
+            above = self.user.GetWindow(above, 3)
+        if self.user.GetForegroundWindow() != foreground:
+            raise RuntimeError("Foreground changed during privacy guard")
+        if self.input_desktop_guard(hwnd) != desktop:
+            raise RuntimeError("Input desktop changed during privacy guard")
+        self.require_owned(hwnd, pid)
+        return {"client_screen_rect": [origin.x, origin.y, corner.x, corner.y],
+                "captured_screen_rect": crop, "client_inset_pixels": inset,
+                "monitor_work_area": work, "visible_rectangles_above_checked": count,
+                "foreground_is_exact_owned_hwnd": foreground == hwnd,
+                "foreground_hwnd": int(foreground) if foreground else None,
+                "privacy_basis": "Independent exhaustive above-window rectangle exclusion; foreground match is not required",
+                "above_window_rectangles": above_rectangles, "interactive_desktop": desktop,
+                "overlapping_rectangles_above": 0,
+                "per_monitor_dpi_aware": True, "non_layered_non_transparent": True,
+                "custom_shape": False}
+
+    def restore_foreground(self, hwnd, pid):
+        prior = self.prior_foreground
+        current = self.user.GetForegroundWindow()
+        if (prior and self.user.IsWindow(prior) and not self.owned(prior, pid)
+                and (current == hwnd or not current)):
+            return {"attempted": True, "restored": bool(self.user.SetForegroundWindow(prior))}
+        return {"attempted": False, "reason": "Prior HWND unavailable, already restored, or user selected another window"}
+
+    def capture(self, hwnd, pid, method, cancelled):
+        self.require_owned(hwnd, pid)
+        guarded = method == "onscreen-client"
+        preparation = self.prepare_onscreen(hwnd, pid, cancelled) if guarded else None
+        before = self.onscreen_guard(hwnd, pid, cancelled) if guarded else None
+        rectangle = wintypes.RECT()
+        if not self.user.GetClientRect(hwnd, ctypes.byref(rectangle)):
+            raise RuntimeError("GetClientRect failed")
+        width, height = rectangle.right - rectangle.left, rectangle.bottom - rectangle.top
+        if guarded:
+            crop = before["captured_screen_rect"]
+            width, height = crop[2] - crop[0], crop[3] - crop[1]
+        if width <= 0 or height <= 0:
+            raise RuntimeError("Owned client has no drawable area")
+        source_hwnd = None if guarded else hwnd
+        source = memory = bitmap = previous = None
+        try:
+            source = self.user.GetDC(source_hwnd)
+            if not source:
+                raise RuntimeError("Cannot obtain capture source DC")
+            self.require_owned(hwnd, pid)
+            memory = self.gdi.CreateCompatibleDC(source)
+            if not memory:
+                raise RuntimeError("CreateCompatibleDC failed")
+            information = BitmapInfo()
+            information.bmiHeader.biSize = ctypes.sizeof(BitmapHeader)
+            information.bmiHeader.biWidth = width
+            information.bmiHeader.biHeight = -height
+            information.bmiHeader.biPlanes = 1
+            information.bmiHeader.biBitCount = 32
+            information.bmiHeader.biCompression = 0
+            bits = ctypes.c_void_p()
+            bitmap = self.gdi.CreateDIBSection(memory, ctypes.byref(information), 0, ctypes.byref(bits), None, 0)
+            if not bitmap or not bits.value:
+                raise RuntimeError("CreateDIBSection failed")
+            previous = self.gdi.SelectObject(memory, bitmap)
+            if not previous or previous == ctypes.c_void_p(-1).value:
+                previous = None
+                raise RuntimeError("SelectObject failed")
+            self.require_owned(hwnd, pid)
+            if method == "printwindow":
+                ok = self.user.PrintWindow(hwnd, memory, 0x3)  # client-only, full content
+            elif method == "bitblt":
+                ok = self.gdi.BitBlt(memory, 0, 0, width, height, source, 0, 0, 0x00CC0020)
+            elif guarded:
+                immediate = self.onscreen_guard(hwnd, pid, cancelled)
+                if immediate != before:
+                    raise RuntimeError("Owned client geometry or z-order changed before BitBlt")
+                ok = self.gdi.BitBlt(memory, 0, 0, width, height, source,
+                                     crop[0], crop[1], 0x00CC0020)
+            else:
+                raise ValueError("Unknown capture method")
+            if not ok:
+                raise RuntimeError(method + " returned FALSE; last_error=" + str(ctypes.get_last_error()))
+            self.require_owned(hwnd, pid)
+            if not self.gdi.GdiFlush():
+                raise RuntimeError("GdiFlush failed before reading captured pixels")
+            after = self.onscreen_guard(hwnd, pid, cancelled) if guarded else None
+            if guarded and after != before:
+                ctypes.memset(bits, 0, width * height * 4)
+                raise RuntimeError("Discarded capture: geometry or z-order changed across BitBlt")
+            pixels = ctypes.string_at(bits, width * height * 4)
+            details = {"method": method, "client_size": [width, height],
+                       "source": "desktop DC cropped strictly to guarded owned client inset" if guarded
+                                 else "GetDC(owned HWND), no desktop DC"}
+            if guarded:
+                details.update({"preparation": preparation, "privacy_before": before,
+                                "privacy_after": after,
+                                "privacy_limit": "Interactive desktop, geometry and every visible-above rectangle checked immediately before/after; foreground mismatch is recorded, not an occlusion bypass. Desktop capture is not atomic with window-manager changes."})
+            return png_rgb(width, height, pixels), details
+        finally:
+            if previous and memory:
+                self.gdi.SelectObject(memory, previous)
+            if bitmap:
+                self.gdi.DeleteObject(bitmap)
+            if memory:
+                self.gdi.DeleteDC(memory)
+            if source:
+                self.user.ReleaseDC(source_hwnd, source)
+
+
+def isolated_environment(scratch):
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith(("SS_", "SSPLAT_"))}
+    locations = {
+        "APPDATA": "appdata", "LOCALAPPDATA": "localappdata",
+        "HOME": "home", "USERPROFILE": "userprofile",
+        "XDG_CONFIG_HOME": "xdg-config", "XDG_CACHE_HOME": "xdg-cache",
+        "XDG_DATA_HOME": "xdg-data", "XDG_STATE_HOME": "xdg-state",
+        "XDG_RUNTIME_DIR": "xdg-runtime", "TMP": "tmp", "TEMP": "tmp", "TMPDIR": "tmp",
+    }
+    for key, leaf in locations.items():
+        directory = scratch / leaf
+        directory.mkdir(exist_ok=True)
+        environment[key] = str(directory)
+    drive, tail = os.path.splitdrive(environment["USERPROFILE"])
+    environment["HOMEDRIVE"], environment["HOMEPATH"] = drive, tail
+    environment["SS_NO_AUTO_FETCH"] = "1"
+    cwd = scratch / "cwd"
+    cwd.mkdir()
+    return environment, cwd, {key: environment[key] for key in locations}
+
+
+def retain_logs_and_inventory(scratch, evidence):
+    inventory = []
+    for directory, children, files in os.walk(scratch, followlinks=False):
+        children[:] = [name for name in children
+                       if not (Path(directory) / name).is_symlink()
+                       and not (Path(directory) / name).is_junction()]
+        for name in files:
+            path = Path(directory) / name
+            if path.is_symlink():
+                continue
+            relative = path.relative_to(scratch)
+            inventory.append({"path": str(relative), "bytes": path.stat().st_size})
+            if path.suffix.lower() == ".log":
+                destination = evidence / "application-logs" / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, destination)
+    return inventory
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--spirula", required=True, help="Exact absolute path of the GUI executable")
+    parser.add_argument("--evidence-root", type=Path,
+                        default=Path(__file__).absolute().parent / "gui-smoke-evidence")
+    parser.add_argument("--window-timeout", type=float, default=60.0)
+    parser.add_argument("--settle-seconds", type=float, default=4.0)
+    parser.add_argument("--capture-timeout", type=float, default=8.0)
+    parser.add_argument("--close-timeout", type=float, default=20.0)
+    arguments = parser.parse_args()
+    if os.name != "nt":
+        parser.error("This helper requires Windows")
+    executable = Path(arguments.spirula)
+    if not executable.is_absolute() or not executable.is_file():
+        parser.error("--spirula must name an existing absolute executable path")
+    timeouts = (arguments.window_timeout, arguments.capture_timeout, arguments.close_timeout)
+    if (any(not math.isfinite(value) or value <= 0 for value in timeouts)
+            or not math.isfinite(arguments.settle_seconds) or arguments.settle_seconds < 0):
+        parser.error("Timeouts must be finite and positive; settle-seconds finite and nonnegative")
+    identifier = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
+    evidence = arguments.evidence_root.absolute() / identifier
+    evidence.mkdir(parents=True, exist_ok=False)
+    scratch = evidence / "isolated-scratch"
+    scratch.mkdir()
+    result = {"started_utc": utc_now(), "status": "not_completed", "argv": [str(executable)],
+              "evidence_dir": str(evidence), "policy_review": POLICY_REVIEW,
+              "visual_verification": "UNPERFORMED: parent must inspect PNGs; bytes/file size do not establish a semantic or visual pass.",
+              "network_observation": "Not performed. Source policy is not a network sandbox.",
+              "errors": [], "captures": [], "capture_errors": [], "forced_kill": False,
+              "scratch_removed": False, "wm_close_posted": False}
+    process = None
+    api = None
+    hwnd = None
+    capture_threads = []
+    process_log = None
+
+    def log(event, **fields):
+        with (evidence / "helper.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"utc": utc_now(), "event": event, **fields}, ensure_ascii=False) + "\n")
+
+    try:
+        environment, cwd, isolated_paths = isolated_environment(scratch)
+        result["isolated_environment_paths"] = isolated_paths
+        result["cleared_inherited_variables"] = sorted(key for key in os.environ
+                                                       if key.upper().startswith(("SS_", "SSPLAT_")))
+        result["cwd"] = str(cwd)
+        result["SS_NO_AUTO_FETCH"] = environment["SS_NO_AUTO_FETCH"]
+        api = WindowApi()
+        result["helper_dpi_awareness"] = api.dpi_awareness()
+        process_log = (evidence / "process.log").open("wb", buffering=0)
+        process = subprocess.Popen([str(executable)], cwd=str(cwd), env=environment,
+                                   stdin=subprocess.DEVNULL, stdout=process_log,
+                                   stderr=subprocess.STDOUT, shell=False, close_fds=True)
+        result["pid"] = process.pid
+        log("launched", pid=process.pid, argv=[str(executable)])
+        deadline = time.monotonic() + arguments.window_timeout
+        while True:
+            if process.poll() is not None:
+                raise RuntimeError("Launched process exited before a visible owned window: " + str(process.returncode))
+            candidates = api.windows(process.pid)
+            if candidates:
+                result["observed_owned_windows"] = candidates
+                hwnd = candidates[0]["hwnd"]
+                result["selected_window"] = candidates[0]
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("No visible, non-minimized window owned by launched PID before deadline")
+            time.sleep(0.1)
+        log("visible_owned_window", **result["selected_window"])
+        deadline = time.monotonic() + arguments.settle_seconds
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError("Launched process exited during settling: " + str(process.returncode))
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        result["wm_null_responsive"] = api.responsive(hwnd, process.pid)
+        if not result["wm_null_responsive"]:
+            result["errors"].append("Owned window did not answer bounded WM_NULL")
+        # Own-DC captures may be blank for OpenGL. Keep them as evidence, then
+        # try the strictly guarded onscreen client inset for manual inspection.
+        for method in ("printwindow", "bitblt", "onscreen-client"):
+            if process.poll() is not None:
+                raise RuntimeError("Launched process exited before capture completed")
+            delivery = queue.SimpleQueue()
+            capture_cancelled = threading.Event()
+
+            def capture_worker(chosen=method, target=delivery, cancelled=capture_cancelled):
+                try:
+                    png, details = api.capture(hwnd, process.pid, chosen, cancelled)
+                    target.put((True, png, details))
+                except BaseException:
+                    target.put((False, None, traceback.format_exc()))
+
+            thread = threading.Thread(target=capture_worker, daemon=True, name="capture-" + method)
+            capture_threads.append(thread)
+            thread.start()
+            thread.join(arguments.capture_timeout)
+            if thread.is_alive():
+                capture_cancelled.set()
+                message = method + " capture/encoding exceeded its bounded deadline"
+                result["capture_errors"].append(message)
+                result["errors"].append(message)
+                log("capture_timeout", method=method)
+                continue
+            ok, png, details = delivery.get_nowait()
+            if not ok:
+                result["capture_errors"].append({"method": method, "error": details})
+                if method == "onscreen-client":
+                    result["errors"].append("Guarded onscreen client capture failed; own-DC evidence alone is insufficient")
+                log("capture_failed", method=method, error=details)
+                continue
+            output = evidence / ("client-" + method + ".png")
+            output.write_bytes(png)
+            entry = {**details, "file": str(output), "bytes": len(png),
+                     "sha256": hashlib.sha256(png).hexdigest()}
+            result["captures"].append(entry)
+            log("capture_retained", **entry)
+        if not any(entry["method"] == "onscreen-client" for entry in result["captures"]):
+            result["errors"].append("No guarded onscreen client PNG retained; visual verification remains unavailable")
+    except BaseException:
+        error = traceback.format_exc()
+        result["errors"].append(error)
+        log("exception", error=error)
+    finally:
+        if api is not None and process is not None:
+            try:
+                result["foreground_restore"] = api.restore_foreground(hwnd, process.pid)
+            except BaseException:
+                result["errors"].append("Foreground restore error:\n" + traceback.format_exc())
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    if api is not None:
+                        if hwnd is None or not api.owned(hwnd, process.pid):
+                            remaining = api.windows(process.pid)
+                            hwnd = remaining[0]["hwnd"] if remaining else None
+                        if hwnd is not None:
+                            api.require_owned(hwnd, process.pid)
+                            result["wm_close_posted"] = bool(api.user.PostMessageW(hwnd, 0x0010, 0, 0))
+                            log("wm_close", hwnd=hwnd, pid=process.pid, posted=result["wm_close_posted"])
+                    if not result["wm_close_posted"]:
+                        result["errors"].append("Could not post WM_CLOSE to a live owned window")
+                    try:
+                        process.wait(timeout=arguments.close_timeout)
+                    except subprocess.TimeoutExpired:
+                        result["errors"].append("Launched process did not exit within graceful-close deadline")
+                else:
+                    result["errors"].append("Launched process exited before helper requested graceful close")
+            except BaseException:
+                result["errors"].append("Graceful-close error:\n" + traceback.format_exc())
+            finally:
+                if process.poll() is None:
+                    result["forced_kill"] = True
+                    result["errors"].append("Forced termination of the directly launched process was required")
+                    log("kill_own_process", pid=process.pid)
+                    try:
+                        process.kill()  # Popen's own process handle only; never a process-tree/name kill.
+                        process.wait(timeout=10.0)
+                    except BaseException:
+                        result["errors"].append("Own-process termination error:\n" + traceback.format_exc())
+                result["exit_code"] = process.poll()
+                result["process_alive_after_shutdown"] = process.poll() is None
+                if process.poll() not in (None, 0):
+                    result["errors"].append("Launched process exit code was " + str(process.returncode))
+        for thread in capture_threads:
+            thread.join(timeout=2.0)
+        result["capture_threads_pending"] = sum(thread.is_alive() for thread in capture_threads)
+        if result["capture_threads_pending"]:
+            result["errors"].append("A daemon capture thread remained blocked after shutdown")
+        if process_log is not None:
+            process_log.close()
+        alive = process is not None and process.poll() is None
+        if not alive:
+            try:
+                result["scratch_inventory"] = retain_logs_and_inventory(scratch, evidence)
+            except BaseException:
+                result["errors"].append("Scratch evidence inventory error:\n" + traceback.format_exc())
+            try:
+                shutil.rmtree(scratch)
+                result["scratch_removed"] = True
+            except BaseException:
+                result["errors"].append("Isolated scratch cleanup error:\n" + traceback.format_exc())
+        else:
+            result["errors"].append("Isolated scratch retained because launched process is still alive")
+        result["finished_utc"] = utc_now()
+        result["status"] = "mechanical_complete_visual_unreviewed" if not result["errors"] else "failed"
+        output = evidence / "result.json"
+        temporary = evidence / "result.json.tmp"
+        temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(output)
+        log("finished", status=result["status"], result_file=str(output))
+        print(json.dumps({"status": result["status"], "result": str(output),
+                          "visual_verification": "UNPERFORMED"}, ensure_ascii=False))
+    return 0 if not result["errors"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

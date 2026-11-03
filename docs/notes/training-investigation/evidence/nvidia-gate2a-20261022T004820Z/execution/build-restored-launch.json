@@ -1,0 +1,1 @@
+{"command":["cmd.exe","/d","/c","<HOST_PATH>"],"cwd":"<HOST_PATH>","utc":"2026-10-22T01:13:17.013361+00:00","environment_set":{},"timeout_s":1200}

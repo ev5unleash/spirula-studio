@@ -1,0 +1,32 @@
+import json
+from pathlib import Path
+import sys
+
+from run_native import HERE, WORK, identity, utc
+
+label = sys.argv[1]
+receipt_path = HERE / (label + '.json')
+receipt = json.loads(receipt_path.read_text())
+if receipt['exit_code'] or receipt['timed_out'] or receipt['log_cap_exceeded']:
+    raise SystemExit('Cannot bind a failed build')
+source_path = HERE / (label + '.source-after.json')
+source = json.loads(source_path.read_text())
+native = {name: expected for name, expected in source['files'].items()
+          if name.startswith(('src/', 'cmake/', 'tools/codegen/')) or name == 'CMakeLists.txt'}
+for name, expected in native.items():
+    actual = identity(WORK / name) if (WORK / name).is_file() else None
+    if actual != expected:
+        raise SystemExit('Native source changed after build: ' + name)
+binaries = {name: identity(WORK / 'build_vulkan' / name) for name in [
+    'spirula.exe', 'g1_native_proof.exe', 'msloss_parity.exe',
+    'pixel_format_parity.exe', 'raster_bwd_parity.exe']}
+result = {'utc': utc(), 'build_label': label, 'build_receipt': str(receipt_path),
+          'build_receipt_sha256': identity(receipt_path)['sha256'],
+          'source_identity': str(source_path), 'native_source_files': native,
+          'binaries': binaries, 'backend': 'vulkan', 'gui': False, 'patented': False,
+          'compatibility_manifest_sha256': identity(HERE / 'initial-gpu-manifest.json')['sha256']}
+destination = HERE / (label + '.bound.json')
+if destination.exists():
+    raise SystemExit('Build binding already exists')
+destination.write_text(json.dumps(result, indent=2), encoding='utf-8')
+print(json.dumps({'utc': result['utc'], 'receipt': str(destination), 'binaries': binaries}, indent=2))

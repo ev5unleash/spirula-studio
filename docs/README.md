@@ -13,6 +13,8 @@ the detail.
 | [i18n.md](i18n.md) | shipping a localized build: `SS_DEFAULT_LANG`, `SS_FONT_CJK`, what is translated |
 | [testing.md](testing.md) | native parity tests and the CUDA-vs-Vulkan reference-dump workflow |
 | [notes/rename-and-i18n-plan.md](notes/rename-and-i18n-plan.md) | the Spirula Studio rename, 13-locale localization, and retiring the Python client |
+| [notes/training-investigation-report.md](notes/training-investigation-report.md) | complete training/multi-GPU investigation history, closed readiness state, portable source/evidence packet and fresh-host continuation |
+| [notes/training-parallelization-execution-plan.md](notes/training-parallelization-execution-plan.md) | current training-parallelization plan: tracks, quality and speed gates, budget and execution handoff |
 | [notes/pose-normalization.md](notes/pose-normalization.md) | orientation/centering: what the native parser implements, and the kept reference for what it doesn't |
 | [notes/compare-view.md](notes/compare-view.md) | showing several models at once: engine scene slots, the shared navigation frame |
 | [notes/vram-splat-x-img.md](notes/vram-splat-x-img.md) | what the largest scratch category costs per element, the bitmask compaction, and the measured dead ends |

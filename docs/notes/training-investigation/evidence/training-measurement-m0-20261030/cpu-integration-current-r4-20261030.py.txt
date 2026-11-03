@@ -1,0 +1,391 @@
+"""CPU-only, one-shot integration fixtures; never A0 admission or execution authority.
+Only batch/observer/leaf frozen-manifest entrypoints. No native/device commands.
+"""
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path('<HOST_PATH>')
+PREFIX = 'cpu-integration-current-r4-20261030'
+HELPER = Path('<HOST_PATH>')
+R2PATH = ROOT / 'cpu-observer-r2-20261030.py'
+CASES = ['normal_blocking', 'arm_parser_error', 'early_observer_exit',
+         'controlled_observations', 'unexpected_descendant', 'lowspace',
+         'record_overflow', 'publication_shutdown']
+LIMITS = {'batch_wall_s': 60, 'work_s': 45, 'cleanup_s': 15,
+          'fixture_bytes': 1048576, 'sample_ms': 200, 'max_gap_ms': 1000}
+M = H = R = MANIFEST = None
+START = None
+
+
+def enc(x):
+    return (json.dumps(x, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+
+
+def digest(p):
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for b in iter(lambda: f.read(1048576), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def same(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def load(p, cap=262144):
+    with open(p, 'rb') as f:
+        b = f.read(cap + 1)
+    if len(b) > cap:
+        raise RuntimeError('bounded record overflow')
+    return json.loads(b)
+
+
+def path(case, suffix):
+    if case not in CASES + ['batch'] or '/' in suffix or '\\' in suffix:
+        raise RuntimeError('artifact grammar')
+    return ROOT / (PREFIX + '-' + case + '.' + suffix)
+
+
+def total():
+    return sum(p.stat().st_size for p in ROOT.glob(PREFIX + '-*')
+               if p.is_file() and p.suffix in ('.json', '.jsonl', '.stop'))
+
+
+def put(p, x):
+    b = enc(x)
+    if len(b) > 65536 or total() + len(b) > 983040:
+        raise RuntimeError('artifact bound refusal')
+    with open(p, 'xb') as f:
+        f.write(b)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def binding(x):
+    if set(x) != {'path', 'sha256'} or digest(x['path']) != x['sha256']:
+        raise RuntimeError('frozen binding mismatch')
+    return Path(x['path']).resolve(strict=True)
+
+
+def module(name, p):
+    spec = importlib.util.spec_from_file_location(name, p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def validate(p, mode, parent):
+    global M, H, R, MANIFEST
+    MANIFEST = Path(p).resolve(strict=True)
+    if not same(MANIFEST.parent, ROOT) or not MANIFEST.name.startswith(PREFIX):
+        raise RuntimeError('manifest location')
+    M = load(MANIFEST)
+    required = {'schema', 'root', 'prefix', 'script', 'helper', 'r2', 'interpreter',
+                'authority', 'current_session', 'parent_identity', 'environment', 'cases', 'limits'}
+    if set(M) != required or M['schema'] != 'cpu-integration-current-r4/v1':
+        raise RuntimeError('manifest schema')
+    if os.name != 'nt' or not sys.dont_write_bytecode or not same(M['root'], ROOT) or M['prefix'] != PREFIX:
+        raise RuntimeError('platform/root/-B')
+    if M['cases'] != CASES or M['limits'] != LIMITS or M['environment'] != dict(os.environ):
+        raise RuntimeError('frozen scope/environment')
+    if not isinstance(M['current_session'], str) or not M['current_session']:
+        raise RuntimeError('session binding missing')
+    for key, expected in [('script', __file__), ('helper', HELPER), ('r2', R2PATH), ('interpreter', sys.executable)]:
+        if not same(binding(M[key]), expected):
+            raise RuntimeError('source/interpreter path')
+    authority = load(binding(M['authority']))
+    if not isinstance(authority, dict) or not authority:
+        raise RuntimeError('authority receipt absent')
+    H = module('r4_frozen_owned_job', HELPER)
+    R = module('r4_frozen_r2', R2PATH)
+    R.H = H
+    frozen = M['parent_identity']
+    if set(frozen) != {'pid', 'creation_filetime', 'image', 'parent_pid'}:
+        raise RuntimeError('launch identity schema')
+    actual = R.identity(frozen['pid'])
+    if actual['query_failures'] or any(actual[k] != v for k, v in frozen.items()):
+        raise RuntimeError('current Eval identity drift')
+    me = R.identity(os.getpid())
+    if me['query_failures'] or me['parent_pid'] != parent:
+        raise RuntimeError('actual parent mismatch')
+    if mode == 'batch' and parent != frozen['pid']:
+        raise RuntimeError('batch not launched from frozen Eval')
+    if mode != 'batch':
+        caller = R.identity(parent)
+        if caller['query_failures'] or not same(caller['image'], sys.executable):
+            raise RuntimeError('contained parent identity')
+        expected_mode = 'batch' if mode == 'observer' else 'observer'
+        if (' ' + expected_mode + ' --manifest ') not in caller['command_line'] or str(MANIFEST) not in caller['command_line']:
+            raise RuntimeError('contained parent command binding')
+
+
+def scrub(raw):
+    raw = copy.deepcopy(raw)
+    for row in raw.get('identities', []):
+        command = row.pop('command_line', '')
+        row['command_line_sha256'] = hashlib.sha256(str(command).encode()).hexdigest()
+    return raw
+
+
+def violations(raw, expected, previous=None, count=1):
+    out = R.classify(raw, [expected])['violations']
+    if raw['descendant_pids'] != [expected]:
+        out.append('full_tree_refusal')
+    if previous is not None and raw['acquired_ns'] - previous > 1000000000:
+        out.append('sample_gap_refusal')
+    if count > 64:
+        out.append('bounded_record_overflow')
+    return sorted(set(out))
+
+
+class Owned:
+    def __init__(self):
+        self.proc = None
+        self.job = H.OwnedJob()
+
+    def launch(self, role, case):
+        if role not in ('observer', 'leaf') or case not in CASES or (role == 'leaf' and case != 'unexpected_descendant'):
+            raise RuntimeError('fixed launch grammar')
+        argv = [sys.executable, '-B', str(Path(__file__).resolve()), role,
+                '--manifest', str(MANIFEST), '--case', case, '--parent', str(os.getpid())]
+        self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, creationflags=4,
+                                     env=M['environment'], close_fds=True)
+        self.job.attach_resume(self.proc)
+        return self.proc
+
+    def close(self, expected=0):
+        c = {'cleanup_failures': [], 'actual_exit': 'UNKNOWN'}
+        try:
+            c['owned_job'] = self.job.finish()
+        except BaseException as e:
+            c['cleanup_failures'].append(type(e).__name__)
+        if self.proc is not None:
+            try:
+                c['actual_exit'] = self.proc.wait(timeout=1)
+            except BaseException as e:
+                c['cleanup_failures'].append(type(e).__name__)
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=1)
+                except BaseException:
+                    pass
+        R.require_closure(c)
+        job = c['owned_job']
+        if job.get('required_owned_cleanup') or c['actual_exit'] != expected:
+            raise RuntimeError('forced cleanup/unexpected retained exit')
+        if any(w['exit_code'] != expected for w in job['retained_member_waits']):
+            raise RuntimeError('unexpected descendant exit')
+        return c
+
+
+def observer(case, parent):
+    leaf = None
+    count = 0
+    previous = None
+    summary = {'case': case, 'first_ns': None, 'last_ns': None, 'max_gap_ns': 0,
+               'violations': [], 'controlled': {}, 'leaf_closure': None,
+               'publication_covered': False, 'error': None}
+    began = time.monotonic()
+    series = path(case, 'series.jsonl')
+    try:
+        if case == 'unexpected_descendant':
+            leaf = Owned()
+            leaf.launch('leaf', case)
+        with open(series, 'xb') as f:
+            while True:
+                tick = time.monotonic()
+                raw = R.census(parent, os.getpid())
+                count += 1
+                v = violations(raw, os.getpid(), previous, count)
+                summary['first_ns'] = summary['first_ns'] or raw['acquired_ns']
+                summary['last_ns'] = raw['finished_ns']
+                if previous is not None:
+                    summary['max_gap_ns'] = max(summary['max_gap_ns'], raw['acquired_ns'] - previous)
+                previous = raw['acquired_ns']
+                if case == 'controlled_observations' and count == 1:
+                    stale = copy.deepcopy(raw)
+                    stale['acquired_ns'] -= 2000000000
+                    readfail = copy.deepcopy(raw)
+                    readfail['host']['query_failures'].append({'operation': 'controlled_readfail'})
+                    summary['controlled'] = {
+                        'stale': violations(stale, os.getpid()),
+                        'gap': violations(raw, os.getpid(), raw['acquired_ns'] - 2000000000),
+                        'readfail': violations(readfail, os.getpid())}
+                    put(path(case, 'controlled.json'), {
+                        'stale': scrub(stale), 'gap_previous_ns': raw['acquired_ns'] - 2000000000,
+                        'readfail': scrub(readfail), 'validator_results': summary['controlled']})
+                if case == 'lowspace' and count == 1:
+                    injected = copy.deepcopy(raw)
+                    injected['host']['free_bytes'] = 0
+                    summary['controlled']['lowspace'] = violations(injected, os.getpid())
+                    put(path(case, 'injected.json'), {'sample': scrub(injected), 'violations': summary['controlled']['lowspace']})
+                if case == 'record_overflow' and count == 1:
+                    summary['controlled']['overflow'] = violations(raw, os.getpid(), count=65)
+                record = {'raw': scrub(raw), 'violations': v}
+                b = enc(record)
+                if count > 64 or f.tell() + len(b) > 65536 or total() + len(b) > 786432:
+                    raise RuntimeError('real record bound reached')
+                f.write(b)
+                f.flush()
+                os.fsync(f.fileno())
+                summary['violations'] = sorted(set(summary['violations'] + v))
+                publication = path(case, 'publication.json')
+                if publication.exists():
+                    stamp = load(publication)['published_ns']
+                    summary['publication_covered'] = raw['acquired_ns'] >= stamp
+                if case == 'early_observer_exit':
+                    break
+                if leaf is not None and leaf.proc.poll() is not None:
+                    summary['leaf_closure'] = leaf.close()
+                    leaf = None
+                if path(case, 'stop').exists():
+                    if not summary['publication_covered']:
+                        raise RuntimeError('shutdown before monitored publication')
+                    break
+                if time.monotonic() - began > 5:
+                    raise RuntimeError('observer bounded work expired')
+                time.sleep(max(0, 0.2 - (time.monotonic() - tick)))
+    except BaseException as e:
+        summary['error'] = type(e).__name__
+    finally:
+        if leaf is not None:
+            try:
+                summary['leaf_closure'] = leaf.close()
+            except BaseException as e:
+                summary['error'] = 'leaf_closure_' + type(e).__name__
+        summary['samples'] = count
+        put(path(case, 'observer.json'), summary)
+    return 23 if case == 'early_observer_exit' and summary['error'] is None else (0 if summary['error'] is None else 24)
+
+
+def work(seconds):
+    # Blocking CPU work, not a wait pretending to be monitored work.
+    end = time.monotonic() + seconds
+    value = b'CPU-only bounded fixture'
+    while time.monotonic() < end:
+        value = hashlib.sha256(value).digest()
+
+
+def run_case(case):
+    owner = Owned()
+    result = {'case': case, 'expected': False, 'error': None, 'coverage': None, 'closure': None}
+    try:
+        owner.launch('observer', case)
+        if case == 'arm_parser_error':
+            try:
+                json.loads('{')
+            except json.JSONDecodeError:
+                result['parser_refusal_after_owned_launch'] = True
+        work(0.85)
+        if case == 'early_observer_exit':
+            owner.proc.wait(timeout=2)
+            result['early_exit_refusal'] = owner.proc.returncode == 23
+        else:
+            if owner.proc.poll() is not None:
+                raise RuntimeError('unexpected early observer exit')
+            put(path(case, 'publication.json'), {'published_ns': time.monotonic_ns(), 'scope': 'CPU fixture monitored publication, not admission'})
+            # Independent observer samples across final publication; no circular receipt hash.
+            work(0.45)
+            put(path(case, 'stop'), {'requested_ns': time.monotonic_ns()})
+            owner.proc.wait(timeout=3)
+    except BaseException as e:
+        result['error'] = type(e).__name__
+    finally:
+        if owner.proc is not None and owner.proc.poll() is None and not path(case, 'stop').exists():
+            put(path(case, 'stop'), {'requested_ns': time.monotonic_ns(), 'failure_cleanup': True})
+        try:
+            result['closure'] = owner.close(23 if case == 'early_observer_exit' else 0)
+        except BaseException as e:
+            result['error'] = 'closure_' + type(e).__name__
+    if path(case, 'observer.json').exists():
+        s = load(path(case, 'observer.json'))
+        result['coverage'] = s
+        okay = s['error'] is None and s['samples'] >= (1 if case == 'early_observer_exit' else 3)
+        okay = okay and s['max_gap_ns'] <= 1000000000
+        if case != 'early_observer_exit':
+            okay = okay and s['publication_covered']
+        expected = {
+            'normal_blocking': not s['violations'],
+            'arm_parser_error': result.get('parser_refusal_after_owned_launch', False) and not s['violations'],
+            'early_observer_exit': result.get('early_exit_refusal', False),
+            'controlled_observations': all(s['controlled'].get(k) for k in ('stale', 'gap', 'readfail')) and not s['violations'],
+            'unexpected_descendant': 'observer_has_descendants' in s['violations'] and s['leaf_closure'] is not None,
+            'lowspace': 'low_space_refusal' in s['controlled'].get('lowspace', []) and not s['violations'],
+            'record_overflow': 'bounded_record_overflow' in s['controlled'].get('overflow', []) and not s['violations'],
+            'publication_shutdown': s['publication_covered'] and not s['violations']}
+        result['expected'] = okay and expected[case] and result['error'] is None
+    result['files'] = [{'name': p.name, 'sha256': digest(p), 'bytes': p.stat().st_size}
+                       for p in sorted(ROOT.glob(PREFIX + '-' + case + '.*')) if p.is_file()]
+    put(path(case, 'result.json'), result)
+    return result
+
+
+def batch():
+    global START
+    START = time.monotonic()
+    receipt = {'schema': 'cpu-integration-current-r4-result/v1', 'status': 'STOPPED',
+               'manifest_sha256': digest(MANIFEST), 'cases': [],
+               'boundary': 'Observer covers work and publication plus leaf closure. Retained parent owns observer shutdown; this retrospective receipt is excluded from continuous coverage. No A0 admission.',
+               'error': None}
+    try:
+        for case in CASES:
+            if time.monotonic() - START > 40:
+                raise RuntimeError('45s work budget unavailable for next case')
+            r = run_case(case)
+            receipt['cases'].append({'case': case, 'expected': r['expected'],
+                                     'result_sha256': digest(path(case, 'result.json')),
+                                     'coverage': r['coverage'] and {
+                                         k: r['coverage'][k] for k in
+                                         ('first_ns', 'last_ns', 'max_gap_ns', 'publication_covered')},
+                                     'closure_proven': r['closure'] is not None})
+            if not r['expected']:
+                raise RuntimeError('first unexpected case; no retry')
+        if time.monotonic() - START > 45:
+            raise RuntimeError('work allocation exceeded')
+        receipt['status'] = 'CPU_FIXTURES_COMPLETE_NOT_ADMISSION'
+    except BaseException as e:
+        receipt['error'] = type(e).__name__
+    receipt['wall_s'] = time.monotonic() - START
+    receipt['artifact_bytes_before_receipt'] = total()
+    put(path('batch', 'result.json'), receipt)
+    return 0 if receipt['status'] == 'CPU_FIXTURES_COMPLETE_NOT_ADMISSION' else 1
+
+
+def main():
+    if len(sys.argv) == 4 and sys.argv[1:3] == ['batch', '--manifest']:
+        # Parent identity comes from frozen manifest, then checked against actual OS parent.
+        p = load(sys.argv[3])['parent_identity']['pid']
+        validate(sys.argv[3], 'batch', p)
+        return batch()
+    if (len(sys.argv) == 8 and sys.argv[1] in ('observer', 'leaf') and
+            sys.argv[2] == '--manifest' and sys.argv[4] == '--case' and
+            sys.argv[5] in CASES and sys.argv[6] == '--parent' and sys.argv[7].isdigit()):
+        mode, case, parent = sys.argv[1], sys.argv[5], int(sys.argv[7])
+        validate(sys.argv[3], mode, parent)
+        if mode == 'leaf':
+            if case != 'unexpected_descendant':
+                raise RuntimeError('leaf scope')
+            work(0.7)
+            return 0
+        return observer(case, parent)
+    raise RuntimeError('fixed CPU-only CLI refused')
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except BaseException as e:
+        if isinstance(e, SystemExit):
+            raise
+        # No environment, command lines, authority contents, or secrets emitted.
+        sys.stderr.write('CPU_INTEGRATION_STOP:' + type(e).__name__ + '\n')
+        sys.exit(25)

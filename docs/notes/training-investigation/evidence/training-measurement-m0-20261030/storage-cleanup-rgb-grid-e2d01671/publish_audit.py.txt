@@ -1,0 +1,66 @@
+import hashlib
+import json
+import os
+import shutil
+import stat
+from pathlib import Path
+
+operation = Path('<HOST_PATH>')
+archive = Path('<HOST_PATH>')
+target = archive / 'cleanup-audit'
+closure_path = operation / 'relocation-closure-r2.json'
+closure_bytes = closure_path.read_bytes()
+closure_sha = hashlib.sha256(closure_bytes).hexdigest()
+if closure_sha != 'e0cdb0a914ebfb0d03893bb5f23c905009e72749c4a4fbe0e58eb5a554dd9b99':
+    raise RuntimeError('Unexpected relocation closure')
+closure = json.loads(closure_bytes)
+if not closure['source_root_removed'] or not closure['archive_post_delete_revalidated']:
+    raise RuntimeError('Relocation is not complete')
+files = []
+directories = []
+for base, names, leaf_names in os.walk(operation, followlinks=False):
+    base_path = Path(base)
+    for name in names + leaf_names:
+        item = base_path / name
+        info = item.stat(follow_symlinks=False)
+        if getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise RuntimeError('Unexpected audit reparse point')
+        relative = item.relative_to(operation)
+        if stat.S_ISDIR(info.st_mode):
+            directories.append(relative)
+        elif stat.S_ISREG(info.st_mode):
+            files.append(relative)
+        else:
+            raise RuntimeError('Unexpected audit entry type')
+target.mkdir(exist_ok=False)
+for relative in sorted(directories, key=lambda p: len(p.parts)):
+    (target / relative).mkdir(exist_ok=False)
+rows = []
+for relative in sorted(files):
+    source = operation / relative
+    destination = target / relative
+    with source.open('rb') as incoming, destination.open('xb') as outgoing:
+        shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+        outgoing.flush()
+        os.fsync(outgoing.fileno())
+    with source.open('rb') as incoming:
+        source_sha = hashlib.file_digest(incoming, 'sha256').hexdigest()
+    with destination.open('rb') as incoming:
+        destination_sha = hashlib.file_digest(incoming, 'sha256').hexdigest()
+    if source_sha != destination_sha or source.stat().st_size != destination.stat().st_size:
+        raise RuntimeError('Audit copy mismatch: ' + str(relative))
+    rows.append({'relative_path': relative.as_posix(), 'bytes': source.stat().st_size, 'sha256': source_sha})
+record = {'schema': 1, 'archive_payload_untouched': True, 'local_closure_sha256': closure_sha,
+          'audit_directory': str(target), 'independent_file_readback_verified': True,
+          'file_count': len(rows), 'files': rows}
+encoded = (json.dumps(record, indent=2) + '\n').encode('utf-8')
+for output in (operation / 'audit-publication.json', target / 'audit-publication.json'):
+    with output.open('xb') as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if hashlib.sha256(output.read_bytes()).digest() != hashlib.sha256(encoded).digest():
+        raise RuntimeError('Audit publication readback mismatch')
+print(json.dumps({'audit_directory': str(target), 'files_verified': len(rows),
+                  'bytes': sum(row['bytes'] for row in rows),
+                  'audit_publication_sha256': hashlib.sha256(encoded).hexdigest()}))

@@ -1,0 +1,51 @@
+from pathlib import Path
+import json, hashlib, shutil, subprocess
+ROOT = Path(__file__).parent
+EXPECTED_STATE='5fe2f8d190c3cb5ce8a08541ae0262ce79a14ee7deee448aba9ce6dffef2bc54'
+EXPECTED_CONFIG='ce38fc8c449bbae7f7412989b0290cbf976bf5fbb6d232d66f7d2c4f78499d61'
+EXPECTED_RGB='103e1ba5a26ff00eae15c832873f390a281cc3780b19f4c6fdf4edc570667e2a'
+def rows(path): return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+def one(records,kind):
+    values=[r for r in records if r['type']==kind]
+    assert len(values)==1,(kind,len(values))
+    return values[0]
+smoke=rows(ROOT/'smoke/completion-block-smoke.jsonl')
+sr=one(smoke,'completion_smoke_result')
+assert sr['accepted'] and sr['validation_marker']=='buffer_contents_verified_after_helper_drain'
+negative=[r for r in smoke if r['type']=='completion_smoke_negative']
+assert len(negative)==3 and all(r['refused'] and not r['accepted'] and not r['completion_blocks_accepted'] for r in negative)
+record={'scope':'Gate0 trend diagnostic only; no performance pass, steady-state,32-update equivalence,quality,recovery or ordinary-sampler claim','smoke':{'accepted':True,'submissions':sr['submissions'],'negative_cases':[r['case'] for r in negative]},'arms':{}}
+for arm in ['native','strip']:
+    assert (ROOT/(arm+'-exit.txt')).read_text().strip()=='0'
+    data=rows(ROOT/(arm+'-32')/'image-strip-source-run.jsonl')
+    scope=one(data,'image_strip_run_scope');result=one(data,'image_strip_run_result')
+    blocks=one(data,'image_strip_completion_blocks')['completion_blocks']
+    steps=[r for r in data if r['type']=='image_strip_run_step']
+    assert len(steps)==32 and all(r['losses_finite'] for r in steps)
+    assert [r['completed_step'] for r in steps]==list(range(10001,10033))
+    assert scope['source_step']==10000 and scope['horizon']==30000 and scope['target_completed_step']==10032
+    assert scope['source_state_sha256']==EXPECTED_STATE and scope['source_config_sha256']==EXPECTED_CONFIG and scope['effective_config_sha256']==EXPECTED_CONFIG
+    assert scope['input_index']==847 and scope['width']==scope['height']==2880
+    assert scope['decoded_rgb_dtype']==1 and scope['decoded_rgb_bytes']==24883200
+    assert result['accepted'] and result['completion_blocks_accepted'] and result['native_completed_step']==10032
+    assert blocks['completed_updates']==32 and blocks['warm_updates']==8 and blocks['continuous_updates']==24
+    assert [(b['first_update'],b['last_update'],b['updates']) for b in blocks['blocks']]==[(9,20,12),(21,32,12)]
+    assert blocks['continuous_seconds']>0 and all(b['seconds']>0 and b['drain_seconds']>0 for b in blocks['blocks'])
+    assert abs(blocks['continuous_seconds']-sum(b['seconds'] for b in blocks['blocks'])-blocks['boundary_bookkeeping_seconds'])<1e-7
+    endpoint=Path(result['final_full_checkpoint'])
+    assert endpoint.name=='step-000010032.ckpt'
+    assert all((endpoint/name).is_file() for name in ['state.tar','splat.ply','config.json'])
+    record['arms'][arm]={'scope':scope,'timing':blocks,'block_ms_per_update':[b['seconds']*1000/b['updates'] for b in blocks['blocks']],'full_path_wall_s':result['full_path_wall_s'],'final_full_checkpoint':str(endpoint),'legacy_step_ms':[r['step_wall_s']*1000 for r in steps],'block2_to_block1_ratio':blocks['blocks'][1]['seconds']/blocks['blocks'][0]['seconds'],'endpoint_state_bytes':(endpoint/'state.tar').stat().st_size}
+assert record['arms']['native']['scope']['decoded_rgb_sha256']==record['arms']['strip']['scope']['decoded_rgb_sha256']
+record['input_identity']={'decoded_rgb_sha256':record['arms']['native']['scope']['decoded_rgb_sha256'],'decoded_dtype':'UINT8','decoded_bytes':24883200,'both_arm_decoded_bytes_match':True,'historical_prepared_float_sha256':EXPECTED_RGB,'historical_prepared_float_hash_remeasured':False,'limit':'Decoded UINT8 bytes and prepared FLOAT32 device GT are distinct representations; historical float hash is not claimed for current decoded buffer'}
+record['interference']={'user_explicitly_authorized':True,'classification':'confounded diagnostic; no clean speedup conclusion','prior_refusal_authority_utilization_percent':[37,37,36]}
+ns=record['arms']['native']['block_ms_per_update'];ss=record['arms']['strip']['block_ms_per_update']
+record['strip_block_reduction_percent']=[(1-s/n)*100 for n,s in zip(ns,ss)]
+record['strip_continuous_reduction_percent']=(1-record['arms']['strip']['timing']['continuous_seconds']/record['arms']['native']['timing']['continuous_seconds'])*100
+record['free_bytes_C']=shutil.disk_usage('<HOST_PATH>').free
+assert record['free_bytes_C']>=10*1024**3
+p=subprocess.run(['powershell.exe','-NoProfile','-Command',"@(Get-Process spirula,g1_native_proof -ErrorAction SilentlyContinue | Select-Object Id,ProcessName) | ConvertTo-Json -Compress"],capture_output=True,text=True)
+record['remaining_trainers']=p.stdout.strip()
+assert record['remaining_trainers'] in ['', '[]','null']
+(ROOT/'gate0-assessment.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
+print(json.dumps({'scope':record['scope'],'native_block_ms':ns,'strip_block_ms':ss,'strip_block_reduction_percent':record['strip_block_reduction_percent'],'strip_continuous_reduction_percent':record['strip_continuous_reduction_percent'],'block2_to_block1_ratio':{k:v['block2_to_block1_ratio'] for k,v in record['arms'].items()},'full_path_wall_s':{k:v['full_path_wall_s'] for k,v in record['arms'].items()},'input_identity':record['input_identity'],'free_bytes_C':record['free_bytes_C'],'remaining_trainers':record['remaining_trainers']},indent=2))

@@ -1,0 +1,188 @@
+"""CPU-only supplemental decision. Originals are never modified; publishing is exclusive."""
+from pathlib import Path
+import ast
+import copy
+import hashlib
+import importlib.util
+import json
+import sys
+import types
+import zipfile
+from datetime import datetime, timezone
+import owned_job
+# Historical sources must not acquire even new bytecode-cache artifacts.
+sys.dont_write_bytecode = True
+BASE = Path(__file__).resolve().parent
+R4 = BASE.with_name('replicated-world-h100-20261029-r4')
+CASES = ('full_authority','full_worker','interior_odd','invalid_unaligned')
+AUTH_ID = {'bytes':1791,'sha256':'f95ad9cfc3200c104387702a5245c5c1433e310854f2d382e0bc62aad40c0927'}
+CLOSE_ID = {'bytes':15674,'sha256':'e57141a97348a1845d1bb81eabcf301f4b80aabde7e51f39c21e5a56221a4732'}
+ARCHIVE_ID = {'bytes':None,'sha256':'e2b34df92e02e6c018ea2d9c658caf26fc13afc22d97801e7fe5d0c1402bd81e'}
+AUTHORITY = 'owner-approved post-run authoritative-exit reassessment,not original frozen contract'
+POLICY = 'authoritative_retained_handles_and_exact_aggregate_job_coverage_notifications_diagnostic_v1'
+def require(ok,message):
+    if not ok: raise RuntimeError(message)
+def load(path): return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+def identity(path):
+    h=hashlib.sha256(); size=0
+    with Path(path).open('rb') as f:
+        for block in iter(lambda:f.read(1024*1024),b''): h.update(block); size+=len(block)
+    return {'bytes':size,'sha256':h.hexdigest()}
+def module_at(path,name):
+    spec=importlib.util.spec_from_file_location(name,path); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+
+def derived_job(original):
+    """Only the exact legacy missing-delivery reconciliation is reclassified."""
+    job=copy.deepcopy(original)
+    errors=job.get('observer_errors')
+    if errors:
+        require(len(errors)==1 and errors[0].get('operation')=='reconciliation','Unknown observer capture error')
+        seen=sorted(p['pid'] for p in job['processes'])
+        new=sorted(e['pid'] for e in job['notifications'] if e['message_code']==6)
+        exits=sorted(e['pid'] for e in job['notifications'] if e['message_code'] in (7,8))
+        expected={'total':job['total_processes'],'seen':seen,'new':new,'exits':exits,
+                  'active_zero':any(e['message_code']==4 for e in job['notifications'])}
+        require(ast.literal_eval(errors[0]['error'])==expected,'Legacy reconciliation payload differs from raw events')
+        require(new==seen and set(exits)<set(seen) and expected['active_zero'],'Original failure not solely captured missing EXIT')
+        job['observer_errors']=[]
+        job['original_observer_errors']=copy.deepcopy(errors)
+    proof=owned_job.authoritative_closure(job)
+    require(proof['accepted'],'Authoritative raw closure refused: '+repr(proof['errors']))
+    job['reconciled']=True
+    job['authoritative_closure']=proof
+    job['notification_diagnostics']=proof['notification_diagnostics']
+    return job
+
+def historical_r3_reassessment():
+    """Execute the complete original supplemental validator with its original observer.
+    Its historical plan hash remains recorded, not compared against amended live docs.
+    All other original gates run unchanged; no original source or paths are restored.
+    """
+    path=R4/'supplemental_admission.py'
+    source=path.read_text(encoding='utf-8')
+    line="    bind(auth['plan_path'], auth['plan_identity'])"
+    require(source.count(line)==1,'Historical validator plan gate changed')
+    source=source.replace(line,"    require(bool(auth['plan_identity']), 'Missing historical plan identity')")
+    previous=sys.modules.get('owned_job')
+    sys.modules['owned_job']=module_at(R4/'owned_job.py','r4_frozen_observer')
+    try:
+        m=types.ModuleType('r4_original_supplement'); m.__file__=str(path)
+        exec(compile(source,str(path),'exec'),m.__dict__)
+        return m.reassess()
+    finally:
+        if previous is None: del sys.modules['owned_job']
+        else: sys.modules['owned_job']=previous
+
+def retained_case_exits(case, job, authority_pid, receipts):
+    if not case.startswith('invalid'):
+        require(all(w['exit_code']==0 for w in job['retained_member_waits']),'Positive finite retained nonzero exit')
+        return
+    faults=[r for r in receipts if r.get('type')=='world_fault_result']
+    require(len(faults)==1 and faults[0].get('accepted') is True and faults[0].get('case')==case,'Invalid case semantic refusal missing')
+    fault=faults[0]
+    require(fault.get('postteardown_actual_checkpoint_refused') is True and all(fault.get(k)==0 for k in ('worldAppliedDelta','publications','completed_updates','applied_before_fault','actual_A_capture_calls','actual_B_capture_results','actual_worker_native_capture_calls','actual_worker_result_publications','actual_request_dispatches')),'Invalid refusal performed work')
+    require(all(w['exit_code']==0 if w['pid']==authority_pid else w['exit_code'] in (0,1) for w in job['retained_member_waits']),'Unapproved invalid-refusal retained exit status')
+
+def verify(require_smoke=True):
+    files={}; archived={}
+    def bind(path,expected=None):
+        path=Path(path).resolve(); actual=identity(path)
+        require(expected is None or actual==expected,'Dependency identity mismatch: '+str(path))
+        files[str(path)]=actual; return path
+    auth=load(bind(BASE/'authorization.json',AUTH_ID))
+    require(auth['schema']=='h100_r5_authorization_v1' and auth['scope']=='supplemental_r4_authoritative_exit_then_invalid_extent_conditional_h2_h3','Wrong owner authorization')
+    require(all(auth.get(k) is True for k in ('allow_native_launch','no_retries','caps_unchanged','post_run_acceptance_amendment','preserve_failed_original_receipts','no_numerical_route_map_h1_cpu_replay','no_retained_finite_replay')),'Authorization constraints missing')
+    require(auth['process_closure_policy']==POLICY and auth['helper_commands']==['conhost.exe 0x4','conhost.exe 0xffffffff -ForceV1'],'Unapproved closure/helper policy')
+    require(auth['caps']=={'updates':329,'checkpoints':10,'cpu_config_proofs':13,'references':2} and auth['consumed_before_r5']=={'updates':9,'checkpoints':0,'cpu_config_proofs':1,'references':2},'Caps or inherited counts changed')
+    bind(auth['plan_path'],auth['plan_identity'])
+    require(Path(auth['supplemental_admission_path'])==BASE/'supplemental_admission.json','Wrong supplemental destination')
+    parent=load(bind(R4/'parent-continuation-close.json',CLOSE_ID))
+    require(parent['status']=='FAILED_OR_INCONCLUSIVE_STOPPED','Original r4 not failed/stopped')
+    bind(R4/'close.json',auth['prior_closure_identity'])
+    seal=load(bind(R4/'manifest.seal.json')); manifest=load(bind(R4/'manifest.frozen.json',seal['identity']))
+    for name,key in (('h100_driver.py','driver_identity'),('owned_job.py','observer_identity')): bind(R4/name,manifest[key])
+    for key in ('authorization','binding_input','provenance'): bind(manifest[key+'_path'],manifest[key+'_identity'])
+    for path,expected in manifest['spec_identities'].items(): bind(path,expected)
+    require(identity(BASE/'provenance.json')==manifest['provenance_identity'],'Inherited provenance differs')
+    bind(BASE/'provenance.json')
+    archive=bind(R4/'r4-exercised-source-provenance.zip')
+    require(identity(archive)['sha256']==ARCHIVE_ID['sha256'],'r4 archive identity changed')
+    with zipfile.ZipFile(archive) as z:
+        for name in z.namelist():
+            if name.endswith('/'): continue
+            data=z.read(name); actual={'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+            archived[name]=actual
+            if name.startswith('r4/'):
+                original=str(R4/name[3:]); expected=manifest['binding']['identities'].get(original)
+                if expected is not None: require(actual==expected,'Archived frozen dependency differs: '+name)
+    # Bind every retained r4 artifact, including packets/gates/streams/sampler/closed receipts.
+    for path in R4.rglob('*'):
+        if path.is_file() and '__pycache__' not in path.parts: bind(path)
+    for path,expected in manifest['binding']['identities'].items():
+        # This identity is historical frozen evidence, not the amended live plan.
+        if Path(path)==Path(auth['plan_path']): continue
+        if Path(path).exists(): bind(path,expected)
+        else:
+            name='r4/'+Path(path).name
+            require(archived.get(name)==expected,'Missing frozen dependency without exact archive proof: '+path)
+    inherited=load(R4/'supplemental_admission.json')
+    recomputed=historical_r3_reassessment()
+    for key in ('accepted','raw_consumed','effective_consumed','classification_delta','reference_completions','reference_completion_unknown','packet_safety_accepted','original_seal_valid'):
+        require(recomputed[key]==inherited[key],'Inherited r3 supplemental gate differs: '+key)
+    historical_plan=load(R4/'authorization.json')['plan_path']
+    for path,expected in inherited['files'].items():
+        if path!=historical_plan: bind(path,expected)
+    for path,expected in recomputed['files'].items(): bind(path,expected)
+    validator=module_at(R4/'h100_driver.py','r4_complete_case_validator')
+    provenance=validator.verify_provenance(manifest)
+    for path,expected in provenance['files'].items(): bind(path,expected)
+    packet=load(R4/'h100-r4-h1.packet.json')
+    # Same complete original packet safety validator as r3, independent of arm list/failure label.
+    gate=types.ModuleType('r4_packet_safety'); gate.__file__=str(R4/'supplemental_admission.py')
+    exec(compile((R4/'supplemental_admission.py').read_text(),gate.__file__,'exec'),gate.__dict__)
+    p=copy.deepcopy(packet); p['phase']='H1'; p['arms']=[gate.LABEL]; p['errors']=["RuntimeError('Failed arm: "+gate.LABEL+"')"]
+    require(packet['passed'] is False and packet['arms']==['h100-r4-h1-finite-'+c for c in CASES] and packet['errors']==["RuntimeError('Failed arm: h100-r4-h1-finite-invalid_unaligned')"],'Unexpected original packet failure')
+    gate.packet_gate(p)
+    finite={}
+    for case in CASES:
+        label='h100-r4-h1-finite-'+case; row=next(r for r in manifest['arms'] if r['label']==label)
+        original=load(R4/(label+'.result.json'))
+        require(original['exit_code']==0,'Original native authority failed')
+        if case=='invalid_unaligned':
+            require(original['passed'] is False and original['errors']==['native evidence: RuntimeError("Owned member admission failed: [\'observer capture is not fully reconciled\', \'missing/duplicate completion notification\']")'],'Additional original invalid-refusal error')
+            require(original['process_admission']['errors']==['observer capture is not fully reconciled','missing/duplicate completion notification'],'Additional original process admission error')
+        else: require(original['passed'] is True and original['errors']==[],'Original positive finite did not pass')
+        stdout=(R4/(label+'.stdout.log')).read_text(encoding='utf-8',errors='replace'); stderr=(R4/(label+'.stderr.log')).read_text(encoding='utf-8',errors='replace')
+        bind(Path(row['output'])/'replicated-world-finite.jsonl')
+        receipts=validator.receipt_rows(row)
+        derived=copy.deepcopy(original); derived['owned_job']=derived_job(original['owned_job']); derived['errors']=[]
+        derived['actual']=validator.actuals(row,receipts,stdout)
+        validator.admit_members=owned_job.admit_members
+        admission=validator.process_admission(manifest,row,derived,receipts,stderr)
+        evidence=validator.validate(row,receipts,derived,stdout,stderr)
+        require(derived['actual']==original['actual'],'Finite actual counters changed')
+        retained_case_exits(case,derived['owned_job'],original['pid'],receipts)
+        finite[case]={'accepted':True,'process_admission':admission,'native_validation':evidence,'result_path':str(R4/(label+'.result.json')),'result_identity':identity(R4/(label+'.result.json')),'notification_diagnostics':admission['notification_diagnostics']}
+    raw=load(R4/'close.json')['accounting']['observed']
+    require(raw['completed_updates']==9 and raw['cpu_proofs']==1 and raw['references']==2 and raw['checkpoints']==0,'Inherited raw counts changed')
+    if require_smoke:
+        smoke=load(bind(BASE/'supplemental-cpu-smoke.json'))
+        require(smoke['passed'] is True and smoke['observer_identity']==identity(BASE/'owned_job.py') and smoke['script_identity']==identity(BASE/'supplemental_cpu_smoke.py') and all(c['passed'] is True for c in smoke['cases']),'Missing/stale CPU smoke proof')
+        require(smoke.get('schema')=='h100_r5_supplemental_cpu_smoke_v1' and len(smoke['cases'])>=40 and smoke.get('live_python_authorities')==3 and all(smoke.get(k)==0 for k in ('new_native_launches','new_gpu_queries','new_references','new_updates')),'CPU smoke coverage/accounting incomplete')
+        require({'live-sys-exit-0','live-sys-exit-1','live-os-exit-1','actual-r4-missing-EXIT','positive-retained-child-nonzero-not-promoted','nonzero-requires-semantic-native-refusal'}.issubset({c['name'] for c in smoke['cases']}),'Required CPU smoke controls missing')
+        for path,expected in smoke['files'].items(): bind(path,expected)
+    for name in ('owned_job.py','supplemental_admission.py','supplemental_cpu_smoke.py'): bind(BASE/name)
+    for path,expected in files.items(): require(identity(path)==expected,'Dependency changed during reassessment: '+path)
+    return {'schema':'h100_r5_supplemental_v1','accepted':True,'authority':AUTHORITY,'utc':datetime.now(timezone.utc).isoformat(),'files':files,'original_r4_close_path':str(R4/'close.json'),'original_r4_close_identity':identity(R4/'close.json'),'original_r4_result_path':str(R4/'h100-r4-h1-finite-invalid_unaligned.result.json'),'original_r4_result_identity':identity(R4/'h100-r4-h1-finite-invalid_unaligned.result.json'),'prior_provenance_path':str(R4/'provenance.json'),'inherited_r3_supplement_path':str(R4/'supplemental_admission.json'),'inherited_r3_supplement_identity':identity(R4/'supplemental_admission.json'),'raw_consumed':raw,'effective_consumed':copy.deepcopy(raw),'classification_delta':{},'process_admission':finite['invalid_unaligned']['process_admission'],'native_validation':{'accepted':True},'finite_validation':finite,'archived_frozen_sources':archived,'original_receipts_rewritten':False,'new_native_launches':0,'new_references':0,'new_updates':0,'packet_safety_accepted':True,'original_seal_valid':True}
+def verify_receipt(receipt):
+    actual=verify()
+    expected=copy.deepcopy(receipt); actual.pop('utc',None); expected.pop('utc',None)
+    require(actual==expected,'Supplemental receipt differs from complete recomputed proof')
+    return receipt
+
+def main():
+    destination=BASE/'supplemental_admission.json'; require(not destination.exists(),'Receipt already exists; no overwrite/retry')
+    result=verify()
+    with destination.open('x',encoding='utf-8') as f: json.dump(result,f,indent=2); f.write('\n')
+    print(json.dumps({'accepted':True,'receipt':str(destination),'identity':identity(destination)}))
+if __name__=='__main__': main()

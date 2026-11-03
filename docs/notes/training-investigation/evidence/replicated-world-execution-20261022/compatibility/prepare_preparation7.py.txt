@@ -1,0 +1,43 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here=Path(__file__).resolve().parent
+event=json.loads((here/'preparation7-authorization.json').read_text())
+old_prefix='substantive10-'
+new_prefix='preparation7-substantive10-'
+def digest(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+def create(name,obj):
+    with (here/name).open('x',encoding='utf-8') as f:
+        json.dump(obj,f,indent=2)
+new_route=here/(new_prefix+'w2-world-route-manifest.json')
+for tail in ['w2-world-route-manifest.json','w3-world-consumer-manifest.json']:
+    old=here/(old_prefix+tail)
+    m=json.loads(old.read_text())
+    m.update(parent_manifest_sha256=digest(old),preparation_repairs_used=7,
+             substantive_repairs_used=10,preparation_repair=event,
+             requalification_of_manifest=old.name)
+    for row in m['sequence']:
+        row['label']=row['label'].replace(old_prefix,new_prefix,1)
+        if '--output' in row['arguments']:
+            i=row['arguments'].index('--output')+1
+            row['arguments'][i]=str(Path(row['arguments'][i]).parent/row['label']).replace('\\','/')
+    if tail.startswith('w3-'):
+        m['prerequisite_manifest_sha256']=digest(new_route)
+        m['prerequisite']='All preparation7/substantive10 W2 arm/fixture/source route rows passed before W3 launch.'
+    create(new_prefix+tail,m)
+for tail in ['world-build-spec.json','world-resources-spec.json']:
+    spec=json.loads((here/(old_prefix+tail)).read_text())
+    spec.update(label=new_prefix+tail.removesuffix('-spec.json'),
+                state='W2-W3-preparation7-substantive10',
+                preparation_repairs_used=7,substantive_repairs_used=10)
+    if 'implementation' in spec:
+        spec.update(archive=event['archive'],preparation_authorization='preparation7-authorization.json')
+    create(new_prefix+tail,spec)
+event=dict(event,utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+with (here.parent/'attempt-ledger.jsonl').open('a',encoding='utf-8') as f:
+    f.write(json.dumps(event)+'\n')
+print(json.dumps({'repair':event,'route_manifest_sha256':digest(new_route),
+                  'consumer_manifest_sha256':digest(here/(new_prefix+'w3-world-consumer-manifest.json'))},indent=2))

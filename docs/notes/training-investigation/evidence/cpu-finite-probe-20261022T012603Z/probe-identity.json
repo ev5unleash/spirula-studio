@@ -1,0 +1,1 @@
+{"action":"probe","exit_code":0,"command":["<HOST_PATH>","image-strip-finite-probe"],"cuda":"forbidden","gpu_execution":"none","executor_sha256":"9e8bbce546751979b5a5f971402a0183966ddf8857351fb9f62f3fac79d23b30","runner_sha256":"4ad160d01bc16eddeafdf491c50f9d0ee56bfc09639e1aae89fcb6ae43547d96","binary_sha256":"99638ba1096301c1a8e9000c8df39d1ea863bf7000d3666319460791ac341f6d"}

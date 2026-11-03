@@ -1,0 +1,73 @@
+from pathlib import Path
+import subprocess,sys,os,json,hashlib,shutil,time,datetime
+ROOT=Path(__file__).parent
+WORK=Path('<HOST_PATH>')
+AUTH='uuid:6fd345f7412111720f865c1655e51660'
+WORKER='uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9'
+SOURCE=Path('<HOST_PATH>')
+EXE=WORK/'build_vulkan/g1_native_proof.exe'
+def digest(path):
+    h=hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for b in iter(lambda:f.read(8*1024*1024),b''):h.update(b)
+    return h.hexdigest()
+def save(name,obj):(ROOT/name).write_text(json.dumps(obj,indent=2),encoding='utf-8')
+def query(args):
+    p=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=45)
+    return {'command':args,'exit_code':p.returncode,'stdout':p.stdout,'stderr':p.stderr}
+def telemetry():
+    return {'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'gpu':query(['nvidia-smi','--query-gpu=name,uuid,driver_version,memory.used,utilization.gpu,clocks.current.sm,clocks.current.memory,power.draw,temperature.gpu','--format=csv,noheader,nounits']),'apps':query(['nvidia-smi','--query-compute-apps=gpu_uuid,pid,process_name','--format=csv,noheader']),'trainers':query(['powershell.exe','-NoProfile','-Command',"@(Get-Process spirula,g1_native_proof -ErrorAction SilentlyContinue | Select-Object Id,ProcessName) | ConvertTo-Json -Compress"])}
+def invoke(label,args,env,timeout):
+    assert not (ROOT/(label+'.log')).exists(),'Refusing retry or overwrite'
+    save(label+'-launch.json',{'command':args,'cwd':str(WORK),'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'environment_set':{k:v for k,v in env.items() if k.startswith(('SS_','SSPLAT_'))},'timeout_s':timeout})
+    with (ROOT/(label+'.log')).open('wb') as log:
+        p=subprocess.Popen(args,cwd=WORK,env=env,stdout=log,stderr=subprocess.STDOUT)
+        try:code=p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            subprocess.run(['taskkill','/PID',str(p.pid),'/T','/F'],capture_output=True)
+            code=-999
+    (ROOT/(label+'-exit.txt')).write_text(str(code)+'\n',encoding='utf-8')
+    print(json.dumps({'action':label,'exit_code':code,'log':str(ROOT/(label+'.log'))}),flush=True)
+    return code
+action=sys.argv[1]
+env={k:v for k,v in os.environ.items() if not k.startswith(('SS_','SSPLAT_','CUDA'))}
+env['VULKAN_SDK']='<HOST_PATH>'
+if action in ['build-instrumented','build-instrumented-final','build-restored']:
+    rc=invoke(action,['cmd.exe','/d','/c',str(ROOT/'build.cmd')],env,1200)
+    if rc==0:
+        artifact_dir=ROOT/action;artifact_dir.mkdir()
+        for name in ['g1_native_proof.exe','spirula.exe','CMakeCache.txt']:shutil.copy2(WORK/'build_vulkan'/name,artifact_dir/name)
+        for name in ['src/app/ImageStripExecutor.cpp','src/backend/tests/engine/g1_native_proof.cpp']:shutil.copy2(WORK/name,artifact_dir/Path(name).name)
+        save(action+'-identity.json',{'binary_sha256':digest(EXE),'executor_sha256':digest(WORK/'src/app/ImageStripExecutor.cpp'),'runner_sha256':digest(WORK/'src/backend/tests/engine/g1_native_proof.cpp')})
+    sys.exit(rc)
+assert (ROOT/'build-instrumented-final-exit.txt').read_text().strip()=='0'
+identity=json.loads((ROOT/'build-instrumented-final-identity.json').read_text())
+assert digest(EXE)==identity['binary_sha256']
+assert digest(WORK/'src/app/ImageStripExecutor.cpp')==identity['executor_sha256']
+assert digest(WORK/'src/backend/tests/engine/g1_native_proof.cpp')==identity['runner_sha256']
+if action=='check':
+    sys.exit(invoke(action,[str(EXE),'causal-trace-smoke','--output',str(ROOT/'trace-check')],env,30))
+assert action in ['native','strip']
+assert (ROOT/'check-exit.txt').read_text().strip()=='0'
+if action=='strip':assert (ROOT/'native-exit.txt').read_text().strip()=='0'
+assert not (ROOT/(action+'-32')).exists()
+assert shutil.disk_usage('<HOST_PATH>').free-8*1024**3>=10*1024**3
+print('Applying fixed30second idle gap.',flush=True);time.sleep(30)
+samples=[]
+for i in range(3):
+    samples.append(telemetry())
+    if i<2:time.sleep(1)
+save(action+'-before.json',samples)
+for sample in samples:
+    assert sample['gpu']['exit_code']==0
+    assert sample['trainers']['stdout'].strip() in ['', '[]','null'],'Competing trainer'
+    rows=[r.split(', ') for r in sample['gpu']['stdout'].strip().splitlines()]
+    assert len(rows)==2 and all(r[2]=='617.14' for r in rows)
+    assert {r[1].replace('GPU-','').replace('-','') for r in rows}=={AUTH[5:],WORKER[5:]}
+for i in range(2):assert not all(float(s['gpu']['stdout'].strip().splitlines()[i].split(', ')[4])>10 for s in samples),'Sustained unrelated GPU activity'
+env['SS_PPISP_REDUCTION']='staged'
+args=[str(EXE),'image-strip-source-run','--resume',str(SOURCE),'--device',AUTH,'--output',str(ROOT/(action+'-32')),'--updates','32','--input-index','847','--completion-blocks','--causal-trace']
+if action=='strip':args+=['--worker-device',WORKER]
+rc=invoke(action,args,env,300)
+save(action+'-after.json',telemetry())
+sys.exit(rc)

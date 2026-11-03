@@ -1,0 +1,1 @@
+{"commands":[{"label":"build","command":["cmd.exe","/d","/c","build_develop.bat","-DSS_BACKEND=vulkan","-DSS_BUILD_GUI=OFF"],"cwd":"<HOST_PATH>","started_utc":"2026-10-29T11:33:00.332396+00:00","pid":15820,"exit_code":1,"elapsed_seconds":0.025276699976529926}],"all_passed":false}

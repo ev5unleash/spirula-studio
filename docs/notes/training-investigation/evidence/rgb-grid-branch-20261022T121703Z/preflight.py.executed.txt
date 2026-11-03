@@ -1,0 +1,61 @@
+import datetime, hashlib, json, os, shutil, subprocess, time
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent
+REPO = Path('<HOST_PATH>')
+SOURCE = Path('<HOST_PATH>')
+DATA = Path('<HOST_PATH>')
+REFERENCE = Path('<HOST_PATH>')
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+def run(args):
+    p = subprocess.run(args, capture_output=True, text=True, check=True)
+    return p.stdout.strip()
+
+assert not (ROOT / 'baseline').exists(), 'Never overwrite retained baseline'
+base = ROOT / 'baseline'
+for relative in ['src/app', 'src/engine', 'src/backend/vulkan', 'src/backend/api', 'src/core', 'src/kernels/bilagrid', 'cmake']:
+    shutil.copytree(REPO / relative, base / relative)
+for relative in ['CMakeLists.txt', 'docs/testing.md', 'docs/notes/multi-gpu-training-execution-plan.md']:
+    destination = base / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO / relative, destination)
+binaries = {}
+for name in ['spirula.exe', 'g1_native_proof.exe', 'vk_runtime_smoke.exe', 'CMakeCache.txt']:
+    source = REPO / 'build_vulkan' / name
+    destination = base / 'build_vulkan' / name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+    binaries[name] = digest(destination)
+ref = json.loads(REFERENCE.read_text())
+checks = {
+    'state': digest(SOURCE / 'state.tar') == ref['source_state_sha256'],
+    'config': digest(SOURCE / 'config.json') == ref['source_config_file_sha256'],
+    'jpeg': digest(DATA / 'images/original-1/cam1/01548.jpg') == ref['fixed_input_jpeg_sha256'],
+}
+for name, expected in ref['model_sha256'].items():
+    checks[name] = digest(DATA / 'sparse/0' / name) == expected
+assert all(checks.values()), checks
+process_command = ['powershell.exe', '-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(spirula|g1_native_proof)(<UNC_PATH>)?$' } | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"]
+processes = run(process_command)
+assert not processes, processes
+free = {drive: shutil.disk_usage(drive + ':/').free for drive in ['C', 'Y']}
+planned_growth = 8 * 1024**3
+assert free['C'] - planned_growth >= 10 * 1024**3, free
+samples = []
+time.sleep(15)
+for _ in range(2):
+    raw = run(['nvidia-smi', '--query-gpu=uuid,name,driver_version,memory.total,memory.used,utilization.gpu', '--format=csv,noheader'])
+    rows = [line.split(',') for line in raw.splitlines()]
+    assert len(rows) == 2, raw
+    assert all(int(row[-1].strip().split()[0]) <= 10 for row in rows), raw
+    samples.append(raw)
+    time.sleep(1)
+record = {'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'identity_checks': checks, 'prior_identity_record': str(REFERENCE), 'baseline_binary_sha256': binaries, 'free_bytes': free, 'planned_growth_C_bytes': planned_growth, 'gpu_samples': samples, 'trainer_processes': [], 'inherited_overrides_to_clear': {k:v for k,v in os.environ.items() if k.upper().startswith(('SS_', 'SSPLAT_', 'CUDA'))}, 'authority': 'uuid:6fd345f7412111720f865c1655e51660', 'worker': 'uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9'}
+(ROOT / 'preflight.json').write_text(json.dumps(record, indent=2), encoding='utf-8')
+print(json.dumps({'identity_checks': checks, 'C_free_GiB': round(free['C']/1024**3, 2), 'baseline_preserved': True, 'gpu_samples': samples}, indent=2))

@@ -1,0 +1,36 @@
+$ErrorActionPreference = 'Stop'
+$metadataPath = '<HOST_PATH>'
+$meta = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+$startUtc = [DateTimeOffset]::Parse($meta.qpc_utc_before.utc_between).AddSeconds(-10)
+$endUtc = [DateTimeOffset]::UtcNow
+$events = @()
+$channels = @()
+foreach ($channel in @('System', 'Application')) {
+    $records = @()
+    try {
+        $records = @(Get-WinEvent -FilterHashtable @{LogName=$channel;StartTime=$startUtc.LocalDateTime;EndTime=$endUtc.LocalDateTime} -ErrorAction Stop)
+    } catch {
+        if (-not $_.FullyQualifiedErrorId.StartsWith('NoMatchingEventsFound,')) { throw }
+    }
+    $channels += [ordered]@{name=$channel;query_completed=$true;records_in_interval=$records.Count}
+    foreach ($event in $records) {
+        if ($event.ProviderName -match 'nvlddmkm|Display|WHEA|Windows Error Reporting|WER-SystemErrorReporting|Application Error|DxgKrnl|Kernel-PnP') {
+            $events += [ordered]@{
+                utc = $event.TimeCreated.ToUniversalTime().ToString('o')
+                log = $channel
+                provider = $event.ProviderName
+                id = $event.Id
+                record_id = $event.RecordId
+                message = $event.Message
+                xml = $event.ToXml()
+            }
+        }
+    }
+}
+[ordered]@{
+    utc = $endUtc.ToString('o')
+    read_only = $true
+    interval_utc = @($startUtc.ToString('o'), $endUtc.ToString('o'))
+    channels = $channels
+    events = $events
+} | ConvertTo-Json -Depth 6

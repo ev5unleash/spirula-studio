@@ -1,0 +1,75 @@
+from pathlib import Path
+import json,statistics,collections,shutil,subprocess
+ROOT=Path(__file__).parent
+def records(path):return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+def single(rows,kind):
+    v=[r for r in rows if r.get('type')==kind];assert len(v)==1,(kind,len(v));return v[0]
+def load_trace(path):
+    rows=records(path);h=single(rows,'causal_trace_header');t=single(rows,'causal_trace_end')
+    assert t['write_complete'] and not any(t[k] for k in ['overflow','nonmonotonic','file_cap_exceeded','aborted']) and t['dropped']==0
+    ev=[r for r in rows if 'e' in r]
+    assert all(a['q']<=b['q'] for a,b in zip(ev,ev[1:]))
+    return h,t,ev,[r for r in rows if r.get('type')=='causal_policy']
+run={}
+for arm in ['native','strip']:
+    assert (ROOT/(arm+'-exit.txt')).read_text().strip()=='0'
+    rows=records(ROOT/(arm+'-32')/'image-strip-source-run.jsonl')
+    result=single(rows,'image_strip_run_result');scope=single(rows,'image_strip_run_scope');accept=single(rows,'image_strip_causal_trace')
+    assert result['accepted'] and accept['accepted'] and result['native_completed_step']==10032
+    assert scope['source_step']==10000 and scope['horizon']==30000 and scope['input_index']==847 and scope['width']==scope['height']==2880
+    assert len([r for r in rows if r.get('type')=='image_strip_run_step' and r['losses_finite']])==32
+    header,trailer,events,policies=load_trace(ROOT/(arm+'-32')/'causal-trace'/accept['runner_file'])
+    assert len(policies)==32 and all(r['counts_valid'] for r in policies)
+    endpoint=Path(result['final_full_checkpoint']);assert all((endpoint/n).is_file() for n in ['state.tar','splat.ply','config.json'])
+    timing=single(rows,'image_strip_completion_blocks')['completion_blocks']
+    run[arm]={'scope':scope,'acceptance':accept,'policies':policies,'runner_events':events,'timing':timing,'block_ms':[b['seconds']*1000/12 for b in timing['blocks']],'full_path_wall_s':result['full_path_wall_s']}
+assert run['native']['scope']['source_state_sha256']==run['strip']['scope']['source_state_sha256']=='5fe2f8d190c3cb5ce8a08541ae0262ce79a14ee7deee448aba9ce6dffef2bc54'
+assert run['native']['scope']['effective_config_sha256']==run['strip']['scope']['effective_config_sha256']=='ce38fc8c449bbae7f7412989b0290cbf976bf5fbb6d232d66f7d2c4f78499d61'
+assert run['native']['scope']['decoded_rgb_sha256']==run['strip']['scope']['decoded_rgb_sha256']=='8a588ea44d007652ca5f92ce8a5f2d0c62f78544e8f903505b06ca488abd92bf'
+s=run['strip'];d=ROOT/'strip-32/causal-trace'
+ah,at,ae,_=load_trace(d/s['acceptance']['authority_file']);wh,wt,we,_=load_trace(d/s['acceptance']['worker_file'])
+assert ah['qpc_frequency']==wh['qpc_frequency']==s['acceptance']['qpc_frequency']
+freq=ah['qpc_frequency']
+A=collections.defaultdict(list);W=collections.defaultdict(list)
+for e in ae:A[e['s']].append(e)
+for e in we:W[e['s']].append(e)
+def event(events,name,phase=None):
+    v=[e for e in events if e['e']==name and (phase is None or e['p']==phase)]
+    assert len(v)==1,(name,phase,len(v));return v[0]
+def span(a,b):
+    assert b['q']>=a['q'],(a,b)
+    return (b['q']-a['q'])*1000/freq
+steps=[];phases=[]
+for step in range(10000,10032):
+    a,w=A[step],W[step]
+    E=lambda name:event(a,name)
+    F=lambda name:event(w,name)
+    assert E('A_FRAME_RELEASE')['q']<=F('W_FRAME_RECEIPT')['q']
+    assert F('W_COMPLETE_RELEASE')['q']<=E('A_COMPLETE_RECEIPT')['q']
+    item={'step':step,'update':step-9999,'snapshot_to_publish_ms':span(E('A_FORK_ENTER'),E('A_FRAME_RELEASE')),'shared_input_copy_ms':span(E('A_SHARED_COPY_START'),E('A_SHARED_COPY_DONE')),'worker_prepare_to_ready_ms':span(F('W_FRAME_RECEIPT'),F('W_H2D_FENCE_DONE')),'worker_result_D2H_envelope_ms':span(F('W_RESULT_D2H_START'),F('W_RESULT_D2H_FENCE_DONE')),'worker_result_validation_ms':span(F('W_RESULT_D2H_FENCE_DONE'),F('W_RESULT_VALIDATE_DONE')),'worker_result_copy_ms':span(F('W_RESULT_VALIDATE_DONE'),F('W_RESULT_COPY_DONE')),'worker_complete_lead_before_A_final_stop_ms':(E('A_FINAL_GPU_STOP_RETURN')['q']-F('W_COMPLETE_RELEASE')['q'])*1000/freq,'authority_join_wait_ms':span(E('A_COMPLETE_WAIT_START'),E('A_COMPLETE_RECEIPT')),'authority_output_copy_ms':span(E('A_COMPLETE_RECEIPT'),E('A_JOIN_COPY_DONE')),'authority_join_postcopy_to_fence_ms':span(E('A_JOIN_COPY_DONE'),E('A_JOIN_FENCE_START')),'authority_join_fence_envelope_ms':span(E('A_JOIN_FENCE_START'),E('A_JOIN_FENCE_DONE')),'authority_join_post_receipt_ms':span(E('A_COMPLETE_RECEIPT'),E('A_JOIN_RETURN')),'postjoin_to_finish_ms':span(E('A_JOIN_RETURN'),E('A_FINISH_DONE')),'macro_log2':E('A_FRAME_FACTS')['p']}
+    merges=sorted([e for e in a if e['e']=='A_MERGE_VALIDATE_DONE'],key=lambda e:e['q'])
+    prior=E('A_JOIN_COPY_DONE');valid_total=0;enqueue_total=0
+    for m in merges:
+        enqueue=next(e for e in a if e['e']=='A_MERGE_ENQUEUE_DONE' and e['a']==m['a'])
+        valid_total+=span(prior,m);enqueue_total+=span(m,enqueue);prior=enqueue
+    item['authority_premerge_validation_enclosures_ms']=valid_total
+    item['authority_upload_merge_enqueue_enclosures_ms']=enqueue_total
+    steps.append(item)
+    for p in range(1,4):
+        G=lambda name:event(a,name,p)
+        H=lambda name:event(w,name,p)
+        assert H('W_STAT_RELEASE')['q']<=G('A_STAT_RECEIPT')['q']
+        assert G('A_SUM_RELEASE')['q']<=H('W_SUM_RECEIPT')['q']
+        ready=max(G('A_STAT_D2H_FENCE_DONE')['q'],H('W_STAT_RELEASE')['q'])
+        released=max(G('A_SUM_H2D_FENCE_DONE')['q'],H('W_SUM_H2D_FENCE_DONE')['q'])
+        assert released>=ready
+        phases.append({'step':step,'update':step-9999,'phase':p,'bytes':G('A_STAT_D2H_START')['b'],'authority_segment_stop_drain_ms':span(G('A_SUM_ENTER'),G('A_GPU_STOP_RETURN')),'worker_segment_stop_drain_ms':span(H('W_SUM_ENTER'),H('W_GPU_STOP_RETURN')),'authority_D2H_envelope_ms':span(G('A_STAT_D2H_START'),G('A_STAT_D2H_FENCE_DONE')),'worker_D2H_envelope_ms':span(H('W_STAT_D2H_START'),H('W_STAT_D2H_FENCE_DONE')),'authority_peer_wait_ms':span(G('A_STAT_WAIT_START'),G('A_STAT_RECEIPT')),'worker_publish_to_sum_receipt_ms':span(H('W_STAT_RELEASE'),H('W_SUM_RECEIPT')),'authority_stat_ready_lag_ms':(G('A_STAT_D2H_FENCE_DONE')['q']-H('W_STAT_RELEASE')['q'])*1000/freq,'authority_validation_reduce_ms':span(G('A_STAT_RECEIPT'),G('A_REDUCE_DONE')),'authority_sum_sharedcopy_ms':span(G('A_REDUCE_DONE'),G('A_SUM_RELEASE')),'authority_release_to_upload_fence_ms':span(G('A_SUM_RELEASE'),G('A_SUM_H2D_FENCE_DONE')),'worker_sum_copy_validate_ms':span(H('W_SUM_RECEIPT'),H('W_SUM_VALIDATE_DONE')),'worker_sum_upload_envelope_ms':span(H('W_SUM_VALIDATE_DONE'),H('W_SUM_H2D_FENCE_DONE')),'joint_both_stats_ready_to_both_uploads_complete_ms':(released-ready)*1000/freq})
+def medians(rows,skip):return {k:statistics.median(r[k] for r in rows) for k in rows[0] if k not in skip}
+summary={}
+for first,last in [(9,20),(21,32)]:
+    sr=[r for r in steps if first<=r['update']<=last]
+    pr=[r for r in phases if first<=r['update']<=last]
+    summary[f'{first}-{last}']={'step_medians_ms':medians(sr,{'step','update','macro_log2'}),'phase_medians':{str(p):medians([r for r in pr if r['phase']==p],{'step','update','phase'}) for p in range(1,4)}}
+out={'scope':'Instrumented causal diagnostic, not uninstrumented performance baseline or numerical/quality qualification','run':run,'qpc_frequency':freq,'executor_record_counts':{'authority':len(ae),'worker':len(we)},'summary':summary,'steps':steps,'phases':phases,'free_bytes_C':shutil.disk_usage('<HOST_PATH>').free}
+(ROOT/'causal-analysis.json').write_text(json.dumps(out,indent=2),encoding='utf-8')
+print(json.dumps({'block_ms':{k:v['block_ms'] for k,v in run.items()},'macro_policy_equal':run['native']['acceptance']['macro_log2_actual']==run['strip']['acceptance']['macro_log2_actual'],'trace_counts':out['executor_record_counts'],'qpc_frequency':freq,'last_window':summary['21-32'],'free_bytes_C':out['free_bytes_C']},indent=2))

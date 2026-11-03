@@ -1,0 +1,65 @@
+import datetime
+import hashlib
+import json
+import pathlib
+import zipfile
+
+root = pathlib.Path(__file__).parent
+master = pathlib.Path('<HOST_PATH>')
+sha = lambda b: hashlib.sha256(b).hexdigest()
+checks = []
+for name, provider, model in [
+    ('astra-proposal', 'openai-codex', 'gpt-6-astra'),
+    ('opus-challenge-retry', 'anthropic', 'claude-opus-5-5'),
+    ('astra-disposition', 'openai-codex', 'gpt-6-astra'),
+]:
+    inv = json.loads((root / (name + '-invocation.json')).read_text(encoding='utf-8'))
+    v = json.loads((root / (name + '-verification.json')).read_text(encoding='utf-8'))
+    assert v['verified'] and v['provider'] == provider and v['model'] == model
+    assert v['stop_reason'] == 'stop' and v['exit_code'] == 0
+    assert not v['tool_events'] and v['parse_errors'] == 0
+    assert '--thinking=max' in inv['argv'] and '--no-tools' in inv['argv']
+    packet = pathlib.Path(inv['argv'][-1][1:])
+    assert sha(packet.read_bytes()) == inv['packet_sha256'] == v['packet_sha256']
+    assert sha((root / (name + '-raw.jsonl')).read_bytes()) == v['raw_sha256']
+    response = (root / (name + '-response.md')).read_text(encoding='utf-8')
+    assert response.strip() and sha(response.encode('utf-8')) == v['text_sha256']
+    if provider == 'anthropic':
+        assert v['request_controls']['effort'] == {'topLevel': 'max', 'tail': 'max'}
+    checks.append(name + ': actual model, controls, tool-free response and packet/raw/text hashes verified')
+first_opus = json.loads((root / 'opus-challenge-verification.json').read_text(encoding='utf-8'))
+assert not first_opus['verified'] and first_opus['stop_reason'] == 'aborted'
+assert (root / 'opus-challenge-response.md').read_text(encoding='utf-8') == ''
+retry = json.loads((root / 'opus-challenge-retry-verification.json').read_text(encoding='utf-8'))
+assert retry['packet_sha256'] == first_opus['packet_sha256']
+checks.append('one no-substantive Opus retry: unchanged packet, no failed first attempt hidden')
+close = json.loads((root / 'close.json').read_text(encoding='utf-8'))
+assert close['total_conservative_engineering_charge_seconds'] == 13246.312894600036 + 7200
+assert close['gpu_seconds'] == close['cpu_batches'] == close['completed_corrections'] == 0
+assert close['runtime_admission'] == 'NONE'
+assert close['live_authority'] == 'NONE'
+checks.append('accounting and no-runtime closure fields verified')
+archive = root / 'temporary-helper-source.zip'
+helpers = [root / 'consult.py', pathlib.Path(__file__)]
+with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
+    for path in helpers:
+        z.write(path, path.name)
+with zipfile.ZipFile(archive) as z:
+    for path in helpers:
+        assert z.read(path.name) == path.read_bytes()
+checks.append('temporary helper source archived with byte-for-byte readback')
+files = [p for p in root.iterdir() if p.is_file() and p.name != 'final-verification.json']
+size = sum(p.stat().st_size for p in files)
+assert size < 16 * 1024 * 1024
+checks.append('entire review evidence bundle below 16 MiB')
+proof = {
+    'verified_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    'checks': checks,
+    'master_sha256': sha(master.read_bytes()),
+    'evidence_bytes_before_helper_removal': size,
+    'files': {p.name: {'bytes': p.stat().st_size, 'sha256': sha(p.read_bytes())} for p in files},
+    'scope_limit': 'Documentary consultation integrity only; no runtime safety/CPU/GPU qualification claimed.',
+    'cleanup': 'Delete only consult.py and verify_evidence.py after verified source archive; retain all evidence including aborted attempt.',
+}
+(root / 'final-verification.json').write_text(json.dumps(proof, indent=2), encoding='utf-8')
+print(json.dumps({k: v for k, v in proof.items() if k != 'files'}, indent=2))

@@ -1,0 +1,11 @@
+@echo off
+setlocal
+for /f "tokens=1 delims==" %%V in ('set SS_ 2^>nul') do set "%%V="
+for /f "tokens=1 delims==" %%V in ('set SSPLAT_ 2^>nul') do set "%%V="
+set "SS_PPISP_REDUCTION=staged"
+set "ROOT=<HOST_PATH>"
+set "EXE=<HOST_PATH>"
+"%EXE%" image-strip-source-run --resume <HOST_PATH> --device uuid:6fd345f7412111720f865c1655e51660 --output "%ROOT%\native-repeat-eight" --updates 8 --input-index 847 >"%ROOT%\native-repeat.log" 2>&1
+set "RESULT=%ERRORLEVEL%"
+>"%ROOT%\native-repeat-exit.txt" echo %RESULT%
+exit /b %RESULT%

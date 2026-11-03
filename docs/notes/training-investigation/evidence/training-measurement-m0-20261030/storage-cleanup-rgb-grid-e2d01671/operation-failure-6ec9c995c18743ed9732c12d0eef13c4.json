@@ -1,0 +1,1 @@
+{"command":"copy-verify","error":"RuntimeError('Guarded identity/stat changed: <HOST_PATH>')","failure_receipt":"<HOST_PATH>","observed_ns":1793374206145783700,"ok":false,"source_deletion_attempted_only_by_delete_verified":false}

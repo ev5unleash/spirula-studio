@@ -1,0 +1,147 @@
+"""Real harmless Python-child fault smoke; no GPU/native binary or original writes.
+
+Run once: python -B cpu_fault_fixture.py --output <fresh-private-directory>
+"""
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from interrupted_helpers import LogCapture, read_jsonl, update_evidence
+
+CHILD = r'''
+import json, os, pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+count = int(sys.argv[2])
+with (root / 'callbacks.jsonl').open('xb') as stream:
+    for logical in range(1, count + 1):
+        stream.write((json.dumps({'type':'image_strip_run_step', 'logical_updates':logical,
+                                 'completed_step':10000+logical})+'\n').encode())
+    if count == 20:
+        stream.write(b'{"type":"image_strip_run_step","logical_updates":21')
+    stream.flush()
+    os.fsync(stream.fileno())
+# More than typical pipe capacity, including final bytes on both streams.
+sys.stdout.buffer.write(b'O' * 262144 + b'FINAL_STDOUT\n')
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b'E' * 262144 + b'FINAL_STDERR\n')
+sys.stderr.buffer.flush()
+(root / 'ready').write_text('flushed')
+while True:
+    time.sleep(.05)
+'''
+
+
+def check(value, message):
+    if not value:
+        raise AssertionError(message)
+
+
+def fixture(root, count):
+    directory = root / ('partial-' + str(count))
+    directory.mkdir()
+    process = None
+    forced = []
+    errors = []
+    fatal = threading.Event()
+    def stop_owned():
+        if process is not None and process.poll() is None:
+            forced.append(process.pid)
+            process.terminate()  # This fixture owns one Python process, no children.
+            process.wait(timeout=5)
+    capture = LogCapture(directory / 'stdout.log', directory / 'stderr.log', 1 << 20,
+                         stop_owned, errors, fatal, join_seconds=5)
+    fault_seen = False
+    start = time.monotonic()
+    try:
+        with capture:
+            # The only executable permitted by this fixture is this Python runtime.
+            command = [sys.executable, '-I', '-S', '-B', '-c', CHILD, str(directory), str(count)]
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            capture.start(process)
+            deadline = time.monotonic() + 15
+            while not (directory / 'ready').exists():
+                check(process.poll() is None, 'Child exited before final output')
+                check(time.monotonic() < deadline, 'Child fixture deadline')
+                check(not fatal.is_set(), 'Unexpected log fault')
+                time.sleep(.01)
+            raise RuntimeError('INJECTED_CPU_FAULT_GUARD')
+    except RuntimeError as exc:
+        check(str(exc) == 'INJECTED_CPU_FAULT_GUARD', 'Unexpected exception')
+        fault_seen = True
+    finally:
+        stop_owned()
+    check(fault_seen and forced == [process.pid], 'Fault must really terminate owned Python child')
+    check(capture.complete and not any(t.is_alive() for t in capture.threads), 'Drain readers must join')
+    check(not errors and not fatal.is_set(), 'Log lifetime errors: ' + repr(errors))
+    expected_out = b'O' * 262144 + b'FINAL_STDOUT\n'
+    expected_err = b'E' * 262144 + b'FINAL_STDERR\n'
+    check((directory / 'stdout.log').read_bytes() == expected_out, 'Final stdout bytes lost')
+    check((directory / 'stderr.log').read_bytes() == expected_err, 'Final stderr bytes lost')
+    rows, framing = read_jsonl(directory / 'callbacks.jsonl')
+    evidence = update_evidence(rows, 32)
+    check(evidence['completed_updates_lower_bound'] == count, 'Partial callback count lost')
+    check(evidence['interrupted_completion_unknown'] and evidence['completed_updates_upper_bound'] == 32,
+          'Missing terminal must remain unknown under frozen upper bound')
+    check(framing['partial_final_record'] == (count == 20), 'Partial record framing mismatch')
+    return {'prefix': count, 'evidence': evidence, 'framing': framing,
+            'owned_child_pid': process.pid, 'owned_forced_termination': True,
+            'child_exit_code': process.returncode, 'all_readers_joined': capture.complete,
+            'stdout_bytes': len(expected_out), 'stderr_bytes': len(expected_err),
+            'closed_stream_errors': errors, 'elapsed_seconds': time.monotonic()-start}
+
+
+def accounting_cases(root):
+    source = Path(__file__).with_name('h100_driver.py')
+    spec = importlib.util.spec_from_file_location('prospective_disabled_runner', source)
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    rows = [{'type': 'image_strip_run_step', 'logical_updates': n, 'completed_step': 10000+n}
+            for n in range(1, 24)]
+    row = {'cpu_proof': False, 'mode': 'image-strip-source-run', 'updates': 32,
+           'references': 0, 'output': str(root / 'no-native-output')}
+    check(runner.actuals(row, rows, '')['completed_updates'] == 23, 'Integrated actuals must use callbacks')
+    terminal = {'type': 'image_strip_run_result', 'completed_updates': 23}
+    check(runner.actuals(row, rows+[terminal], '')['completed_updates'] == 23, 'Terminal/progress double counted')
+    gap = rows[:3] + rows[4:]
+    check(update_evidence(gap, 32)['callback_prefix'] == 3, 'Nonconsecutive prefix accepted')
+    duplicate = rows[:3] + [rows[2]] + rows[3:]
+    check(update_evidence(duplicate, 32)['callback_prefix'] == 3, 'Duplicate prefix accepted')
+    reference_row = {**row, 'mode': 'replicated-world-route', 'references': 2}
+    refs = [{'type':'replicated_world_native_reference_layout', 'replay': n} for n in (0,1)]
+    counts = runner.actuals(reference_row, refs, '')
+    check(counts['references'] == 0 and counts['reference_attempts'] == 2 and
+          counts['references_completion_unknown'] == 1, 'Reference attempts became completions')
+    for function, arguments in ((runner.main, ()), (runner.verify_authority, ()),
+                                 (runner.run_arm, ({}, {})), (runner.query_gpus, ())):
+        try:
+            function(*arguments)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('Disabled runner exposed execution entrypoint')
+    return {'callback_integrated_actuals': True, 'no_terminal_double_count': True,
+            'gap_duplicate_prefix_stop': True, 'reference_attempt_not_completion': True,
+            'native_entrypoints_disabled': True}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    root = args.output.resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    result = {'schema':'runner_hardening_cpu_fault_fixture_v1',
+              'native_gpu_invocations': 0, 'cases': [fixture(root, n) for n in (20,23)],
+              'accounting': accounting_cases(root), 'passed': True}
+    with (root / 'result.json').open('x', encoding='utf-8') as stream:
+        json.dump(result, stream, indent=2)
+        stream.write('\n')
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,342 @@
+CONTINUATION VERSION 2 — SOURCE PROOF / CONDITIONAL PREFLIGHT HANDOFF
+
+Status and authority
+====================
+SOURCE_READY_FOR_BOUND_PREFLIGHT_NOT_RUNTIME_QUALIFIED.
+This is a SOURCE-ONLY repair, not an exercised supervisor, admitted fixture batch,
+passing C0 result, A0/native/device permission, or performance/quality result.
+No target source was imported, executed, syntax-checked, tested, built or launched.
+No fixture/process/native/A0/GPU/training invocation was made by this assignment.
+The numerical calculations below serialize independently constructed upper-bound
+worksheet objects and sum declared reservations; they are not target-code tests.
+
+Authority root:
+<HOST_PATH>
+Current activation SHA recorded by Main and linked by session-binding.json:
+8791227085805c5df352034689c3319c901aae85dfe948f9822404bd78af9128
+Activation state: ACTIVATED_BOUNDED_CPU_REPAIR; two additional supervisor versions,
+two additional batches; TEN unchanged cases; 120s including 30s cleanup; 2 MiB.
+Version-2-consumed.json is the existing final-authorized-version receipt.
+Historical versions 3 + continuation versions 2 = implementation count 5.
+Both continuation versions are consumed; ZERO continuation batches were launched
+by this source task. Both batch allowances remain unspent, not a safety-retry grant.
+All historical charges/counters remain. Main owns final elapsed-time charging.
+No historical packet, v1 source, receipt, helper or sampler was changed.
+
+Current recorded context (NOT re-observed live by this source task):
+../session-binding.json: Eval 7456, /Date(1793417623439)/; OMP 8428,
+/Date(1793417599815)/; OMP parent 11592; Windows session 2; console 0.
+OMP SHA ce97a82dc767f4cf5683ad17e08f095a27de9a15208dc702668cce24feb1b4fb.
+Interpreter SHA 434b361fe0c5960d404974feed493db47f2603a1ace2574312104fbed0182c6f.
+Session file ends in <IDENTITY>.jsonl.
+Activation capacity sample 79,988,420,608 bytes is historical, NOT fresh admission.
+
+Current admission binding is IMPLEMENTED, not claimed executed
+==============================================================
+prepare() requires current authority/version/session-binding consistency, actual
+Eval/OMP PID + creation identity + image/command + parent/session continuity,
+current console=0, exact interpreter/helper/sampler/parent/supervisor/worksheet
+hashes, exact environment and exact role argv. It does not reuse a historical PID
+without a live creation-identity match. The source refuses prior continuation
+batch consumption and uses create-only files; run() also rejects consumed/pending
+batch receipts before any empty job or batch starts. No implicit replay route.
+
+prepare() queries fresh C-volume allocation unit (must be <=4096), fresh initial
+71 GiB disk capacity, >=8 GiB available RAM, and the private-memory predicate.
+It binds these observations, the static reservation map, exact argv/environment,
+current source files and the version/activation/session records into the immutable
+manifest. validate() rechecks bindings and current resource predicates on EVERY
+role launch. Parent run() rechecks the initial 71 GiB/RAM admission before starting
+the counted clock. Observer samples continuously enforce the existing 36 GiB
+floor, 8 GiB available RAM, and min(48 GiB, 80% host RAM) private-byte limit across
+supervisor plus all monitored descendants. Missing reads are rejection, never 0.
+The historical sampler's host-volume query is <HOST_PATH>, matching this packet's C-volume
+root. No alternate-volume credit or external deletion credit is inferred.
+
+prepare() performs only binding/resource/encoding preflight and manifest creation:
+no fixture work or child precedes the batch clock. Manifest bytes are nevertheless
+included in the batch output reservation. All preparation is still charged to the
+ongoing C0/preparation allowance. Consumption, role publication/creation, all ten
+cases, mandatory shutdown/reconciliation, inner/outer seals and the return witness
+belong to the authoritative 120-second sequence; no later child-local start resets
+that clock. These preflight functions were NOT called in this assignment.
+
+Frozen process and thread graph
+==============================
+Processes: one supervisor, ten observers, six workers, one leaf = 18 total NEW
+processes over a successful batch. The four no-worker cases remain early observer
+exit, stale/gap/read-error, missing sample, and low space. Only descendant has a
+leaf, parented to its worker. No extra helper, shell, watchdog, probe or native role.
+
+Exact child interpreter prefix: -I -S -B. Isolation/no-site disables uncosted user
+startup/PYTHONPATH/sitecustomize/.pth execution; stdlib plus the explicitly bound
+helper/sampler sources are used. -B also prevents bytecode writers. Actual argv and
+environment remain frozen and validated; no wildcard command admission.
+Exact CreateProcessW flags: 0x08080404 = CREATE_NO_WINDOW | CREATE_SUSPENDED |
+EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT. NO_WINDOW prevents
+creating a console for the bound console=0 profile; nonzero-console owners refuse.
+This is a narrower no-helper role profile, not a conhost grammar allowance. Actual
+job accounting must still prove no helper appeared. Std handles are one explicitly
+inherited NUL handle via HANDLE_LIST; no other handle inheritance is requested.
+
+Threads: the existing parent main thread is the deadline controller; one parent
+I/O thread performs blocking validation/publication/closure. Each registered job
+has at most one historical capture thread. There are 18 jobs over the whole batch
+(one outer and one per role), not a multiplying watchdog/process graph. Captures
+must actually join and created process/thread plus retained query/job/port handles
+must actually close before successful return. No deferred reaper is created.
+
+Creation-time ownership and exit/census proof
+============================================
+create_owned() uses STARTUPINFOEXW JOB_LIST during CreateProcessW. The child is
+assigned while being created suspended, BEFORE identity/hash/publication work.
+Failure of attribute setup or atomic creation is refusal; no Popen + later job
+assignment fallback. The initial supervisor is atomically assigned to the outer
+job. Descendants inherit the non-breakaway parent job chain and are atomically
+assigned to their own nested job. No breakaway flag or breakaway job limit is set.
+Only NUL is inherited; no outer-job handle is leaked into a child to defeat
+kill-on-close ownership.
+
+Source availability, NOT an exercised host proof:
+https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
+JOB_LIST is documented for Windows 10+/Server 2016+; the supplied OS family fits.
+https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs
+Documents inheritance of EVERY non-breakaway parent-chain job, nested accounting,
+forwarded notifications, and termination of a job and all its child jobs.
+Actual exports/ABI, ambient job policy, successful atomic nested assignment and
+current runtime behavior remain actual-context evidence, not facts inferred from
+these documentation pages. Unsupported setup refuses before any resumed work.
+
+Every observer/worker/leaf now waits suspended for an OUTER-CAPTURED acknowledgment.
+The authoritative parent's capture thread must have opened and retained its
+creation identity while it is still suspended. Parent admission validates every
+captured member before publishing acknowledgments, checks outer total process
+accounting against ALL published role identities, checks current coverage/freshness,
+and rejects unknown helpers or missing membership. A pending known suspended role
+gets no resume acknowledgment until its complete retained outer capture exists.
+Thus even the immediate parser failure and intentional early observer exit cannot
+outrun outer identity capture. Workers/leaves also recheck a fresh accepted monitor
+sample and actual observer creation identity immediately before their resume.
+
+Graceful worker/leaf exit uses exit-ready/exit-grant. The owner grants exit under
+the same topology mutex as the observer's census + memory + ownership queries,
+and observes signaled exit before releasing the lock (retained wait capped 200ms
+and the inherited absolute deadlines). Sampling cannot intentionally query a PID
+halfway through normal exit. Observer/supervisor exits are observed through their
+already-retained handles, not fresh live-PEB queries. No blanket ignored query,
+zero metric, PID-only equivalence or grace interval for unknown ownership exists.
+Unexpected crash, abandoned mutex, failed query/capture, lost monitor or forced
+termination is terminal. Topology acquisition is capped 500ms; writer acquisition
+2s; both are clipped to the authoritative absolute closure deadline. Main controller
+never takes either lock. Scheduling/syscall overrun is actual evidence to reject,
+not hidden inside a timeout argument.
+
+Independent control, complete monitoring and finite time budgets
+================================================================
+Authoritative began, work_end=began+90 and close_end=began+120 are published once.
+Main parent checks those absolute times and in-memory validation/freshness expiry
+without filesystem, hash, census, topology/writer/capture lock or helper finish.
+Blocking operations run on the I/O path; a blocked body cannot prevent the main
+controller deciding to stop the exact retained outer job. Termination delivery,
+Windows scheduling/GIL execution and synchronous kernel/storage return are external
+risks, not unconditional real-time guarantees. A live I/O/capture thread at closure
+is explicit terminal incomplete closure, never silently discarded daemon/reaper.
+
+Each case gets one inherited absolute 8s interval BEFORE observer creation. Worker
+and leaf tickets bind that SAME deadline; nested waits use it and the work/closure
+bounds instead of restarting 2/3/4-second cleanup windows. The complete case,
+including observer reconciliation and its retrospective seal, must finish inside
+8s. Batch additionally measures inclusive case calls and permits at most 10s of
+SHARED setup/inter-case/inner-seal overhead. Ten * 8s + 10s = 90s work. A node near
+the existing last-case admission cutoff refuses rather than extending that clock.
+Inner return 0 additionally checks overhead and work_end AFTER its seal. Outer
+closure, reconciliation/sealing and return witness must finish before close_end.
+This is a finite enforced allocation, not a promise Windows can make every syscall
+finish in it. If the actual context cannot satisfy it, no PASS is issued.
+
+At most 41 acquisitions fit any successful 8s case with a >=200ms inter-acquisition
+sleep; sampling/validation/publication time only LOWERS that count. The deliberate
+1.25s gap also lowers the count. 48 slots are reserved, not fifteen slots covering
+only three seconds. Suppressed missing-sample waiting increments no sample count.
+Each sample persists acquired/finished/accepted timestamps, measured gap, all actual
+host/private metrics, creation-time/image-hash identity references and exact
+expected/unexpected failures. It must be accepted within 1s of acquisition AFTER
+full live identity validation; no incomplete-read numeric substitution.
+
+Coverage is an explicit phase from the accepted ready acquisition until a NEW
+accepted final acquisition after worker closure AND final WORK publication. It
+continues during nested worker helper closure and WORK writes, even after worker
+exit. Then only observer reconciliation and bounded retrospective seals follow;
+no new work output or child follows a case's covered final sample. Main verifies
+full journals, all gaps/acceptance times/resource predicates, identity references,
+final publication ordering, all 17 role closure files, inner/outer reconciliation,
+all seals and actual observed parent return. Primary exit starts outer closure,
+not a fresh work timer or a waiver for an unfinished coverage phase.
+
+Precise negative semantics, including missing sample
+===================================================
+The ten named cases and actual CPU workloads remain; worker spin .55s and leaf
+spin .8s were not shortened. Real argparse still raises SystemExit(2), returned as
+2 after its owned exit handshake. Overflow writes exactly 4096 bytes then rejects
+the next byte BEFORE writing it. The descendant is real, frozen, owned, sampled
+and rejected by the ordinary smaller-topology admission predicate. Low-space
+uses the actual sample and an impossible prospective demand, not disk filling.
+
+Only sample 2 of stale_gap_read_error can exempt exactly ['gap'], with a measured
+first-to-second gap >1s and <=1.6s. Parent's first-sample intentional freshness
+allowance is similarly bounded and forbidden if any worker/leaf is active. No
+later same-type delay is excused. The directory read error passes through the SAME
+admission() boundary as ordinary readiness; it records accepted=false,
+failures=[read_error], work_admitted=false and actual exception type. That case
+has no worker slot, so the failed read cannot admit work.
+
+Missing sample initially suppresses actual readiness. The ordinary ready wait
+must time out; prework-refused records worker_created=false/work_admitted=false.
+Only then a frozen recover-request enables the observer's FIRST actual sample.
+Recovery must pass ordinary admission and actual live observer identity before
+coverage begins. No worker is ever created for this case. Its final refusal WORK
+is written ONLY under the newly accepted recovered monitor, then a new final
+sample covers it before observer shutdown. Thus intentional pre-work refusal is
+not a case-name waiver for unmonitored WORK publication. Unexpected readiness
+before the deliberate recovery request is refusal, not an alternate pass path.
+
+Every negative still needs actual known identities, genuine rejection, bounded
+files, complete safe closure and its seals. Any other real monitor, ownership,
+resource, corruption/publication or closure fault ends authority. No second-batch
+safety retry or final-version repair is implied.
+
+All writer/storage proof
+========================
+No per-sample file allocation multiplier: each case has ONE append-only JSONL
+journal, 48 nonrefundable records * 1536 bytes = 73,728 bytes. It never truncates,
+reuses or overwrites a record. Writer mutex protects append/read completeness;
+sequence/count/byte caps are checked before append. The shared reservation covers
+the whole journal. Readers reject partial lines/count/hash drift. Other records
+retain exclusive staging/final occupancy, create-only paths, pre-write capacity,
+ancestor reparse checks and separate closure reservations. No staging/final pair
+can occupy the same reservation simultaneously.
+
+Full creation identity/command evidence lives once in frozen identity files.
+A helper closure is published ONCE per role, with validated bindings to those
+identities, full compact notifications/snapshots and retained signaled waits.
+WORK/case/outer evidence uses immutable closure references, not recursive copies
+of helper evidence. Parent also binds all nine journals and all 17 role closures.
+
+Unsigned source schema bounds: PIDs/exit codes/counters <=32 bits; metric/creation/
+monotonic-nanosecond values <=64 bits; <=4 sample identities/private-byte entries;
+<=3 descendants; known ASCII case/role names <=32 characters; digest 64 hex chars.
+Every binding path must fit <=512 JSON-encoded bytes INCLUDING quoting, enforced
+in bind() and exact preflight. Sample keys are selected explicitly from the sampler
+schema; no unbounded command/error/process-table field leaks into samples.
+Only ordinary [] or the one frozen ['gap'] failure arrays can qualify.
+
+Helper graph bounds: N<=18 (inner N<=2), NEW and EXIT each at most once/member,
+plus at most one ACTIVE_ZERO per registered subtree job: <=3N notifications,
+including possible nested forwarding. Snapshot PID lists are sorted/deduplicated.
+Accounting and PID census are separate observations; allow <=4N+2 canonical
+snapshots for their independent creation/exit transitions, not an assumed atomic
+2N bound. Identity capture is complete before any role resumes. Unexpected extra
+members/events/snapshots stop; they are not dropped for a positive receipt.
+
+Conservative independent encoding worksheet (bytes INCLUDING newline):
+  sample full metrics/4 identities/u64 maxima             1197  capacity 1536
+  one-member compact helper closure                      1619  capacity 8192
+  two-member compact helper closure                      2865  capacity 8192
+  eighteen-member compact outer helper                  34770  inside parent seal
+  WORK (union of all ordinary/negative event fields)      1336  capacity 2048
+  case seal                                              2987  capacity 8192
+  inner ten-case seal before duration-field padding       7060  capacity 8192
+  parent with 17 closure + 9 journal references           58173 capacity 65536
+  ready / coverage / final                                168 / 322 / 307
+  return witness                                         1079  capacity 2048
+The inner rows additionally carry inclusive case-wall floats: allow 512 bytes
+TOTAL additional padding. Allow another 256 bytes for conservative floating-point
+rendering differences in each whole envelope. Inner <=7828<8192; parent
+<=58941<65536; WORK <=1592<2048; case <=3243<8192. Frozen/ticket/identity sizes are
+EXACT checked against their actual current strings in preflight before creation;
+there is no guessed command/environment bound. Preflight derives the longest
+frozen role OR actual Eval parent command, substitutes maximum PID/creation scalar
+widths, and refuses any ticket/identity/manifest envelope that cannot fit.
+
+Complete reservation accounting, logical / rounded-at-4096 bytes:
+  manifest + consumption                     18432 / 20480
+  17 role tickets + identities                69632 / 139264
+  17 outer-capture acknowledgments            17408 / 69632
+  17 single-published role closures          139264 / 139264
+  14 exit handshake records                    7168 / 57344
+  10 sample journals                         737280 / 737280
+  10 case seals                               81920 / 81920
+  20 stop/coverage records                     10240 / 81920
+  9 WORK records                              18432 / 36864
+  9 final requests                             4608 / 36864
+  9 final records                              9216 / 36864
+  9 readiness records                          4608 / 36864
+  6 worker publications                        3072 / 24576
+  batch tickets/identity/started/seal/
+    parent-seal/return-witness                 80384 / 90112
+  7 negative-stimulus evidence records          4096 / 28672
+  actual bounded overflow payload              4096 / 4096
+  TOTAL                                    1209856 / 1622016
+Rounded headroom below 2,097,152: 475,136 bytes (464 KiB).
+Larger allocation units refuse; actual unit must be freshly bound. This bounds
+owned content allocation, NOT NTFS metadata, filesystem cache, OS logs, external
+writers, durability or termination completion. Those accepted external risks
+remain disclosed, not converted into impossible zero-cache/real-time prerequisites.
+
+Other reachable writers: parser/terminal stderr goes to inherited NUL, not a new
+packet log; normal roles print no stdout. No pipes, capture-log drain, signature
+subprocess, shell or wrapper log was added. Historical helper imports are read-only
+APIs; capture_helper_binding/signature-launch paths are NOT called. Isolated/no-site
+-B child startup prevents user customization and pycache writers. Source files and
+this worksheet are preparation artifacts; no throwaway fixture/helper files were
+created. The manifest is counted despite being created during binding preflight.
+
+Oversize evidence remains TERMINAL_INCOMPLETE, never qualification. Actual hardware
+failure cannot guarantee even a negative receipt will publish; no digest-only
+receipt substitutes for full expected-negative or ordinary evidence. The numerical
+worksheet supports the qualifying full records, not an excuse to discard failures.
+
+End-to-end acceptance and remaining admission proofs
+====================================================
+The intended existing-Eval entrypoint is c0_parent.observed_run(manifest).
+run() alone returns only RETURN_READY_NOT_ADMISSION. observed_run actually observes
+that return, publishes the reserved return witness, checks the same close_end AFTER
+its write and final binding read, and only then returns the in-memory
+CPU_FIXTURES_END_TO_END_OBSERVED_NOT_NATIVE_ADMISSION result. The witness states
+BEFORE_WITNESS_SEAL; no pre-seal status pretends it observed its own future return.
+No additional process is used. Complete all ten ordered cases; every required
+journal/closure/identity/seal must exist and verify; all captures and parent I/O
+must join; every retained member must be signaled; outer accounting must be zero;
+no forced cleanup/unknown member/read error/oversize/incomplete evidence; complete
+publication and observed timely return must fit the authoritative sequence.
+
+Still UNEXERCISED / missing, and therefore not admission facts:
+- Fresh live Eval/OMP/session/resource/volume binding and exact frozen manifest.
+- Exact-string preflight ticket/identity/environment/manifest fit on that context.
+- Current Windows JOB_LIST/STARTUPINFOEX ABI, nested-job policy and no-console
+  runtime behavior; actual outer capture BEFORE every resumed role.
+- Actual acquisition/acceptance/gap observations, all ten genuine case rejections
+  or ordinary successes, publication ordering and complete helper shutdown.
+- Complete inner/outer/return witness and observed post-write timely result.
+These are conditional preflight or counted actual-context proofs, not requirements
+for a previously passing batch or an unconditional Windows liveness guarantee.
+No actual-context evidence was manufactured or inferred from source.
+
+Execution handoff (NO execution by this assignment)
+==================================================
+Goal: prove this bounded CPU supervisor in the actual authorized owner context.
+Done when: all ten unchanged cases and the entire measured closure/witness sequence
+satisfy the conditions above, within unchanged counts/time/bytes, with no safety
+fault and no unresolved owned thread/process/handle state.
+Authority/boundaries: final version already consumed; existing two-batch upper
+allowance only; no A0, native/build, device/GPU/training, helper widening, reset,
+safety retry, or source-version extension. v1 and historical artifacts immutable.
+Prerequisites: current context/resource/encoding preflight, source/argv/role freeze,
+remaining-budget binding and the caller's explicit existing CPU execution authority.
+Stop/escalate: preflight refuses without launch if any conditional source/context
+proof fails. During a real batch, actual missing monitor/read/binding/ownership,
+cap/resource/forced-cleanup/incomplete-closure fault terminates live authority.
+No remaining source version exists; do not silently edit/recycle v2 for a retry.
+Readiness: SOURCE-BOUNDED CONDITIONAL PREFLIGHT ONLY; actual bindings and behavioral
+qualification NOT EXERCISED. Main must not label this a passed batch or native/
+device admission. This source task performs no verification or launch.

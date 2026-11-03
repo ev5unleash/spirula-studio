@@ -1,0 +1,25 @@
+import argparse, hashlib, json, shutil, subprocess, time
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument('expert',choices=['fable','astra']);p.add_argument('round',choices=['draft','review']);a=p.parse_args()
+r=Path(__file__).resolve().parent
+models={'fable':'anthropic/claude-fable-5-1','astra':'openai-codex/gpt-6-astra'}
+label=a.expert+'-'+a.round
+brief=r/('joint-brief.md' if a.round=='draft' else 'review-brief.md')
+files=[brief,r/'source-facts.md']
+if a.round=='review':files += [r/'fable-draft.md',r/'astra-draft.md',r/'proposed-section.md']
+assert all(f.is_file() for f in files)
+assert not any((r/(label+s)).exists() for s in ('.md','.stderr','-receipt.json'))
+packet=r/('packet-'+label);packet.mkdir()
+frozen=[]
+input_hashes={}
+for source in files:
+    target=packet/source.name;shutil.copy2(source,target)
+    frozen.append(target);input_hashes[source.name]=hashlib.sha256(target.read_bytes()).hexdigest()
+files=frozen
+cmd=['<HOST_PATH> Files/OMP/omp.EXE','-p','--model',models[a.expert],'--thinking','high','--no-tools','--no-session','--no-skills','--no-rules','--no-extensions','--no-lsp','--no-title','--max-time','20m','--system-prompt','You are '+a.expert.title()+', a read-only expert systems/numerical ML planning critic. Analyze only supplied artifacts. Never claim experiments or inspections you did not perform.']+['@'+str(f) for f in files]
+start=time.monotonic()
+with (r/(label+'.md')).open('wb') as out,(r/(label+'.stderr')).open('wb') as err:
+    x=subprocess.run(cmd,cwd=r,stdout=out,stderr=err,timeout=1250)
+receipt={'expert':a.expert,'model':models[a.expert],'round':a.round,'exit_code':x.returncode,'elapsed_s':time.monotonic()-start,'command':cmd,'input_sha256':input_hashes}
+(r/(label+'-receipt.json')).write_text(json.dumps(receipt,indent=2))
+print(json.dumps(receipt,indent=2));raise SystemExit(x.returncode)

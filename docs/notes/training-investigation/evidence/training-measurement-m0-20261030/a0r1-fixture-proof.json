@@ -1,0 +1,1 @@
+{"schema":"a0r1-fixture/v1","started_ns":269313301730300,"cases":[],"status":"FAILED","failure":"RuntimeError(\"read-failed monitoring: RuntimeError('unknown owned child')\")","wall_s":0.0908655,"aggregate_output_before_receipt":589}

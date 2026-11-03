@@ -1,0 +1,84 @@
+import hashlib, json, re
+from pathlib import Path
+from urllib.parse import unquote
+
+root = Path(__file__).resolve().parent
+repo = Path('<HOST_PATH>')
+plan = repo / 'docs/notes/multi-gpu-replicated-world-execution-plan.md'
+ledger = repo / 'docs/notes/multi-gpu-training-execution-plan.md'
+text = plan.read_text(encoding='utf-8')
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def anchors(path):
+    result = set()
+    for heading in re.findall(r'^#{1,6}\s+(.+)$', path.read_text(encoding='utf-8'), re.M):
+        heading = re.sub(r'[^\w\- ]', '', heading.lower())
+        result.add(heading.replace(' ', '-'))
+    return result
+
+checked_links = []
+for source, content in ((plan, text), (ledger, '\n'.join(ledger.read_text(encoding='utf-8').splitlines()[:12]))):
+    for target in re.findall(r'(?<!!)\[[^\]]+\]\(([^)]+)\)', content):
+        if '://' in target:
+            continue
+        name, _, anchor = unquote(target).partition('#')
+        destination = source.parent / name if name else source
+        assert destination.is_file(), (source.name, target, 'missing file')
+        assert not anchor or anchor in anchors(destination), (source.name, target, 'missing heading')
+        checked_links.append({'source': source.name, 'target': target})
+
+rows = re.findall(r'^\| \*\*(W[0-7])[^|]*\|[^|]*\|([^|]*)\|$', text, re.M)
+assert len(rows) == 8 and len(dict(rows)) == 8, rows
+edges = {state: set(re.findall(r'\bW[0-7]\b', successor)) for state, successor in rows}
+
+def reached(start):
+    seen, pending = set(), [start]
+    while pending:
+        node = pending.pop()
+        if node not in seen:
+            seen.add(node)
+            pending.extend(edges[node] - seen)
+    return seen
+
+assert reached('W0') == set(edges), edges
+assert not edges['W7']
+assert all('W7' in reached(state) for state in edges)
+paths = []
+for path in re.findall(r'`(src/[^`\n]+)`', text):
+    paths.extend([path[:-7] + '.cpp', path[:-7] + '.h'] if path.endswith('.cpp/.h') else [path])
+for path in paths:
+    assert (repo / path).is_file(), path
+for pattern in (r'[A-Za-z]:[/\\]', r'<HOST_PATH> /]+/', r'<UNC_PATH>[^\s]+', r'<HOST_PATH>'):
+    assert not re.search(pattern, text), ('private path pattern', pattern)
+assert 'no unexplained anomaly' not in text.lower()
+assert 'Planning complete; execution not started.' in text
+assert 'Magnitude comparisons are diagnostic, not an equivalence gate.' in text
+assert '[847] × 32' in text
+
+models = {'astra': 'openai-codex/gpt-6-astra', 'fable': 'anthropic/claude-fable-5-1'}
+receipts, packet_hashes = {}, {}
+for expert, model in models.items():
+    for round_name in ('draft', 'review'):
+        label = expert + '-' + round_name
+        receipt = json.loads((root / (label + '-receipt.json')).read_text())
+        assert receipt['exit_code'] == 0 and receipt['model'] == model, label
+        assert '--no-tools' in receipt['command'] and '--no-extensions' in receipt['command'], label
+        assert (root / (label + '.md')).stat().st_size > 1000, label
+        if round_name == 'review':
+            hashes = receipt['input_sha256']
+            assert len(hashes) == 5, hashes
+            for name, digest in hashes.items():
+                assert sha(root / ('packet-' + label) / name) == digest, (label, name)
+            packet_hashes[expert] = hashes
+        receipts[label] = {'model': model, 'exit_code': receipt['exit_code'], 'elapsed_s': receipt['elapsed_s']}
+assert packet_hashes['astra'] == packet_hashes['fable'], 'Review packets differ'
+
+result = {'status': 'passed', 'scope': 'planning documents and actual consultation receipts only; no build/GPU execution',
+          'plan_lines': len(text.splitlines()), 'checked_links': checked_links, 'graph_edges': {k: sorted(v) for k, v in edges.items()},
+          'all_states_reachable': True, 'all_states_reach_closeout': True, 'referenced_source_files': paths,
+          'private_path_scan': 'passed', 'consultations': receipts, 'matching_frozen_review_packets': True,
+          'public_files': {str(p.relative_to(repo)): sha(p) for p in (plan, ledger)}}
+(root / 'validation.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+print(json.dumps(result, indent=2))

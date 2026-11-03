@@ -1,0 +1,99 @@
+import json
+from pathlib import Path
+import subprocess
+import zipfile
+
+from run_native import BASE, HERE, ROOT, WORK, identity, record, snapshot, utc
+
+receipt_path = HERE / 'substantive3-closeout.json'
+assert not receipt_path.exists(), 'Repair traversal already closed'
+bound = json.loads((HERE / 'substantive3-build.bound.json').read_text())
+assert all(identity(WORK / name) == expected for name, expected in bound['native_source_files'].items())
+assert all(identity(WORK / 'build_vulkan' / name) == expected for name, expected in bound['binaries'].items())
+protected = json.loads((ROOT / 'protected-source.json').read_text())['identities']
+assert all(identity(Path(name)) == expected for name, expected in protected.items())
+head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=WORK, text=True).strip()
+assert head == BASE['head']
+index = Path(subprocess.check_output(['git', 'rev-parse', '--git-path', 'index'], cwd=WORK, text=True).strip())
+if not index.is_absolute():
+    index = WORK / index
+assert identity(index) == json.loads((HERE / 'initial-static-checks.json').read_text())['real_index_before']
+resources = json.loads((HERE / 'substantive3-terminal-resources.stdout.log').read_text(encoding='utf-8-sig'))
+assert not resources['native_processes'], resources['native_processes']
+arm = json.loads((HERE / 'substantive3-terminal-arm.json').read_text())
+assert arm['exit_code'] == 0 and arm['protected_source_unchanged'] is True
+for suffix in ['loss-a', 'format-a', 'raster-a', 'loss-b', 'format-b', 'raster-b']:
+    child = json.loads((HERE / ('substantive3-c1-' + suffix + '.json')).read_text())
+    assert child['exit_code'] == 0 and not child['timed_out'] and not child['log_cap_exceeded']
+summary = json.loads((HERE / 'substantive3-c2-summary.json').read_text())
+assert len(summary['accepted_cases']) == 5 and summary['total_completed_updates'] == 12
+assert summary['input_audits'] == 12 and summary['audit_rgb_different_bytes'] == 0 and summary['audit_rgb_nonfinite'] == 0
+assert summary['failing_case_reported_indices'] == [[3], [3]]
+output = Path('<HOST_PATH>')
+files = [path for path in output.rglob('*') if path.is_file()]
+output_bytes = sum(path.stat().st_size for path in files)
+assert output_bytes <= 67108864 and not any(path.name == 'state.tar' for path in files)
+fixture_archive = HERE / 'substantive3-failed-fixture.zip'
+with zipfile.ZipFile(fixture_archive, 'x', zipfile.ZIP_DEFLATED) as archive:
+    for path in files:
+        archive.write(path, path.relative_to(output).as_posix())
+source = snapshot(HERE / 'substantive3-terminal-source.json')
+changed = [name for name, expected in BASE['files'].items() if source['files'][name] != expected]
+terminal_archive = json.loads((HERE / 'terminal-substantive3' / 'archive.json').read_text())
+assert set(changed) == set(terminal_archive['changed_paths'])
+source_archive = HERE / 'substantive3-source-and-notes.zip'
+with zipfile.ZipFile(source_archive, 'x', zipfile.ZIP_DEFLATED) as archive:
+    for name in changed:
+        archive.write(WORK / name, name)
+with (HERE / 'substantive3-final-worktree.patch').open('wb') as stream:
+    subprocess.run(['git', 'diff', '--binary', 'HEAD'], cwd=WORK, stdout=stream, check=True)
+helpers = [HERE / name for name in ['run_native.py', 'resources.ps1', 'execute_manifest.py',
+                                  'archive_repair.py', 'bind_build.py', 'prepare_correctness3.py',
+                                  'finish_substantive3.py']]
+cache = HERE / '__pycache__'
+cache_files = list(cache.glob('*.pyc')) if cache.exists() else []
+helper_identities = {path.relative_to(HERE).as_posix(): identity(path) for path in helpers + cache_files}
+helper_archive = HERE / 'substantive3-helper-evidence.zip'
+with zipfile.ZipFile(helper_archive, 'x', zipfile.ZIP_DEFLATED) as archive:
+    for path in helpers + cache_files:
+        archive.write(path, path.relative_to(HERE).as_posix())
+with zipfile.ZipFile(helper_archive) as archive:
+    assert set(archive.namelist()) == set(helper_identities) and archive.testzip() is None
+for path in helpers + cache_files:
+    path.unlink()
+if cache.exists():
+    cache.rmdir()
+result = {
+    'utc': utc(), 'state': 'W7-substantive3', 'W7_closeout_complete': True,
+    'campaign_disposition': 'distinct-view-identity-gate-failed/correctness-budget-exhausted/incomplete',
+    'head': head, 'preparation_repairs_used': 4, 'preparation_repairs_remaining': 0,
+    'substantive_repairs_used': 3, 'substantive_repairs_remaining': 0, 'budgets_reset': False,
+    'repair': 'Worker opens TileIsect each request; C2B manual native-reference arm opens the same native epoch.',
+    'worker_phase_repair_runtime_evidence': 'Six real workers completed first and second requests, twelve complete optimizer updates; original phase exception absent.',
+    'C2B_reference_rearm_runtime_status': 'Implemented, not exercised: C2B remains unlaunched.',
+    'build_and_C1': 'Integrated Vulkan build and all six frozen operator commands passed on bound new binaries.',
+    'C2A': summary, 'C2A_overall_qualified': False,
+    'view_identity_provenance': 'Logged/sampled identity is DecodedBatch.indices from engine_diagnostic_ppisp_input()->subs[0] inside strip fork, not directly observed sampler/RNG selection.',
+    'native_sampler_repeated_selection_established': False,
+    'next_source_evidence': 'Trace selection/RNG to DecodedBatch.indices through image-color staging/cache and diagnostic-witness publication/lifetime before classifying the repeated identity.',
+    'bypassed_not_passed': ['C2B', 'C3', 'W0', 'W1', 'W2', 'W3', 'W4', 'W5', 'W6'],
+    'checkpoint_publications': 0, 'protected_source_updates': 0, 'profile_arms': 0, 'timing_arms': 0,
+    'native_source_and_five_binaries_match_binding': True, 'protected_source_unchanged': True,
+    'real_index_unchanged': True, 'unrelated_known_baseline_paths_preserved': True,
+    'owned_native_jobs_remaining': 0, 'native_default_smoke': str(HERE / 'substantive3-terminal-arm.json'),
+    'finite_guard_receipt_reused': 'initial-finite.json; classifier/test unchanged by worker epoch and unrelated C2B arm edits.',
+    'failed_fixture_retained': str(output), 'failed_fixture_file_count': len(files), 'failed_fixture_bytes': output_bytes,
+    'failed_fixture_archive': {'path': str(fixture_archive), **identity(fixture_archive)},
+    'final_source_and_five_binary_archive': str(HERE / 'terminal-substantive3'),
+    'source_archive': str(source_archive), 'changed_source_paths': changed,
+    'helper_archive': {'path': str(helper_archive), **identity(helper_archive)},
+    'removed_owned_helpers': helper_identities, 'historical_closed_receipts_preserved': True,
+    'implementation_status': 'Diagnostic compatibility remains unqualified; world route unimplemented/untested; native default.',
+    'quality_or_speed_claim': False,
+    'next_prerequisite': 'Explicit further correctness-repair allowance for decoded-batch identity provenance/coverage; no reseeding, forced-input substitution, weakened gate or silent retry.',
+}
+receipt_path.write_text(json.dumps(result, indent=2), encoding='utf-8')
+record({'state': 'W7-substantive3', 'action': 'terminal_closeout', 'receipt': str(receipt_path),
+        'preparation_repairs_used': 4, 'substantive_repairs_used': 3,
+        'disposition': result['campaign_disposition'], 'budgets_reset': False})
+print(json.dumps(result, indent=2))

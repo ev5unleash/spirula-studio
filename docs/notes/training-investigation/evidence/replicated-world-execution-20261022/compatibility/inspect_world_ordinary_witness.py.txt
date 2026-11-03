@@ -1,0 +1,67 @@
+import json
+from pathlib import Path
+import re
+import sys
+
+HERE = Path(__file__).resolve().parent
+if len(sys.argv) != 3:
+    raise SystemExit('Usage: inspect_world_ordinary_witness.py MANIFEST_JSON LABEL')
+manifest_path = Path(sys.argv[1])
+manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+row = next(x for x in manifest['sequence'] if x['label'] == sys.argv[2])
+label = row['label']
+receipt = json.loads((HERE / (label + '.json')).read_text(encoding='utf-8'))
+lines = (HERE / (label + '.stderr.log')).read_text(encoding='utf-8', errors='strict').splitlines()
+fields = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)')
+frames = []
+ready = []
+for line in lines:
+    values = dict(fields.findall(line))
+    if line.startswith('[image-strip] cut=replicated_world ') and values.get('complete') == '1':
+        frames.append(values)
+    if line.startswith('[image-strip-worker] ready '):
+        ready.append(values)
+errors = []
+if receipt['exit_code'] != row['expected_exit_code'] or receipt['timed_out'] or receipt['log_cap_exceeded'] or receipt.get('log_reader_incomplete'):
+    errors.append('supervisor receipt did not record the exact successful saved-stop contract')
+if receipt.get('protected_source_unchanged') is not True or receipt.get('source_changes_during_run'):
+    errors.append('protected source or bound native source was not preserved')
+expected_steps = list(range(row['expected_start_step'], row['expected_saved_step']))
+try:
+    steps = [int(frame['step']) for frame in frames]
+    inputs = [tuple(int(frame[key]) for key in ('camera', 'raw_dataset_index', 'raw_post_slot')) for frame in frames]
+    horizons = [int(frame['horizon']) for frame in frames]
+    if steps != expected_steps:
+        errors.append('actual completed joins differ from the exact ordinary training-step sequence')
+    if horizons != [manifest['expected_original_horizon']] * len(expected_steps):
+        errors.append('actual frame horizon changed or a frame witness is missing')
+    if any(value < 0 for sample in inputs for value in sample):
+        errors.append('actual sampler metadata was unknown/negative')
+    if len(set(inputs)) < manifest['sampling_witness']['minimum_distinct_actual_input_tuples_per_leg']:
+        errors.append('ordinary run did not demonstrate changing actual decoded/camera inputs')
+    if any(frame.get('gt_transport') != 'decoded_native' for frame in frames):
+        errors.append('a completed frame did not use the real decoded-native transport')
+except (KeyError, ValueError) as error:
+    steps, inputs, horizons = [], [], []
+    errors.append('missing or malformed actual frame witness: ' + str(error))
+if len(ready) != row['worker_children']:
+    errors.append('actual ready-worker count differs from the frozen child bound')
+if any(x.get('device') != manifest['worker_device'] or x.get('horizon') != str(manifest['expected_original_horizon']) for x in ready):
+    errors.append('actual worker device or horizon differs from the frozen contract')
+checkpoints = list(Path(row['output_directory']).rglob('state.tar'))
+expected_state = Path(row['expected_checkpoint']) / 'state.tar'
+if len(checkpoints) != row['checkpoint_publications'] or checkpoints != [expected_state]:
+    errors.append('fresh full checkpoint publication path/count differs from the frozen contract')
+print(json.dumps({
+    'schema': 'replicated_world_ordinary_witness_result_v1',
+    'label': label,
+    'accepted': not errors,
+    'errors': errors,
+    'actual_join_steps': steps,
+    'actual_input_tuples_camera_raw_dataset_post_slot': inputs,
+    'actual_horizons': horizons,
+    'actual_workers': ready,
+    'actual_checkpoint_state_paths': [str(path) for path in checkpoints],
+    'limits': 'Join witnesses plus native saved-stop boundary are not standalone per-step optimizer/loss proof. Full checkpoint schema/finiteness and horizon/objective comparison require the separate native checkpoint inspector; no sampler-state-restoration or quality-equivalence claim.'
+}, indent=2))
+raise SystemExit(1 if errors else 0)

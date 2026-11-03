@@ -1,0 +1,1 @@
+{"command":["<HOST_PATH>","image-strip-finite-check"],"cwd":"<HOST_PATH>","utc":"2026-10-22T02:26:36.365467+00:00","overrides":{"VK_SDK_PATH":"<HOST_PATH>","VK_DRIVER_FILES":"<HOST_PATH>","VK_ICD_FILENAMES":"<HOST_PATH>"},"timeout_s":30}

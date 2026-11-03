@@ -1,0 +1,1 @@
+{"schema":"cpu-current-r4-consumption/v1","implementation_attempts":1,"fixture_batches":0,"historical_repairs":2,"cumulative_repairs":3,"historical_batches":2,"reserved_command_wall_s":{"prior":1200,"preparation":150,"batch":60,"closure":110,"cumulative":1520},"first_source":"cpu-integration-current-r4-20261030-parent.py","elapsed_s_before_receipt":79.45549880003091}

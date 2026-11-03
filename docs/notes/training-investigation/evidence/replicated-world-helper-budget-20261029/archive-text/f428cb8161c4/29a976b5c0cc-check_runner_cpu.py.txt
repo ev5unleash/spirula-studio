@@ -1,0 +1,105 @@
+import argparse
+import copy
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+base = Path(__file__).resolve().parent
+
+def identity(path):
+    p = Path(path)
+    with p.open('rb') as stream:
+        return {'bytes': p.stat().st_size, 'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()}
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--smoke', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    if args.output.exists():
+        raise RuntimeError('Refusing to overwrite validation evidence')
+    tracked = [Path('<HOST_PATH>'),
+               Path('<HOST_PATH>'),
+               Path('<HOST_PATH>'),
+               Path('<HOST_PATH>')]
+    before = {str(p): identity(p) for p in tracked}
+    initial_names = sorted(p.name for p in base.iterdir())
+    driver = importlib.import_module('h100_driver')
+    assert initial_names == sorted(p.name for p in base.iterdir()), 'Import wrote files'
+    smoke = json.loads(args.smoke.read_text())
+    assert smoke['passed'] and smoke['native_launches'] == smoke['gpu_launches'] == 0
+    checks = []
+    def run(action):
+        cmd = [sys.executable, '-B', str(base / 'h100_driver.py'), action]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+        return {'command': cmd, 'exit_code': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr}
+    help_result = run('--help')
+    assert help_result['exit_code'] == 0 and 'Preparation-only' in help_result['stdout']
+    checks.append({'check': 'actual_help', **help_result})
+    for action in ('prepare', 'freeze', 'H1', 'H2', 'H3', 'close', 'offline'):
+        result = run(action)
+        assert result['exit_code'] == 1 and 'PREPARATION_ONLY_NOT_AUTHORIZED' in result['stderr'], result
+        checks.append({'check': 'actual_cli_refusal', 'action': action, **result})
+    for name, call_args in [('prepare', ('absent-binding.json',)), ('freeze', ()),
+                            ('run_arm', ({}, {'label': 'forbidden'})), ('packet', ({}, 'H1', [])),
+                            ('cpu_proofs', ({}, 'H1')), ('phase_action', ('H1',))]:
+        try:
+            getattr(driver, name)(*call_args)
+        except RuntimeError as exc:
+            assert 'PREPARATION_ONLY_NOT_AUTHORIZED' in str(exc), str(exc)
+            checks.append({'check': 'direct_refusal', 'entry': name, 'error': str(exc)})
+        else:
+            raise AssertionError(name + ' did not refuse')
+    cpu = run('cpu-validation')
+    assert cpu['exit_code'] == 0, cpu
+    cpu_receipt = json.loads(cpu['stdout'])
+    assert cpu_receipt['remaining_caps'] == {'completed_updates': 327, 'checkpoints': 10, 'cpu_proofs': 12, 'references': 2}
+    checks.append({'check': 'actual_cpu_validation', **cpu})
+    totals = driver.totals({'arms': []})
+    assert totals['observed']['completed_updates'] == 2 and totals['observed']['cpu_proofs'] == 1
+    assert totals['observed']['native_processes'] == 3 and totals['observed']['worker_children'] == 1
+    assert totals['observed']['other_native_children'] == 1 and totals['observed']['os_helper_children'] == 0
+    assert totals['historical_excess_identity'] == 'UNKNOWN' and totals['remaining_caps'] == cpu_receipt['remaining_caps']
+    checks.append({'check': 'historical_consumption_once', 'totals': totals})
+    for case, budget in [('solo', 0), ('production', 1), ('unknown', 1)]:
+        observed = smoke['cases'][case]
+        worker = observed['launch']['worker_pid']
+        receipts = [{'worker_pid': worker, 'child_count': 1}] if worker else []
+        stderr = '[image-strip-worker] ready pid=' + str(worker) + ' device=fixture\n' if worker else ''
+        result = {'pid': observed['authority_pid'], 'owned_job': copy.deepcopy(observed['evidence']), 'actual': {}}
+        row = {'worker_children_max': budget, 'os_helper_children_max': budget}
+        manifest = {'binding': {'binary': sys.executable}, 'os_helper_binding': smoke['helper_binding']}
+        try:
+            admission = driver.process_admission(manifest, row, result, receipts, stderr)
+        except RuntimeError:
+            assert case == 'unknown' and result['actual_accounting_incomplete']
+            assert result['actual']['unknown_processes'] == 1
+        else:
+            assert case != 'unknown' and admission['accepted'] and not result['actual_accounting_incomplete']
+            assert result['actual']['worker_children'] == budget and result['actual']['os_helper_children'] == budget
+        checks.append({'check': 'runner_process_admission', 'case': case, 'actual': result['actual'],
+                       'incomplete': result['actual_accounting_incomplete'], 'admission': result['process_admission']})
+    try:
+        driver.declared_worker_pids([{'worker_pid': 101}], '[image-strip-worker] ready pid=102 device=fixture\n')
+    except RuntimeError as exc:
+        checks.append({'check': 'conflicting_worker_provenance_rejected', 'error': str(exc)})
+    else:
+        raise AssertionError('Conflicting PID evidence admitted')
+    assert before == {str(p): identity(p) for p in tracked}, 'Historical artifacts changed'
+    assert not (base / 'attempt-ledger.jsonl').exists() and not list(base.glob('manifest.*.json'))
+    report = {'passed': True, 'cpu_only': True, 'native_launches': 0, 'gpu_launches': 0,
+              'command': subprocess.list2cmdline([sys.executable, *sys.argv]), 'checks': checks,
+              'sources': {p.name: identity(p) for p in [Path(__file__), base / 'h100_driver.py', base / 'owned_job.py']},
+              'historical_identities_unchanged': before, 'smoke_identity': identity(args.smoke)}
+    with args.output.open('x') as stream:
+        json.dump(report, stream, indent=2)
+        stream.write('\n')
+    print(json.dumps({'passed': True, 'checks': len(checks), 'receipt': str(args.output)}))
+
+if __name__ == '__main__':
+    main()

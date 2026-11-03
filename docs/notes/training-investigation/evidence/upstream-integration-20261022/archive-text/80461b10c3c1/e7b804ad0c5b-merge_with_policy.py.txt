@@ -1,0 +1,27 @@
+import json, subprocess
+from pathlib import Path
+
+repo = Path('<HOST_PATH>')
+root = Path(__file__).resolve().parent
+before = json.loads((root / 'before.json').read_text())
+base = ['git', '-c', 'user.name=<USER>', '-c', 'user.email=ev5unleash@gmail.com']
+def git(*args, check=True):
+    return subprocess.run(base + list(args), cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
+assert git('rev-parse', 'HEAD').stdout.decode().strip() == before['head']
+assert not git('status', '--porcelain=v1', '-z').stdout
+assert git('rev-parse', '--verify', 'MERGE_HEAD', check=False).returncode != 0
+try:
+    merge = git('merge', '--no-ff', '--no-commit', before['target'], check=False)
+    (root / 'merge-identity-retry.log').write_bytes(merge.stdout + merge.stderr)
+finally:
+    restore = git('restore', '--source=' + before['head'], '--staged', '--worktree', '--', 'AGENTS.md', check=False)
+    (root / 'policy-restore-retry.log').write_bytes(restore.stdout + restore.stderr)
+    assert restore.returncode == 0
+    assert git('hash-object', 'AGENTS.md').stdout.decode().strip() == before['policy_blob']
+    assert git('rev-parse', ':AGENTS.md').stdout.decode().strip() == before['policy_blob']
+conflicts = list(filter(None, git('diff', '--name-only', '--diff-filter=U', '-z').stdout.decode().split('\0')))
+result = {'merge_exit': merge.returncode, 'conflicts': conflicts, 'committer_identity_source': 'eight existing branch commits; per-command overrides only', 'policy_blob': before['policy_blob']}
+(root / 'merge-identity-retry-result.json').write_text(json.dumps(result, indent=2))
+print(json.dumps(result, indent=2))
+if merge.returncode not in (0, 1):
+    raise SystemExit(merge.returncode)

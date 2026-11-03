@@ -1,0 +1,30 @@
+from pathlib import Path
+import subprocess,hashlib,json,shutil,os,datetime
+ROOT=Path(__file__).parent
+PRIOR=Path('<HOST_PATH>')
+old=json.loads(PRIOR.read_text(encoding='utf-8'))
+def digest(path):
+    h=hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for b in iter(lambda:f.read(8*1024*1024),b''):h.update(b)
+    return h.hexdigest()
+def command(args):
+    p=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=60)
+    return {'command':args,'exit_code':p.returncode,'stdout':p.stdout,'stderr':p.stderr}
+source=Path(old['source']);data=Path('<HOST_PATH>')
+checks={'state':digest(source/'state.tar')==old['source_state_sha256'],'config':digest(source/'config.json')==old['source_config_file_sha256']}
+for name,sha in old['model_sha256'].items():checks[name]=digest(data/'sparse/0'/name)==sha
+checks['jpeg']=digest(data/'images/original-1/cam1/01548.jpg')==old['fixed_input_jpeg_sha256']
+queries={}
+queries['gpus']=command(['nvidia-smi','--query-gpu=name,uuid,driver_version,memory.total,memory.used,utilization.gpu,clocks.current.sm,clocks.current.memory,power.draw,temperature.gpu','--format=csv,noheader'])
+queries['apps']=command(['nvidia-smi','--query-compute-apps=gpu_uuid,pid,process_name','--format=csv,noheader'])
+queries['topology']=command(['nvidia-smi','topo','-m'])
+queries['host']=command(['powershell.exe','-NoProfile','-Command',"Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors | ConvertTo-Json; Get-Process spirula,g1_native_proof -ErrorAction SilentlyContinue | Select-Object Id,ProcessName,ProcessorAffinity | ConvertTo-Json"])
+queries['power_plan']=command(['powercfg','/getactivescheme'])
+free={drive:shutil.disk_usage(drive+'/').free for drive in ['C:','Y:']}
+record={'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'scope':'Gate2b finite helper, focused refusal/source proof, exactly native32/current-strip32/candidate-strip32','identity_checks':checks,'queries':queries,'free_bytes':free,'planned_growth_C_bytes':12*1024**3,'affinity_policy':'unchanged default OS affinity/power/priority','inherited_overrides_to_clear':{k:v for k,v in os.environ.items() if k.startswith(('SS_','SSPLAT_'))},'prior_identity_record':str(PRIOR),'source':str(source)}
+(ROOT/'preflight.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
+assert all(checks.values()),checks
+assert free['C:']-record['planned_growth_C_bytes']>=10*1024**3
+assert queries['gpus']['exit_code']==0
+print(json.dumps({'checks':checks,'gpus':queries['gpus']['stdout'],'topology':queries['topology']['stdout'],'host':queries['host']['stdout'],'free':free,'power':queries['power_plan']['stdout']},indent=2))

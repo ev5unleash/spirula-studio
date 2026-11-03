@@ -1,0 +1,144 @@
+"""One-shot A0 read-only audit and conditional isolated root creation. No native/device calls."""
+import ctypes,datetime,hashlib,json,os,pathlib,stat,struct,subprocess,sys,time
+L=pathlib.Path(__file__).parent
+W=pathlib.Path('<HOST_PATH>')
+START=time.monotonic(); DEADLINE=START+800
+R={'schema':'training-measurement-a0/v1','started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'status':'IN_PROGRESS','root_created':False,'commands':[],'completed_sections':[],'consumption':{'audit_packets':1,'native_invocations':0,'device_queries':0,'builds':0,'tests':0,'training_updates':0,'checkpoint_publications':0,'evaluations':0,'repair_cycles':0},'uncertainty':['Point observations and stat-stable hashes do not hard-contain external writers.','Native initialization, selected training order, held-out split and loaded-runtime/device identities are later gates, not proved by A0.']}
+k=ctypes.WinDLL('kernel32',use_last_error=True)
+def check():
+ if time.monotonic()>=DEADLINE: raise RuntimeError('A0 cumulative command deadline')
+ f=ctypes.c_ulonglong()
+ if not k.GetDiskFreeSpaceExW('<HOST_PATH>',ctypes.byref(f),None,None): raise ctypes.WinError(ctypes.get_last_error())
+ if f.value<38654705664: raise RuntimeError('C: below 36 GiB stop floor')
+ return f.value
+def load(p): return json.loads(pathlib.Path(p).read_text(encoding='utf-8-sig'))
+def hashfile(path,expected=None):
+ check(); p=pathlib.Path(path); b=p.stat(follow_symlinks=False)
+ if b.st_file_attributes & 0x400 or not stat.S_ISREG(b.st_mode) or b.st_nlink!=1: raise RuntimeError('nonregular/reparse/hardlink input: '+str(p))
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  while block:=f.read(4*1024*1024): check();h.update(block)
+ a=p.stat(follow_symlinks=False)
+ if (b.st_size,b.st_mtime_ns,b.st_ino,b.st_dev)!=(a.st_size,a.st_mtime_ns,a.st_ino,a.st_dev): raise RuntimeError('input changed: '+str(p))
+ row={'path':str(p),'bytes':a.st_size,'sha256':h.hexdigest(),'file_id':a.st_ino,'device':a.st_dev,'mtime_ns':a.st_mtime_ns}
+ if expected and any(row[x]!=expected[x] for x in ('bytes','sha256')): raise RuntimeError('hash mismatch: '+str(p))
+ return row
+def inventory(root,exclusions=()):
+ rows=[]; root=pathlib.Path(root)
+ for d,ds,fs in os.walk(root,followlinks=False):
+  check(); ds[:]=sorted(x for x in ds if x not in exclusions)
+  for x in ds:
+   if (pathlib.Path(d)/x).lstat().st_file_attributes&0x400: raise RuntimeError('reparse directory: '+str(pathlib.Path(d)/x))
+  for f in sorted(fs): rows.append(hashfile(pathlib.Path(d)/f))
+ return {'root':str(root),'files':rows,'bytes':sum(x['bytes'] for x in rows),'order':'os.walk sorted directories and files; input record order bound separately'}
+def section(name,fn):
+ t=time.monotonic();u=datetime.datetime.now(datetime.timezone.utc).isoformat()
+ try: result=fn();R[name]=result;R['completed_sections'].append(name);return result
+ finally:R['commands'].append({'operation':name,'started_utc':u,'wall_s':time.monotonic()-t})
+def run(argv):
+ check();t=time.monotonic();p=subprocess.run(argv,cwd=W,capture_output=True,timeout=min(60,max(1,DEADLINE-time.monotonic())),env={**os.environ,'GIT_OPTIONAL_LOCKS':'0'})
+ R['commands'].append({'argv':argv,'cwd':str(W),'wall_s':time.monotonic()-t,'exit':p.returncode,'stderr':p.stderr.decode(errors='replace')})
+ if p.returncode: raise RuntimeError('audit command failed: '+repr(argv))
+ return p.stdout.decode('utf-8',errors='strict')
+def host():
+ class M(ctypes.Structure):_fields_=[('length',ctypes.c_ulong),('load',ctypes.c_ulong)]+[(x,ctypes.c_ulonglong) for x in ('total','available','page_total','page_available','virtual_total','virtual_available','extended')]
+ m=M();m.length=ctypes.sizeof(m)
+ if not k.GlobalMemoryStatusEx(ctypes.byref(m)):raise ctypes.WinError(ctypes.get_last_error())
+ free=check();v=ctypes.create_unicode_buffer(1024);fs=ctypes.create_unicode_buffer(256);serial=ctypes.c_ulong()
+ if not k.GetVolumeNameForVolumeMountPointW('<HOST_PATH>',v,1024):raise ctypes.WinError(ctypes.get_last_error())
+ if not k.GetVolumeInformationW('<HOST_PATH>',None,0,ctypes.byref(serial),None,None,fs,256):raise ctypes.WinError(ctypes.get_last_error())
+ if free<52680458240:raise RuntimeError('initial readiness capacity failed')
+ if m.available<8589934592:raise RuntimeError('available RAM below 8 GiB')
+ if fs.value!='NTFS':raise RuntimeError('C: is not NTFS')
+ return {'computer':os.environ.get('COMPUTERNAME'),'installed_ram_bytes':m.total,'available_ram_bytes':m.available,'private_bytes_ceiling':min(48*1024**3,m.total*4//5),'available_bytes':free,'volume_guid':v.value,'volume_serial':serial.value,'filesystem':fs.value,'python':sys.executable}
+def config():
+ p=L/'schema-remediation/p22-effective-config-admitted-r1.json';b=hashfile(p)
+ if b['sha256']!='a426ecd6e0c2e337615675074119bb064a290136176d5f301c3fbad45d83cf23':raise RuntimeError('admitted manifest pin mismatch')
+ m=load(p)
+ if not m['authority']['approved'] or m['authority']['unresolved'] or len(m['effective_config'])!=251:raise RuntimeError('config not completely admitted')
+ for x in ('field_table','codec'):hashfile(m['source_schema'][x]['path'],m['source_schema'][x])
+ if set(m['effective_config'])!=set(m['source_schema']['field_names']):raise RuntimeError('251-field universe mismatch')
+ protected=hashfile(m['protected_config']['path'],m['protected_config'])
+ return {'manifest':b,'effective_config':m['effective_config'],'protected_config':protected,'scope_note':'M0 admission plus newest autonomy contract preserves same production objective; this is not M1 admission.'}
+def source():
+ old=load(L/'config-proofs-p22-r1/provenance.frozen.json');inv=inventory(W,('.git','build_vulkan','build_cuda','node_modules','__pycache__'))
+ a={x['path']:(x['bytes'],x['sha256']) for x in old['source']['files']};b={x['path']:(x['bytes'],x['sha256']) for x in inv['files']}
+ delta=[p for p in sorted(set(a)|set(b)) if a.get(p)!=b.get(p)]
+ inv['delta_from_exercised_packet']=delta
+ R['source_partial']=inv
+ if any(not pathlib.Path(p).is_relative_to(W/'docs') for p in delta):raise RuntimeError('non-document source drift from exercised binary packet')
+ inv['git']={'head':run(['git','rev-parse','HEAD']).strip(),'status_porcelain':run(['git','status','--porcelain=v1','--untracked-files=all']),'local_delta':run(['git','diff','--no-ext-diff','--binary','HEAD'])}
+ return inv
+def generated():
+ old=load(L/'config-proofs-p22-r1/provenance.frozen.json');out={}
+ for name,g in old['generated_outputs'].items():
+  inv=inventory(g['root']);a={x['path']:(x['bytes'],x['sha256']) for x in g['files']};b={x['path']:(x['bytes'],x['sha256']) for x in inv['files']}
+  if a!=b:raise RuntimeError('generated output drift: '+name)
+  out[name]=inv
+ out['metadata']=[hashfile(x['path'],x) for x in old['embedded_and_build_metadata']]
+ out['binary']=hashfile(old['binary']['path'],old['binary'])
+ return out
+def assets():
+ old=load(L/'original-and-toolchain.binding.json');out={}
+ for key in ('toolchain_files','original_checkpoint'):out[key]=[hashfile(x['path'],x) for x in old[key]]
+ models=load(L/'models.binding.json')['models'];out['models']=[hashfile(x['path'],x) for x in models]
+ text=(W/'src/lpips/Fetch.cpp').read_text()
+ if any(x['source_expected_sha256'] not in text for x in models):raise RuntimeError('model source hash constants changed')
+ return out
+def data():
+ old=load(L/'bindings.prepared.json')['dataset'];inv=inventory(old['root']);a={x['path']:(x['bytes'],x['sha256']) for x in old['files']};b={x['path']:(x['bytes'],x['sha256']) for x in inv['files']}
+ R['dataset_partial']=inv
+ if a!=b:raise RuntimeError('dataset asset set or hash mismatch')
+ cfg=R['config']['effective_config'];alias=pathlib.Path(cfg['data']);root=pathlib.Path(old['root'])
+ if not os.path.samefile(alias,root):raise RuntimeError('configured data alias identity mismatch')
+ images=root/'sparse/0/images.bin';rows=[]
+ with images.open('rb') as f:
+  n=struct.unpack('<Q',f.read(8))[0]
+  for i in range(n):
+   check();image_id=struct.unpack('<I',f.read(4))[0];f.read(7*8);camera_id=struct.unpack('<I',f.read(4))[0];name=bytearray()
+   while (c:=f.read(1))!=b'\0':
+    if not c or len(name)>4096:raise RuntimeError('invalid COLMAP image name')
+    name.extend(c)
+   points=struct.unpack('<Q',f.read(8))[0];f.seek(points*24,1);rows.append({'index':i,'image_id':image_id,'camera_id':camera_id,'name':name.decode()})
+  if f.read(1):raise RuntimeError('COLMAP trailing data')
+ if n!=1083 or len({x['image_id'] for x in rows})!=n:raise RuntimeError('COLMAP image count/identity mismatch')
+ inv['colmap_serialized_input_order']=rows;inv['configured_data_alias']=str(alias);inv['native_split_and_sampling_order']='NOT_EXECUTED_LATER_GATE'
+ return inv
+def root():
+ parent=L.resolve(strict=True);dest=parent/'autonomy-m1-output-20261030-a0'
+ for p in [parent,*parent.parents]:
+  if p.lstat().st_file_attributes&0x400:raise RuntimeError('reparse output ancestor: '+str(p))
+ if parent.drive.lower()!='c:' or k.GetDriveTypeW('<HOST_PATH>')!=3:raise RuntimeError('output not fixed local C:')
+ if dest.exists() or dest.is_symlink():raise RuntimeError('output root is not fresh')
+ s=parent.stat();binding={'canonical_path':str(dest),'parent':str(parent),'parent_device':s.st_dev,'parent_file_id':s.st_ino,'volume':R['host'],'root_exists_before':False,'created':False}
+ R['output_binding']=binding
+ control=(json.dumps(R,indent=2)+'\n').encode()
+ if len(control)>64*1024**2:raise RuntimeError('control cap before root creation')
+ with (L/'a0-output-path-before-create-20261030.json').open('xb') as f:f.write(control)
+ check();s2=parent.stat()
+ if (s.st_dev,s.st_ino)!=(s2.st_dev,s2.st_ino):raise RuntimeError('output parent identity drift')
+ dest.mkdir();a=dest.lstat();R['root_created']=True;binding.update(created=True,file_id=a.st_ino,device=a.st_dev,attributes=a.st_file_attributes)
+ if a.st_file_attributes&0x400 or a.st_dev!=s.st_dev:raise RuntimeError('created root identity mismatch')
+ return binding
+try:
+ section('host',host)
+ section('config',config)
+ section('source',source)
+ section('generated',generated)
+ section('assets',assets)
+ section('dataset',data)
+ section('output',root)
+ R['status']='A0_PASSED_READINESS_NOT_M1_ADMISSION'
+except Exception as e:
+ R['status']='STOPPED_FAILED_OR_MISSING_A0_PREREQUISITE';R['failure']={'type':type(e).__name__,'message':str(e)}
+finally:
+ R['ended_utc']=datetime.datetime.now(datetime.timezone.utc).isoformat();R['command_wall_s']=time.monotonic()-START;R['command_wall_cap_s']=1200;R['script_deadline_s']=800;R['pre_script_command_wall_upper_bound_s']=300
+ R['consumption']['audit_command_wall_upper_bound_s']=R['command_wall_s']+300
+ R['unexecuted_sections']=[x for x in ('host','config','source','generated','assets','dataset','output') if x not in R['completed_sections']]
+ R['final_capacity_bytes']=check() if time.monotonic()<DEADLINE else None
+ for name in ('source_partial','dataset_partial'):
+  if name.removesuffix('_partial') in R:R.pop(name,None)
+ payload=(json.dumps(R,indent=2)+'\n').encode();R['control_receipt_bytes_excluding_this_counter']=len(payload)
+ if len(payload)>64*1024**2:raise RuntimeError('control receipt cap exceeded')
+ with (L/'a0-audit-receipt-20261030.json').open('x',encoding='utf-8') as f:json.dump(R,f,indent=2);f.write('\n')
+ print(json.dumps({'status':R['status'],'failure':R.get('failure'),'completed_sections':R['completed_sections'],'unexecuted_sections':R['unexecuted_sections'],'root_created':R['root_created'],'command_wall_s':R['command_wall_s'],'receipt':str(L/'a0-audit-receipt-20261030.json')}))

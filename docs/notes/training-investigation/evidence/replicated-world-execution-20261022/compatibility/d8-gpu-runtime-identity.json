@@ -1,0 +1,1 @@
+{"read_only":true,"utc":"2026-10-26T11:43:11.336285+00:00","command":["nvidia-smi","--query-gpu=uuid,name,driver_version","--format=csv,noheader"],"exit_code":0,"stdout":"GPU-<IDENTITY>, NVIDIA GeForce RTX 3060, 617.14\nGPU-<IDENTITY>, NVIDIA GeForce RTX 3060, 617.14\n","stderr":""}

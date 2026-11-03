@@ -1,0 +1,55 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from run_native import HERE, WORK, identity
+
+index = HERE / 'initial-static.index'
+if index.exists() or Path(str(index) + '.lock').exists():
+    raise SystemExit('Disposable static index already exists')
+real_index = Path(subprocess.check_output(
+    ['git', 'rev-parse', '--git-path', 'index'], cwd=WORK, text=True).strip())
+if not real_index.is_absolute():
+    real_index = WORK / real_index
+before = identity(real_index)
+env = dict(os.environ, GIT_INDEX_FILE=str(index))
+extra = [
+    'docs/notes/multi-gpu-replicated-world-execution-plan.md',
+    'docs/notes/multi-gpu-training-execution-plan.md',
+    'src/app/RgbGridVjpExecutor.cpp', 'src/app/RgbGridVjpExecutor.h',
+    'src/backend/vulkan/VulkanBranchReadout.h',
+    'src/backend/vulkan/kernels/BilagridBranch.h',
+]
+checks = []
+try:
+    subprocess.run(['git', 'read-tree', 'HEAD'], cwd=WORK, env=env, check=True)
+    subprocess.run(['git', 'add', '-N', '--', *extra], cwd=WORK, env=env, check=True)
+    for name, command in [
+        ('reserved-prefix', ['<HOST_PATH> Files/Git/bin/bash.exe', 'tools/check_ss_prefix.sh']),
+        ('i18n', ['<HOST_PATH> Files/Git/bin/bash.exe', 'tools/check_i18n.sh']),
+        ('font-coverage', [sys.executable, 'tools/check_font_coverage.py']),
+        ('comment-citations', ['<HOST_PATH> Files/Git/bin/bash.exe', 'tools/check_comments.sh']),
+        ('file-macro', ['<HOST_PATH> Files/Git/bin/bash.exe', 'tools/check_file_macro.sh']),
+    ]:
+        log = HERE / ('initial-static-' + name + '.log')
+        with log.open('wb') as stream:
+            result = subprocess.run(command, cwd=WORK, env=env, stdout=stream,
+                                    stderr=subprocess.STDOUT, timeout=300)
+        row = {'name': name, 'command': command, 'exit_code': result.returncode, 'log': str(log)}
+        checks.append(row)
+        print(json.dumps(row), flush=True)
+finally:
+    if index.exists():
+        index.unlink()
+    lock = Path(str(index) + '.lock')
+    if lock.exists():
+        lock.unlink()
+    result = {'checks': checks, 'real_index_before': before,
+              'real_index_after': identity(real_index)}
+    result['index_unchanged'] = result['real_index_before'] == result['real_index_after']
+    (HERE / 'initial-static-checks.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+if not result['index_unchanged']:
+    raise SystemExit('Repository index changed during static checks')
+raise SystemExit(0 if len(checks) == 5 and all(row['exit_code'] == 0 for row in checks) else 1)

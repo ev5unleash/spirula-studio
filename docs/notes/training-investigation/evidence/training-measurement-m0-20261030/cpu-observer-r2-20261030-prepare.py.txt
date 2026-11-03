@@ -1,0 +1,85 @@
+"""Prepare create-only CPU fixture bindings; no source import or child launch."""
+import ast
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def prepare_cpu_r2():
+    root = Path('<HOST_PATH>').resolve()
+    prefix = 'cpu-observer-r2-20261030'
+    def encode(value):
+        return json.dumps(value, indent=2, allow_nan=False) + '\n'
+    def binding(path):
+        path = Path(path).resolve(strict=True)
+        with path.open('rb') as stream:
+            sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+        return {'path': str(path), 'sha256': sha}
+    def future(name, text):
+        return {'path': str(root / name), 'sha256': hashlib.sha256(text.encode()).hexdigest()}
+    script = root / (prefix + '.py')
+    parent = root / (prefix + '-parent.py')
+    parsed = ast.parse(script.read_text(encoding='utf-8'), filename=str(script))
+    ast.parse(parent.read_text(encoding='utf-8'), filename=str(parent))
+    constants = {n.targets[0].id: ast.literal_eval(n.value) for n in parsed.body
+                 if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                 and n.targets[0].id in ('CASES', 'LIMITS')}
+    if len(constants['CASES']) != 8 or constants['CASES'][-1] != 'production_flags_census':
+        raise RuntimeError('case contract drift')
+    if list(root.glob(prefix + '-fixture-*')):
+        raise RuntimeError('fixture artifacts already exist: no replay')
+    names = [prefix + suffix for suffix in ('-consumed.json', '-frozen.json', '-parent-frozen.json')]
+    if any((root / name).exists() for name in names):
+        raise RuntimeError('immutable preparation artifact collision')
+    authority = binding(root / (prefix + '-authority.json'))
+    preserved = binding(root / (prefix + '-preserved-evidence.json'))
+    baseline = json.loads(Path(preserved['path']).read_text(encoding='utf-8'))
+    for old in baseline['files']:
+        if binding(old['path'])['sha256'] != old['sha256']:
+            raise RuntimeError('original evidence changed')
+    executable = binding(sys.executable)
+    if executable['sha256'] != '434b361fe0c5960d404974feed493db47f2603a1ace2574312104fbed0182c6f':
+        raise RuntimeError('CPU executable changed')
+    main_source = binding(script)
+    helper = binding('<HOST_PATH>')
+    manifest_path = str(root / names[1])
+    fixed = [sys.executable, '-B', str(script)]
+    argv = fixed + ['fixture', '--manifest', manifest_path]
+    allowed = {'SYSTEMROOT', 'WINDIR', 'PATH', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT'}
+    environment = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+    environment.update(PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
+    if not any(k.upper() == 'SYSTEMROOT' for k in environment):
+        raise RuntimeError('SYSTEMROOT missing')
+    consumed = {'schema': 'cpu-observer-r2-consumption/v1', 'repair_attempts_consumed': 1,
+                'fixture_batches_consumed': 1, 'retry_authorized': False,
+                'prepared_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                'authority': authority, 'script': main_source, 'argv': argv,
+                'historical_repair_attempts_consumed': 1, 'historical_fixture_batches_consumed': 1,
+                'batch_command_reservation_s': 60, 'a0_admitted': False, 'm1_ready': False}
+    consumed_text = encode(consumed)
+    manifest = {'schema': 'cpu-observer-r2-fixture/v1', 'root': str(root), 'prefix': prefix,
+                'script': main_source, 'dependencies': [helper], 'executable': executable,
+                'authority': authority, 'consumption': future(names[0], consumed_text),
+                'cases': constants['CASES'], 'limits': constants['LIMITS'],
+                'environment': environment, 'environment_allowlist': sorted(environment),
+                'argv': {'fixture': argv, 'child_template': fixed + ['_child', '--manifest', manifest_path,
+                         '{case}', '{role}', '{parent_pid}']}}
+    manifest_text = encode(manifest)
+    parent_spec = {'schema': 'cpu-observer-r2-parent/v1', 'parent': binding(parent),
+                   'preparation': binding(root / (prefix + '-prepare.py')),
+                   'script': main_source, 'helper': helper, 'executable': executable,
+                   'manifest': future(names[1], manifest_text), 'authority': authority,
+                   'consumption': future(names[0], consumed_text), 'preserved_evidence': preserved,
+                   'argv': argv, 'environment': environment, 'outer_creationflags': 4,
+                   'watchdog_s': 45, 'overall_s': 60,
+                   'production_creationflags': constants['LIMITS']['production_creationflags'],
+                   'original_production_creationflags': 134217728,
+                   'historical_mask_reproduction': False, 'a0_admitted': False, 'm1_ready': False}
+    return [(str(root / names[0]), consumed_text), (str(root / names[1]), manifest_text),
+            (str(root / names[2]), encode(parent_spec))]
+
+
+CPU_R2_PREPARATION_PAYLOADS = prepare_cpu_r2()

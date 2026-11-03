@@ -1,0 +1,9 @@
+@echo off
+setlocal
+set "VULKAN_SDK=<HOST_PATH>"
+set "CUDA_PATH="
+set "ROOT=<HOST_PATH>"
+call "<HOST_PATH>" -DSS_BACKEND=vulkan -DSS_BUILD_GUI=OFF -DSS_ENABLE_PATENTED=OFF >"%ROOT%\build.log" 2>&1
+set "RESULT=%ERRORLEVEL%"
+>"%ROOT%\build-exit.txt" echo %RESULT%
+exit /b %RESULT%

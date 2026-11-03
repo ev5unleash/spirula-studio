@@ -1,0 +1,1 @@
+{"status":"TIMED_OUT_WITHOUT_REVIEW","timeout_seconds":900,"provider":"anthropic","model":"claude-opus-5-5","effort":{"topLevel":"max","tail":"max"},"review_text_characters":0,"source_sha256":"e117e83e8acffa3c7b33db8788537e171059f0a3ae4ed570c8049131673e8dc3","authority":"Document review only; no plan changes or execution grant."}

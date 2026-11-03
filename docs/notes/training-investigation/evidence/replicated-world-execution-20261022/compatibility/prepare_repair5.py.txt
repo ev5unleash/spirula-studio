@@ -1,0 +1,62 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+
+def load(name):
+    return json.loads((here / name).read_text(encoding='utf-8'))
+
+def store(name, value):
+    with (here / name).open('x', encoding='utf-8') as output:
+        json.dump(value, output, indent=2)
+
+reason = ('The C2B full native post-grid reference backward promotes fwd.image_fmt '
+          'to F32. The common fixture arm must restore captured prepared.image_format '
+          'before actual executor validation, as it already restores appearance fields. '
+          'Production format guards and operator policy remain unchanged.')
+build = load('substantive4-build-spec.json')
+build['label'] = 'substantive5-build'
+build['preparation_repairs_used'] = 6
+build['substantive_repairs_used'] = 5
+build['repair'] = {
+    'classification': 'substantive', 'ordinal': 5, 'reason': reason,
+    'invalidated_closure': ['C2B reference rearming', 'g1_native_proof.exe', 'initial-c2-native-lanes'],
+    'archive': 'before-substantive5', 'authorization': 'autonomous-goal-authorization.json',
+}
+store('substantive5-build-spec.json', build)
+manifest = load('preparation6-gpu-manifest.json')
+for row in manifest['sequence']:
+    old = row['label']
+    if not (here / (old + '.json')).exists():
+        continue
+    new = old.replace('substantive4-', 'substantive5-', 1)
+    if old == 'initial-c2-native-lanes':
+        new = 'substantive5-c2-native-lanes'
+    row['label'] = new
+    row.setdefault('repair_of', []).append(old)
+    row['arguments'] = [part.replace('/' + old, '/' + new) for part in row['arguments']]
+manifest['preparation_repairs_used'] = 6
+manifest['substantive_repairs_used'] = 5
+manifest['parent_manifest_sha256'] = hashlib.sha256((here / 'preparation6-gpu-manifest.json').read_bytes()).hexdigest()
+manifest['run_policy'] = ('Autonomous correctness repair5; same cases/operators/counts/gates. '
+                          'Fresh labels/output paths. Retain prior C1 only if operator sources '
+                          'and three C1 executable byte identities are unchanged; otherwise rerun '
+                          'affected fixed C1 rows. Full C2A/C2B rerun; unlaunched original C3 retained. '
+                          'No automatic retries/resampling or measurement changes.')
+store('substantive5-gpu-manifest.json', manifest)
+arm = load('substantive4-native-arm-spec.json')
+arm.update(label='substantive5-native-arm', preparation_repairs_used=6, substantive_repairs_used=5)
+store('substantive5-native-arm-spec.json', arm)
+resources = load('preparation5-c1-resources-spec.json')
+resources.update(label='substantive5-c2-resources', preparation_repairs_used=6, substantive_repairs_used=5)
+store('substantive5-c2-resources-spec.json', resources)
+event = {'event': 'substantive_repair_start', 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+         'ordinal': 5, 'preparation_repairs_used': 6, 'substantive_repairs_used': 5,
+         'authorization': 'compatibility/autonomous-goal-authorization.json',
+         'archive': 'compatibility/before-substantive5', 'reason': reason,
+         'production_behavior_changed': False, 'historical_failures_retained': True}
+with (here.parent / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as output:
+    output.write(json.dumps(event) + '\n')
+print(json.dumps(event, indent=2))

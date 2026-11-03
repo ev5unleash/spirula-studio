@@ -1,0 +1,121 @@
+"""Parent-invoked CPU-only regression and live Python process proof; never GPU/native."""
+import argparse
+import copy
+import json
+from pathlib import Path
+import sys
+import types
+import zipfile
+import owned_job
+import supplemental_admission as supplement
+BASE=Path(__file__).resolve().parent
+R4=supplement.R4
+
+def fixture_module():
+    archive=R4/'r4-exercised-source-provenance.zip'
+    with zipfile.ZipFile(archive) as z: source=z.read('notification/notification_fixture_v2.py')
+    m=types.ModuleType('r5_live_cpu_fixture'); m.__file__=str(Path(__file__).resolve())
+    exec(compile(source,str(archive)+':notification/notification_fixture_v2.py','exec'),m.__dict__)
+    m.R4=BASE; m.BASE=BASE/'cpu-live'; m.OwnedJob=owned_job.OwnedJob; m.admit_members=owned_job.admit_members
+    return m
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__); parser.add_argument('--role',choices=('authority','worker')); parser.add_argument('--record',type=Path); args=parser.parse_args()
+    if args.role:
+        fixture=fixture_module()
+        if args.role=='worker': return fixture.worker()
+        supplement.require(args.record is not None,'Authority record required'); return fixture.authority(args.record)
+    destination=BASE/'supplemental-cpu-smoke.json'
+    supplement.require(not destination.exists() and not (BASE/'cpu-live').exists(),'CPU smoke already consumed or partial; no overwrite/retry')
+    cases=[]
+    manifest=supplement.load(R4/'manifest.frozen.json')
+    original=supplement.load(R4/'h100-r4-h1-finite-invalid_unaligned.result.json')
+    baseline=supplement.derived_job(original['owned_job'])
+    workers=[p['pid'] for p in baseline['processes'] if p['parent_pid']==original['pid']]
+    def admit(job,binding=None):
+        return owned_job.admit_members(job,authority_pid=original['pid'],native_executable=manifest['binding']['binary'],worker_pids=workers,worker_max=1,helper_max=1,helper_binding=manifest['os_helper_binding'] if binding is None else binding)
+    def record(name,passed):
+        cases.append({'name':name,'passed':bool(passed)}); supplement.require(passed,'CPU regression failed: '+name)
+    record('actual-r4-missing-EXIT',admit(baseline)['accepted'] and admit(baseline)['notification_diagnostics']['missing_exit_pids']==[5404,9092])
+    for code,name in ((6,'missing-NEW'),(4,'missing-ACTIVE_ZERO'),(7,'missing-all-EXIT')):
+        e=copy.deepcopy(baseline); e['notifications']=[n for n in e['notifications'] if n['message_code']!=code]
+        record(name+'-diagnostic',admit(e)['accepted'])
+    mutations={
+      'unsignaled':lambda e:e['retained_member_waits'][1].update(wait_result=258),
+      'unknown-wait-code':lambda e:e['retained_member_waits'][1].update(wait_result=0xffffffff),
+      'missing-wait':lambda e:e['retained_member_waits'].pop(),
+      'duplicate-wait':lambda e:e['retained_member_waits'].append(copy.deepcopy(e['retained_member_waits'][0])),
+      'extra-wait':lambda e:e['retained_member_waits'].append({'pid':999999,'wait_result':0,'exit_code':0}),
+      'unknown-exit':lambda e:e['retained_member_waits'][1].update(exit_code=None),
+      'still-active-exit':lambda e:e['retained_member_waits'][1].update(exit_code=259),
+      'active-members':lambda e:e.update(active_processes=1),
+      'aggregate-extra':lambda e:e.update(total_processes=4),
+      'aggregate-terminated':lambda e:e.update(terminated_processes=1),
+      'missing-creation':lambda e:e['processes'][1].pop('creation_filetime'),
+      'missing-membership':lambda e:e['processes'][1].pop('member'),
+      'missing-image-path':lambda e:e['processes'][1].pop('image'),
+      'missing-image-hash':lambda e:e['processes'][1]['image_identity'].pop('sha256'),
+      'missing-command':lambda e:e['processes'][1].pop('command_line'),
+      'missing-parent':lambda e:e['processes'][1].pop('parent_pid'),
+      'wrong-helper-parent':lambda e:e['processes'][2].update(parent_pid=original['pid']),
+      'wrong-worker-parent':lambda e:e['processes'][1].update(parent_pid=99999),
+      'wrong-helper-command':lambda e:e['processes'][2].update(command_line='conhost.exe 0x5'),
+      'forced-cleanup':lambda e:e.update(required_owned_cleanup=True),
+      'capture-error':lambda e:e['observer_errors'].append({'operation':'OpenProcess','error':'access denied'}),
+      'duplicate-event':lambda e:e['notifications'].append(copy.deepcopy(e['notifications'][0])),
+      'unknown-event-identity':lambda e:e['notifications'][0].update(pid=999999),
+    }
+    for name,mutate in mutations.items():
+        e=copy.deepcopy(baseline); mutate(e); e['reconciled']=True
+        record(name,not admit(e)['accepted'])
+    b=copy.deepcopy(manifest['os_helper_binding']); b['signature']['status']='NotSigned'; record('unsigned-helper',not admit(baseline,b)['accepted'])
+    for which,name in ((1,'extra-native-worker'),(2,'extra-helper')):
+        e=copy.deepcopy(baseline); p=copy.deepcopy(e['processes'][which]); p['pid']=999999; e['processes'].append(p); e['total_processes']+=1; e['retained_member_waits'].append({'pid':999999,'wait_result':0,'exit_code':0})
+        record(name,not admit(e)['accepted'])
+    e=copy.deepcopy(original['owned_job']); e['observer_errors'].append({'operation':'capture','error':'unrelated'})
+    try: supplement.derived_job(e)
+    except RuntimeError: record('no-blanket-old-error-suppression',True)
+    else: record('no-blanket-old-error-suppression',False)
+    # Complete original native case validators and entire inherited numerical chain.
+    proof=supplement.verify(require_smoke=False)
+    for case in supplement.CASES: record('complete-original-validator-'+case,proof['finite_validation'][case]['accepted'])
+    validator=supplement.module_at(R4/'h100_driver.py','r5_smoke_original_validator')
+    row=next(r for r in manifest['arms'] if r['case']=='full_authority')
+    result=supplement.load(R4/(row['label']+'.result.json')); receipts=validator.receipt_rows(row)
+    result['exit_code']=1
+    try: validator.validate(row,receipts,result,'','')
+    except RuntimeError: record('positive-native-nonzero-not-promoted',True)
+    else: record('positive-native-nonzero-not-promoted',False)
+    e=copy.deepcopy(baseline)
+    try: supplement.retained_case_exits('full_authority',e,original['pid'],receipts)
+    except RuntimeError: record('positive-retained-child-nonzero-not-promoted',True)
+    else: record('positive-retained-child-nonzero-not-promoted',False)
+    invalid_row=next(r for r in manifest['arms'] if r['case']=='invalid_unaligned')
+    invalid_receipts=validator.receipt_rows(invalid_row)
+    e['retained_member_waits'][1]['exit_code']=42
+    try: supplement.retained_case_exits('invalid_unaligned',e,original['pid'],invalid_receipts)
+    except RuntimeError: record('invalid-unknown-nonzero-not-promoted',True)
+    else: record('invalid-unknown-nonzero-not-promoted',False)
+    e=copy.deepcopy(baseline)
+    try: supplement.retained_case_exits('invalid_unaligned',e,original['pid'],[])
+    except RuntimeError: record('nonzero-requires-semantic-native-refusal',True)
+    else: record('nonzero-requires-semantic-native-refusal',False)
+    fixture=fixture_module(); fixture.BASE.mkdir()
+    _,archive_identity=fixture.archive_authority()
+    files={}
+    for case in fixture.CASES:
+        live=fixture.run_case(case,manifest['os_helper_binding'],archive_identity)
+        bad=any(live.get(k) for k in ('exception','finish_exception','stream_exception','controller_forced_authority_cleanup','authority_timeout'))
+        record('live-'+case,not bad and live.get('worker_exit_matches_case') is True and live.get('total_process_bound_respected') is True and live.get('admission',{}).get('accepted') is True and live.get('owned_job',{}).get('reconciled') is True)
+        expected=0 if case=='sys-exit-0' else 1
+        pid=live['launch']['worker_pid']; wait=next(w for w in live['owned_job']['retained_member_waits'] if w['pid']==pid)
+        record('live-retained-exit-'+case,wait['wait_result']==0 and wait['exit_code']==expected)
+    # Bind live outputs only after all writers have completed and streams/handles closed.
+    for path in fixture.BASE.rglob('*'):
+        if path.is_file(): files[str(path.resolve())]=supplement.identity(path)
+    files[str(fixture.ARCHIVE.resolve())]=supplement.identity(fixture.ARCHIVE)
+    files[str((R4/'r4-exercised-source-provenance.zip').resolve())]=supplement.identity(R4/'r4-exercised-source-provenance.zip')
+    summary={'schema':'h100_r5_supplemental_cpu_smoke_v1','passed':True,'cases':cases,'files':files,'observer_identity':supplement.identity(BASE/'owned_job.py'),'script_identity':supplement.identity(__file__),'new_native_launches':0,'new_gpu_queries':0,'new_references':0,'new_updates':0,'live_python_authorities':3,'diagnostic_notification_absence_accepted_only_with_complete_authoritative_proof':True}
+    with destination.open('x',encoding='utf-8') as f: json.dump(summary,f,indent=2); f.write('\n')
+    print(json.dumps({'passed':True,'checks':len(cases),'receipt':str(destination),'identity':supplement.identity(destination)})); return 0
+if __name__=='__main__': sys.exit(main())

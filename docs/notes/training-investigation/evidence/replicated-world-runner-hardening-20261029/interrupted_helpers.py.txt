@@ -1,0 +1,135 @@
+"""CPU-only receipt accounting and bounded pipe lifetime; no native launch authority."""
+import json
+from pathlib import Path
+import threading
+import time
+
+MAX_RECEIPT_BYTES = 16 << 20
+
+
+def read_jsonl(path):
+    with Path(path).open('rb') as stream:
+        data = stream.read(MAX_RECEIPT_BYTES + 1)
+    if len(data) > MAX_RECEIPT_BYTES:
+        raise ValueError('Receipt bound exceeded')
+    rows = []
+    partial = False
+    lines = data.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except (ValueError, UnicodeDecodeError):
+            if index != len(lines) - 1 or line.endswith(b'\n'):
+                raise
+            partial = True
+    return rows, {'bytes': len(data), 'ends_with_newline': data.endswith(b'\n'),
+                  'partial_final_record': partial}
+
+
+def update_evidence(rows, planned_updates, source_step=10000):
+    """Consecutive complete callbacks prove a lower bound, never planned consumption."""
+    if type(planned_updates) is not int or planned_updates < 0:
+        raise ValueError('Invalid frozen update limit')
+    prefix = 0
+    seen = []
+    for row in rows:
+        if row.get('type') != 'image_strip_run_step':
+            continue
+        logical = row.get('logical_updates')
+        if type(logical) is not int or logical != prefix + 1:
+            break
+        if row.get('completed_step') != source_step + logical:
+            break
+        prefix = logical
+        seen.append(row['completed_step'])
+    terminals = [r for r in rows if r.get('type', '').endswith(('result', 'failure'))]
+    terminal_counts = []
+    for row in terminals:
+        value = row.get('full_training_updates', row.get('completed_updates', 0))
+        if type(value) is not int or not 0 <= value <= planned_updates:
+            raise ValueError('Invalid terminal update count')
+        terminal_counts.append(value)
+    lower = max([prefix, *terminal_counts])
+    if lower > planned_updates:
+        raise ValueError('Callback prefix exceeds frozen limit')
+    unknown = not terminals
+    return {'completed_updates_lower_bound': lower, 'callback_prefix': prefix,
+            'callback_completed_steps': seen, 'terminal_present': bool(terminals),
+            'interrupted_completion_unknown': unknown,
+            'completed_updates_upper_bound': planned_updates if unknown else lower,
+            'unacknowledged_completion_possible': unknown,
+            'measurement_kind': 'LOWER_BOUND_NOT_FULL_MEASUREMENT' if unknown else 'terminal_and_progress_max_not_sum'}
+
+
+class LogCapture:
+    """Stop owned processes, join drainers, THEN close destinations, even on faults.
+
+    If an OS pipe cannot drain before the finite deadline, its daemon reader owns
+    its still-open destination until EOF; never close a file beneath its writer.
+    """
+    def __init__(self, stdout_path, stderr_path, cap, cleanup, errors=None, fatal=None,
+                 join_seconds=15):
+        self.paths = (Path(stdout_path), Path(stderr_path))
+        self.cap, self.cleanup, self.join_seconds = cap, cleanup, join_seconds
+        self.errors = errors if errors is not None else []
+        self.fatal = fatal if fatal is not None else threading.Event()
+        self.lock = threading.Lock()
+        self.bytes = 0
+        self.threads, self.streams = [], []
+        self.complete = False
+
+    def __enter__(self):
+        try:
+            for path in self.paths:
+                self.streams.append(path.open('xb'))
+        except BaseException:
+            for stream in self.streams:
+                stream.close()
+            raise
+        return self
+
+    def start(self, process):
+        def drain(pipe, stream):
+            try:
+                for block in iter(lambda: pipe.read(65536), b''):
+                    with self.lock:
+                        if self.bytes + len(block) > self.cap:
+                            raise RuntimeError('Native log cap exceeded')
+                        self.bytes += len(block)
+                    stream.write(block)
+                    stream.flush()
+                    if any(x in block.lower() for x in (b'device lost', b'vk_error_device_lost', b'[vk-sync]')):
+                        raise RuntimeError('Device loss or forbidden debug-sync in native output')
+            except BaseException as exc:
+                self.errors.append('log reader: ' + repr(exc))
+                self.fatal.set()
+            finally:
+                pipe.close()
+                stream.close()
+        for pipe, stream in zip((process.stdout, process.stderr), self.streams):
+            thread = threading.Thread(target=drain, args=(pipe, stream), daemon=True)
+            self.threads.append(thread)
+            thread.start()
+
+    def join(self):
+        deadline = time.monotonic() + self.join_seconds
+        for thread in self.threads:
+            thread.join(max(0, deadline - time.monotonic()))
+        self.complete = all(not t.is_alive() for t in self.threads)
+        return self.complete
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            self.cleanup()
+        except BaseException as cleanup_error:
+            self.errors.append('owned cleanup: ' + repr(cleanup_error))
+        if not self.join():
+            self.errors.append('Native log reader incomplete after bounded owned cleanup')
+            self.fatal.set()
+        # A live reader alone owns its destination; it will close it at EOF.
+        for index, stream in enumerate(self.streams):
+            if index >= len(self.threads) or not self.threads[index].is_alive():
+                stream.close()
+        return False

@@ -1,0 +1,662 @@
+"""Focused CPU-only regressions; import starts no tests, jobs or subprocesses.
+
+Main owns execution/admission. Fault injection replaces low-level read/close/API
+operations, not production conversion/builders. These tests do not establish
+Windows containment or replace the original ten actual CPU cases.
+"""
+from contextlib import contextmanager
+import ctypes
+import io
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import threading
+import time
+
+
+@contextmanager
+def replace(obj, name, value):
+    missing = object()
+    old = obj.get(name, missing) if isinstance(obj, dict) else getattr(obj, name, missing)
+    if isinstance(obj, dict):
+        obj[name] = value
+    else:
+        setattr(obj, name, value)
+    try:
+        yield
+    finally:
+        if isinstance(obj, dict):
+            if old is missing:
+                del obj[name]
+            else:
+                obj[name] = old
+        elif old is missing:
+            delattr(obj, name)
+        else:
+            setattr(obj, name, old)
+
+
+class FaultStream:
+    def __init__(self, read_error=None, close_error=None):
+        self.body = io.BytesIO(b'identity-input')
+        self.read_error, self.close_error = read_error, close_error
+        self.reads = self.closes = 0
+
+    def read(self, count):
+        self.reads += 1
+        if self.read_error is not None:
+            raise self.read_error
+        return self.body.read(count)
+
+    def close(self):
+        self.closes += 1
+        if self.close_error is not None:
+            raise self.close_error
+        self.body.close()
+
+
+class IdentityAPI:
+    """Inject documented fixed-size responses into actual acquire_identity."""
+    def __init__(self, H, image, close_failure=False):
+        self.H, self.image, self.close_failure = H, str(image), close_failure
+        self.closes = []
+
+    def open_process(self, access, inherit, pid):
+        assert inherit is False
+        return 1234
+
+    def image_name(self, handle, flags, buffer, chars):
+        buffer.value = self.image
+        chars._obj.value = len(self.image)
+        return 1
+
+    def nt_query(self, handle, kind, buffer, length, returned):
+        if kind == 0:
+            buffer._obj.parent = 77
+            return 0
+        command = 'bounded-cpu-role'
+        needed = ctypes.sizeof(self.H.UNICODE) + 2 * len(command)
+        returned._obj.value = needed
+        if buffer is None:
+            return -1073741820
+        text = self.H.UNICODE.from_buffer(buffer)
+        text.length = text.maximum = 2 * len(command)
+        text.buffer = ctypes.addressof(buffer) + ctypes.sizeof(self.H.UNICODE)
+        ctypes.memmove(text.buffer, command.encode('utf-16-le'), text.length)
+        return 0
+
+    def times(self, handle, creation, exit_time, kernel, user):
+        creation._obj.high, creation._obj.low = 1, 234
+        return 1
+
+    def in_job(self, handle, job, member):
+        member._obj.value = 1
+        return 1
+
+    def close(self, handle):
+        self.closes.append(handle)
+        if self.close_failure:
+            ctypes.set_last_error(6)
+            return 0
+        return 1
+
+
+def assert_fault(S, rows, operation, status):
+    assert any(row[0] == S.OPS.index(operation) and row[3] == status for row in rows), (operation, status, rows)
+
+
+def fixture_job(S, row, faults):
+    return SimpleNamespace(thread=None, errors=list(faults), faults_beyond_capacity=0,
+                           packet_anomalies=0, max_members=1, ambient_job_flags=0,
+                           processes={row['pid']: row}, notifications=[], snapshots=[],
+                           new={row['pid']}, exits={row['pid']}, zero=True,
+                           job=999, port=998, handles={row['pid']: 1234},
+                           created_ns=1, finish_deadline_ns=2)
+
+
+def run_compound(S, scratch):
+    """4 stream combinations plus distinct process close; production paths."""
+    scratch = Path(scratch)
+    scratch.mkdir(exist_ok=False)
+    image = scratch / 'image.bin'
+    fixture_write(S, image, b'identity-input', 14)
+    if len(str(image).encode('utf-16-le')) > 2 * S.IMAGE_UNITS:
+        raise RuntimeError('regression image path exceeds frozen identity capacity')
+    S.identity_APIs()
+    S.reason_registry()
+    real_open = open
+    report = []
+    for read_bad, close_bad in ((False, False), (True, False), (False, True), (True, True)):
+        streams = []
+        def injected_open(path, *args, **kwargs):
+            if Path(path) != image:
+                return real_open(path, *args, **kwargs)
+            stream = FaultStream(OSError(5, os.strerror(5)) if read_bad else None,
+                                 OSError(9, os.strerror(9)) if close_bad else None)
+            streams.append(stream)
+            return stream
+        with replace(S, 'open', injected_open):
+            api = IdentityAPI(S.H, image, close_failure=True)
+            faults = []
+            row, handle = S.acquire_identity(api, 101, 999, faults)
+            S.release_identity(api, row, handle, faults)
+            assert api.closes == [1234]
+            assert row['retained_handle'] == 1234
+            assert row['parent_pid'] == 77 and row['creation_filetime'] == (1 << 32) + 234
+            assert row['command_line'] == 'bounded-cpu-role' and row['member'] is True
+            assert_fault(S, faults, 'identity_close', 6)
+            if read_bad:
+                assert_fault(S, faults, 'image_file', 5)
+            if close_bad:
+                assert_fault(S, faults, 'stream_close' if read_bad else 'image_file', 9)
+            assert (row['image_identity'] is None) == (read_bad or close_bad)
+            refusal = S.IdentityRefusal('identity UNKNOWN', row, faults)
+            direct = S.failure_record('case_body', refusal)
+            assert direct['identity'] == S.persisted_row(row)
+            assert direct['identity_faults'] == faults
+            job = fixture_job(S, row, faults)
+            raw_job = S.job_envelope(job, {'total_processes': 1, 'active_processes': 0,
+                                          'terminated_processes': 0}, [], False, True)
+            assert raw_job['observer_errors'] == faults
+            assert raw_job['processes'] == [S.persisted_row(row)]
+            assert not raw_job['reconciled']
+            raw = {'acquired_ns': 1, 'finished_ns': 2, 'parent_pid': 77,
+                   'tree_excess_pid': None, 'observer_excess_pid': None,
+                   'descendant_pids': [101], 'identities': [row], 'query_failures': faults,
+                   'host': S.empty_host(), 'snapshot_retained_handle': None}
+            census = S.census_failure_record(S.CASES[0], {
+                'raw': raw, 'count': 1, 'gap_ns': None, 'failures': ['read_error'],
+                'unexpected_failures': ['read_error'], 'ownership_faults': [],
+                'retained_handles': [1234]})
+            assert census['query_failures'] == faults and census['identities'] == [S.persisted_row(row)]
+            reference = S.reference(image)
+            if read_bad or close_bad:
+                assert reference['state'] == 'unbound'
+                failure = reference['failure']
+                if read_bad:
+                    assert failure['fault'][3] == 5
+                if read_bad and close_bad:
+                    assert_fault(S, failure['secondary_faults'], 'stream_close', 9)
+            else:
+                assert reference['state'] == 'final'
+            parent = {'forced_cleanup': False, 'close_end_monotonic': 123.0,
+                      'error': direct, 'terminal_evidence': reference}
+            sealed = S.parent_failure_seal(parent)
+            wrapped = S.terminal_wrapper(parent, raw_job)
+            assert sealed['error'] == direct and wrapped['error'] == direct
+            assert sealed['terminal_evidence'] == reference
+            # This is the exact production encoder, not a copied serialization.
+            S.record_bytes(census, S.CENSUS_FAILURE_BYTES)
+            S.record_bytes(wrapped, S.OUTER_RAW_BYTES)
+            S.record_bytes(sealed, S.SLOTS['c0-run-batch-parent-seal.json'])
+            assert all(stream.closes == 1 for stream in streams)
+            report.append({'read_failed': read_bad, 'stream_close_failed': close_bad,
+                           'process_close_failed': True, 'acquired_faults': len(faults)})
+    return report
+
+
+def run_conversion_negatives(S):
+    """Nested cleanup payloads either survive or carry explicit incompleteness."""
+    row = S._worst_row()
+    secondary = S.IdentityRefusal('identity UNKNOWN', row, [S.fault('identity_close', status=6)])
+    secondary.c0_host = S.empty_host()
+    S.attach_secondary(secondary, [S.fault('stream_close', status=9)], [1234])
+    primary = OSError(5, os.strerror(5))
+    stream = FaultStream(close_error=secondary)
+    S.close_stream(stream, primary)
+    assert stream.closes == 1
+    acquired = S.exception_faults('image_file', primary)
+    assert_fault(S, acquired, 'image_file', 5)
+    assert_fault(S, acquired, 'identity_close', 6)
+    assert_fault(S, acquired, 'stream_close', 9)
+    assert not S.fault_detail_complete(acquired)
+    assert primary.c0_retained == [1234]
+    carried = S.carried('parent_work', row, primary)
+    record = S.failure_record('case_body', carried)
+    assert record['identity'] == S.persisted_row(row)
+    assert record['retained_handles'] == [1234]
+    cleanup = S.cleanup_record('parent_closure', secondary)
+    assert cleanup['identity_unretained'] and cleanup['host_unretained']
+    primary.c0_parent_result = {'in_memory_only': True}
+    assert S.failure_record('parent_run', primary)['parent_result_unretained']
+    assert not S.fault_detail_complete(S.exception_faults('parent_run', primary))
+    try:
+        S.record_bytes(record, 1)
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError('capacity must refuse rather than truncate')
+    unknown = S.failure_record('case_body', RuntimeError('unregistered\x00detail'))
+    assert unknown['fault'][2] == -2
+    return {'nested_cleanup': True, 'unsupported_detail_refused': True, 'capacity_refused': True}
+
+
+def run_archive_regressions(S, P):
+    """Production failure/identity/cardinality paths from prior closure defects."""
+    row = S._worst_row()
+    row['pid'] = 101
+    faults = [S.fault('image_file', status=5), S.fault('stream_close', status=9)]
+    job = fixture_job(S, row, faults)
+    envelope = S.job_envelope(job, {'total_processes': 2, 'active_processes': 0,
+                                  'terminated_processes': 0}, [], False, True)
+    result = {'owned_job': envelope}
+    try:
+        P['reconcile'](S, result, None, time.monotonic(), time.monotonic() + 1)
+    except RuntimeError as exc:
+        assert str(exc) == 'outer count differs from complete creation identity ledger'
+    else:
+        raise AssertionError('missing creation identity must refuse')
+    with replace(P, 'RUN_STATE', {'io_thread': SimpleNamespace(is_alive=lambda: True), 'result': result}):
+        assert P['ongoing_activity']() == 'UNKNOWN_ONGOING_IO_THREAD_ALIVE'
+    with replace(P, 'RUN_STATE', {'io_thread': SimpleNamespace(is_alive=lambda: False), 'result': result}):
+        assert P['ongoing_activity']() == 'UNKNOWN_OWNED_JOB_NOT_PROVED_EMPTY'
+    # Null/unknown parent results cannot imply historical PID closure.
+    with replace(P, 'RUN_STATE', {'io_thread': None, 'result': None}):
+        assert P['ongoing_activity']() == 'NONE_IO_THREAD_NEVER_STARTED'
+    return {'missing_identity_refused': True, 'live_thread_unknown': True,
+            'retained_job_unknown': True, 'historical_pid_14580': 'UNKNOWN'}
+
+
+JOURNAL_CASES = ('normal', 'missing_genesis', 'missing_transition', 'corrupt',
+                 'concurrent', 'flush_failure', 'publication_failure', 'owner_loss_replay',
+                 'lock_close_failure')
+
+
+def output_bounds():
+    """Finite physical file graph; includes failed and partially written files."""
+    result = {'regressions/compound/image.bin': 14, 'regressions/boundary/image.bin': 14}
+    states = ('PENDING', 'JOB_READY', 'CREATED', 'RESUME_INTENT',
+              'RUNNING', 'TERMINAL_PREPARED', 'CLOSED_OBSERVED')
+    for case in JOURNAL_CASES:
+        prefix = 'regressions/' + case + '/'
+        result.update({prefix + name: 32768 for name in
+                       ('manifest.json', 'genesis.json', 'before-corrupt.bin')})
+        result[prefix + 'lock.bin'] = 1
+        for index, state in enumerate(states):
+            result[prefix + 'journal-%02d-%s.json' % (index, state)] = 32768
+    result['loss-journal/genesis.json'] = 32768
+    result['loss-journal/lock.bin'] = 1
+    for index, state in enumerate(states):
+        result['loss-journal/journal-%02d-%s.json' % (index, state)] = 32768
+    for case in ('raise', 'raise_publication_failure', 'return'):
+        prefix = 'regressions/witness_' + case + '/'
+        result[prefix + 'c0-frozen.json'] = 2048
+        result[prefix + 'c0-batch-consumed.json'] = 2048
+        result[prefix + 'c0-run-batch-return-witness.json'] = 32768
+        result[prefix + 'c0-run-batch-return-witness.json.pending'] = 32768
+    return result
+
+
+def run_journal_regressions(S, P, scratch, actual_owner):
+    """Actual retained byte-lock/file/fsync paths, no process/job creation."""
+    scratch = Path(scratch)
+    results = []
+    activation = S.bind(S.AUTHORITY / 'activation.json')
+    original_root, original_frozen = S.ROOT, S.FROZEN
+    try:
+        for case in JOURNAL_CASES:
+            directory = scratch / case
+            directory.mkdir(exist_ok=False)
+            lock = directory / 'lock.bin'
+            fixture_write(S, lock, b'\0', 1)
+            genesis_path = directory / 'genesis.json'
+            genesis = {'schema': 'controlled-subtree/genesis-1', 'generation': 1,
+                       'owner': actual_owner, 'activation': activation,
+                       'session': 'owned-regression', 'directory': str(directory),
+                       'identity': 'owned-regression-' + case, 'previous_accepted_closure': None}
+            fixture_write(S, genesis_path, S.record_bytes(genesis, 32768), 32768)
+            manifest = {'generation': 1, 'caller': actual_owner, 'activation': activation,
+                        'session': 'owned-regression', 'genesis': S.bind(genesis_path),
+                        'lock': S.bind(lock)}
+            manifest_path = directory / 'manifest.json'
+            fixture_write(S, manifest_path, S.record_bytes(manifest, 32768), 32768)
+            S.ROOT, S.FROZEN = directory, manifest_path
+            journal = P['AttemptJournal'](S, manifest, time.monotonic() + 5)
+            failed = False
+            try:
+                if case == 'missing_genesis':
+                    genesis_path.unlink()  # declared, owned missing-file stimulus
+                journal.open()
+                if case == 'flush_failure':
+                    def fail_flush(fd):
+                        raise OSError(5, os.strerror(5))
+                    with replace(os, 'fsync', fail_flush):
+                        try:
+                            journal.transition('PENDING', {})
+                        except OSError:
+                            assert journal.ambiguous
+                            failed = True
+                    try:
+                        journal.transition('PENDING', {})
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError('ambiguous flush must not be replayed')
+                elif case == 'publication_failure':
+                    target = directory / 'journal-00-PENDING.json'
+                    fixture_write(S, target, b'conflicting-existing-record', 32768)
+                    journal.transition('PENDING', {})
+                else:
+                    journal.transition('PENDING', {})
+                    first = directory / 'journal-00-PENDING.json'
+                    if case == 'missing_transition':
+                        first.unlink()
+                    elif case == 'corrupt':
+                        fixture_write(S, directory / 'before-corrupt.bin', S.read_bounded(first, 32768), 32768)
+                        fixture_write(S, first, b'{torn', 32768, replace_existing=True)
+                    elif case == 'concurrent':
+                        contender = P['AttemptJournal'](S, manifest, time.monotonic() + 0.05)
+                        try:
+                            contender.open()
+                        except TimeoutError:
+                            failed = True
+                        else:
+                            raise AssertionError('concurrent generation acquired retained lock')
+                        finally:
+                            contender.close()
+                    elif case == 'owner_loss_replay':
+                        # A persisted PENDING with no terminal receipt models
+                        # lost-owner recovery, not actual Windows owner death.
+                        journal.close()
+                        replacement = P['AttemptJournal'](S, manifest, time.monotonic() + 1)
+                        try:
+                            replacement.open()
+                        except RuntimeError as exc:
+                            assert str(exc) == 'existing or partial generation journal refuses replay'
+                            failed = True
+                        else:
+                            raise AssertionError('lost-owner journal reinitialized')
+                        finally:
+                            replacement.close()
+                    elif case == 'lock_close_failure':
+                        class CloseFault:
+                            def __init__(self, stream):
+                                self.stream = stream
+
+                            def __getattr__(self, name):
+                                return getattr(self.stream, name)
+
+                            def close(self):
+                                self.stream.close()
+                                raise OSError(5, 'declared post-close failure')
+                        journal.stream = CloseFault(journal.stream)
+                        try:
+                            journal.close()
+                        except OSError as exc:
+                            assert journal.ambiguous and journal.close_attempted
+                            assert getattr(exc, 'c0_retained', None)
+                            failed = True
+                        else:
+                            raise AssertionError('lock close fault silently accepted')
+                    if case not in ('concurrent', 'owner_loss_replay', 'lock_close_failure'):
+                        for state in S.JOURNAL_STATES[1:]:
+                            journal.transition(state, {'test_transition': state})
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                expected = (
+                    case == 'missing_genesis' and isinstance(exc, FileNotFoundError)
+                    or case == 'missing_transition' and isinstance(exc, FileNotFoundError)
+                    or case == 'corrupt' and type(exc) is RuntimeError
+                    and str(exc) == 'journal chain bytes changed or missing'
+                    or case == 'publication_failure' and type(exc) is RuntimeError
+                    and str(exc) == 'conflicting journal transition')
+                if not expected:
+                    raise
+                failed = True
+            finally:
+                if not journal.close_attempted:
+                    journal.close()
+            assert failed == (case != 'normal'), (case, failed)
+            results.append({'case': case, 'expected_refusal': failed})
+    finally:
+        S.ROOT, S.FROZEN = original_root, original_frozen
+    return results
+
+
+def run_current_role(S, expected):
+    """Read-only actual retained-process capture, never a synthetic identity."""
+    observed = S.capture_current_owner(expected['session'], expected['session_file'])
+    assert observed['complete'] and not observed['runtime_admitted']
+    for role in ('eval', 'omp'):
+        for field in ('pid', 'parent_pid', 'creation_filetime', 'image_u16',
+                      'command_u16', 'image_identity'):
+            assert observed[role][field] == expected[role][field], (role, field)
+    assert observed['activation'] == expected['activation']
+    return {'actual_current_role_bound': True, 'ancestor_root': 'UNKNOWN'}
+
+
+def fixture_write(S, path, data, capacity, replace_existing=False):
+    if len(data) > capacity:
+        raise OverflowError('fixture source-declared capacity')
+    stream = open(path, 'wb' if replace_existing else 'xb', buffering=0)
+    primary = None
+    try:
+        if stream.write(data) != len(data):
+            raise OSError('short fixture control write')
+        os.fsync(stream.fileno())
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        S.close_stream(stream, primary)
+
+
+def run_witness_regressions(S, P, scratch):
+    """Actual wrapper return/raise publication, never the job launcher.
+
+    The substituted lower callable has no process/job effects. This proves
+    wrapper sequencing and propagation only; the real matrix proves lifecycle.
+    """
+    original_root, original_frozen = S.ROOT, S.FROZEN
+    original_close = S.CLOSE_END
+    results = []
+    try:
+        for case in ('raise', 'raise_publication_failure', 'return'):
+            directory = Path(scratch) / ('witness_' + case)
+            directory.mkdir(exist_ok=False)
+            manifest = directory / 'c0-frozen.json'
+            fixture_write(S, manifest, b'{}\n', 2048)
+            fixture_write(S, directory / 'c0-batch-consumed.json', b'{}\n', 2048)
+            primary = RuntimeError('missing required sample')
+            events = []
+            result = {'began_monotonic': time.monotonic(),
+                      'close_end_monotonic': min(S.CLOSE_END, time.monotonic() + 2),
+                      'status': 'STOPPED_NO_RETRY', 'owned_job': {'active_processes': 0,
+                                'handles_retained': False, 'evidence_complete': True}}
+
+            def lower_call(path):
+                events.append('lower_callable_entered')
+                if case == 'return':
+                    events.append('lower_callable_returning')
+                    return result
+                events.append('lower_callable_raising')
+                raise primary
+
+            real_put = S.put
+
+            def publish(path, value, *args, **kwargs):
+                events.append('witness_publication')
+                if case == 'raise_publication_failure':
+                    raise OSError(5, 'fixture publication failure')
+                return real_put(path, value, *args, **kwargs)
+
+            state = {'io_thread': None, 'result': result, 'journal': None}
+            with replace(P, 'load_supervisor', lambda name: S), \
+                    replace(P, 'run', lower_call), replace(P, 'RUN_STATE', state), \
+                    replace(S, 'put', publish):
+                try:
+                    P['_observed_run'](manifest)
+                except BaseException as observed:
+                    if case == 'return':
+                        assert str(observed) == 'terminal CPU batch did not qualify'
+                    else:
+                        assert observed is primary
+                else:
+                    raise AssertionError('fixture lower result incorrectly qualified')
+            assert events[:2] == ['lower_callable_entered',
+                                   'lower_callable_returning' if case == 'return' else 'lower_callable_raising']
+            assert events[2:] == ['witness_publication']
+            if case == 'raise_publication_failure':
+                assert any(row[0] == S.OPS.index('witness_publication')
+                           for row in S.exception_faults('parent_run', primary))
+                assert not S.artifact('batch', 'return-witness').exists()
+            else:
+                witness = S.load(S.artifact('batch', 'return-witness'))
+                assert not witness['admitted']
+                assert witness['status'].startswith('RUN_RETURN' if case == 'return' else 'RUN_RAISED')
+            results.append({'case': case, 'actual_wrapper_outcome_observed': True,
+                            'jobs_created': 0, 'lifecycle_proof': False})
+    finally:
+        S.ROOT, S.FROZEN = original_root, original_frozen
+        S.CLOSE_END = original_close
+    return results
+
+
+def run_all(S, P, expected_owner_capture):
+    """Original-matrix companion inside O's SAME absolute qualification clock.
+
+    Actual owner-loss/target-exit/target-hang probes follow the unchanged ten
+    cases in S; these injected seam tests do not substitute for those roles.
+    """
+    scratch = S.ROOT / 'regressions'
+    started = time.monotonic()
+    scratch.mkdir(exist_ok=False)
+    report = {'compound': run_compound(S, scratch / 'compound'),
+              'conversion_negatives': run_conversion_negatives(S),
+              'archive': run_archive_regressions(S, P),
+              'current_role': run_current_role(S, expected_owner_capture),
+              'journal': run_journal_regressions(S, P, scratch, S.M['caller']),
+              'boundary_faults': run_boundary_faults(S, scratch / 'boundary')}
+    report['route_b_witness'] = run_witness_regressions(S, P, scratch)
+    report['elapsed_s'] = time.monotonic() - started
+    if time.monotonic() >= min(S.WORK_END, started + 20):
+        raise TimeoutError('regressions consumed qualification work envelope')
+    return report
+
+
+class BoundaryAPI(IdentityAPI):
+    """Fault injection below the actual production job/capture/finish methods."""
+    def __init__(self, H, image, total=1, active=0, member=True):
+        super().__init__(H, image)
+        self.total, self.active, self.member = total, active, member
+        self.terminated = False
+        self.resumed = False
+
+    def query_job(self, job, kind, buffer, size, returned):
+        if kind == 1:
+            account = buffer._obj
+            account.total, account.active, account.terminated = self.total, self.active, 0
+        elif kind == 3:
+            header = (self.H.DWORD * 2).from_buffer(buffer)
+            header[0] = header[1] = 1 if self.active else 0
+            if self.active:
+                (self.H.SIZE * 1).from_buffer(buffer, 8)[0] = 101
+        else:
+            raise AssertionError('unplanned job query')
+        return 1
+
+    def in_job(self, handle, job, member):
+        member._obj.value = int(self.member)
+        return 1
+
+    def wait_one(self, handle, milliseconds):
+        return 258 if self.active else 0
+
+    def exit_code(self, handle, code):
+        code._obj.value = 0
+        return 1
+
+    def terminate(self, job, code):
+        self.terminated, self.active = True, 0
+        return 1
+
+    def resume(self, handle):
+        self.resumed = True
+        raise AssertionError('negative boundary case resumed a process')
+
+
+def injected_job(S, api):
+    """Allocate Python state only; never call the native job constructor."""
+    job = object.__new__(S.J)
+    job.api = api
+    job.max_members, job.max_notifications, job.max_snapshots = 1, 3, 6
+    job.max_faults = S.job_fault_capacity(1)
+    job.faults_beyond_capacity = job.packet_anomalies = 0
+    job.fault_lock = threading.Lock()
+    job.identity_lock = threading.RLock()
+    job.control_lock = threading.RLock()
+    job.created_ns, job.finish_deadline_ns = time.monotonic_ns(), None
+    job.ambient_job_flags = 0
+    job.job, job.port, job.proc = 999, 998, None
+    job.handles, job.processes = {}, {}
+    job.notifications, job.errors, job.snapshots = [], [], []
+    job.new, job.exits, job.zero = set(), set(), False
+    job.stop = threading.Event()
+    job.thread = job.result = None
+    job.finish_started = False
+    job.before_resume = job.after_resume = job.before_release = None
+    job.started = time.monotonic()
+    job.drain_end = time.monotonic() + 0.1
+    return job
+
+
+def run_boundary_faults(S, scratch):
+    """Production negative paths; injected observations, NOT actual owner death.
+
+    Real Windows job containment is exercised only by the separately admitted
+    complete matrix. These tests prove response to missing capture, a refused
+    assignment counted in TotalProcesses, lost notifications, exit and hang.
+    """
+    scratch = Path(scratch)
+    scratch.mkdir(exist_ok=False)
+    image = scratch / 'image.bin'
+    fixture_write(S, image, b'identity-input', 14)
+    S.APIs()  # imports declarations/classes; does not instantiate an owned job
+    reports = []
+    for label, total, member in (('membership_missing', 1, False),
+                                 ('failed_assignment_count', 2, True)):
+        api = BoundaryAPI(S.H, image, total=total, active=1, member=member)
+        job = injected_job(S, api)
+        try:
+            job.attach_resume(SimpleNamespace(pid=101, _handle=1234))
+        except RuntimeError as exc:
+            assert str(exc) == 'atomic job assignment/identity incomplete; no resume'
+        else:
+            raise AssertionError('negative admission did not refuse')
+        assert not api.resumed and job.thread is None
+        reports.append(label)
+    old_close = S.CLOSE_END
+    try:
+        for label, active in (('notification_loss', 0), ('supervisor_loss', 0),
+                              ('supervisor_hang', 1)):
+            api = BoundaryAPI(S.H, image, active=active)
+            job = injected_job(S, api)
+            job._capture(101)
+            job.proc = SimpleNamespace(pid=101)
+            # Deliberately absent NEW/EXIT/ACTIVE_ZERO observations. Their lack
+            # cannot be reconstructed from later process absence.
+            S.CLOSE_END = time.monotonic() + 0.02
+            outcome = job.finish(deadline=S.CLOSE_END)
+            assert not outcome['reconciled']
+            assert_fault(S, outcome['observer_errors'], 'reconciliation',
+                         next(f[3] for f in outcome['observer_errors']
+                              if f[0] == S.OPS.index('reconciliation')))
+            if active:
+                assert api.terminated and outcome['required_owned_cleanup']
+            assert job.finish(deadline=S.CLOSE_END) is outcome
+            assert len(api.closes) == 3  # member, port, job; no second close
+            reports.append(label)
+    finally:
+        S.CLOSE_END = old_close
+    lock = threading.Lock()
+    lock.acquire()
+    try:
+        try:
+            with S.bounded_thread_lock(lock):
+                raise AssertionError('held lock acquired')
+        except RuntimeError as exc:
+            assert str(exc) == 'owned thread lock acquisition deadline'
+    finally:
+        lock.release()
+    reports.append('bounded_lock_hang_refused')
+    return {'mode': 'production_methods_injected_native_observations', 'cases': reports,
+            'actual_owner_loss_observed': False, 'independent_observer_claim': False}

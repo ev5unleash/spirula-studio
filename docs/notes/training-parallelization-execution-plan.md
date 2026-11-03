@@ -1,0 +1,373 @@
+# Training parallelization: execution plan
+
+Status: **NOT STARTED.** Plan written 2026-11-02; nothing executed. Owner: Evan. Single writer: the main session.
+
+This plan supersedes the private multi-GPU autonomous master, which is closed (`CPU_READINESS_CLOSED_UNQUALIFIED`,
+SHA-256 `09361614a2f76d76c86aa55c94d33bde1212f814595fdfe933507fe17f15769c`), together with its readiness harness.
+It also amends the never-run [camera-parallel gate](multi-gpu-training-camera-parallel-gate.md). For background, see
+the [investigation report](training-investigation-report.md) and its [portfolio history](training-investigation/portfolio-history.md).
+
+## Execution handoff
+
+```text
+Execution handoff
+Goal: Find which ways of parallelizing Spirula training give real gains: more trainings per day, and/or one training
+  reaching native quality sooner. Test each proposed path to a decision without beating a dead horse.
+Active phase: Phase 0 (prerequisites); 0.1 and 0.2 are done.
+Done when: tracks H, B, R, BR, S, T and C each have a terminal ledger entry (ADOPT, CLOSE with the named kill
+  criterion, or BLOCKED with the named blocker), and the Phase 3 summary is written in this file.
+Acceptance and evidence: the quality, speed and validity rules under "Ground rules"; one folder per run under the
+  owner's private evidence root (outside the repository); ledger entries in this file.
+Authority (owner, 2026-11-02): run this plan end to end within its budgets; run Vulkan GPU work on this host's
+  2x RTX 3060 (AGENTS.md amended); commit locally; old master superseded; light protocol; margins per decision 4.
+Exclusions: CUDA; push, PR or upstream merge; changing shipped defaults; productizing outside the branches named here;
+  reopening a closed path without new evidence; any host change other than the owner actions in 0.6.
+Prerequisites: dataset location (0.4).
+Stop and ask Evan: GPU or engineering budget exhausted; any change to a margin, threshold, kill criterion or arm
+  recipe; an authority or policy gap; a host change beyond 0.6; a problem still unsolved after the escalation
+  ladder (two failed attempts per rung: task -> expert -> expert-max).
+Readiness: PARTLY READY. 0.3, 0.5 and 0.7 can start now; 0.4 and everything after it need the dataset location.
+```
+
+## Owner decisions, 2026-11-02
+
+1. *"Whichever yields the best test results for our investigations. I want to ensure that we reasonably exhaust our
+   proposed paths, but not beat a dead horse."* Both throughput and single-job tracks run. Each path gets one decisive
+   screen and at most one predeclared fallback or extension, as listed below. Closed paths stay closed.
+2. *"I'm using Nvidia GPUs but Vulkan, not CUDA. Our work with Vulkan should be agnostic to AMD or NVIDIA card."* Target
+   hardware is this host's 2x RTX 3060 12 GB, through Vulkan. The AGENTS.md backend policy then deprecated "Vulkan
+   execution on NVIDIA hardware"; decision 5 amended it.
+3. The old master is superseded; the light protocol below replaces it.
+4. Quality margins: the old master's mean margins are the primary rule; the Oct 21 gate's per-view rule is secondary.
+5. *"Change that written policy."* `AGENTS.md` now deprecates only CUDA; Vulkan is supported on every vendor, NVIDIA
+   included. `docs/testing.md` matches.
+6. *"Keep the comparison to our 3060s then."* Every comparison runs on this host's two RTX 3060s.
+7. *"Remove that AgentFeatureWorker restriction."* Remote workers no longer refuse NVIDIA GPUs. This plan does not use
+   remote workers.
+8. *"I agree with all of your recommendations."* The defaults below are approved.
+
+## Ledger
+
+Each entry is at most 120 words: change, authority, result, evidence, rollback.
+
+| Date | Entry |
+|---|---|
+| 2026-11-02 | Plan created from the investigation report, a source-mapping pass and an Astra-max review. The review returned FAIL on the first draft; its findings are folded into Track C, the ground rules, 0.5 and 0.7. The old master is superseded without editing its sealed files; its accounting, counters and authority do not carry over. No runs, builds or code changes. Rollback: delete this file. |
+| 2026-11-02 | Decisions 5–8. `AGENTS.md` and `docs/testing.md` now deprecate CUDA only; Vulkan on NVIDIA is supported. NVIDIA refusals removed from the remote-worker device filter, leader admission and GUI worker lists (`AgentFeatureWorker.cpp`, `AgentLeader.cpp`, `GuiApp.cpp`), the worker-picker text in 13 languages, and `sfm_bounded_schur_test`; `agent_leader_test` fixtures now report an NVIDIA GPU. Verification: see the next entry. Rollback: revert those files. |
+| 2026-11-02 | Verification of decisions 5–8: incremental Vulkan build (GUI on) passed; headless suite 38/38 passed, including `agent_leader_test` with workers reporting an NVIDIA GPU for feature, reconstruction and training; `sfm_bounded_schur_test` passed on an RTX 3060 (vendor 0x10de). Font coverage and the comment budget pass. `check_i18n.sh` and `check_private_paths.sh` fail only on pre-existing lines this change did not touch. Not exercised: the GUI worker lists and a real remote worker. |
+| 2026-11-02 | Owner: fix the older notes and project memory; git identity ev5unleash <ev5unleash@gmail.com>, set repo-local. Older notes now state the amended policy (`HANDOFF.md`, the device-scheduling, dataset-creation, headless-testing, headless-debugging and remote-worker notes, plus the report packet's overview, readiness chapter and source README); supersession banners added to the report and readiness chapter; packet `--verify-only` still passes. Project memory names this plan and the amended policy. Commits: worktree WIP `b2aa6aaf`, policy `91a2eea7`, then the report packet with this plan. No push. |
+
+**Defaults** (proposed by the planner, approved by the owner 2026-11-02):
+- **Execution base:** clean commit `18be06c` on a new branch `investigation/parallel-training`.
+- **Thresholds:** continue past stage 1 at ≥10% lower `training_time`; adopt at ≥10% lower shell wall.
+- **Noise guard:** if the native arm's own spread is too wide, add two runs per arm, once.
+- **Fallbacks and extension:** `B2β` and `R0` as fallbacks; `B4` as Track B's extension.
+- **LPIPS off in screens:** weights are not bundled, and the margins use six other metrics.
+- **Track C** is closed on an unmatched pair.
+- **Budget cap:** 50 GPU-hours.
+- **No least-busy Auto device placement:** explicit per-row GPUs already spread jobs.
+
+## Ground rules (light protocol)
+
+- **Source and binary.** Each comparison uses one commit, one build and one recorded exe SHA-256, plus one dataset and
+  one GPU model. A source change starts a new baseline: native runs must be repeated.
+- **Run template** (cmd; `%VARS%` are recorded in the private run index, never in the repository):
+  ```bat
+  set SS_PROFILE=
+  set SSPLAT_PROFILE=
+  set SS_TRAIN_PERF=1
+  build_vulkan\spirula.exe train 3dgs --data %DATASET% --device %DEV% ^
+    --output-dir-prefix %RUNS% --output-dir-name <track>-<arm>-<n> ^
+    --eval-mode fraction --disable-viewer 1 --keep-viewer-alive 0 --eval-lpips 0 <arm flags>
+  ```
+  `SS_PROFILE` and `SSPLAT_PROFILE` switch profiling on by their mere presence, so unset both, not set to 0. Wall time is
+  measured from shell launch to process exit.
+- **Records per run:**
+  - the exact command and environment, the exe SHA-256, the commit and the device UUID;
+  - start and end time (UTC), exit code and shell wall time;
+  - the stdout/stderr log, the run's `config.json`, `metrics.json` and perf CSV;
+  - for runs used in timing comparisons, an `nvidia-smi` clock log sampled every second.
+
+  Keep failed runs.
+- **Concurrency.** One training per card, except in Track T. Keep the host otherwise idle. When both cards run, keep
+  both busy in every phase so CPU and disk contention stays symmetric.
+- **Timing comparisons stay on one card**, reported as candidate/native ratios per card. If 0.6 ends UNMATCHED, only
+  the healthy card's runs count for timing.
+- **Quality rule** (decision 4). It reads each run's `metrics.json`:
+  - **Validity:** every run has the same ordered `eval_views` list, all values are finite, and there are 108 held-out
+    views. An invalid run is rerun once; if it is invalid again, the track is BLOCKED.
+  - **Primary** (per metric, mean of the run means): PSNR and cc_PSNR at least native − 0.10 dB; SSIM and cc_SSIM at
+    least native − 0.002; L1 and cc_L1 at most native × 1.01.
+  - **Secondary** (Oct 21 gate rule): per metric, at most 10% of views may be worse than native by more than
+    max(that view's native range, 0.25 dB / 0.005 / 0.002); no view may be more than 3 dB worse in raw PSNR.
+  - **Noise guard:** if the native arm's own range of run means exceeds a metric's primary margin, the result is
+    INCONCLUSIVE. Add two runs per arm once and decide on 5+5; if it is still inconclusive, do not adopt.
+  - Native runs are shared between tracks only while the exe, dataset and protocol are unchanged.
+- **Speed rule.**
+  - Continue past stage 1 only if the candidate's `training_time` is ≥10% lower than native's on the same card.
+  - Adopt only if quality PASSES and the mean shell wall is ≥10% lower than native's, comparing same-card pairs.
+- **Failures.** A crashed or invalid run is kept, fixed and rerun once. A second failure of the same arm stops the
+  track and goes up the escalation ladder.
+- **No moving goalposts.** No post-hoc change to a margin, threshold or arm recipe. Any change needs the owner and a
+  ledger entry, and voids the runs made under the old rule.
+- **Dead-horse rule.** Each track gets its screen plus at most one predeclared fallback or extension. CLOSE is final,
+  unless the ledger records evidence that did not exist at closure (for example, new hardware) and the owner agrees.
+- **Budget.** 50 GPU-hours across Phases 1–2 (per-track estimates in the budget table). Engineering estimates are
+  listed per track. Exceeding either means asking Evan.
+- **No harness machinery:** no job objects, supervisors, journals, custody or leases, storage-metadata bounds or
+  correction counters.
+
+## Phase 0: prerequisites
+
+Status: IN PROGRESS; 0.1 and 0.2 done.
+
+**0.1 Policy (P0). Done 2026-11-02.** Option (a): `AGENTS.md` now deprecates only CUDA and supports Vulkan on any
+vendor, NVIDIA included (decision 5).
+
+**0.2 Git identity and preservation. Done 2026-11-02.** Repo-local identity ev5unleash <ev5unleash@gmail.com>, shared by
+the linked worktrees. Local commits, no push:
+- **The investigation worktree:** its 70 uncommitted paths, including the camera-parallel prototype, are commit
+  `b2aa6aaf` on the new branch `investigation/strip-proof-wip`.
+- **This checkout:** the policy change is `91a2eea7`; the report packet, this plan and the gate doc follow it on
+  `continue/device-job-scheduling-headless`.
+
+**0.3 Execution base (agent).**
+- **Create the base.** Run `git worktree add <path> -b investigation/parallel-training 18be06c`. That commit is
+  upstream/master `9a24f099` plus fork commits, and it has the features this plan relies on:
+  - the `progressive_resolution*` options;
+  - `SS_TRAIN_PERF`, `eval_lpips` and the `eval_views` list in `metrics.json`;
+  - blur-tolerant SSIM as the default loss.
+- **Build and test.** Run `build_develop.bat -DSS_BACKEND=vulkan -DSS_BUILD_GUI=OFF -DSS_BUILD_BACKEND_TESTS=ON`, then
+  `cmake -E chdir build_vulkan ctest -L headless --output-on-failure --no-tests=error`.
+- **Record or fall back.** On green, record the commit and the exe SHA-256. After two failed attempts, escalate. The
+  fallback base is this checkout (`5d60cf7`); Track R is then BLOCKED, and timing comes from `metrics.json` and the logs.
+- **Why not this checkout.** It is 168 commits behind upstream/master. It lacks progressive resolution and the perf
+  CSV, and the prior batch-two evidence came from the newer tree.
+
+**0.4 Dataset (owner gives the location; agent checks).**
+- Use the 1,083-view reconstruction named in the Oct 21 gate: 2880² inputs, 975 training and 108 held-out views with
+  `--eval-mode fraction`.
+- Record its path, file count and bytes in the private run index only.
+- Confirm that all training views share one image size. Otherwise FPBO turns off at batch sizes above 1
+  (`_resolve_split_vs_fpbo` in `EngineDataManager.cpp`).
+- If the dataset is unavailable, the owner names a replacement with at least 100 held-out views before Phase 1.
+
+**0.5 Scorer (agent).**
+- **Update `reference/python/quality_gate.py`** to implement:
+  - the quality rule above: fixed primary margins, the per-view secondary rule and the noise guard;
+  - an ordered `eval_views` identity check and a finiteness check;
+  - per-card timing ratios from `training_time`.
+- **Why:** today it checks only list presence and lengths. Its old aggregate L1 floor (0.001, about 1.8% of
+  cc_L1 0.0547) is looser than the 1% margin.
+- **Self-check** with throwaway synthetic files (pass, fail, NaN, reordered views); do not commit them.
+
+**0.6 Hardware qualification, Track H (agent plus owner actions; about 1.5 GPU-hours).**
+- **History:** in dual-GPU runs, card A sat at about 780 MHz and 47 W while card B ran at about 1,950 MHz. Solo, they
+  reached 1,425 vs 1,882 MHz. The cause is unknown.
+- **Steps:**
+  1. Map the Vulkan selectors `uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9` and `uuid:6fd345f7412111720f865c1655e51660` to
+     `nvidia-smi` indices.
+  2. Run the native arm for 2,000 steps solo on each card, then on both at once. Log
+     `nvidia-smi --query-gpu=index,uuid,clocks.sm,clocks.max.sm,power.draw,power.limit,power.default_limit,temperature.gpu,utilization.gpu,clocks_throttle_reasons.active,pcie.link.gen.current,pcie.link.width.current --format=csv -l 1`.
+  3. **MATCHED** means solo ms/update within 5% of each other, and median SM clocks within 10% when both run at once.
+  4. If not matched, the owner tries at most two mitigations and the test is repeated after each:
+     - set NVIDIA Control Panel power management to "Prefer maximum performance";
+     - restore the default power limits;
+     - check the power cables, PCIe slot and power supply.
+- **Outcome:** MATCHED means either card can be used for timing and Track C stays eligible. UNMATCHED means timing uses
+  the healthy card only and Track C is CLOSED, because every comparison stays on this pair (decision 6).
+
+**0.7 Arm recipes (agent, CPU-only).** Freeze these flag sets in the ledger before Phase 1:
+- **`N` (native):** the run template only, 30,000 updates.
+- **`B2` (batch two):**
+  - **Flags:** `--num-iterations 15000 --max-batch-per-epoch 488 --split-batch 0`.
+  - **Step-keyed knobs halved:** on `18be06c`, these are `refine_every`, `refine_start_iter`, `refine_stop_num_iter`,
+    `refine_stop_iter`, the third value of `long_axis_split_opacity_k`, `sh_degree_warmup_every`,
+    `background_noise_warmup`, `distortion_reg_warmup`, `normal_reg_warmup`, `alpha_reg_warmup`, `median_warmup`, the
+    `bilagrid*_lr_warmup` fields, `ppisp_lr_warmup`, `steps_per_save`, and `reg_warmup_length` and `supervision_warmup`
+    if they are nonzero. Grep `TrainConfig.h` again for any other integer field measured in steps.
+  - **Learning rates:** Adam-family rates and their `_final` values ×√2; AdaGrad rates and `noise_lr` unchanged.
+  - **Recipe source:** the executed batch-two quality arm's `config.json`, from the run folders in the private
+    evidence; the run is described in
+    [the archived execution plan](training-investigation/history/repository/multi-gpu-training-execution-plan.md),
+    "Completed ordinary quality screen". If it cannot be found, use the gate's six splat rates ×√2 and log the
+    deviation.
+- **`R` (progressive resolution):** the template plus `--progressive-resolution 1`. Upstream defaults then apply:
+  training starts at 1/4 resolution, reaches full resolution at 30% of the run, and the splat budget follows the
+  resolution.
+- **`BR`:** `B2` plus `--progressive-resolution 1`.
+- **Checks** (one card, up to 15 minutes):
+  - each arm starts;
+  - B2 actually runs two images per update;
+  - FPBO stays active in B2 (a short `SS_PROFILE=1` run shows the FPBO stage);
+  - each `config.json` matches its recipe.
+- **Exposures:** record the actual images seen per run. 15,000 batch-two updates come to about 29,970 images, because
+  every 975-image epoch ends with one single-image batch.
+
+## Phase 1: screens
+
+Status: NOT STARTED; needs Phase 0.
+
+**Order of runs:**
+1. **Stage-1 pairs**, sequentially on each card:
+   - card X runs `N-1`, then `B2-1`;
+   - card Y runs `N-2`, then `R-1`;
+   - if the cards are UNMATCHED, the B2 pair goes on the healthy card.
+
+   This takes about 3.5 hours.
+2. **Replicates** for the tracks that passed stage 1, balanced across the two cards.
+
+Tracks T and S each take short slots on the healthy card.
+
+### Track B: two cameras per update on one GPU
+
+Status: NOT STARTED.
+- **Hypothesis:** at half the updates and √2 learning rates, B2 matches native quality with ≥10% less wall time.
+  - **Prior timing:** about 20% less time per image on a 3060 with fixed inputs (196 vs 156 ms; one input differs).
+  - **Prior quality:** one unpaired from-scratch run stayed inside all six mean margins: PSNR −0.019 dB, cc_PSNR
+    −0.041 dB. Per view, it was better on 43–55 and worse on 53–65 of 108.
+- **Stage 1:** `N-1` against `B2-1` on the same card. CLOSE the track unless B2's `training_time` is ≥10% lower.
+- **Stage 2:** `B2-2` and `B2-3`, with `N-2` and `N-3` as the native replicates; the quality rule decides.
+- **Fallback (only on FAIL): `B2β`.**
+  - **What:** B2 plus the Grendel momentum rule (β1 = 0.81, β2 ≈ 0.998).
+  - **Code needed:** Adam's betas are hard-coded (`kFpboBeta1`/`kFpboBeta2` in `fpbo.slang`, and the fused Adam path).
+    They need config rows with `TrainFields.h` entries: about 0.5–1 day plus one reviewer pass.
+  - **Test:** three runs; a FAIL closes the track.
+- **Extension (only on PASS): `B4`.**
+  - **Flags:** `--num-iterations 7500 --max-batch-per-epoch 244`, step-keyed knobs quartered, Adam rates ×2.
+  - **Test:** stage 1 runs against `B2-1` on the same card and continues only at ≥10% faster than B2. Then two more
+    runs, judged by the quality rule against native.
+  - **Result:** adopt the largest batch size that passes.
+- **Budget:** about 4.4 GPU-hours for B2, plus about 4 for the fallback or about 3.5 for the extension.
+
+### Track R: progressive resolution (already in upstream)
+
+Status: NOT STARTED.
+- **Hypothesis:** training at reduced resolution early, with a matched splat budget, keeps final quality with ≥10%
+  less wall time. [DashGaussian](https://arxiv.org/abs/2503.18402) reports about 46% on other backbones. No code is
+  needed.
+- **Stage 1:** `N-2` against `R-1` on the same card. CLOSE unless R's `training_time` is ≥10% lower.
+- **Stage 2:** `R-2` and `R-3`; the quality rule decides.
+- **Fallback (only on FAIL): `R0`**, which is R with `--progressive-splat-budget 0` (resolution schedule only). Three
+  runs; a FAIL closes the track.
+- **Budget:** about 4–5 GPU-hours, plus about 4 for the fallback.
+
+### Track BR: stacking B and R
+
+Status: NOT STARTED; runs only if both B and R PASS.
+- **Test:** three `BR` runs, judged by the quality rule against native.
+- **Result:** ADOPT if the wall time is ≥10% lower than the better of B and R; otherwise adopt the better single
+  candidate.
+- **Budget:** about 3–4 GPU-hours.
+
+### Track T: more trainings at once
+
+Status: NOT STARTED.
+- **What already works:** GUI Batch rows with a GPU chosen per row, or one `spirula train --device` per card. This gave
+  about 2× throughput on two cards in the investigation.
+- **Stage 1** (healthy card, about 1 GPU-hour): run two native trainings at once for 3,000 steps, against one alone.
+  Measure the combined updates per second and the peak VRAM (`engine_vram`).
+- **Stage 2** (only if combined throughput is ≥1.2× of one run):
+  - **Change:** add a per-device job limit to the scheduler's admission (`JobScheduler.cpp`, on
+    `continue/device-job-scheduling-headless`).
+  - **Check:** a GUI Batch smoke test with two rows on one GPU.
+  - **Effort:** about 0.5–1 day plus a reviewer.
+- **Below 1.2×:** CLOSE; one job per GPU remains the rule.
+
+### Track S: single-GPU stalls and hot spots, same training math
+
+Status: NOT STARTED.
+- **Stage 1** (healthy card, about 0.5 GPU-hours):
+  - **Profile:** about 100 updates past step 15,000 of an `N` run, with Nsight Systems (Vulkan trace) if installed, plus
+    one `SS_PROFILE=1` run.
+  - **Stalls:** quantify GPU idle time per update, including:
+    - camera and photo uploads that stall all queues;
+    - the readback of the visible-splat count;
+    - the readback of the tile-intersection count used to size buffers.
+  - **Top kernels:** on ~228 ms/update with profiling on, the earlier P22 profile named raster backward (~47 ms),
+    blur-tolerant SSIM (~40 ms; blur, fused SSIM and blur-adjoint passes) and appearance-grid backward (~36 ms).
+- **CLOSE** if GPU idle time is under 10% of the update's wall time, and no single kernel change promises ≥5%. One
+  example of such a change: folding the blur and blur-adjoint passes into the fused SSIM kernel.
+- **Stage 2:** implement at most two items, best measured payoff first. Each item must:
+  - keep the training math unchanged;
+  - pass the headless suite and the relevant parity test;
+  - cut `training_time` by ≥5% on a same-card pair of native runs (before vs after), with quality within margins from
+    one run each, since the math is unchanged.
+  
+  Overflow handling must never allow an unchecked write or optimizer step (`IntersectTile.cpp`): guard the writes on
+  the GPU and skip the update there, not one step later. Revert any item that misses its target. Effort is about 2–4
+  days plus a reviewer.
+- **Budget:** about 4 GPU-hours.
+
+## Phase 2: single-job multi-GPU (Track C)
+
+Status: NOT STARTED.
+- **Preconditions:** 0.6 ends MATCHED, and Track B PASSES (two cameras per update is acceptable). Otherwise CLOSE.
+- **Trade-off:** two cards that each render one camera use more total GPU time than one card rendering both (estimated
+  1.07–1.33× native GPU-seconds, against about 0.8× for B2 on one card). C helps one job finish sooner; Track T gives
+  more throughput.
+- **Stage 1: re-measure the old prototype** (about 1–2 GPU-hours).
+  - **Build** `investigation/strip-proof-wip`.
+  - **Run:** repeat the raw-GT camera-parallel timing on the qualified pair: three alternating pairs of native batch two
+    against camera-parallel, each with 8 warm-up updates followed by two blocks of 12. The commands are in that tree's
+    `docs/testing.md`, "Experimental camera-parallel batch 2".
+  - **Checkpoint:** it needs a step-10,000 native checkpoint of the same dataset; make one if the old one is gone
+    (about 40 minutes).
+  - **History:** on the unmatched pair, the prototype was 13–30% slower than native batch two.
+  - **CLOSE** if both hold: it is still ≥10% slower on average, and the per-update transfer-plus-wait time (measured
+    from timestamps) exceeds the camera-1 pixel work it offloads.
+  - **Also CLOSE** after two failed attempts to run the prototype; never bypass its admission checks.
+- **Stage 2: compact transport** (about 1–2 weeks plus a reviewer).
+  - **Authority GPU:** keeps projection, the FPBO/optimizer, topology and appearance state.
+  - **Sent to the worker GPU:** only camera 1's compacted screen rows, that camera's appearance tables, and the global
+    loss and mask denominators.
+  - **Worker GPU:** bins, sorts, rasterizes, applies appearance, and computes camera 1's loss and its backward pass.
+  - **Returned:** compacted screen cotangents, density numerators and denominators, per-scale loss statistics and
+    appearance gradients.
+  - **Reuse:** the camera-slicing code in `ImageStripExecutor.cpp` (camera mode).
+  - **Gate:** three alternating pairs in which camera-parallel is ≥10% faster than native batch two in every pair,
+    with no reversal in the late block and the existing numerical checks unchanged. A miss closes the track.
+- **Stage 3:** three full runs compared with Track B's B2 runs, judged by the quality rule. ADOPT if the wall time is
+  ≥10% lower than B2's.
+- **Not planned: replicating the optimizer on both cards.** The replicas cannot stay identical:
+  - densification pairs relocated splat slots in atomic-counter order (relocation mask in `densify.slang`);
+  - the bilagrid smoothing term reads neighbours that other workgroups already updated (`bilagrid_optim.slang`
+    header).
+
+## Phase 3: wrap-up
+
+Status: NOT STARTED.
+- **Summary**, written in this file:
+  - each track's terminal state and measured gain;
+  - recommended presets and defaults;
+  - what to port to the product branch (the port itself is out of scope).
+- **Optional confirmation**, for adopted changes only: more seeds, or measuring time-to-quality on a checkpoint grid.
+
+## Closed paths
+
+Do not reopen without new evidence.
+
+| Path | Result | Source |
+|---|---|---|
+| Splitting one camera's update across GPUs: G1, image/row strips, RGB-grid, replicated world W0–W6, the 100-W uneven split | All slower or mixed (7.0×, +64–75%, +68–77%, 12–24% slower); the 100-W experiment was retired | [portfolio](training-investigation/portfolio-history.md) §2–5 |
+| Spatial ownership, B1/B2 | Short wall-time gains, but quality deficits of 0.6–2.5 dB | portfolio §2 |
+| O1 out-of-core training | About memory capacity, not speed; tested schedules not admitted | portfolio §2 |
+| PPISP offload | Moves ~199 MB to save ~2.5 ms | portfolio §3 |
+| Camera-parallel with a replicated optimizer | Replicas cannot stay identical (Phase 2) | Astra review, 2026-11-02 |
+| SSIM/raster/bilagrid rewrites justified only by the literature | Already fused, splat-owned and gather-reduced; only Track S's profile may reopen a kernel | source mapping, 2026-11-02 |
+
+## Budget summary
+
+Estimates assume a 3060: native ≈ 1.8 h per run, B2 ≈ 1.45 h; R and BR are unmeasured.
+
+| Track | GPU-hours | Engineering |
+|---|---|---|
+| 0.6 hardware | ~1.5 | owner actions |
+| N (three shared runs) | ~5.4 | none |
+| B (+ fallback or extension) | ~4.4 (+~4) | 0.5–1 day for the `B2β` fallback only |
+| R (+ fallback) | ~4–5 (+~4) | none |
+| BR | ~3–4 | none |
+| T | ~1 | 0.5–1 day for stage 2 only |
+| S | ~4 | 2–4 days |
+| C | ~2 + ~6 | 1–2 weeks |
+| **Cap** | **50** (worst case above ≈ 41) | ask before exceeding |

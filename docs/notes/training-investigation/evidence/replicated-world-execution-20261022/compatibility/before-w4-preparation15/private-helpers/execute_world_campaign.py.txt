@@ -1,0 +1,101 @@
+"""Execute a fixed private campaign, one fresh run_native process per row. No retries."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+from run_native import HERE, WORK, identity
+
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def validate_bound(path):
+    bound = load(path)
+    for name, expected in bound['native_source_files'].items():
+        actual = identity(WORK / name) if (WORK / name).is_file() else None
+        if actual != expected:
+            raise ValueError('Bound source changed: ' + name)
+    for name, expected in bound['binaries'].items():
+        if identity(WORK / 'build_vulkan' / name) != expected:
+            raise ValueError('Bound binary changed: ' + name)
+    return bound
+
+
+def command(row):
+    return [str(WORK / 'build_vulkan' / row['executable']), *row['arguments']]
+
+
+def environment(manifest, row):
+    return {} if row.get('gpu') is False else {**manifest['common_environment'], **row.get('environment', {})}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('manifest')
+    p.add_argument('build_label')
+    args = p.parse_args()
+    path = HERE / args.manifest
+    manifest = load(path)
+    bound_path = HERE / (args.build_label + '.bound.json')
+    validate_bound(bound_path)
+    if identity(HERE / 'w4-w5-g1-frozen-contract.json') != manifest['contract_identity']:
+        raise ValueError('Frozen G1 contract changed; do not silently re-freeze')
+    manifest_hash = identity(path)['sha256']
+    helpers = {name: identity(HERE / name) for name in ('execute_world_campaign.py', 'evaluate_world_campaign.py', 'run_native.py', 'inspect_native_checkpoint.py')}
+    # Preflight the ENTIRE submission before consuming its first label.
+    for row in manifest['sequence']:
+        for suffix in ('-spec.json', '.started.json', '.json'):
+            if (HERE / (row['label'] + suffix)).exists():
+                raise ValueError('Already consumed label: ' + row['label'])
+        if Path(row['output_directory']).exists():
+            raise ValueError('Output must be fresh: ' + row['output_directory'])
+    for row in manifest['sequence']:
+        validate_bound(bound_path)
+        if identity(path)['sha256'] != manifest_hash or any(identity(HERE / name) != expected for name, expected in helpers.items()):
+            raise ValueError('Submission/helper changed during campaign')
+        expected = row.get('expected_exit_code', 0)
+        negative = row.get('negative_contract')
+        if expected != 0 and not (negative and row['label'] == 'w4-world-readiness-same-gpu' and expected == negative['exit_code'] == 1):
+            raise ValueError('Unsupported exit contract')
+        control_artifacts = {}
+        control = row.get('fresh_native_control')
+        if control:
+            control_receipt = load(HERE / (control['label'] + '.json'))
+            if control_receipt['exit_code'] != 0 or control_receipt['protected_source_unchanged'] is not True:
+                raise ValueError('Fresh native control did not pass')
+            metadata = Path(control['metadata'])
+            control_artifacts = {str(p): identity(p) for p in (metadata, metadata.with_suffix('.bin'))}
+            actual = load(metadata)
+            if actual['completed_updates'] != 1 or actual['accepted_updates'] != 1 or actual['map_sha256'] != control_artifacts[str(metadata.with_suffix('.bin'))]['sha256']:
+                raise ValueError('Fresh native control map contract failed')
+        spec = dict(label=row['label'], state=row['stage'], command=command(row), environment=environment(manifest, row),
+                    timeout_seconds=1200, log_cap_bytes=row['log_cap_bytes'], preparation_repairs_used=manifest['preparation_repairs_used'], substantive_repairs_used=15,
+                    protect_source=True, manifest_sha256=manifest_hash, bound_build=str(bound_path), bound_build_sha256=identity(bound_path)['sha256'],
+                    campaign_helpers=helpers, negative_contract=negative, fresh_native_control_artifacts=control_artifacts,
+                    disk_admission=[{'path':'<HOST_PATH>', 'planned_growth_bytes':8589934592, 'reserve_bytes':10737418240},
+                                    {'path':'<HOST_PATH>', 'planned_growth_bytes':154618822656, 'reserve_bytes':10737418240}])
+        spec_path = HERE / (row['label'] + '-spec.json')
+        spec_path.write_text(json.dumps(spec, indent=2) + '\n', encoding='utf-8')
+        result = subprocess.run([sys.executable, str(HERE / 'run_native.py'), str(spec_path)])
+        if result.returncode != expected:
+            raise SystemExit(result.returncode or 'Unexpected successful exit')
+        receipt = load(HERE / (row['label'] + '.json'))
+        if receipt['exit_code'] != expected or receipt['timed_out'] or receipt['log_cap_exceeded'] or receipt['log_reader_incomplete'] or receipt['protected_source_unchanged'] is not True:
+            raise ValueError('Invalid run receipt: ' + row['label'])
+        output = Path(row['output_directory'])
+        if negative:
+            if output.exists() or negative['stderr_required'] not in Path(receipt['stderr']).read_text(encoding='utf-8', errors='replace'):
+                raise ValueError('Same-GPU refusal did not match pre-session contract')
+        elif row.get('gpu') is not False:
+            if not output.is_dir():
+                raise ValueError('Missing output')
+            files = [f for f in output.rglob('*') if f.is_file()]
+            if sum(f.stat().st_size for f in files) > row['output_cap_bytes'] or sum(f.name == 'state.tar' for f in files) != row['checkpoint_publications']:
+                raise ValueError('Output/checkpoint cap contract violated')
+        print('Completed ' + row['label'], flush=True)
+
+
+if __name__ == '__main__':
+    main()

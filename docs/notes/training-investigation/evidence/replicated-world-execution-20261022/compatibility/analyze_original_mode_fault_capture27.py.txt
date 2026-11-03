@@ -1,0 +1,113 @@
+import csv
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import statistics
+
+base = Path(__file__).resolve().parent
+stem = 'd7-original-mode-fault-capture'
+manifest = json.loads((base / f'{stem}-manifest.json').read_text(encoding='utf-8'))
+meta = json.loads((base / f'{stem}-sampler.json').read_text(encoding='utf-8'))
+errors = []
+
+def load(name):
+    return json.loads((base / name).read_text(encoding='utf-8'))
+
+def fields(line):
+    return dict(re.findall(r'([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)', line))
+
+def number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+rows = []
+for values in csv.reader((base / f'{stem}-samples.csv').open(encoding='utf-8')):
+    if len(values) != len(meta['fields']):
+        errors.append('malformed sampler row')
+        continue
+    row = dict(zip(meta['fields'], (v.strip() for v in values)))
+    row['utc'] = datetime.strptime(row['timestamp'], '%Y/%m/%d %H:%M:%S.%f').replace(tzinfo=timezone(timedelta(seconds=meta['local_utc_offset_seconds']))).astimezone(timezone.utc).isoformat()
+    try:
+        if float(row['power.limit']) != 130:
+            errors.append('sampled cap not130W')
+    except ValueError:
+        errors.append('unreadable sampled cap')
+    rows.append(row)
+
+arms = []
+for arm in manifest['concurrent_arms']:
+    label = arm['label']
+    receipt = load(f'{label}.json')
+    spec = load(arm['spec'])
+    stdout = (base / f'{label}.stdout.log').read_text(encoding='utf-8', errors='replace')
+    stderr = (base / f'{label}.stderr.log').read_text(encoding='utf-8', errors='replace')
+    steps = [fields(s) for s in stdout.splitlines() if s.startswith('IMAGE_STRIP_SOURCE_RUN_STEP ')]
+    expected_steps = list(range(10001, 10001 + len(steps)))
+    if [int(s['completed_step']) for s in steps] != expected_steps or len(steps) > 32:
+        errors.append(label + ': update sequence/budget mismatch')
+    if any(s.get('loss_finite') != '1' or s.get('input_index') != '847' for s in steps):
+        errors.append(label + ': nonfinite loss or input mismatch')
+    if '[vk-sync]' in stderr:
+        errors.append(label + ': unexpected per-dispatch synchronization log')
+    if spec['environment'] != {'SS_PPISP_REDUCTION': 'staged', 'SS_BILAGRID_BWD': 'auto'}:
+        errors.append(label + ': unexpected environment override')
+    if receipt['timed_out'] or receipt['log_cap_exceeded'] or receipt['log_reader_incomplete']:
+        errors.append(label + ': execution/log collection incomplete')
+    if not receipt['protected_source_unchanged'] or receipt['source_changes_during_run']:
+        errors.append(label + ': protected source changed')
+    checkpoint = Path(arm['output_directory']) / 'session' / 'step-000010032.ckpt'
+    components_present = checkpoint.is_dir() and all((checkpoint / n).is_file() for n in ['config.json', 'state.tar', 'splat.ply'])
+    if receipt['exit_code'] == 0 and (len(steps) != 32 or not components_present):
+        errors.append(label + ': exit0 lacks exact32-update checkpoint')
+    launch = load(f'{label}-native-launch.json')
+    if launch['native_pid'] != receipt['pid']:
+        errors.append(label + ': native PID binding mismatch')
+    arms.append({'label': label, 'physical_device_requested': arm['physical_device'], 'native_pid': receipt['pid'], 'exit_code': receipt['exit_code'], 'completed_updates': len(steps), 'updates': steps, 'checkpoint_components_present': components_present, 'checkpoint_directory': str(checkpoint), 'source_unchanged': receipt['protected_source_unchanged'] and not receipt['source_changes_during_run'], 'native_launch': launch, 'stderr_last_lines': stderr.splitlines()[-12:], 'native_elapsed_seconds': receipt['elapsed_seconds']})
+
+proofs = []
+for declared in manifest['after_both_arms_cpu_config_proofs']:
+    status = next((v for v in meta['cpu_proofs'] if v['label'] == declared['label']), None)
+    if status is None:
+        errors.append(declared['label'] + ': proof disposition missing')
+        continue
+    if status.get('unavailable'):
+        proofs.append(status)
+        continue
+    receipt = load(declared['label'] + '.json')
+    proof = json.loads(Path(declared['output']).read_text(encoding='utf-8'))
+    accepted = receipt['exit_code'] == 0 and proof.get('accepted') is True and proof.get('config_file_unchanged') is True and proof['resolved_config']['num_iterations'] == 30000
+    if not accepted or not receipt['protected_source_unchanged'] or receipt['source_changes_during_run']:
+        errors.append(declared['label'] + ': config/source proof failed')
+    proofs.append({'label': declared['label'], 'exit_code': receipt['exit_code'], 'accepted': accepted, 'config_file_unchanged': proof.get('config_file_unchanged'), 'num_iterations': proof['resolved_config']['num_iterations']})
+
+hardware = {}
+for device in sorted({r['uuid'] for r in rows}):
+    active = [r for r in rows if r['uuid'] == device and (number(r['utilization.gpu']) or 0) >= 30]
+    metrics = {}
+    for field in ['clocks.current.sm', 'power.draw', 'temperature.gpu', 'memory.used']:
+        values = [v for r in active if (v := number(r[field])) is not None]
+        if values:
+            metrics[field] = {'min': min(values), 'median': statistics.median(values), 'max': max(values)}
+    hardware[device] = {'scope': 'whole-packet rolling utilization>=30, includes initialization/waits, not isolated update execution', 'busy_samples': len(active), 'metrics': metrics, 'reason_masks': sorted({r['clocks_event_reasons.active'] for r in active})}
+
+caps_ok = bool(rows) and all(number(r['power.limit']) == 130 for r in rows)
+for key in ('caps_before', 'caps_after'):
+    if key not in meta or not meta[key]['values_w'] or not all(v == 130 for v in meta[key]['values_w'].values()):
+        errors.append(key + ': missing/non130cap')
+if meta.get('sampler_exit_before_owned_stop') is not None or 'caps_after_error' in meta:
+    errors.append('observer lifecycle or after-cap check incomplete')
+watchdog = meta.get('watchdog_capture')
+if not watchdog or not watchdog.get('cleanup_complete') or meta.get('watchdog_capture_error'):
+    errors.append('watchdog capture cleanup incomplete')
+if watchdog and watchdog.get('failures'):
+    errors.append('watchdog snapshot capture failures retained')
+result = {'diagnostic_only': True, 'ineligible_for_acceptance': True, 'authorized_packet_count': 1, 'authorized_gpu_packets_remaining': 0, 'native_retries': 0, 'evidence_errors': errors, 'native_failures': [a['label'] for a in arms if a['exit_code'] != 0], 'arms': arms, 'completed_updates': sum(a['completed_updates'] for a in arms), 'checkpoint_component_sets_present': sum(a['checkpoint_components_present'] for a in arms), 'cpu_proofs': proofs, 'sample_count': len(rows), 'all_sampled_caps_130w': caps_ok, 'hardware': hardware, 'watchdog_capture': watchdog, 'watchdog_capture_error': meta.get('watchdog_capture_error'), 'limits': ['Independent native controls, no world exchange; not a dual-GPU training solution or acceptance replay.', 'Concurrent process launch and rolling utilization are not proof of overlapping training updates.', 'Unchanged GPU settings. Source/receipt evidence cannot establish hardware/driver/kernel cause.', 'Failed submit names identify observation, not necessarily fault origin.', 'No fault reproduction does not establish resolution or stability; no additional GPU runs authorized.']}
+with (base / f'{stem}-analysis.json').open('x', encoding='utf-8') as h:
+    json.dump(result, h, indent=2)
+    h.write('\n')
+print(json.dumps({'analysis': str(base / f'{stem}-analysis.json'), 'evidence_errors': errors, 'arms': [{k:a[k] for k in ['label', 'exit_code', 'completed_updates', 'checkpoint_components_present']} for a in arms], 'cpu_proof_dispositions': proofs, 'sample_count': len(rows), 'all_sampled_caps_130w': caps_ok, 'watchdog_snapshots': len((watchdog or {}).get('snapshots', []))}, indent=2))
+if errors:
+    raise SystemExit('D7 evidence incomplete; no further GPU run authorized')

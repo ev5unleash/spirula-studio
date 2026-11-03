@@ -1,0 +1,81 @@
+import hashlib
+import json
+from pathlib import Path
+import re
+
+root = Path(__file__).resolve().parent
+repo = Path('<HOST_PATH>')
+plan = repo / 'docs/notes/multi-gpu-training-execution-plan.md'
+text = plan.read_text(encoding='utf-8')
+heading = '## Current execution — autonomous native spatial work elimination'
+assert text.count(heading) == 1
+prefix, section = text.split(heading, 1)
+slug = re.sub(r'[^\w\- ]', '', heading[3:].lower()).replace(' ', '-')
+assert f'[Current execution](#{slug})' in prefix.split('## Goal and decision')[0]
+assert '**Status: planned, not executed.**' in section
+
+edges = {}
+for line in section.splitlines():
+    if not re.match(r'^\| S[0-7] —', line):
+        continue
+    cells = line.split('|')[1:-1]
+    state = re.search(r'S[0-7]', cells[0]).group()
+    assert state not in edges
+    edges[state] = set(re.findall(r'\bS[0-7]\b', cells[2]))
+assert set(edges) == {f'S{i}' for i in range(8)}
+assert edges['S7'] == set()
+reached = set()
+def visit(node, stack):
+    assert node not in stack, f'Unbounded graph cycle: {stack} -> {node}'
+    reached.add(node)
+    for successor in edges[node]:
+        assert successor in edges
+        visit(successor, stack + [node])
+    assert node == 'S7' or edges[node], f'Nonterminal dead end: {node}'
+visit('S0', [])
+assert reached == set(edges)
+assert 'No performance-driven repeat or sweep' in section
+assert '**one consolidated repair cycle\ntotal**' in section
+assert '**one replacement pair**' in section
+assert 'one additional 32-update admitted-path reference' in section
+assert '32-update `--completion-blocks` mode' in section
+assert '20-update flag' in section
+assert 'unset both `SS_PROFILE` and `SSPLAT_PROFILE`' in section
+assert 'no additional campaign' in section
+assert 'CUDA is forbidden' in section
+assert '≥10 GiB' in section
+assert 'No commit, push, PR, CUDA' in section
+assert 'No new tolerance' in section
+assert 'no second architecture implementation' in section
+assert 'all three pairs' in section
+assert 'existing numerical criteria expressly\nretained below are unchanged' in section
+assert not re.search(r'(?:[A-Za-z]:[<UNC_PATH>](?:Users|home)|<HOST_PATH> section)
+
+expected = {'fable': 'anthropic/claude-fable-5-1', 'astra': 'openai-codex/gpt-6-astra'}
+consultations = {}
+for expert, model in expected.items():
+    for stage in ['draft', 'review']:
+        label = f'{expert}-{stage}'
+        receipt = json.loads((root / f'{label}-receipt.json').read_text())
+        assert receipt['exit_code'] == 0 and receipt['model'] == model
+        assert '--no-tools' in receipt['command']
+        assert (root / f'{label}.md').stat().st_size > 0
+        if stage == 'review':
+            for attachment in ['fable-draft.md', 'astra-draft.md', 'profiling-facts.md', 'proposed-section.md']:
+                assert any(arg.endswith(attachment) for arg in receipt['command'])
+            assert re.search(r'accept with named fixes', (root / f'{label}.md').read_text(encoding='utf-8'), re.IGNORECASE)
+        consultations[label] = {'model': model, 'exit_code': 0, 'elapsed_s': receipt['elapsed_s']}
+
+result = {
+    'plan_sha256': hashlib.sha256(plan.read_bytes()).hexdigest(),
+    'active_heading': heading[3:],
+    'anchor_valid': True,
+    'decision_graph': {node: sorted(next_nodes) for node, next_nodes in edges.items()},
+    'acyclic_all_states_reachable_terminal_S7': True,
+    'finite_attempts_and_control_contract_present': True,
+    'public_active_section_private_path_check': 'passed',
+    'consultations': consultations,
+    'scope': 'Plan consistency and actual expert consultation receipts only; no implementation, build, profile, training or GPU validation executed.'
+}
+(root / 'plan-validation.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+print(json.dumps(result, indent=2))

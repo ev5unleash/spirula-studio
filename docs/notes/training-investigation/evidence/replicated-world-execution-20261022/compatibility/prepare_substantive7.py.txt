@@ -1,0 +1,50 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+def digest(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+def create(name, obj):
+    with (here/name).open('x',encoding='utf-8') as f:
+        json.dump(obj,f,indent=2)
+event={'event':'substantive_repair','utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+       'ordinal':7,'preparation_repairs_used':6,'substantive_repairs_used':7,
+       'failed_label':'substantive6-w2-world-source-route',
+       'failure':'World executor/Capture guards reject preserved raw split_batch=true despite actual native single-camera no-op resolution.',
+       'evidence':'EngineDataManager.cpp100-146; executor prepared/wire guards; EngineOptim seam raw-split guard; source original config preserved.',
+       'repair':'Validate actual single-camera/nonaccumulating FPBO state; preserve config/objective/precision; precise failed-field extents and native q16 storage checks.',
+       'prior_fixture_full_training_updates':2,'failed_source_completed_updates':0,
+       'protected_source_unchanged':True,'archive':'before-substantive7',
+       'authorization':'autonomous-goal-authorization.json'}
+create('substantive7-authorization.json',event)
+new_route=here/'substantive7-w2-world-route-manifest.json'
+for name in ['substantive6-w2-world-route-manifest.json','substantive6-w3-world-consumer-manifest.json']:
+    old=here/name
+    m=json.loads(old.read_text())
+    m.update(parent_manifest_sha256=digest(old),substantive_repairs_used=7,
+             preparation_repairs_used=6,repair=event)
+    m.pop('supersedes_unlaunched_manifest',None)
+    m['requalification_of_manifest']=name
+    for row in m['sequence']:
+        row['label']=row['label'].replace('substantive6-','substantive7-',1)
+        if '--output' in row['arguments']:
+            i=row['arguments'].index('--output')+1
+            row['arguments'][i]=str(Path(row['arguments'][i]).parent/row['label']).replace('\\','/')
+    if '-w3-' in name:
+        m['prerequisite_manifest_sha256']=digest(new_route)
+        m['prerequisite']='All substantive7 W2 arm/fixture/source route rows passed before W3 launch.'
+    create(name.replace('substantive6-','substantive7-',1),m)
+for old,label,state in [('substantive6-world-build-spec.json','substantive7-world-build','W2-W3-substantive7'),
+                        ('substantive6-world-resources-spec.json','substantive7-world-resources','W2-substantive7-resource-admission')]:
+    spec=json.loads((here/old).read_text())
+    spec.update(label=label,state=state,substantive_repairs_used=7,preparation_repairs_used=6)
+    if 'implementation' in spec:
+        spec.update(archive='before-substantive7',repair_authorization='substantive7-authorization.json',
+                    implementation='Actual native one-camera/nonaccumulating guard semantics, preserved raw source configuration; precise canonical extents and unchanged native q16 storage. Existing world implementation/proofs and general STOP cutover; docs reflect live contracts only.')
+    create(label+'-spec.json',spec)
+with (here.parent/'attempt-ledger.jsonl').open('a',encoding='utf-8') as f:
+    f.write(json.dumps(event)+'\n')
+print(json.dumps({'repair':event,'route_manifest_sha256':digest(new_route),
+                  'consumer_manifest_sha256':digest(here/'substantive7-w3-world-consumer-manifest.json')},indent=2))

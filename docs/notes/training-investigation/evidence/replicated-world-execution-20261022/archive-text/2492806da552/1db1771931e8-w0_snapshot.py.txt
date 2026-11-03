@@ -1,0 +1,67 @@
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import zipfile
+
+ROOT = Path('<HOST_PATH>')
+OUT = Path(__file__).parent
+PRIOR = Path('<HOST_PATH>')
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(8 * 1024 * 1024), b''):
+            h.update(block)
+    return {'bytes': path.stat().st_size, 'sha256': h.hexdigest()}
+
+def git(*args):
+    return subprocess.check_output(['git', '-C', str(ROOT), *args])
+
+def save(name, value):
+    (OUT / name).write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
+
+if (OUT / 'source-snapshot.json').exists():
+    raise SystemExit('Snapshot already exists; refusing to replace initial evidence')
+tracked = git('ls-files', '-z').decode().split('\0')
+untracked = git('ls-files', '--others', '--exclude-standard', '-z').decode().split('\0')
+dirty = git('diff', '--name-only', '-z', 'HEAD').decode().split('\0')
+paths = sorted(set(p for p in tracked + untracked if p))
+files = {p: digest(ROOT / p) for p in paths if (ROOT / p).is_file()}
+(OUT / 'initial-worktree.patch').write_bytes(git('diff', '--binary', 'HEAD'))
+(OUT / 'initial-index.patch').write_bytes(git('diff', '--cached', '--binary'))
+with zipfile.ZipFile(OUT / 'initial-dirty-files.zip', 'x', zipfile.ZIP_DEFLATED) as z:
+    for p in sorted(set(p for p in dirty + untracked if p)):
+        if (ROOT / p).is_file():
+            z.write(ROOT / p, p)
+binaries = {}
+for name in ['spirula.exe', 'g1_native_proof.exe', 'CMakeCache.txt', 'build.ninja']:
+    p = ROOT / 'build_vulkan' / name
+    if p.is_file():
+        binaries[name] = digest(p)
+prior = json.loads((PRIOR / 'final-source-identity.json').read_text())
+identity_changes = [p for p, info in prior['files'].items() if files.get(p) != info]
+verification = json.loads((PRIOR / 'final-verification-identity.json').read_text())
+report = {
+    'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    'worktree': str(ROOT), 'head': git('rev-parse', 'HEAD').decode().strip(),
+    'branch': git('branch', '--show-current').decode().strip(),
+    'dirty': [p for p in dirty if p], 'untracked': [p for p in untracked if p],
+    'files': files, 'build': binaries,
+    'prior_identity_changes': identity_changes,
+    'prior_verification': verification,
+    'disk': {d: shutil.disk_usage(d)._asdict() for d in ['<HOST_PATH>', '<HOST_PATH>'] if Path(d).exists()},
+    'inherited_environment': {k: v for k, v in os.environ.items() if k.startswith(('SS_', 'SSPLAT_'))},
+    'qualification_invocations': [], 'preparation_repairs': 0, 'correctness_repairs': 0,
+}
+save('source-snapshot.json', report)
+with (OUT / 'attempt-ledger.jsonl').open('x', encoding='utf-8') as f:
+    f.write(json.dumps({'utc': report['utc'], 'state': 'W0', 'action': 'preserve',
+                        'head': report['head'], 'snapshot': 'source-snapshot.json',
+                        'preparation_repairs': 0, 'correctness_repairs': 0,
+                        'qualification_invocations': 0}) + '\n')
+print(json.dumps({k: report[k] for k in ['utc', 'head', 'prior_identity_changes', 'prior_verification', 'disk', 'inherited_environment']}, indent=2))
+print('Preserved', len(files), 'source files;', len(report['dirty']), 'dirty tracked;', len(report['untracked']), 'untracked')

@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Private, stdlib-only integration checks. Never builds or invokes training."""
+from __future__ import annotations
+
+import argparse
+import collections
+import ctypes
+from ctypes import wintypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+DEFAULT_ROOT = Path('<HOST_PATH>')
+UUIDS = ('94f229c65f9bdd9e1ca44b33fd0e4ed9', '6fd345f7412111720f865c1655e51660')
+CPU_NAMES = (
+    'worker_request_test', 'scheduler_test', 'scheduler_result_test',
+    'subprocess_test', 'checkpoint_resolution_test', 'dataset_parser_test',
+    'step_config_test', 'data_sampler_test', 'engine_diagnostic_compare_test',
+    'command_argv_test', 'preset_roundtrip_test', 'recon_stamp_test',
+    'frames_stamp_test', 'batch_process_test',
+)
+GPU_CASES = (
+    ('raster_bwd_parity', ['strip']), ('ppisp_parity', ['strip']),
+    ('ppisp_parity', ['staged']), ('msloss_parity', ['strip']),
+    ('fpbo_split_parity', []), ('pixel_format_parity', []),
+    ('vk_runtime_smoke', []), ('vk_runtime_smoke', ['--strip-finite']),
+    ('vk_runtime_smoke', ['--branch-readout']),
+    ('sfm_bounded_schur_test', ['--device', 'UUID', '--validate']),
+)
+MIN_FREE = 10 * 1024**3
+
+
+def sha256(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def utc():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+class OwnedJob:
+    """Contain all descendants before a Windows child executes any instruction."""
+    def __init__(self):
+        self.handle = None
+        self.assigned = False
+        if os.name != 'nt':
+            return
+        class Basic(ctypes.Structure):
+            _fields_ = [('ProcessTime', ctypes.c_int64), ('JobTime', ctypes.c_int64),
+                        ('Flags', wintypes.DWORD), ('MinWorkingSet', ctypes.c_size_t),
+                        ('MaxWorkingSet', ctypes.c_size_t), ('ActiveProcesses', wintypes.DWORD),
+                        ('Affinity', ctypes.c_size_t), ('Priority', wintypes.DWORD),
+                        ('Scheduling', wintypes.DWORD)]
+        class Io(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in
+                        ('ReadOps', 'WriteOps', 'OtherOps', 'ReadBytes', 'WriteBytes', 'OtherBytes')]
+        class Extended(ctypes.Structure):
+            _fields_ = [('Basic', Basic), ('Io', Io), ('ProcessMemory', ctypes.c_size_t),
+                        ('JobMemory', ctypes.c_size_t), ('PeakProcess', ctypes.c_size_t),
+                        ('PeakJob', ctypes.c_size_t)]
+        self.k = ctypes.WinDLL('kernel32', use_last_error=True)
+        self.k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        self.k.CreateJobObjectW.restype = wintypes.HANDLE
+        self.k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        self.k.SetInformationJobObject.restype = wintypes.BOOL
+        self.k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        self.k.AssignProcessToJobObject.restype = wintypes.BOOL
+        self.k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self.k.TerminateJobObject.restype = wintypes.BOOL
+        self.k.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.k.CloseHandle.restype = wintypes.BOOL
+        self.handle = self.k.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = Extended()
+        info.Basic.Flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not self.k.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def attach_resume(self, proc):
+        if os.name != 'nt':
+            return
+        if not self.k.AssignProcessToJobObject(self.handle, wintypes.HANDLE(int(proc._handle))):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.assigned = True
+        resume = ctypes.WinDLL('ntdll').NtResumeProcess
+        resume.argtypes = [wintypes.HANDLE]
+        resume.restype = ctypes.c_long
+        status = resume(wintypes.HANDLE(int(proc._handle)))
+        if status < 0:
+            raise OSError(f'NtResumeProcess failed: 0x{status & 0xffffffff:08x}')
+
+    def terminate(self, proc):
+        if os.name == 'nt':
+            if not self.assigned:
+                proc.kill()  # Still suspended: no descendants could have been launched.
+            elif not self.k.TerminateJobObject(self.handle, 124):
+                raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+
+    def close(self):
+        if self.handle:
+            self.k.CloseHandle(self.handle)
+            self.handle = None
+
+
+class Runner:
+    def __init__(self, args):
+        self.focused_repairs = args.focused_repairs
+        self.root = args.root.resolve()
+        self.build = self.root / 'build_vulkan'
+        self.output = args.output.resolve()
+        self.output.mkdir(parents=True, exist_ok=False)
+        self.scratch = self.output / 'scratch'
+        self.scratch.mkdir()
+        self.report = {
+            'kind': args.kind, 'root': str(self.root), 'started_utc': utc(),
+            'focused_repairs': args.focused_repairs,
+            'python': sys.version, 'commands': [], 'cases': [], 'errors': [],
+            'constraints': [
+                'No build, CUDA, real input, model fetch, training, dump, reference, comparison, or profiling commands.',
+                'Only fixed fixture executables and help are invoked; inherited SS_/SSPLAT_ variables are removed.',
+                'Windows children start suspended, join a private kill-on-close job, then resume; timeout kills/waits only that job.',
+                'CTest necessarily writes build_vulkan/Testing and registered fixture artifacts there; failing registered artifacts are retained, not deleted.',
+                'Passing fixture wrapper scratch is removed by SsRunTest.cmake; all helper scratch is removed only on overall success.',
+                'GPU UUIDs must be rediscovered by vulkaninfo --summary; missing fixtures/devices are failures, not passes.',
+                'Exit zero establishes only these generated-fixture checks, not real-data quality, performance, or GUI interaction.',
+            ],
+        }
+        self.env = {key: val for key, val in os.environ.items()
+                    if not key.upper().startswith(('SS_', 'SSPLAT_'))}
+        self.env['SS_NO_AUTO_FETCH'] = '1'
+        self.report['cleared_environment_names'] = sorted(
+            key for key in os.environ if key.upper().startswith(('SS_', 'SSPLAT_')))
+        self.cache = {}
+
+    def save(self):
+        path = self.output / 'report.json'
+        path.write_text(json.dumps(self.report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        return path
+
+    def case(self, name, status, **details):
+        self.report['cases'].append({'name': name, 'status': status, **details})
+        self.save()
+
+    def disk(self, when):
+        free = shutil.disk_usage(self.output).free
+        self.report[f'free_bytes_{when}'] = free
+        if free < MIN_FREE:
+            raise RuntimeError(f'{when}: free space {free} bytes < required {MIN_FREE}')
+
+    def executable(self, name):
+        return self.build / (name + '.exe')
+
+    def load_cache(self):
+        cache_path = self.build / 'CMakeCache.txt'
+        self.report['cmake_cache_sha256'] = sha256(cache_path)
+        for line in cache_path.read_text(encoding='utf-8').splitlines():
+            match = re.match(r'^([^/#][^:]*):[^=]+=(.*)$', line)
+            if match:
+                self.cache[match[1]] = match[2]
+        self.report['build_settings'] = {key: self.cache.get(key) for key in
+                                       ('SS_BACKEND', 'SS_BUILD_GUI', 'SS_SFM_REALS', 'CMAKE_BUILD_TYPE')}
+        if self.cache.get('SS_BACKEND') != 'vulkan':
+            raise RuntimeError('Only SS_BACKEND=vulkan is authorized')
+
+    def command(self, name, argv, timeout=300, extra_env=None, binaries=()):
+        index = len(self.report['commands']) + 1
+        slug = f'{index:02d}-' + re.sub(r'[^A-Za-z0-9_.-]', '_', name)
+        cwd = self.scratch / slug
+        cwd.mkdir()
+        env = self.env.copy()
+        for var, child in (
+            ('APPDATA', 'config'), ('LOCALAPPDATA', 'cache'), ('HOME', 'home'),
+            ('USERPROFILE', 'home'), ('XDG_CONFIG_HOME', 'config'),
+            ('XDG_CACHE_HOME', 'cache'), ('TMP', 'tmp'), ('TEMP', 'tmp'), ('TMPDIR', 'tmp'),
+        ):
+            directory = cwd / child
+            directory.mkdir(exist_ok=True)
+            env[var] = str(directory)
+        # Avoid inherited Windows home-drive fallbacks outside the isolated profile.
+        if os.name == 'nt':
+            env['HOMEDRIVE'] = (cwd / 'home').drive
+            env['HOMEPATH'] = str(cwd / 'home')[len((cwd / 'home').drive):]
+        if extra_env:
+            env.update(extra_env)
+        stdout = self.output / (slug + '.stdout.log')
+        stderr = self.output / (slug + '.stderr.log')
+        record = {'name': name, 'argv': [str(a) for a in argv], 'cwd': str(cwd),
+                  'stdout': str(stdout), 'stderr': str(stderr), 'timeout_seconds': timeout,
+                  'started_utc': utc(), 'exit_code': None, 'status': 'failed',
+                  'binarySHA256': {}, 'environment_overrides': {key: env[key] for key in
+                      ('SS_NO_AUTO_FETCH', 'APPDATA', 'LOCALAPPDATA', 'HOME', 'USERPROFILE',
+                       'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'TMP', 'TEMP', 'TMPDIR')},
+                  'device_environment': extra_env or {}}
+        self.report['commands'].append(record)
+        started = time.monotonic()
+        proc = None
+        job = None
+        with stdout.open('wb') as out, stderr.open('wb') as err:
+            try:
+                for binary in dict.fromkeys([str(argv[0]), *map(str, binaries)]):
+                    record['binarySHA256'][binary] = sha256(binary)
+                job = OwnedJob()
+                options = {'creationflags': 0x00000004} if os.name == 'nt' else {'start_new_session': True}
+                proc = subprocess.Popen(record['argv'], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=out, stderr=err, **options)
+                record['pid'] = proc.pid
+                job.attach_resume(proc)
+                try:
+                    record['exit_code'] = proc.wait(timeout=timeout)
+                    record['status'] = 'passed' if proc.returncode == 0 else 'failed'
+                except subprocess.TimeoutExpired:
+                    record['status'] = 'timeout'
+                    job.terminate(proc)
+                    record['exit_code'] = proc.returncode
+                    record['termination'] = 'own process job/group killed and leader waited'
+            except (Exception, KeyboardInterrupt) as error:
+                record['error'] = f'{type(error).__name__}: {error}'
+                if proc is not None and proc.poll() is None:
+                    # Also handles a child whose job assignment failed while still suspended.
+                    if job is not None:
+                        job.terminate(proc)
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+                    record['exit_code'] = proc.returncode
+            finally:
+                if job is not None:
+                    job.close()  # Kill any descendants surviving normal leader exit, too.
+                record['elapsed_seconds'] = time.monotonic() - started
+                record['finished_utc'] = utc()
+        rc = record['exit_code']
+        record['fatal_process_crash'] = bool(rc is not None and (
+            (os.name == 'nt' and ((rc & 0xffffffff) >= 0x80000000)) or
+            (os.name != 'nt' and rc < 0)))
+        self.save()
+        return record
+
+    def command_case(self, name, argv, **kwargs):
+        result = self.command(name, argv, **kwargs)
+        self.case(name, result['status'], command=name)
+        return result
+
+    def cli(self):
+        binary = self.executable('spirula')
+        results = [self.command_case(name, [binary, *args], timeout=60) for name, args in (
+            ('help-en', ['--help']), ('help-ja', ['--lang', 'ja', '--help']),
+            ('train-help-ja', ['--lang', 'ja', 'train', '--help']))]
+        def content(result):
+            return (Path(result['stdout']).read_bytes() + b'\n' + Path(result['stderr']).read_bytes())
+        english, japanese, train = map(content, results)
+        different = all(r['status'] == 'passed' for r in results[:2]) and english.strip() != japanese.strip()
+        self.case('localized-top-level-help-differs', 'passed' if different else 'failed')
+        flag = results[2]['status'] == 'passed' and re.search(rb'(?<![\w-])--device(?=[\s=,\[<]|$)', train) is not None
+        self.case('train-help-has-device-flag', 'passed' if flag else 'failed')
+
+    def cpu(self):
+        names = ('checkpoint_resolution_test', 'scheduler_test', 'command_argv_test',
+                 'subprocess_test', 'worker_request_test') if self.focused_repairs else CPU_NAMES
+        ctest = Path(self.cache.get('CMAKE_CTEST_COMMAND', '__missing_ctest__'))
+        cmake = Path(self.cache.get('CMAKE_COMMAND', '__missing_cmake__'))
+        junit = self.output / 'ctest-results.xml'
+        pattern = '^(' + '|'.join(names) + ')$'
+        binaries = [self.executable(name) for name in names] + [self.executable('spirula')]
+        # Missing binaries must not prevent CTest from recording the other requested cases.
+        present = [path for path in binaries if path.is_file()]
+        result = self.command_case('ctest-cpu', [ctest, '--test-dir', self.build, '-C', 'Release',
+            '--output-on-failure', '--no-tests=error', '-R', pattern, '--parallel', '1',
+            '--output-junit', junit], timeout=1800, binaries=present)
+        self.report['ctest_artifact_root'] = str(self.build / 'Testing' / 'Artifacts')
+        tests = {}
+        try:
+            for test in ET.parse(junit).iter('testcase'):
+                tests.setdefault(test.get('name'), []).append(test)
+        except (OSError, ET.ParseError) as error:
+            self.report['errors'].append(f'CTest JUnit unavailable: {error}')
+        for name in names:
+            entries = tests.get(name, [])
+            passed = (len(entries) == 1 and entries[0].find('failure') is None
+                      and entries[0].find('error') is None and entries[0].find('skipped') is None
+                      and entries[0].get('status', 'run').lower() not in ('notrun', 'disabled')
+                      and self.executable(name).is_file())
+            self.case(name, 'passed' if passed else 'failed', command=result['name'],
+                      junit=str(junit), entries=len(entries),
+                      reason=None if passed else 'Missing executable/JUnit case, duplicate, skipped, or failed CTest case')
+        if self.focused_repairs:
+            return
+        for name in ('dataset_prep_test', 'dataset_plan_test', 'stencil_edit_test', 'mask_doc_test'):
+            binary = self.executable(name)
+            self.command_case(name, [cmake, f'-DSS_TEST_NAME={name}',
+                f'-DSS_TEST_EXECUTABLE={binary}', f'-DSS_TEST_ARTIFACTS={self.output / "direct-artifacts"}',
+                '-P', self.root / 'cmake' / 'SsRunTest.cmake'], binaries=[binary])
+        for name in ('device_selection_test', 'sfm_ba_cpu_test'):
+            self.command_case(name, [self.executable(name)])
+
+    def gpu(self):
+        cases = tuple(case for case in GPU_CASES if case[0] in
+                      ('msloss_parity', 'pixel_format_parity')) if self.focused_repairs else GPU_CASES
+        candidates = []
+        if os.environ.get('VULKAN_SDK'):
+            candidates.append(Path(os.environ['VULKAN_SDK']) / 'Bin' / 'vulkaninfo.exe')
+        located = shutil.which('vulkaninfo')
+        if located:
+            candidates.append(Path(located))
+        tool = next((path.resolve() for path in candidates if path.is_file()), Path('__missing_vulkaninfo__'))
+        discovery = self.command_case('vulkan-device-discovery', [tool, '--summary'], timeout=60)
+        raw = Path(discovery['stdout']).read_text(encoding='utf-8', errors='replace')
+        discovered = {re.sub('[^0-9a-f]', '', match.lower()) for match in
+                      re.findall(r'deviceUUID\s*[:=]\s*([0-9a-fA-F-]{32,36})', raw)}
+        self.report['fresh_vulkan_device_uuids'] = sorted(discovered)
+        for uuid in UUIDS:
+            admitted = discovery['status'] == 'passed' and uuid in discovered
+            self.case(f'{uuid}-discovered', 'passed' if admitted else 'failed')
+            fatal = None
+            for executable, args in cases:
+                arguments = [('uuid:' + uuid) if arg == 'UUID' else arg for arg in args]
+                name = uuid + '-' + executable + ('-' + '-'.join(args).replace('UUID', uuid) if args else '')
+                if not admitted or fatal is not None:
+                    self.case(name, 'skipped', reason=(f'Fatal prior process crash in this device lane: {fatal}'
+                        if fatal else 'Fresh Vulkan UUID discovery failed; device not admitted'))
+                    continue
+                extra_env = {'SS_VK_DEVICE': 'uuid:' + uuid, 'SS_PPISP_REDUCTION': 'native'}
+                if executable == 'vk_runtime_smoke' and args == ['--branch-readout']:
+                    extra_env['SS_RGB_GRID_VJP_WORKER_DEVICE'] = 'uuid:' + uuid
+                result = self.command_case(name, [self.executable(executable), *arguments], timeout=600,
+                    extra_env=extra_env)
+                if result['fatal_process_crash']:
+                    fatal = name
+
+    def finish(self):
+        try:
+            self.disk('post')
+        except Exception as error:
+            self.report['errors'].append(str(error))
+        passed = (bool(self.report['cases']) and not self.report['errors'] and
+                  all(case['status'] == 'passed' for case in self.report['cases']))
+        if passed:
+            try:
+                shutil.rmtree(self.scratch)
+                direct = self.output / 'direct-artifacts'
+                if direct.exists():
+                    # Success wrappers leave only their allocation lock.
+                    leftovers = [path for path in direct.iterdir() if path.name != 'allocation.lock']
+                    if leftovers:
+                        raise RuntimeError(f'Unexpected remaining direct fixture scratch: {leftovers}')
+                    shutil.rmtree(direct)
+                self.report['scratch'] = {'path': str(self.scratch), 'retained': False}
+            except Exception as error:
+                self.report['errors'].append(f'Success scratch cleanup failed: {error}')
+                passed = False
+        if not passed:
+            self.report['scratch'] = {'path': str(self.scratch), 'retained': self.scratch.exists(),
+                'direct_artifacts': str(self.output / 'direct-artifacts'),
+                'ctest_artifacts': str(self.build / 'Testing' / 'Artifacts'),
+                'retained_directories': [str(path) for path in self.scratch.rglob('*') if path.is_dir()]}
+        self.report['passed'] = passed
+        self.report['finished_utc'] = utc()
+        counts = collections.Counter(case['status'] for case in self.report['cases'])
+        self.report['counts'] = dict(counts)
+        path = self.save()
+        print(f'{"PASS" if passed else "FAIL"}: {counts["passed"]} passed, '
+              f'{sum(n for status, n in counts.items() if status not in ("passed", "skipped"))} failed, '
+              f'{counts["skipped"]} skipped; errors={len(self.report["errors"])}; report={path}')
+        return 0 if passed else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--kind', choices=('cpu', 'gpu', 'cli'), required=True)
+    parser.add_argument('--root', type=Path, default=DEFAULT_ROOT)
+    parser.add_argument('--output', type=Path, required=True, help='New, nonexistent evidence directory')
+    parser.add_argument('--focused-repairs', action='store_true',
+                        help='Only repaired CPU fixtures or affected multiscale/format GPU fixtures')
+    args = parser.parse_args()
+    if args.focused_repairs and args.kind == 'cli':
+        parser.error('--focused-repairs applies only to cpu or gpu')
+    try:
+        runner = Runner(args)
+    except Exception as error:
+        print(f'Cannot create fresh evidence directory: {error}', file=sys.stderr)
+        return 2
+    try:
+        runner.disk('pre')
+        runner.load_cache()
+        getattr(runner, args.kind)()
+    except (Exception, KeyboardInterrupt) as error:
+        runner.report['errors'].append(f'{type(error).__name__}: {error}')
+    return runner.finish()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

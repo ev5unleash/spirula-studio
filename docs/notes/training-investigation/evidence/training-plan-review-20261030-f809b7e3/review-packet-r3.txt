@@ -1,0 +1,583 @@
+# Focused Opus Max plan review
+
+User asks to review and elevate the existing autonomous investigation plan. Review only the numbered evidence below. The full historical log is omitted deliberately; do not infer its correctness or audit unseen source. Source SHA256: e117e83e8acffa3c7b33db8788537e171059f0a3ae4ed570c8049131673e8dc3
+
+Give at most five material findings and precise minimal amendments (<=1500 words). Focus on operational ambiguity, candidate-versus-avenue exhaustion, termination without premature pivots, future activation/repair allowances, and statistical validity. Prioritize changes that reduce repeated approval and bureaucracy while preserving rigor. Do not redesign the engine or analyze hypothetical kernels. Existing history/receipts must remain byte-identical. Preserve the full P4 acceptance contract; no new numerical thresholds, authority, hardware availability or budgets. Current grant ended; CPU integration unverified; A0 not admitted; M1 not ready. NVIDIA/CUDA deprecated; prior exception expired. This is document review only, not execution or a source audit. Return one final review: verdict, numbered findings with line evidence and specific wording/change, then what to retain. State unknowns rather than attempting to solve omitted evidence.
+
+## Source lines 1-183
+1: # Training-time reduction execution plan
+2: 
+3: Date: 2026-10-30. Status: **INVESTIGATION POLICY ADOPTED; EXECUTION NOT AUTHORIZED. Latest execution result remains STOPPED_PREPARATION_DEADLINE_EXCEEDED; r4 authority ended and within_caps=false. CPU integration UNVERIFIED; A0 NOT ADMITTED; M1 NOT READY. Historical failures and consumption remain unchanged.**
+4: 
+5: ## Goal and authority
+6: 
+7: Reduce the elapsed time of **one training at comparable output quality**. A
+8: second GPU is an optional means, not a completion requirement. Preserve ordinary
+9: changing-camera training, the full resolved objective and precision, active
+10: appearance and topology, native optimizer clocks, and checkpoint continuation.
+11: Independent-job throughput, busier GPUs, a faster isolated kernel, or a lighter
+12: training configuration do not satisfy this goal.
+13: 
+14: The owner approved adding the [evidence-gated investigation policy](#evidence-gated-autonomous-investigation)
+15: below. This approves the plan amendment, not a new implementation, fixture,
+16: audit, build, device or training allowance. A future finite execution mandate
+17: must activate named branches and resolve the outstanding qualification contract.
+18: 
+19: The latest [current-session CPU integration r4](#fresh-current-session-cpu-integration-r4--approved-then-deadline-stop)
+20: terminated at its preparation deadline before freeze or fixtures. Its grant
+21: ended; the produced source remains unexecuted and unqualified. Earlier M0,
+22: A0 and CPU packets do not supply surviving retry authority.
+23: **A0 is NOT ADMITTED and M1 is NOT READY. No U0/D/U1 measurements exist.**
+24: 
+25: This section and the final execution handoff define current authority. The
+26: execution record is chronological: its earlier statements of "current" authority
+27: apply only to their recorded packets. This amendment neither reopens those
+28: packets nor reclassifies their failures, unknowns, reservations or consumed work.
+29: 
+30: The [H100 campaign remains retired](multi-gpu-replicated-world-execution-plan.md#h100-owner-approved-retirement-and-path-forward--2026-10-29).
+31: Its failed packets, uncertain accounting and original limits remain unchanged.
+32: This plan does not resume it, replace its counters, weaken its fault policy, or
+33: mark its older two-device goal complete. The new priority is native single-GPU
+34: optimization; current replicated-world implementation work is parked.
+35: 
+36: General GPU development/qualification remains Vulkan on non-NVIDIA hardware.
+37: The earlier measurement-only NVIDIA-Vulkan exception on one production RTX 3060
+38: expired with its continuation; this planning amendment does not renew it.
+39: Any future production-device measurement needs an explicit finite exception,
+40: including its inventory/telemetry scope. A0 remains CPU-only. No CUDA,
+41: second-device compute, NVIDIA-specific optimization, power/clock/fan/driver/
+42: scheduler changes, commits, pushes, deployments or production/default promotion
+43: is authorized.
+44: 
+45: ## Evidence-gated autonomous investigation
+46: 
+47: **Adopted planning policy; no execution grant.** A future owner-approved finite
+48: mandate may activate the transitions below. Until then, all implementation and
+49: execution remain stopped. Existing packet limits and historical outcomes stand.
+50: 
+51: Remain on the current avenue while an authorized, decision-changing experiment
+52: or justified implementation correction remains. Advance evidence phases on
+53: passing results. Switch avenues only after a recorded rejection within the
+54: declared scope, and only to a pre-authorized alternative. Tooling failures,
+55: inconclusive evidence and exhausted allowances are not technical rejection.
+56: Never relax safety, correctness or acceptance criteria to continue.
+57: 
+58: ### Goal, avenue and candidate
+59: 
+60: | Level | Meaning | Closure |
+61: |---|---|---|
+62: | Goal | Shorter complete production training at comparable output quality: fresh initialization through 30000 updates and required final checkpoint, evaluation and outputs. | P4 qualification passes, or the investigation closes with an explicit unresolved/no-qualified-improvement disposition. |
+63: | Avenue | A bounded cost-reduction mechanism or family, such as reducing exposed raster-backward work. | Valid evidence rejects its useful-gain potential or exhausts its declared hypotheses; a resource stop alone leaves it unresolved. |
+64: | Candidate | One implementation of an avenue's hypothesis, such as R1's middle-barrier removal. | Its mechanism, correctness and performance gates pass or reject that candidate, not every implementation in the family. |
+65: 
+66: Keep one active candidate and one integration owner. Same-avenue maturation
+67: preserves the admitted hypothesis class, source/caller boundaries, production
+68: objective, device contract and acceptance rules. A mandate may permit discovering
+69: and selecting variants within explicit finite boundaries without another owner
+70: decision. A new mechanism, dependency boundary or unlisted avenue is not such
+71: a variant. Qualified success closes the goal; it does not require trying the
+72: remaining alternatives.
+73: 
+74: ### Result classification and transitions
+75: 
+76: | Result | Permitted next action under a future finite mandate |
+77: |---|---|
+78: | PHASE PASS | Advance to the next evidence phase of this candidate without another phase-boundary approval. A screen pass is not full qualification. |
+79: | REPAIRABLE DEFECT | Diagnose, make an allowed correction and rerun affected proofs within the repair and invocation allowances. Retain the original failure. |
+80: | INCONCLUSIVE | Take only a predeclared follow-up that can resolve the named uncertainty. If none is admitted or affordable, stop unresolved; do not pivot. |
+81: | CANDIDATE REJECTED | Record the scoped rejection and assess remaining permitted variants in the same avenue. Do not infer family-wide failure. |
+82: | AVENUE REJECTED WITHIN SCOPE | Record the evidence against the declared hypotheses and advance only to the next explicitly admitted avenue. Without that branch, return for an owner decision. |
+83: | QUALIFIED IMPROVEMENT | Complete P5 evidence/cleanup and retain the qualified recommendation; no automatic default promotion or publication. |
+84: | SAFETY / RESOURCE / AUTHORITY STOP | Stop live work and perform only authorized safe closure. Preserve uncertainty; no retry or avenue switch follows from the stop itself. |
+85: 
+86: Avenue closure must identify the hypotheses assessed, their evidence and any
+87: unassessed alternatives. No remaining funded experiment means BUDGET EXHAUSTED,
+88: not "the avenue cannot work." A missing prerequisite means BLOCKED, not NO GO.
+89: Expected negative CPU fixtures count against their frozen refusal contract;
+90: an unexpected safety or ownership failure is not an ordinary successful fixture.
+91: 
+92: ### Decision contract and evidence ladder
+93: 
+94: Before execution, record each admitted avenue in this existing plan/private
+95: packet, not a new planning framework:
+96: 
+97: - The removable-work hypothesis, source seams, allowed variants and discovery
+98:   boundaries; which production consumers and invariants must remain.
+99: - The useful whole-job gain, numerical/quality rules, timing boundaries,
+100:   uncertainty treatment and candidate-versus-avenue rejection criteria.
+101: - The cheapest valid discriminator, subsequent evidence phases and finite
+102:   uncertainty-resolution branches; what decision each action could change.
+103: - Exact resources, repair classes, source/evidence bindings, hard stops and the
+104:   named next avenue, if any. Missing values mean NOT READY, not agent defaults.
+105: 
+106: Use the ladder **source/compiled mechanism -> correctness -> focused performance
+107: screen -> representative production evidence -> whole-training qualification**.
+108: Take a cheaper valid rejection before expensive runs; do not bypass production
+109: eligibility/exposure prerequisites or extrapolate a synthetic gain to full training.
+110: Reuse identity-matched evidence and rerun checks invalidated by a change, not
+111: unaffected final gates. Freeze revised source and the affected experiment contract
+112: before each admitted invocation; never rewrite an exercised packet.
+113: 
+114: Technical rejection needs a falsified mechanism, a necessary conflict with the
+115: unchanged contract, an uncertainty-aware optimistic whole-job ceiling below the
+116: approved useful gain, or valid representative results ruling out that gain under
+117: the frozen comparison rule. Unknown exposure or overhead is not zero; use
+118: `C/T` and `(e*C-A)/T` only with justified nonoverlapping cost and uncertainty.
+119: 
+120: For R1, compiled evidence that the middle barrier is already removed rejects
+121: R1, not raster optimization. A justified family-wide full-removal ceiling below
+122: the target can reject the larger avenue. One implementation's correctness bug
+123: does not reject its hypothesis unless the required correction defeats that
+124: hypothesis. The historical 5% screen is not an approved final gain threshold.
+125: 
+126: No outcome-driven extra samples, best-run selection, relaxed quality margins or
+127: unchanged retries seeking a better number. Every repeat records what changed
+128: (or which predeclared uncertainty branch it exercises), why the prior evidence
+129: was insufficient and what the new result can decide. M1's finite diagnostic
+130: protocol and P4's frozen qualification schedule remain distinct; this policy does
+131: not add repeats to either. Rejected/invalid runs and their consumption stay visible.
+132: 
+133: ### Finite mandate, repair classes and hard stops
+134: 
+135: Prefer one owner-approved campaign mandate covering named branches through P5,
+136: not approval at every routine phase boundary. It must separately allocate:
+137: 
+138: 1. CPU preparation and instrumentation/launcher repairs.
+139: 2. CPU fixture and affected-proof invocations.
+140: 3. Live resource/admission audits and packet-root creation.
+141: 4. Shipping implementation/build work and native/GPU experiments.
+142: 5. Final full-training qualification, outputs, evaluations and safe closure.
+143: 
+144: An allowance in one class does not fund another. Record both a campaign-wide
+145: ceiling and exact class/run counts, including any contingent branch. Build/test
+146: maxima do not imply repair permission; native/GPU repeats need explicit prospective
+147: allowances. A frozen qualification protocol cannot acquire extra pairs after
+148: candidate outcomes. Unsupported hardware or an unavailable qualification lane
+149: remains a blocker, not permission to substitute NVIDIA execution.
+150: 
+151: Declare measured elapsed time, reserved charges, hard deadlines and planning
+152: estimates separately. A future mandate may make preparation sub-allocations
+153: advisory or permit specified transfers while preserving the aggregate ceiling
+154: and closure reserve; only explicit prospective approval can do so. No historical
+155: refund, borrowing, counter reset or retrospective increase follows. R4's
+156: preparation overrun and `within_caps=false` remain unchanged.
+157: 
+158: Unknown process ownership, missing/stale required monitoring, resource breaches,
+159: unexplained binding drift, device faults and incomplete closure stop live work.
+160: Any permitted offline diagnosis/repair must fit its own authority and precede
+161: fresh admission; it cannot waive missing evidence, widen a helper allowlist or
+162: turn forced cleanup into successful completion. A CPU fixture pass alone never
+163: admits A0 or reconnects M1. Safety stops do not authorize a native/GPU retry.
+164: 
+165: ### Ordered route and activation
+166: 
+167: The planning order is readiness/instrumentation -> admitted production
+168: measurement -> raster -> blur-tolerant SSIM -> appearance-grid backward.
+169: Readiness and measurement are prerequisites, not competing speedup avenues.
+170: The three families are conditional options, not promised audits or active grants.
+171: Use eligibility and justified ceilings to reject an inapplicable/futile avenue
+172: before investing in it. Otherwise remain with its permitted hypotheses until
+173: qualification, scoped rejection or an explicit unresolved stop.
+174: 
+175: The next finite mandate must name which families and transitions it actually
+176: admits; this amendment admits none for execution. M1 evidence may support only
+177: ranking or an inconclusive result, not a candidate launch. Candidate investment
+178: still requires P1's complete approved contract. Camera-parallel training,
+179: independent background offload, hardware migration, model sharding and renewed
+180: H100 work remain outside this route and require separate material scope decisions.
+181: 
+182: Apply these classifications to future P0-P5 decisions. Historical single-shot
+183: packets remain closed; their mandatory stops and no-retry rules are not amended.
+
+## Source lines 284-411
+284: ## Phase P0 - One read-only candidate decision
+285: 
+286: **Historical read-only P0 is complete; its insufficient-evidence decision remains.**
+287: The investigation policy does not restart it or authorize the measurement proposal.
+288: Any future P0 work needs an admitted scope; the classifications below distinguish
+289: technical rejection from evidence, resource and authority stops.
+290: 
+291: **Entry inputs:** discover available source/config/device facts from the repository
+292: and private inventory, then obtain the owner's intended production source/objective,
+293: production device and provisional minimum useful gain. These are decisions about
+294: the job to improve, not requests to retype discoverable file contents. If unanswered,
+295: perform only the bounded compatibility/evidence inventory; candidates remain
+296: conditional and **PROPOSAL READY is unavailable**.
+297: 
+298: 1. Verify private evidence identities and source drift from P22. Record whether
+299:    local changes touch each family and whether that family is actually used by the
+300:    intended production configuration. Do not optimize absent blur SSIM or silently
+301:    make the production workload resemble the campaign.
+302: 2. Perform the ceiling check before deep inspection. E1 supplies only a historical
+303:    conditional example, not the production share. If every eligible family is
+304:    clearly insufficient, stop with a provisional NO GO or one exact target-share
+305:    measurement proposal; do not inspect all three anyway.
+306:    The owner-approved bounded raster audit recorded below may inspect one
+307:    removable-work hypothesis while `C/T` remains UNKNOWN. This discovery-only
+308:    amendment grants no performance GO and changes no P1-P4 acceptance gate.
+309: 3. Inspect the current admitted family within its finite discovery boundaries,
+310:    with one integration owner. Parallelize only independent questions still
+311:    necessary after eligibility and ceiling checks. Reuse the completed source map;
+312:    do not repeat settled proofs or the earlier hardware investigation.
+313: 4. Identify required computation, model-growth cost, avoidable implementation work,
+314:    unknown exposure and introduced overhead. Select at most one active candidate,
+315:    naming exact source/caller boundaries, invariants, hardware dependence and
+316:    focused checks. Record which permitted hypotheses remain before rejecting
+317:    an avenue; finding no supported removable work rejects only the assessed scope.
+318: 5. Model the whole production job, not one camera. Predeclare representative view/
+319:    resolution/visibility/model-growth strata and their weighting before screening.
+320:    Include topology events, startup, saving and evaluation; do not generalize E1.
+321: 6. Produce a **parametric** resource worksheet: full updates `U`, paired repeats
+322:    `r`, diagnostic/reference passes, view/evaluation counts, checkpoint bytes,
+323:    device-hours and repair contingency. Identify existing commands/API seams and
+324:    missing orchestration explicitly. P1 must resolve and approve exact counts;
+325:    P0 must not invent values for unresolved owner choices.
+326: 
+327: Use a dependency-aware model: `T` is full production-job wall, `C` is a justified
+328: nonoverlapping exposed cost attributable to the selected work, `e` its proposed
+329: fractional reduction, and `A` newly exposed overhead. Conditional ceilings are
+330: `g_ceiling = C/T` and `g_model = (e*C - A)/T`. If `C` cannot be established, label
+331: the estimate UNKNOWN; GPU timestamp sums are not a substitute. Show uncertainty
+332: and all share/overlap assumptions. An optimistic ceiling is not achievable savings.
+333: 
+334: **Deliverable:** a decision appended to this file with private evidence references,
+335: candidate eligibility, the conditional cost model and the parametric path through
+336: full qualification.
+337: 
+338: **Terminal outcomes:**
+339: - **PROPOSAL READY:** production entry decisions are recorded; one credible
+340:   removable-cost hypothesis, explicit assumptions and complete parametric checks/
+341:   resources exist. Proceed only under P1, using an already approved matching
+342:   branch or obtaining the missing owner decision; proposal readiness is not a grant.
+343: - **AWAITING OWNER INPUT:** production source/objective, device or provisional gain
+344:   remains undecided. Record choices needed and stop; no substituted hardware goal.
+345: - **INSUFFICIENT EVIDENCE:** name the decision-changing bounded measurement.
+346:   Execute only if a future mandate already admits that branch and its allowance;
+347:   otherwise stop unresolved. No open-ended preparation or unchanged retry loop.
+348: - **TECHNICAL NO GO:** valid evidence rejects the candidate or declared avenue.
+349:   Record that scope and remaining hypotheses; only an admitted avenue-rejection
+350:   branch permits switching families.
+351: - **BLOCKED BY RESOURCES:** no affordable complete qualification path exists.
+352:   Keep native unchanged and stop unresolved, not with a technical rejection.
+353: 
+354: No performance GO follows from P0. If the complete proposed qualification cannot
+355: resolve the expected gain, revise the prospective proposal or stop before spending
+356: its budget; do not hope that P4 will resolve an inherently inconclusive design.
+357: 
+358: ## Phase P1 - Freeze authority and the complete qualification contract
+359: 
+360: **Blocked until the owner approves a finite investigation mandate or selected
+361: proposal.** A mandate may pre-authorize bounded same-avenue maturation and named
+362: conditional family transitions, avoiding routine phase-boundary approvals.
+363: Record decisions in this file; keep original campaign receipts immutable.
+364: No silent defaults for:
+365: 
+366: | Decision | Required contents | Current state |
+367: |---|---|---|
+368: | Execution scope and source | Named avenues, variant/discovery boundaries, conditional order and one active candidate; allowed source/dependency changes, baseline/candidate identities, implementation/build/run authority and integration policy. | Not approved |
+369: | Production and qualification devices | Record both identities separately, their source/config compatibility, driver/power conditions and isolation. A PASS applies only to the qualification device; another device or an unapproved migration does not establish shorter production training. NVIDIA production execution needs an explicit exception; a supported lane elsewhere is not a substitute. | Not selected |
+370: | Workload and start boundary | Dataset/config/view hashes, resolution/objective/precision, actual production horizon and initial state. Preserve the protected checkpoint/config; a suffix from step 10000 qualifies only that suffix unless that is explicitly the intended production job. | Not frozen |
+371: | Quality and numerics | Per-field bounds for kernel/short-engine comparisons; whole-training per-metric/per-view non-inferiority margins plus absolute target, six raw/CC PSNR/SSIM/L1 metrics, bound 108-view identities and evaluation cadence. A different corpus needs a recorded decision. | Not approved |
+372: | Useful gain and timing | Proposed primary endpoint: complete production-job wall at the fixed horizon, subject to quality. Freeze minimum gain, paired statistic, variability/inconclusive rule and the additional time-to-quality rule, including checkpoint spacing and ties. Historical 5% screen thresholds are not approval. | Not approved |
+373: | Finite resources and failures | Exact invocation/update/reference/checkpoint/evaluation counts, baseline-share/calibration work, host/device memory and storage, hard deadlines versus estimates, native safety/lifecycle obligations and separately allocated repair/contingent branches through P5. | Not approved |
+374: 
+375: Use at least two seeded matched repeats per arm for full qualification. Two is a
+376: minimum, not evidence that a small gain is statistically resolvable. Set `r` and
+377: the comparison rule using declared target variability and the approved effect
+378: size; if the available allowance cannot resolve it, stop before full runs.
+379: Count any baseline calibration explicitly and freeze the rule before candidate
+380: outcomes. No significance or confidence claim follows merely from two repeats.
+381: 
+382: Apply per-field numerical bounds to P3 kernels and short engine comparisons,
+383: not elementwise agreement of diverged long training trajectories. Whole-training
+384: acceptance uses frozen non-inferiority margins, absolute quality and structural
+385: state/lifecycle invariants. If the predeclared native-versus-native calibration
+386: fails the same quality rule, classify qualification INCONCLUSIVE, not candidate
+387: failure or permission to widen margins. Existing regression thresholds stay fixed.
+388: 
+389: The worksheet must count **all** target-baseline measurements, numerical reference
+390: forwards/backwards, full updates, lifecycle/stop/resume work, timing screens,
+391: full training, evaluations, checkpoints and any repair contingency. For `r`
+392: matched full repeats and `U` updates per full arm, full training alone costs
+393: `2*r*U` updates; diagnostics, lifecycle and repairs are additional. Count reference
+394: passes and evaluations separately, and cost actual checkpoint/storage volumes.
+395: This formula is accounting, not a granted budget. Missing exact counts means
+396: **NOT READY**. A budget funding only short screens is not acceptable.
+397: 
+398: Reuse identity-matched target cost data where available; otherwise P1 must admit
+399: one specified baseline share/variability measurement before candidate code. Freeze
+400: the production timing policy and acceptance before inspecting candidate outcomes.
+401: The budget must cover all necessary metric export/comparison and timing glue;
+402: missing interfaces are not permission to improvise a new framework during P3/P4.
+403: 
+404: Define the new native process/lifecycle and fault-admission policy explicitly.
+405: Do not inherit H100's exact job-member/notification contract by accident or weaken
+406: its old receipts; preserve required owned-process closure, checkpoint integrity and
+407: relevant safety admission for this different scope. Interrupted work retains its
+408: observed lower bound and uncertainty; do not record unknown completions as zero.
+409: Unresolved safety evidence relevant to the selected host blocks launch until the
+410: approved policy addresses it. No unbudgeted retries, post-fault native/GPU replay
+411: or historical counter resets. The investigation policy grants no allowance itself.
+
+## Source lines 499-552
+499: **Gate:** required checks and the frozen latency screen pass; process/state closure
+500: is sound; and the target-based net savings model `(e*C - A)/T`, with P1's declared
+501: uncertainty treatment, meets the approved minimum useful gain. An UNKNOWN or
+502: insufficient estimate cannot launch P4. Classify the result under the investigation
+503: policy: take only an admitted decision-changing repair/follow-up, record scoped
+504: rejection when justified, or stop unresolved. A passing screen still does not
+505: prove the full-job result. Reuse existing APIs with counted, owned orchestration;
+506: no new runner framework or weakened admission to accommodate missing glue.
+507: 
+508: ## Phase P4 - Whole-training and time-to-quality qualification
+509: 
+510: Run the predeclared seeded native/candidate pairs sequentially on **one physical
+511: qualification device**, with matched initial state/configuration and no competing
+512: work. Counterbalance order, for example ABBA for two repeats per arm; freeze the
+513: exact schedule. The baseline is unchanged native at that same frozen configuration
+514: on that device, not a slower card or frozen-feature control. Do not call a result
+515: on another qualification device a production-host speedup.
+516: 
+517: The proposed **primary endpoint is complete production-job wall at the fixed
+518: horizon, conditional on passing quality**. Measure monotonic time from launch to
+519: successful publication and completion of required production outputs: loading/
+520: compilation, input preparation, training, transfer/synchronization, normal saves,
+521: production evaluation, export and queued writes. Preserve cache, startup, save,
+522: evaluation and viewer policy. Report steady-state latency separately.
+523: 
+524: Use production checkpoints/evaluation cadence where possible. Extra qualification
+525: outputs must be symmetric, declared and fully budgeted. They do not turn augmented
+526: qualification-run wall into production-policy wall evidence: either the owner
+527: defines them as part of the target job, or separate production-timing arms must be
+528: budgeted. Never add them mid-run or subtract unmeasured overhead afterward.
+529: 
+530: Evaluate actual outputs on the bound 108 held-out/named views with all six metrics,
+531: frozen non-inferiority rules and the absolute target. Record changing-camera
+532: coverage, model/splat trajectory and active appearance/topology. A lighter objective
+533: or absent consumer is a correctness failure, not a performance improvement.
+534: 
+535: Report time to the approved quality target as an additional endpoint under P1's
+536: explicit tie/checkpoint-spacing rule. If evaluation is production work, include
+537: its cost. If it is qualification-only, run the frozen evaluator offline and use
+538: checkpoint publication times; report qualification evaluation/device cost separately.
+539: Do not interpolate an earlier target crossing or select favorable metrics afterward.
+540: Cadence too coarse to decide the approved rule is INCONCLUSIVE. A candidate that
+541: never reaches the target cannot pass its time-to-quality requirement.
+542: 
+543: **PASS requires:** P3 numerical/behavioral and checkpoint obligations met; all
+544: whole-training quality and time-to-quality rules pass; the primary endpoint exceeds
+545: the approved useful-gain criterion under the frozen paired statistic; and native
+546: process/resource/accounting obligations close. Kernel gains or finite losses cannot
+547: compensate for a failed gate. Otherwise preserve results, label FAILED or
+548: INCONCLUSIVE, retain native as the recommendation and stop without extra repeats.
+549: 
+550: This closes the frozen qualification packet, not every candidate in its avenue.
+551: Any later candidate must fit a prospectively admitted branch and receive a fresh
+552: freeze; a failed/inconclusive P4 result itself authorizes no new run or extra pair.
+
+## Source lines 839-858
+839: #### Findings that constrain the design
+840: 
+841: - Retained effective settings include `num_iterations=30000`, `cap_max=1000000`,
+842:   packed 3DGS, uniform changing-camera sampling, blur-tolerant SSIM, PPISP and
+843:   bilateral grids, `steps_per_save=2000`, `save_full_checkpoint=true`,
+844:   `save_only_latest_checkpoint=false`, `disable_viewer=true`,
+845:   `keep_viewer_alive=false`, `log_performance=false`, fractional evaluation and
+846:   `eval_lpips=true`. Preserve the complete configuration, not just this list.
+847:   Retain both `refine_stop_iter=14000` and `refine_stop_num_iter=2500`;
+848:   neither alone establishes the actual topology event schedule.
+849: - The ordinary [CLI parser](../../src/app/cli/main.cpp#L470-L544) has no
+850:   `--config` ingestion option. Fresh training needs a typed, fully resolved
+851:   argument vector. Reusing only a preset silently loses saved settings; using
+852:   `--resume` silently changes the approved initial state.
+853: - [DataManager](../../src/data/DataManager.cpp#L1205-L1225) resolves ordinary
+854:   seed zero from the steady clock. The local splat initializer's seed 42 does
+855:   not make the whole job deterministic. Ordinary scheduling and validation
+856:   prefetch can consume the same RNG. These native controls are configuration-
+857:   matched, **not seeded trajectory-matched**. No new seed/sampler behavior is
+858:   proposed here; P1's seeded qualification contract remains a separate gap.
+
+## Source lines 1198-1249
+1198: #### M1: proposed finite native measurement packet
+1199: 
+1200: Run sequentially on the **same selected physical device**, without a viewer,
+1201: concurrent trainer or second-device worker. Do not choose the faster card after
+1202: seeing results. Preserve all production work, including appearance, topology,
+1203: full checkpoint retention and LPIPS when required by the frozen configuration.
+1204: All participating Vulkan contexts, including final LPIPS inference, must bind to
+1205: that adapter; `--device` alone is not proof that an independent context complied.
+1206: If this cannot be established without changing device-selection behavior, stop
+1207: and report the prerequisite rather than silently exercising the other GPU.
+1208: 
+1209: | Arm, fixed order | State and instrumentation | Completed updates | Full checkpoint publications | Final evaluation calls |
+1210: |---|---|---:|---:|---:|
+1211: | U0 | Fresh model; native profiler-off control; no diagnostic CSV | 30000 | 15 | 1 |
+1212: | D | Fresh model; `SS_PROFILE=1`, diagnostic CSV/readouts | 30000 | 15 | 1 |
+1213: | U1 | Fresh model; same profiler-off control policy as U0 | 30000 | 15 | 1 |
+1214: | **Packet maximum** | Three native training invocations, no retries | **90000** | **45** | **3** |
+1215: 
+1216: Per arm, periodic full saves are at 2000,4000,...,28000, followed by the final
+1217: full save at 30000; all 15 remain. With the frozen 108-view set, the packet has
+1218: 324 scored view records and zero evaluation PNGs. Preserve the declared LPIPS
+1219: model set and raw/CC comparisons; missing assets or silently dropped LPIPS fail
+1220: the production-workload match. No checkpoint-only evaluation, reference
+1221: forward/backward, resume, benchmark, warmup training or repair run is included.
+1222: The native tenth-step sampler remains: 9000 sampled steps across three arms.
+1223: 
+1224: Additional proposed hard bounds, all requiring explicit approval:
+1225: 
+1226: | Resource | Ceiling / refusal rule |
+1227: |---|---|
+1228: | Native execution | Three invocations; at most 30000 updates each / 90000 total. Failed/interrupted work remains charged; no unused-budget retry. |
+1229: | Elapsed time | Four hours from launch through process exit per arm; 12 hours native wall total. At most 120 seconds owned-process cleanup per arm, outside that wall limit; at most 12 hours 6 minutes including cleanup. These are stop limits, not predicted runtimes. |
+1230: | Storage | At most 256 GiB new packet-owned outputs, including 45 checkpoints, metrics, logs and any declared cache copies; reserve at least 32 GiB free beyond the predicted footprint. Reject an over-cap byte worksheet before launch. |
+1231: | Logs/telemetry | At most 256 MiB per arm; record truncation/overflow as incomplete evidence and stop, not silent data loss. |
+1232: | Host memory | Process private committed memory at most `min(48 GiB, 80% of installed RAM)`; retain at least 8 GiB system-available RAM. Refuse admission if the bound cannot fit. |
+1233: | Device memory | Retain at least 1 GiB selected-adapter free/budget headroom using the frozen collector's defined measurement. Unsupported/mismatched accounting blocks admission; do not invent a memory value from utilization. |
+1234: | Concurrency | One training process. One positively identified OS console helper is permissible if needed; no model/worker child and no unclassified member. Observer is separate, bound and read-only. |
+1235: | Native/GPU retries and extra work | Zero. No device swaps, parameter reductions, extended timeouts, new reference dumps or additional measurements on failure. |
+1236: 
+1237: Safety monitoring is observational, never a tuning task. Retain process handles
+1238: and PID/creation identities; require owned-process closure, not aggregate counts
+1239: alone. New reset/device-lost/OOM/crash events, attributable fault reports,
+1240: potentially relevant unattributed fault reports, unknown children, resource
+1241: breach, incomplete required telemetry or interrupted execution stop the packet
+1242: before another arm. Prior unresolved RADAR evidence is not cleared by proposing
+1243: single-device work: the owner-approved admission policy must explicitly address
+1244: its relevance/risk before launch. This new packet neither imports nor weakens
+1245: H100's historical notification rules or changes any old receipt.
+1246: 
+1247: Preserve completed-update lower bounds and unknown intervals on interruption.
+1248: Only cleanup of owned processes/resources is permitted after a stop. Do not
+1249: discard a failed arm, count unknown completion as zero, or resume its output.
+
+## Source lines 1273-1313
+1273: #### Analysis and terminal decision
+1274: 
+1275: Measure native wall with an external monotonic clock from process launch to the
+1276: last owned native-process exit. Require complete output publication and process
+1277: closure for success; perform the output-integrity check afterward and report its
+1278: cost separately. Do not use `metrics.json`'s `training_time` as end-to-end time.
+1279: Keep the diagnostic arm out of baseline timing statistics.
+1280: 
+1281: For D, predeclare update strata `[0,10000)`, `[10000,20000)`, `[20000,30000)`.
+1282: All updates count: no discarded early training or favorable camera selection.
+1283: Record actual per-stratum view/resolution/splat/topology mix and coverage.
+1284: Strata are reporting boundaries, not claimed topology cutoffs. Startup, saves,
+1285: evaluation and final completion remain separate, included production costs.
+1286: Do not extrapolate the last third or any single view to the whole job.
+1287: 
+1288: Report `T_U0`, `T_D`, `T_U1` and native spread
+1289: `abs(T_U1-T_U0) / ((T_U0+T_U1)/2)`. Proposed triage cutoff: spread greater than
+1290: 2.5% makes a 5% decision **INCONCLUSIVE**; no extra pair or best-run selection.
+1291: Passing that cutoff does not establish statistical power or equivalent stochastic
+1292: trajectories. D/control differences mix profiling and trajectory effects: do not
+1293: call them a measured profiler-overhead correction or rescale stage timings.
+1294: 
+1295: The report must distinguish:
+1296: 
+1297: 1. **Observed production cost:** full native wall, phase boundaries, save/eval
+1298:    work, sampled host/device conditions, memory and complete evidence coverage.
+1299: 2. **Diagnostic attribution:** kernel/transfer/host rankings with overlaps,
+1300:    missing coverage and perturbation identified. Never add GPU time to GPU wait,
+1301:    or `save_s`/`data_wait_s` to inclusive `step_s`.
+1302: 3. **Conditional opportunity:** at most one named removable-work or overlap
+1303:    hypothesis, its consumers/dependencies and newly exposed transfer/sync cost.
+1304:    Use `(e*C-A)/T` only with justified nonoverlapping `C`, explicit uncertainty
+1305:    and overhead `A`. Neither a second GPU nor PCIe bandwidth alone supplies those
+1306:    values. Unmeasured transfer cost is not zero.
+1307: 
+1308: Terminal outcomes are **MEASUREMENT INVALID/INCONCLUSIVE**, **RANKING ONLY**
+1309: (including UNKNOWN exposure/offload ceiling), **NO DEFENSIBLE OPPORTUNITY**, or
+1310: **ONE CONDITIONAL PROPOSAL FOR P1** when the existing P0 evidence requirements
+1311: are actually met. None is a measured multi-GPU speedup, qualified 5% improvement,
+1312: permission to implement, or evidence that all multi-GPU designs are exhausted.
+1313: No repeated profiling, automatic family pivot or renewed H100 run follows.
+
+## Source lines 2648-2733
+2648: ### Fresh current-session CPU integration r4 — approved, then deadline stop
+2649: 
+2650: The owner selected **Current session; new CPU packet**, explicitly replacing
+2651: the unavailable named Paseo context with this session and granting **320 s
+2652: additional** (150 preparation / 60 fixtures and cleanup / 110 closure),
+2653: raising the cumulative approved ceiling **1200 -> 1520 s**. The same one-attempt,
+2654: one <=8-case batch, artifact/control caps and no-live-A0/downstream boundary
+2655: apply. This does not reclassify r3 or restore its expired allowances.
+2656: 
+2657: The actual Eval launcher was positively identified as PID5724, parent15180,
+2658: with contemporaneous creation/image/parent/command queries and current-session
+2659: binding. `GetConsoleWindow()` returned0; no console allocation or fallback was
+2660: attempted. Retained ownership/resource utilities were imported without invoking
+2661: their main entrypoints, with bytecode writes disabled. Fresh authority and
+2662: implementation consumption receipts were written in the existing private ledger.
+2663: 
+2664: One private integration attempt was consumed. The separately named script and
+2665: parent launcher were produced, reusing retained census/resource classification
+2666: and owned-job ownership; both are **unexecuted/unqualified source**, not a
+2667: working-integration or smoke-pass claim. No frozen manifest was created.
+2668: 
+2669: The next deadline observation was **155.99104039999656 s**, exceeding the
+2670: **150 s** preparation cap. Preparation through the terminal-stop boundary
+2671: measured **166.72404629999073 s**. No freeze, fixture invocation or corrective
+2672: iteration followed. **STOPPED_PREPARATION_DEADLINE_EXCEEDED** ends this grant.
+2673: Do not subtract the excess, call the reservation a measured elapsed time, or
+2674: claim compliance because the overall packet's unused stages could cover it.
+2675: 
+2676: Conservative accounting retains prior **1200 s**, charges observed preparation
+2677: through stop **166.72404629999073 s**, and preserves nonrefundable **60 s**
+2678: fixture and **110 s** closure reservations: **1536.7240462999907 s** charged
+2679: against approved **1520 s**; **within_caps=false**. This is reservation-based
+2680: accounting, not a claim that uninvoked fixtures ran. No automatic ceiling increase,
+2681: budget borrowing, retry or refund. Closure elapsed is recorded separately.
+2682: 
+2683: New integration attempts **1**, fixture batches/cases **0**, audits **0**,
+2684: packet roots **0**; cumulative repairs/integration attempts **3**, historical
+2685: fixture batches **2**, historical live audit **1**. No shipping/build/headless/
+2686: config/native Spirula/device/GPU/training/checkpoint/evaluation action occurred.
+2687: All17 protected historical controls and r2/r3 closures remain retained.
+2688: 
+2689: Private evidence uses prefix `cpu-integration-current-r4-20261030`: authority,
+2690: implementation consumption, unexecuted source/parent and terminal `-close.json`.
+2691: The closure binds final documents/sources, history verification, fresh control
+2692: accounting and the time-cap violation. There is no runtime smoke evidence:
+2693: the mandatory stop prohibited launching the changed surface. A0 NOT ADMITTED;
+2694: M1 NOT READY; no U0/D/U1 result. Further execution requires separate owner
+2695: authority and finite allowances, not another invocation of the retained script.
+2696: 
+2697: ### Owner-approved evidence-gated investigation policy — 2026-10-30
+2698: 
+2699: The owner requested autonomous investigation that stays with an avenue until
+2700: evidence justifies moving on, then instructed **"Let's add it"** after the proposed
+2701: structure distinguished phase advancement, bounded repair, uncertainty resolution
+2702: and scoped rejection. This approves the policy/document amendment above, not a
+2703: finite execution mandate or renewed packet.
+2704: 
+2705: Only this existing plan is amended. Current authority and the execution handoff
+2706: are aligned; future P0-P5 transitions distinguish candidate/avenue rejection from
+2707: infrastructure failure and exhausted resources. The original execution record,
+2708: private receipts and r4 outcome remain unchanged. Historical closure hashes bind
+2709: their pre-amendment document versions; none is regenerated to cover this revision.
+2710: 
+2711: No implementation, freeze, fixture, audit/root, build, native invocation, device/
+2712: GPU query, training, checkpoint or evaluation is performed by this amendment.
+2713: R4 remains STOPPED_PREPARATION_DEADLINE_EXCEEDED with `within_caps=false`;
+2714: CPU integration remains UNVERIFIED, A0 NOT ADMITTED and M1 NOT READY.
+2715: 
+2716: The next owner decision must supply the finite mandate: admitted avenues and
+2717: variant/repair/transition boundaries; exact counts, time/accounting/resource and
+2718: closure allocations; applicable P1 quality/gain/uncertainty rules; actual context,
+2719: source/workload/device bindings and any explicit production-device exception.
+2720: Those values are not supplied by accepting this policy. No historical allowance
+2721: is refunded or revived, and no new numerical allowance is inferred.
+2722: 
+2723: ## Execution handoff
+2724: 
+2725: ```text
+2726: Execution handoff
+2727: Goal: Reduce complete production-training wall at comparable quality through the adopted evidence-gated investigation policy. Current stage: planning amendment complete; execution remains stopped after r4.
+2728: Done when: A future admitted investigation meets P3/P4 correctness, quality, time-to-quality, useful whole-job gain and process/resource closure, with bound evidence in this plan and the existing private ledger; otherwise record the scoped rejection or unresolved stop. Policy adoption is not a performance result.
+2729: Authority and boundaries: "Let's add it" approves this document/policy amendment only. All prior grants remain ended; no new implementation/freeze/fixture/audit/build/native/device/training allowance or NVIDIA exception. R4 cumulative attempts3/batches2/audit1 and1536.7240462999907s charged against1520s approved remain;within_caps=false. No refund, borrowing or counter reset.
+2730: Prerequisites: A separately approved finite mandate naming avenues/variants, repair and conditional transitions, exact cumulative resources/closure allocation, applicable P1 acceptance rules and actual execution/source/workload/device bindings. Retained integration source remains unexecuted/unqualified.
+2731: Stop/escalate when: Execution is already stopped. Future admitted work must stop for safety/admission failure, exhausted hard limits or action outside scope; no automatic retry/pivot. Inconclusive evidence and preparation failures do not reject a speedup avenue. Preserve all historical evidence and prohibitions.
+2732: Readiness: INVESTIGATION POLICY ADOPTED; EXECUTION NOT AUTHORIZED. Latest execution result STOPPED_PREPARATION_DEADLINE_EXCEEDED; CPU integration UNVERIFIED; A0 NOT ADMITTED; M1 NOT READY. No U0/D/U1 measurements.
+2733: ```

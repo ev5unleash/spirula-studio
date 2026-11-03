@@ -1,0 +1,1 @@
+{"utc":"2026-10-21T23:38:49.089625+00:00","command":["cmd.exe","/d","/c","call \"<HOST_PATH>\" -DSS_BACKEND=vulkan -DSS_BUILD_GUI=OFF -DSS_ENABLE_PATENTED=OFF"],"cwd":"<HOST_PATH>","environment_set":{},"cuda_path":null,"timeout_s":1200}

@@ -1,0 +1,158 @@
+"""Offline R5 consumption receipt. Never edits original campaign files.
+
+create: exclusive-create reconciled receipt; append: verify it again, then append
+one identity-bound event to the independent historical append ledger.
+"""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+from interrupted_helpers import read_jsonl, update_evidence
+
+BASE = Path(__file__).resolve().parent
+R5 = BASE.with_name('replicated-world-h100-20261029-r5')
+HISTORY = BASE.with_name('replicated-world-execution-20261022') / 'attempt-ledger.jsonl'
+RECEIPT = BASE / 'offline-consumption-reconciliation.json'
+LABEL = 'h100-r5-h2-world1472'
+
+
+def identity(path):
+    data = Path(path).read_bytes()
+    return {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+
+
+def compute():
+    manifest = load(R5 / 'manifest.frozen.json')
+    if identity(R5 / 'manifest.frozen.json') != load(R5 / 'manifest.seal.json')['identity']:
+        raise ValueError('R5 manifest seal mismatch')
+    row = next(r for r in manifest['arms'] if r['label'] == LABEL)
+    if row['updates'] != 32 or row['references'] != 0 or row['cpu_proof']:
+        raise ValueError('Unexpected frozen world arm')
+    raw = Path(row['output']) / 'image-strip-source-run.jsonl'
+    paths = [R5 / name for name in ('close.json', 'manifest.frozen.json', 'manifest.seal.json',
+             'attempt-ledger.jsonl', 'h100-r5-h2.packet.json', LABEL + '.result.json',
+             'h100-r5-h2-native-a.result.json', LABEL + '.spec.json', 'h100_driver.py',
+             'wer-record-5349.xml')]
+    paths += [raw, Path(__file__), BASE / 'interrupted_helpers.py']
+    bindings_before = {str(p): identity(p) for p in paths}
+    rows, framing = read_jsonl(raw)
+    evidence = update_evidence(rows, row['updates'], manifest['source_step'])
+    official = load(R5 / 'close.json')['accounting']
+    wrapper = load(R5 / (LABEL + '.result.json'))
+    if official['observed']['completed_updates'] != 41 or wrapper['actual']['completed_updates'] != 0:
+        raise ValueError('Unexpected immutable official accounting')
+    if evidence['callback_prefix'] != 23 or evidence['terminal_present']:
+        raise ValueError('Unexpected interrupted raw callback evidence')
+    ownership = [r for r in rows if r.get('type') == 'replicated_world_source_run_ownership']
+    if [(r['logical_updates'], r['completed_step']) for r in ownership] != [(i, 10000+i) for i in range(1,24)]:
+        raise ValueError('Ownership sequence mismatch')
+    if wrapper.get('native_receipts') != rows:
+        raise ValueError('Captured result callbacks differ from raw JSONL')
+    checkpoint = Path(row['checkpoint'])
+    checkpoint_exists = checkpoint.exists()
+    # Only the frozen expected publication path; never walk output volumes.
+    checkpoint_files = ({str(p): identity(p) for p in checkpoint.iterdir() if p.is_file()}
+                        if checkpoint.is_dir() else {})
+    bindings_after = {str(p): identity(p) for p in paths}
+    if bindings_before != bindings_after:
+        raise ValueError('Evidence changed during reconciliation')
+    return {'schema': 'offline_consumption_reconciliation_v1', 'bindings': bindings_after,
+            'official_reported_accounting_preserved': official,
+            'raw_framing': framing, 'raw_callback_evidence': evidence,
+            'ownership_callbacks': len(ownership), 'world_reported_by_closed_wrapper': 0,
+            'world_completed_lower_bound': 23, 'world_frozen_upper_bound': 32,
+            'cumulative_completed_lower_bound': 64, 'cumulative_conservative_upper_bound': 73,
+            'additional_world_completion_unknown_range': [0, 9],
+            'unknown_interrupted_completion': True,
+            'historical_excess_identity': 'UNKNOWN',
+            'process_counts_preserved': {k: official['observed'][k] for k in
+                ('native_processes', 'worker_children', 'os_helper_children', 'other_native_children', 'unknown_processes')},
+            'expected_checkpoint': str(checkpoint), 'expected_checkpoint_exists': checkpoint_exists,
+            'expected_checkpoint_files': checkpoint_files,
+            'checkpoint_conclusion': ('NO_ELIGIBLE_PUBLICATION_AT_FROZEN_EXPECTED_PATH' if not checkpoint_exists
+                                      else 'EXPECTED_PATH_PRESENT_REQUIRES_PUBLICATION_REVIEW'),
+            'no_additional_cpu_reference_or_checkpoint_claimed': True,
+            'measurement': 'LOWER_BOUND_NOT_FULL_MEASUREMENT',
+            'remaining_update_budget_interval_without_reset': [256, 265],
+            'fault_evidence_interpretation': {
+                'publication': 'WER1001 RADAR_PRE_LEAK_64 during World1472',
+                'exact_target_pid_or_creation_proven': False,
+                'delayed_native_a_report_excluded': False,
+                'gpu_reset_proven': False,
+                'world_tree_forced_cleanup_observed': True},
+            'resume_seed_41_forbidden': True, 'unknown_zero_assumption_forbidden': True,
+            'native_resume_authorized': False, 'caps_reset': False, 'retroactive_pass': False,
+            'owner_decision_must_acknowledge': ['64..73 cumulative updates; incomplete measurement',
+                'unknown unacknowledged/inflight world completion',
+                'WER1001 RADAR_PRE_LEAK_64 fault and actual owned forced tree cleanup',
+                'two reference attempts already consumed; no reset']}
+
+
+def verify():
+    receipt = load(RECEIPT)
+    if receipt['reconciliation'] != compute():
+        raise ValueError('Reconciliation receipt no longer matches immutable evidence')
+    return receipt
+
+
+def append():
+    verify()
+    # Lock and scan the historical append ledger under the same Windows lock.
+    # Original r5/attempt-ledger.jsonl is never opened for writing.
+    import msvcrt
+    with HISTORY.open('r+b') as stream:
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            original = stream.read((32 << 20) + 1)
+            if len(original) > 32 << 20:
+                raise ValueError('Historical ledger bound exceeded')
+            if original and not original.endswith(b'\n'):
+                raise ValueError('Historical ledger has incomplete last record')
+            events = [json.loads(line) for line in original.splitlines() if line.strip()]
+            existing = [e for e in events if e.get('action') == 'offline_consumption_reconciliation'
+                        and e.get('campaign') == 'H100-R5-20261029']
+            if existing:
+                raise ValueError('R5 offline reconciliation already appended; no duplicate event allowed')
+            verify()
+            event = {'utc': datetime.now(timezone.utc).isoformat(), 'campaign': 'H100-R5-20261029',
+                     'action': 'offline_consumption_reconciliation', 'receipt_path': str(RECEIPT),
+                     'receipt_identity': identity(RECEIPT),
+                     'historical_ledger_before': {'bytes': len(original), 'sha256': hashlib.sha256(original).hexdigest()},
+                     'completed_updates_lower_bound': 64, 'completed_updates_upper_bound': 73,
+                     'interrupted_completion_unknown': True, 'official_reported_updates_preserved': 41,
+                     'native_resume_authorized': False, 'budgets_reset': False, 'retroactive_pass': False}
+            stream.seek(0, os.SEEK_END)
+            stream.write((json.dumps(event, separators=(',', ':')) + '\n').encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    return event
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('create', 'verify', 'append'))
+    args = parser.parse_args()
+    if args.action == 'create':
+        result = {'created_utc': datetime.now(timezone.utc).isoformat(), 'reconciliation': compute()}
+        with RECEIPT.open('x', encoding='utf-8') as stream:
+            json.dump(result, stream, indent=2)
+            stream.write('\n')
+        verify()
+    elif args.action == 'verify':
+        result = verify()
+    else:
+        result = append()
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,322 @@
+"""One user-authorized100W original-mode D9 packet; never sets power limits. Import is inert; parent alone executes."""
+import csv
+import ctypes
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from watchdog_capture26 import WatchdogCapture
+
+
+def main():
+    base = Path(__file__).resolve().parent
+    root = Path('<HOST_PATH>')
+    stem = 'd9-100w-original-mode-fault-capture'
+    manifest_path = base / (stem + '-manifest.json')
+    expected_manifest = {'bytes': 12424, 'sha256': '2dee84dee006dd32a35d0e4d1ba60d9e735b2bd85103cec641e0d6848d0dbef4'}
+    devices = {'GPU-<IDENTITY>', 'GPU-<IDENTITY>'}
+    source = '<HOST_PATH>'
+
+    def require(value, message):
+        if not value:
+            raise RuntimeError(message)
+
+    def identity(path):
+        digest = hashlib.sha256()
+        size = 0
+        with Path(path).open('rb') as stream:
+            for block in iter(lambda: stream.read(1 << 20), b''):
+                digest.update(block)
+                size += len(block)
+        return {'bytes': size, 'sha256': digest.hexdigest()}
+
+    def read(path):
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+
+    def write_new(path, value):
+        with Path(path).open('x', encoding='utf-8') as stream:
+            json.dump(value, stream, indent=2)
+            stream.write('\n')
+
+    def anchor():
+        kernel = ctypes.windll.kernel32
+        frequency, before, after = ctypes.c_longlong(), ctypes.c_longlong(), ctypes.c_longlong()
+        require(kernel.QueryPerformanceFrequency(ctypes.byref(frequency)) and kernel.QueryPerformanceCounter(ctypes.byref(before)), 'CPU QPC unavailable')
+        utc = datetime.now(timezone.utc).isoformat()
+        require(kernel.QueryPerformanceCounter(ctypes.byref(after)), 'CPU QPC unavailable')
+        return {'qpc_frequency': frequency.value, 'qpc_before': before.value, 'utc_between': utc, 'qpc_after': after.value}
+
+    require(identity(manifest_path) == expected_manifest, 'Frozen D9 manifest changed')
+    manifest = read(manifest_path)
+    contract_path = base / manifest['contract_path']
+    require(identity(contract_path) == manifest['contract_identity'], 'Contract changed')
+    contract = read(contract_path)
+    output_root = Path(manifest['output_root'])
+    require(output_root.is_dir(), 'Output root missing; parent must create and receipt it before training: ' + str(output_root))
+    require(contract['post_outcomes_watch_seconds'] == manifest['post_outcomes_watch_seconds'] == 60, 'Watch window mismatch')
+    restoration_path = base / 'd4-restored-accepted-source-binaries.json'
+    restoration = read(restoration_path)
+    protected_path = base.parent / 'protected-source.json'
+    protected = read(protected_path)['identities']
+
+    def check_restoration():
+        require(restoration['all_exact'] and restoration['source_diagnostic_removed'], 'Accepted restoration not certified')
+        require(len(restoration['binaries']) == 5, 'Expected five restored binaries')
+        for name, expected in restoration['source_files'].items():
+            require(identity(root / name) == expected, 'Restored source changed: ' + name)
+        for name, expected in restoration['binaries'].items():
+            require(identity(root / 'build_vulkan' / name) == expected, 'Restored binary changed: ' + name)
+        for name, expected in protected.items():
+            require(identity(name) == expected, 'Protected source changed: ' + name)
+        require(identity(manifest['expected_accepted_executable']['path']) == manifest['expected_accepted_executable']['identity'], 'Not accepted P22 executable')
+
+    def caps():
+        command = ['nvidia-smi', '--query-gpu=uuid,power.limit', '--format=csv,noheader,nounits']
+        rows = csv.reader(subprocess.check_output(command, text=True, timeout=30).splitlines())
+        values = {row[0].strip(): float(row[1]) for row in rows}
+        require(set(values) == devices and all(value == 100 for value in values.values()), 'Both caps must remain100W: ' + repr(values))
+        return {'anchor': anchor(), 'values_w': values, 'read_only': True, 'command': command}
+
+    check_restoration()
+    arms = manifest['concurrent_arms']
+    proofs = manifest['after_both_arms_cpu_config_proofs']
+    require(len(arms) == 2 and len(proofs) == 3, 'Packet shape changed')
+    require(manifest['totals']['full_updates'] == 64 and manifest['totals']['checkpoint_publications'] == 2, 'Packet budget changed')
+    specs = {}
+    spec_identities = {}
+    labels = set()
+    suffixes = ['.json', '.started.json', '.stdout.log', '.stderr.log', '.source-before.json', '.source-after.json', '-native-launch.json', '-checkpoint-binding.json', '.proof.json']
+    for row in arms + proofs:
+        label = row['label']
+        require(label.startswith(stem + '-') and label not in labels, 'Nonfresh/duplicate D9 label')
+        labels.add(label)
+        for suffix in suffixes:
+            require(not (base / (label + suffix)).exists(), 'Consumed label: ' + label + suffix)
+        path = base / row['spec']
+        spec_identities[row['spec']] = identity(path)
+        require(spec_identities[row['spec']] == manifest['spec_identities'][row['spec']], 'Spec changed')
+        spec = read(path)
+        specs[label] = spec
+        require(spec['label'] == label and spec['protect_source'] and spec['source_snapshot'], 'Source protection missing')
+        require(spec['contract_path'] == manifest['contract_path'] and spec['contract_identity'] == manifest['contract_identity'], 'Spec contract mismatch')
+        require(spec['command'][0] == manifest['expected_accepted_executable']['path'], 'Executable path mismatch')
+        require(spec['required_absent_environment'] == manifest['required_absent_environment'], 'Absent aliases mismatch')
+        require(not set(spec['environment']).intersection(manifest['required_absent_environment']), 'Forbidden environment alias present even if0')
+        if row in arms:
+            require(Path(row['output_directory']).parent == output_root and Path(row['output_directory']).parent.is_dir(), 'Output parent missing or not frozen root: ' + row['output_directory'])
+            expected = [manifest['expected_accepted_executable']['path'], 'image-strip-source-run', '--resume', source, '--device', row['physical_device'], '--output', row['output_directory'], '--updates', '32', '--input-index', '847', '--completion-blocks']
+            require(spec['command'] == expected and spec['environment'] == manifest['common_environment'], 'Original mode changed')
+            require(not Path(row['output_directory']).exists() and Path(row['output_directory']).name == label, 'Consumed/nonfresh output directory')
+        else:
+            require(spec['command'] == [manifest['expected_accepted_executable']['path'], 'resume-config-proof', '--resume', row['checkpoint'], '--output', row['output']], 'CPU proof command changed')
+            require(spec['environment'] == {} and not Path(row['output']).exists(), 'CPU proof not fresh')
+    # run_native.py strips every inherited SS_/SSPLAT_ setting. Also strip here,
+    # so no alias (including a value of0) can leak into observed wrappers.
+    child_env = {key: value for key, value in os.environ.items() if not key.upper().startswith(('SS_', 'SSPLAT_')) and key != 'GIT_INDEX_FILE'}
+    fields = ['timestamp', 'uuid', 'pstate', 'clocks.current.sm', 'clocks.current.memory', 'power.draw', 'power.limit', 'temperature.gpu', 'fan.speed', 'utilization.gpu', 'utilization.memory', 'memory.total', 'memory.used', 'clocks_event_reasons.active', 'pcie.link.gen.current', 'pcie.link.width.current']
+    command = ['nvidia-smi', '--query-gpu=' + ','.join(fields), '--format=csv,noheader,nounits', '--loop-ms=100']
+    metadata_path = base / (stem + '-sampler.json')
+    for suffix in ['-sampler.json', '-actual-restoration-binding.json', '-samples.csv', '-sampler.stderr.log', '-watchdog-capture']:
+        require(not (base / (stem + suffix)).exists(), 'Consumed packet artifact')
+    meta = {'diagnostic_only': True, 'ineligible_for_acceptance': True, 'fields': fields, 'command': command, 'read_only': True, 'local_utc_offset_seconds': datetime.now().astimezone().utcoffset().total_seconds(), 'arm_launches': [], 'cpu_proofs': [], 'errors': [], 'manifest_identity': identity(manifest_path), 'spec_identities': spec_identities, 'contract_identity': identity(contract_path), 'restoration_identity': identity(restoration_path), 'restoration': restoration, 'protected_source_identity': identity(protected_path), 'protected_source': protected, 'wrapper_identity': identity(__file__), 'native_launch_observer_identity': identity(base / 'run_native_observed25.py'), 'run_native_identity': identity(base / 'run_native.py'), 'watchdog_identity': identity(base / 'watchdog_capture26.py'), 'authorization': contract['scope'], 'power_cap_authority': contract['power_cap_authority'], 'output_root': manifest['output_root'], 'prior_failed_admission': manifest['prior_failed_admission'], 'cross_attempt_budget': manifest['cross_attempt_budget'], 'caps_before': caps(), 'qpc_utc_before': anchor(), 'post_outcomes_watch_seconds_required': 60}
+    write_new(base / (stem + '-actual-restoration-binding.json'), meta)
+    children = []
+    proof_children = []
+    sampler = out = err = None
+    watchdog = WatchdogCapture(base, stem)
+    both_ended = None
+
+    def error(stage, exc):
+        meta['errors'].append({'stage': stage, 'error': repr(exc)})
+
+    def stop_child(child):
+        if child.poll() is None:
+            killed = subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], timeout=30, capture_output=True)
+            require(killed.returncode == 0 or child.poll() is not None, 'Owned tree termination failed')
+        return child.wait(timeout=30)
+
+    def collect_arm(arm, child, launch):
+        launch['exit_code'] = child.returncode
+        launch['exit_observed'] = anchor()
+        for suffix, key in [('-native-launch.json', 'native_launch'), ('.json', 'native_result')]:
+            path = base / (arm['label'] + suffix)
+            if path.is_file():
+                launch[key] = read(path)
+            else:
+                launch[key + '_unavailable'] = True
+
+    try:
+        watchdog.start()
+        # start() returns self even on failure; require the real readiness receipt.
+        require(watchdog._report['status'] == 'watching' and watchdog._report['startup']['ready'], 'WATCHDOG not ready; no training launched')
+        meta['watchdog_ready'] = anchor()
+        out = (base / (stem + '-samples.csv')).open('xb')
+        err = (base / (stem + '-sampler.stderr.log')).open('xb')
+        sampler = subprocess.Popen(command, stdout=out, stderr=err)
+        meta['sampler_pid'] = sampler.pid
+        time.sleep(2)  # CPU-only idle-before observation, not a GPU fence.
+        require(sampler.poll() is None, 'Read-only sampler exited before launch')
+        check_restoration()
+        require(output_root.is_dir() and all(Path(arm['output_directory']).parent == output_root and Path(arm['output_directory']).parent.is_dir() for arm in arms), 'Output root/parent disappeared before training; no launch')
+        for arm in arms:
+            launch = {'label': arm['label'], 'before_popen': anchor()}
+            meta['arm_launches'].append(launch)
+            try:
+                child = subprocess.Popen([sys.executable, str(base / 'run_native_observed25.py'), str(base / arm['spec'])], cwd=base, env=child_env)
+                children.append((arm, child, launch))
+                launch.update(wrapper_pid=child.pid, after_popen=anchor())
+            except Exception as exc:
+                launch['launch_error'] = repr(exc)
+                error('launch-' + arm['label'], exc)
+        # Both launch attempts happen before either wait; never retry a failed one.
+        for arm, child, launch in children:
+            try:
+                child.wait(timeout=1260)
+            except Exception as exc:
+                error('wait-' + arm['label'], exc)
+                try:
+                    stop_child(child)
+                except Exception as cleanup_exc:
+                    error('stop-' + arm['label'], cleanup_exc)
+            try:
+                collect_arm(arm, child, launch)
+            except Exception as exc:
+                error('collect-' + arm['label'], exc)
+        require(all(child.poll() is not None for _, child, _ in children), 'Native wrapper still alive; proof barrier not reached')
+        both_ended = time.monotonic()
+        meta['both_arms_completed'] = anchor()
+        meta['post_outcomes_watch_start'] = meta['both_arms_completed']
+        meta['native_arm_exit_codes'] = [launch.get('exit_code') for launch in meta['arm_launches']]
+        for proof in proofs:
+            entry = {'label': proof['label']}
+            meta['cpu_proofs'].append(entry)
+            checkpoint = Path(proof['checkpoint'])
+            owner = next((launch for arm, _, launch in children if str(checkpoint).replace('\\', '/').startswith(arm['output_directory'] + '/')), None)
+            if proof is not proofs[0] and (owner is None or owner.get('exit_code') != 0 or owner.get('native_result', {}).get('exit_code') != 0):
+                entry.update(unavailable=True, reason='Owner did not successfully publish target checkpoint; no recovery/rerun')
+                continue
+            if not checkpoint.is_dir() or not all((checkpoint / name).is_file() for name in ['config.json', 'state.tar', 'splat.ply']):
+                entry.update(unavailable=True, reason='Required checkpoint directory/components unavailable; no recovery/rerun')
+                continue
+            try:
+                components = {name: identity(checkpoint / name) for name in ['config.json', 'state.tar', 'splat.ply']}
+                binding = {'label': proof['label'], 'before_proof': anchor(), 'checkpoint_directory': str(checkpoint), 'components': components, 'restoration_identity': identity(restoration_path)}
+                write_new(base / (proof['label'] + '-checkpoint-binding.json'), binding)
+                # Unchanged runner owns its1200s timeout/termination and all source checks.
+                result = subprocess.Popen([sys.executable, str(base / 'run_native_observed25.py'), str(base / proof['spec'])], cwd=base, env=child_env)
+                proof_children.append((result, entry))
+                entry['wrapper_pid'] = result.pid
+                entry.update(exit_code=result.wait(timeout=1260), completed=anchor())
+                entry['components_after'] = {name: identity(checkpoint / name) for name in components}
+                entry['components_unchanged'] = entry['components_after'] == components
+                require(entry['components_unchanged'], 'Checkpoint mutated during CPU proof')
+            except Exception as exc:
+                entry['error'] = repr(exc)
+                error('proof-' + proof['label'], exc)
+        meta['packet_completed'] = True
+    except BaseException as exc:
+        error('packet', exc)
+    finally:
+        for arm, child, launch in children:
+            try:
+                stop_child(child)
+                if 'exit_code' not in launch:
+                    collect_arm(arm, child, launch)
+            except BaseException as exc:
+                error('finally-native-' + arm['label'], exc)
+        meta['native_arm_exit_codes'] = [launch.get('exit_code') for launch in meta['arm_launches']]
+        starts = [launch.get('native_launch') for _, _, launch in children]
+        if len(starts) == 2 and all(starts):
+            frequency = starts[0]['before_popen']['qpc_frequency']
+            delta_low = (starts[1]['before_popen']['qpc_before'] - starts[0]['after_popen']['qpc_after']) / frequency
+            delta_high = (starts[1]['after_popen']['qpc_after'] - starts[0]['before_popen']['qpc_before']) / frequency
+            meta['native_creation_signed_b_minus_a_skew_seconds_bounds'] = [delta_low, delta_high]
+        meta['actual_training_overlap'] = {'established': False, 'reason': 'CPU Popen/ordered-wait brackets do not establish GPU training intervals or continuous overlapping updates; native PID receipts and actual result elapsed times retained for parent analysis. No start barrier or GPU synchronization added.'}
+        for child, entry in proof_children:
+            try:
+                entry['exit_code'] = stop_child(child)
+            except BaseException as exc:
+                error('finally-proof-' + entry['label'], exc)
+        # Even an exceptional proof/startup path retains a full60s filesystem watch
+        # once all launched native wrappers have terminal outcomes.
+        if children and all(child.poll() is not None for _, child, _ in children):
+            if both_ended is None:
+                both_ended = time.monotonic()
+                meta['post_outcomes_watch_start'] = anchor()
+            try:
+                time.sleep(max(0, 60 - (time.monotonic() - both_ended)))
+                meta['post_outcomes_watch_end'] = anchor()
+                meta['post_outcomes_watch_elapsed_seconds'] = time.monotonic() - both_ended
+            except BaseException as exc:
+                error('post-outcomes-watch', exc)
+        if sampler is not None:
+            try:
+                meta['sampler_exit_before_owned_stop'] = sampler.poll()
+                if sampler.poll() is None:
+                    sampler.terminate()
+                try:
+                    meta['sampler_exit_code'] = sampler.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    sampler.kill()
+                    meta['sampler_exit_code'] = sampler.wait(timeout=10)
+            except BaseException as exc:
+                error('sampler-stop', exc)
+        for stream in [out, err]:
+            if stream is not None:
+                try:
+                    stream.close()
+                except BaseException as exc:
+                    error('sampler-stream-close', exc)
+        try:
+            meta['watchdog_capture'] = watchdog.stop()
+        except BaseException as exc:
+            error('watchdog-stop', exc)
+        try:
+            meta['caps_after'] = caps()
+        except BaseException as exc:
+            meta['caps_after_error'] = repr(exc)
+            error('caps-after', exc)
+        try:
+            check_restoration()
+            meta['restoration_and_protected_source_unchanged_after'] = True
+        except BaseException as exc:
+            error('restoration-after', exc)
+        try:
+            records, seen = 0, set()
+            with (base / (stem + '-samples.csv')).open(encoding='utf-8') as stream:
+                for row in csv.reader(stream):
+                    require(len(row) == len(fields), 'Malformed sampler row')
+                    values = dict(zip(fields, (value.strip() for value in row)))
+                    require(float(values['power.limit']) == 100, 'Sample cap changed')
+                    seen.add(values['uuid'])
+                    records += 1
+            meta['sample_validation'] = {'records': records, 'uuids': sorted(seen), 'all_observed_caps_w': 100}
+            require(records > 0 and seen == devices and meta.get('sampler_exit_before_owned_stop') is None, 'Incomplete sampler coverage')
+        except BaseException as exc:
+            error('sample-validation', exc)
+        arm_totals = []
+        for arm in arms:
+            launch = next((item for item in meta['arm_launches'] if item['label'] == arm['label']), {})
+            target = Path(arm['output_directory']) / 'session/step-000010032.ckpt'
+            published = target.is_dir() and all((target / name).is_file() for name in ['config.json', 'state.tar', 'splat.ply'])
+            success = launch.get('exit_code') == 0 and launch.get('native_result', {}).get('exit_code') == 0
+            arm_totals.append({'label': arm['label'], 'wrapper_exit_code': launch.get('exit_code'), 'native_exit_code': launch.get('native_result', {}).get('exit_code'), 'target_checkpoint_published': published, 'completed_updates': 32 if success else None, 'completed_updates_unknown_reason': None if success else 'Failed/missing result does not establish partial update count; inspect retained native logs, never assume zero', 'maximum_authorized_updates': 32})
+        meta['actual_arm_totals'] = arm_totals
+        meta['actual_totals'] = {'native_wrapper_launches': len(children), 'observed_native_training_pids': sum('native_launch' in launch for _, _, launch in children), 'full_updates': sum(item['completed_updates'] for item in arm_totals) if all(item['completed_updates'] is not None for item in arm_totals) else None, 'known_completed_updates_lower_bound': sum(item['completed_updates'] or 0 for item in arm_totals), 'maximum_authorized_updates': 64, 'target_checkpoint_publications': sum(item['target_checkpoint_published'] for item in arm_totals), 'cpu_config_proof_invocations': sum('exit_code' in item for item in meta['cpu_proofs']), 'preparation_cpu_admission_invocations': 0, 'retries': 0}
+        prior = manifest['prior_failed_admission']
+        meta['cross_attempt_actual_totals'] = {'prior_D8_completed_updates': prior['completed_updates'], 'prior_D8_checkpoint_publications': prior['checkpoint_publications'], 'prior_D8_cpu_config_proof_invocations': prior['cpu_config_proof_invocations'], 'D8_plus_D9_known_completed_updates_lower_bound': prior['completed_updates'] + meta['actual_totals']['known_completed_updates_lower_bound'], 'D8_plus_D9_full_updates': None if meta['actual_totals']['full_updates'] is None else prior['completed_updates'] + meta['actual_totals']['full_updates'], 'D8_plus_D9_checkpoint_publications': prior['checkpoint_publications'] + meta['actual_totals']['target_checkpoint_publications'], 'D8_plus_D9_cpu_config_proof_invocations': prior['cpu_config_proof_invocations'] + meta['actual_totals']['cpu_config_proof_invocations'], 'D8_plus_D9_maximum_cpu_config_proof_invocations': 4}
+        report = meta.get('watchdog_capture', {})
+        okay = (not meta['errors'] and meta.get('packet_completed') and len(children) == 2 and all(item['wrapper_exit_code'] == 0 and item['native_exit_code'] == 0 and item['target_checkpoint_published'] for item in arm_totals) and len(meta['cpu_proofs']) == 3 and all(item.get('exit_code') == 0 and item.get('components_unchanged') for item in meta['cpu_proofs']) and report.get('status') == 'stopped' and report.get('cleanup_complete') and meta.get('post_outcomes_watch_elapsed_seconds', 0) >= 60)
+        meta['wrapper_exit_code'] = 0 if okay else 1
+        meta['qpc_utc_after'] = anchor()
+        write_new(metadata_path, meta)
+    print(json.dumps({'metadata': str(metadata_path), 'wrapper_exit_code': meta['wrapper_exit_code'], 'actual_totals': meta['actual_totals']}, indent=2))
+    return meta['wrapper_exit_code']
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

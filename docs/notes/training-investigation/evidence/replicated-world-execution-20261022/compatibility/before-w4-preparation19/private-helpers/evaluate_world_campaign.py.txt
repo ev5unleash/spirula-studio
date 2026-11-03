@@ -1,0 +1,382 @@
+"""Read actual private run_native receipts, G1 JSONL and worker terminal JSON.
+No GPU commands. Missing/invalid data always produces machine accepted:false.
+"""
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+import sys
+from execute_world_campaign import load, command, environment, validate_bound, campaign_proofs, verify_config_proof, resolve_helper_bindings
+from run_native import HERE, WORK, ROOT, identity
+from inspect_native_checkpoint import clean
+
+SOURCE = Path('<HOST_PATH>')
+ADDITIVE = ('submitted', 'timed', 'missing', 'invalid', 'gpu_ms')
+STAGES = {'WorkerIdle':0, 'Dispatch':1, 'Validate':2, 'WorldUpload':3, 'RefreshComplete':4, 'Collective':5, 'NativeCapture':6, 'ResultReady':7, 'ResultConsumed':8, 'ExceptionDrainBegin':9, 'ExceptionDrainComplete':10, 'ExceptionDrainFailed':11, 'ResourcesReleased':12, 'ParentWatchExit':13}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def number(value, integer=False):
+    require(not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0, 'Missing/nonfinite/negative counter')
+    require(not integer or isinstance(value, int), 'Noninteger counter')
+    return value
+
+
+def jsonl(path):
+    return [json.loads(line) for line in Path(path).read_text(encoding='utf-8').splitlines() if line.strip()]
+
+
+def one(rows, kind):
+    found = [r for r in rows if r.get('type') == kind]
+    require(len(found) == 1, 'Expected exactly one ' + kind)
+    return found[0]
+
+
+def common(manifest, row, path, bound_path, helpers, helper_archive=None):
+    label = row['label']
+    spec_path = HERE / (label + '-spec.json')
+    spec = load(spec_path)
+    start = load(HERE / (label + '.started.json'))
+    receipt = load(HERE / (label + '.json'))
+    require(start['spec_sha256'] == identity(spec_path)['sha256'], 'Spec identity mismatch')
+    require(spec['manifest_sha256'] == identity(path)['sha256'], 'Frozen manifest identity mismatch')
+    require(spec['bound_build'] == str(bound_path) and spec['bound_build_sha256'] == identity(bound_path)['sha256'], 'Build binding mismatch')
+    require(spec['command'] == command(row) == start['command'], 'Actual command differs from frozen row')
+    require(spec['environment'] == environment(manifest, row) == start['environment'], 'Actual environment differs')
+    require(spec['protect_source'] is True and receipt['protected_source_unchanged'] is True, 'Protected source not verified')
+    require(spec['timeout_seconds'] == 1200 and spec['log_cap_bytes'] == row['log_cap_bytes'], 'Timeout/log cap changed')
+    require(start['preparation_repairs_used'] == manifest['preparation_repairs_used'] == spec['preparation_repairs_used'] and start['substantive_repairs_used'] == manifest['substantive_repairs_used'] == spec['substantive_repairs_used'], 'Repair history binding mismatch')
+    require(receipt['exit_code'] == row['expected_exit_code'] and receipt['timed_out'] is False and receipt['log_cap_exceeded'] is False and receipt['log_reader_incomplete'] is False and not receipt['source_changes_during_run'], 'Invalid exit/timeout/cap/source receipt')
+    require(receipt['label'] == label == start['label'] == spec['label'], 'Receipt label mismatch')
+    require(start['action'] == 'invocation_start' and receipt['action'] == 'invocation_result' and receipt['state'] == start['state'] == spec['state'] == row['stage'], 'Receipt state/action mismatch')
+    require(spec['campaign_helpers'] == helpers, 'Cross-invocation campaign helper identities differ')
+    resolve_helper_bindings(spec['campaign_helpers'], helper_archive)
+    control = row.get('fresh_native_control')
+    if control:
+        expected_paths = {str(Path(control['metadata'])), str(Path(control['metadata']).with_suffix('.bin'))}
+        require(set(spec['fresh_native_control_artifacts']) == expected_paths, 'Fresh control binding incomplete')
+        for name, expected in spec['fresh_native_control_artifacts'].items():
+            require(identity(Path(name)) == expected, 'Fresh control map changed after binding')
+    require(number(receipt['log_bytes'], True) <= row['log_cap_bytes'] == receipt['log_cap_bytes'], 'Log cap exceeded')
+    logs = {k: Path(receipt[k]).read_text(encoding='utf-8', errors='replace') for k in ('stdout', 'stderr')}
+    output = Path(row['output_directory'])
+    if row.get('negative_contract'):
+        require(spec['negative_contract'] == row['negative_contract'], 'Negative contract changed')
+        require(not output.exists() and row['negative_contract']['stderr_required'] in logs['stderr'], 'Actual pre-session same-GPU refusal absent')
+        return {'receipt':receipt, 'negative':row['negative_contract']}, logs, []
+    if row.get('gpu') is False:
+        require('source-run-arm-check' in logs['stdout'] and 'conflicts/activation=pass' in logs['stdout'], 'CPU arm check pass absent')
+        return {'receipt':receipt}, logs, []
+    require(output.is_dir(), 'Output missing')
+    files = [p for p in output.rglob('*') if p.is_file()]
+    size = sum(p.stat().st_size for p in files)
+    checkpoints = [str(p.parent) for p in files if p.name == 'state.tar']
+    require(size <= row['output_cap_bytes'] and len(checkpoints) == row['checkpoint_publications'], 'Output/checkpoint count exceeds frozen contract')
+    records = []
+    # Parent-death has nested authority JSONL as well as supervisor JSONL.
+    for p in sorted(output.rglob('*.jsonl')):
+        records.extend(jsonl(p))
+    require(records and not any(r.get('accepted') is False or str(r.get('type', '')).endswith('_failure') for r in records), 'Missing records or native failure row')
+    return {'receipt':receipt, 'output_bytes':size, 'checkpoint_paths':checkpoints, 'artifacts':[{'path':str(p), 'identity':identity(p)} for p in output.rglob('*.jsonl')]}, logs, records
+
+
+def finite(row, records):
+    name = row['frozen_case']['case']
+    if name == 'parent_death':
+        r = one(records, 'world_parent_death_result')
+        require(r['accepted'] is True and r['supervisor_gpu_contexts'] == 0 and r['worker_exit'] == 43 and r['worldAppliedDelta'] == r['publications'] == 0, 'Invalid parent death counters')
+        for key in ('authority_only_killed','job_retained_before_authority_kill','worker_parent_watch_exit_observed','no_owned_orphan'):
+            require(r[key] is True, 'Parent death witness missing: ' + key)
+        return {'result':r, 'cpu_authority_children_upper_bound':1, 'gpu_workers_upper_bound':1, 'supervisor_gpu_contexts':0}
+    s = one(records, 'world_finite_scope')
+    require(s['case'] == name and s['quantization'] == 1 and s['raw_sh_coefficients'] == 15 and s['capacity'] == 576, 'Finite precision/layout mismatch')
+    result_type = 'world_finite_result' if row['expected_completed_updates'] == 2 else 'world_fault_result'
+    r = one(records, result_type)
+    require(r['accepted'] is True and r['case'] == name and r['completed_updates'] == row['expected_completed_updates'], 'Finite completion mismatch')
+    witnesses = [x for x in records if x.get('type') == 'world_reached_witness']
+    require(all(w['submission'] == 'unknown_not_inferred_from_upload_API' for w in witnesses), 'Invalid submission inference')
+    if result_type == 'world_finite_result':
+        for key in ('actual_A_capture_calls','actual_B_capture_results','actual_merges','actual_worker_native_capture_calls','actual_worker_result_publications','actual_external_world_updates','full_generation_audits'):
+            require(r[key] == 2, 'Finite success counter: ' + key)
+        require(r['worker_children'] == 1 and r['worker_optimizer_absent'] is True and r['unused_tail_gradients_byte_zero'] is True, 'Finite ownership/zero-tail witness missing')
+        require(r['actual_native_children'] == int(name == 'topology'), 'Native topology child mismatch')
+    else:
+        require(r['worldAppliedDelta'] == r['publications'] == 0 and r['postteardown_actual_checkpoint_refused'] is True, 'Fault applied/published or save not refused')
+        require(r['applied_before_fault'] == row['expected_completed_updates'], 'Prior success count mismatch')
+        stages = [w['stage'] for w in witnesses]
+        if row['case_group'] == 'fault_cases':
+            require(STAGES['Validate'] in stages, 'Worker Validate witness absent')
+        if name == 'interrupt_upload':
+            require(any(w['stage'] == 3 and w['world_fields'] > 0 and w['world_bytes'] > 0 for w in witnesses), 'Actual upload bytes absent')
+            seq = [9,10,12]; pos = -1
+            for stage in seq:
+                pos = stages.index(stage, pos + 1)
+        if name in ('incomplete_collective','worker_loss_inflight'):
+            require(5 in stages, 'Actual Collective witness absent')
+        if name in ('incomplete_result','invalid_gaussian_id'):
+            require(6 in stages and 7 in stages, 'Actual NativeCapture/ResultReady witnesses absent')
+        if name == 'controller_atomic_disconnect':
+            require(r['controller_atomic_injection'] is True, 'Controller injection mislabeled')
+    require(r['actual_request_dispatches'] <= row['attempts_upper_bound'], 'Attempt bound exceeded')
+    return {'scope':s, 'result':r, 'actual_witnesses':witnesses, 'attempts_upper_bound':row['attempts_upper_bound'], 'checkpoint_publications':0}
+
+
+def regression(row, records):
+    if row['arguments'][0] == 'replicated-world-native-map-source':
+        r = one(records, 'replicated_world_route_result')
+        for key, expected in {'full_training_updates':1,'accepted_updates':1,'native_projection_calls':1,'native_binning_calls':1,'capture_operator_calls':0,'native_pixel_forward_calls':1,'native_loss_backward_calls':1,'internal_world_updates':1,'external_world_updates':0,'child_count':0,'checkpoint_publications':0}.items():
+            require(r[key] == expected, 'Fresh native control count mismatch: ' + key)
+        metadata = Path(row['output_directory']) / 'native-mean-map.json'
+        control = load(metadata)
+        require(control['map_sha256'] == identity(metadata.with_suffix('.bin'))['sha256'] and control['map_bytes'] == identity(metadata.with_suffix('.bin'))['bytes'], 'Fresh native control map identity mismatch')
+        return {'result':r, 'native_mean_map':control, 'metadata_identity':identity(metadata), 'map_identity':identity(metadata.with_suffix('.bin')), 'records':records}
+    if row['arguments'][0] == 'replicated-world-source-numerical-proof':
+        control = row['fresh_native_control']
+        metadata = Path(control['metadata'])
+        actual = load(metadata)
+        require(actual['accepted_updates'] == actual['completed_updates'] == 1 and actual['map_sha256'] == identity(metadata.with_suffix('.bin'))['sha256'], 'Fresh native map invalid')
+        r = one(records, 'replicated_world_route_result')
+        for key, expected in {'full_training_updates':1,'accepted_updates':1,'native_projection_calls':4,'native_binning_calls':4,'capture_operator_calls':4,'native_pixel_forward_calls':4,'native_loss_backward_calls':4,'full_native_forward_backward_references':2,'external_world_updates':1,'child_count':1,'checkpoint_publications':0}.items():
+            require(r[key] == expected, 'Fresh W3 count mismatch: ' + key)
+        require(r['W3_source_consumer_qualification_claimed'] is True, 'Source consumer proof absent')
+        return {'result':r, 'native_control':control, 'records':records}
+    cases = [r for r in records if str(r.get('type','')).endswith('_ingestion_case')]
+    results = [r for r in records if str(r.get('type','')).endswith('_ingestion_result')]
+    require(len(cases) == row['expected_named_cases'] and len(results) == 1 and results[0]['cases'] == len(cases), 'Legacy case count mismatch')
+    require(len({r['case'] for r in cases}) == len(cases), 'Duplicate legacy cases')
+    if row['arguments'][0] == 'camera-parallel-ingestion-fixture':
+        require('u8_fisheye_two_face_fov_mask' in {r['case'] for r in cases}, 'Camera native K2 case absent')
+    for r in cases:
+        require(r['accepted'] is True and all(r[k] == 2 for k in ('updates','dispatched_forks','joins','input_audits')), 'Legacy update/audit count mismatch')
+    return {'result':results[0], 'cases':cases, 'native_lane_join_witnesses':[r for r in records if r.get('type') == 'image_strip_native_lane_join']}
+
+
+def counter(c, endpoint=True, worker=False):
+    for k in ADDITIVE:
+        number(c[k], k != 'gpu_ms')
+    if endpoint:
+        rec, pend, uns = (c[k] for k in (('recorded','pending','unsubmitted') if worker else ('endpoint_recorded','endpoint_pending','endpoint_unsubmitted')))
+        for v in (rec,pend,uns): number(v,True)
+        require(c['submitted'] == c['timed'] + c['missing'] + c['invalid'] + pend, 'Endpoint submitted conservation failure')
+        require(rec == c['submitted'] + uns, 'Endpoint recorded conservation failure')
+
+
+def kernel(snapshot, worker=False, window=False):
+    require(snapshot['enabled'] is True and snapshot['initialized'] is True, 'Profile disabled/uninitialized')
+    counter(snapshot['total'], not window, worker)
+    entries = snapshot['entries']
+    require(len({e['entry'] for e in entries}) == len(entries), 'Duplicate kernel entry')
+    for e in entries:
+        counter(e['counts'], not window, worker)
+    for key in ADDITIVE:
+        actual = sum(e['counts'][key] for e in entries)
+        require(math.isclose(actual,snapshot['total'][key],rel_tol=1e-8,abs_tol=1e-5) if key == 'gpu_ms' else actual == snapshot['total'][key], 'Per-entry/global mismatch: ' + key)
+    for key in (('recorded','pending','unsubmitted') if worker else ('endpoint_recorded','endpoint_pending','endpoint_unsubmitted')):
+        require(sum(e['counts'][key] for e in entries) == snapshot['total'][key], 'Per-entry endpoint gauge mismatch')
+
+
+def delta(before, after, window):
+    require(window['scope'] == 'additive_window_with_endpoint_residuals', 'Window scope mismatch')
+    kernel(window, window=True)
+    old = {e['entry']:e['counts'] for e in before['entries']}
+    for a,w in [(after['total'],window['total'])] + [(e['counts'],next(x['counts'] for x in window['entries'] if x['entry']==e['entry'])) for e in after['entries']]:
+        b = before['total'] if a is after['total'] else old.get(next(e['entry'] for e in after['entries'] if e['counts'] is a), {})
+        for key in ADDITIVE:
+            value = a[key] - b.get(key,0)
+            require(value >= 0 and math.isclose(w[key],value,rel_tol=1e-8,abs_tol=1e-5), 'Additive delta mismatch: ' + key)
+        for key in ('endpoint_recorded','endpoint_pending','endpoint_unsubmitted'):
+            require(w[key] == a[key], 'Window gauge treated as additive')
+    require(set(old) <= {e['entry'] for e in after['entries']}, 'Cumulative kernel entry disappeared')
+
+
+def buckets(rows):
+    require(len({r['category'] for r in rows}) == len(rows), 'Duplicate transfer bucket')
+    for r in rows:
+        for k in ('category','count','bytes','ns'): number(r[k],True)
+
+
+def profile(records, timing, logs, candidate):
+    root = one(records, 'root_kernel_profile')
+    kernel(root['kernel'])
+    require(root['kernel']['scope'] == 'root_cumulative', 'Whole-root scope mismatch')
+    require(root['workerKernelScope'] == ('cumulative_only' if candidate else 'absent') and root['workerLateWindows'] == ('unknown_not_zero' if candidate else 'not_applicable'), 'Worker scope mislabeled')
+    boundaries = timing['kernel_profile_boundaries']
+    require([r['completed_update'] for r in boundaries] == [8,20,32], 'Profile boundaries differ from existing drains')
+    for i,r in enumerate(boundaries):
+        kernel(r['cumulative'])
+        if i: delta(boundaries[i-1]['cumulative'],r['cumulative'],r['window'])
+    transfer = timing['transfer_profile_boundaries']
+    require([r['completed_update'] for r in transfer] == [8,20,32], 'Transfer boundaries mismatch')
+    for i,r in enumerate(transfer):
+        require(r['cumulative']['enabled'] is True, 'Disabled transfer buckets must not be interpreted')
+        buckets(r['cumulative']['buckets'])
+        if i:
+            require(r['window']['enabled'] is True, 'Disabled transfer window')
+            buckets(r['window']['buckets'])
+            old={b['category']:b for b in transfer[i-1]['cumulative']['buckets']}
+            win={b['category']:b for b in r['window']['buckets']}
+            require(set(old)==set(win)=={b['category'] for b in r['cumulative']['buckets']}, 'Transfer category mismatch')
+            for b in r['cumulative']['buckets']:
+                for key in ('count','bytes','ns'):
+                    require(b[key]-old[b['category']][key] == win[b['category']][key] >= 0, 'Transfer delta mismatch')
+    whole_transfer = one(records,'root_transfer_profile')
+    require(whole_transfer['scope']=='cumulative', 'Root transfer scope mismatch')
+    buckets(whole_transfer['buckets'])
+    last_kernel = boundaries[-1]['cumulative']
+    root_entries = {e['entry']:e['counts'] for e in root['kernel']['entries']}
+    for before, after in [(last_kernel['total'], root['kernel']['total'])] + [(e['counts'], root_entries[e['entry']]) for e in last_kernel['entries']]:
+        require(all(after[k] >= before[k] for k in ADDITIVE), 'Whole-root cumulative regressed after final block')
+    whole_buckets = {b['category']:b for b in whole_transfer['buckets']}
+    for b in transfer[-1]['cumulative']['buckets']:
+        require(all(whole_buckets[b['category']][k] >= b[k] for k in ('count','bytes','ns')), 'Whole-root transfer cumulative regressed')
+    worker=[]
+    for line in logs['stderr'].splitlines():
+        if line.startswith('{'):
+            r=json.loads(line)
+            if r.get('workerKernelScope')=='cumulative_only': worker.append(r)
+    require(len(worker)==int(candidate), 'Actual worker terminal cumulative JSON missing/duplicated')
+    for r in worker:
+        kernel(r,worker=True); buckets(r['transferBuckets'])
+    return {'root_whole_cumulative':root,'root_boundaries':boundaries,'root_transfer_boundaries':transfer,'root_transfer_whole':whole_transfer,'worker_whole_cumulative_only':worker,'worker_late_windows':'unknown_not_zero' if candidate else 'not_applicable','gpu_totals_equal_wall_claim':False}
+
+
+def source(row,records,logs,actual_proof,reference_proof):
+    s=one(records,'image_strip_run_scope'); r=one(records,'image_strip_run_result')
+    n=row['expected_completed_updates']; candidate=row['arm']=='Candidate'
+    require(s['arm']==('replicated_world' if candidate else 'native') and s['executor_active']['replicated_world'] is candidate, 'Actual arm activation mismatch')
+    require(s['source_step']==10000 and s['horizon']==30000 and s['target_completed_step']==10000+n and s['planned_logical_updates']==n and s['input_index']==847 and s['batch']==1 and s['train_batch_size']==1, 'Source workload changed')
+    require(s['only_config_override']=='steps_per_save' and s['config_overrides']=={'steps_per_save':0} and s['config_overrides_complete'] is True and s['gradient_proof_callbacks'] is False, 'Source configuration changed')
+    require(r['accepted'] is True and r['logical_updates']==n and r['native_completed_step']==10000+n and r['quality_recovery_qualified'] is False, 'Source completion/claim mismatch')
+    integrity=one(records,'source_run_protected_integrity')
+    require(integrity['unchanged'] is True and integrity['state_sha256']==identity(SOURCE/'state.tar')['sha256'] and integrity['config_sha256']==identity(SOURCE/'config.json')['sha256'], 'Protected source integrity mismatch')
+    require(s['source_state_sha256'] == integrity['state_sha256'] and s['source_config_sha256'] == integrity['config_sha256'], 'Run scope differs from protected source identity')
+    steps=[x for x in records if x.get('type')=='image_strip_run_step']
+    require([x['completed_step'] for x in steps]==list(range(10001,10001+n)) and [x['logical_updates'] for x in steps]==list(range(1,n+1)), 'Missing/duplicate/out-of-order updates')
+    require(all(x['losses_finite'] is True and x['counts_valid'] is True and x['input_index']==847 for x in steps), 'Finiteness/count diagnostics failed')
+    cp=Path(r['final_full_checkpoint']); output=Path(row['output_directory'])
+    require(cp.is_relative_to(output) and cp.name==f'step-{10000+n:09d}.ckpt' and (cp/'state.tar').is_file(), 'Unexpected final full checkpoint path')
+    cuts=[]
+    for line in logs['stderr'].splitlines():
+        if line.startswith('[image-strip] cut=replicated_world '):
+            frame=dict(re.findall(r'([a-zA-Z_][a-zA-Z_0-9]*)=([^ ]+)',line))
+            if frame.get('complete')=='1':
+                cuts.append(frame)
+    if candidate:
+        require(len(cuts)==n and all(x['cut']=='1472' and x['raw_dataset_index']=='847' and x['complete']=='1' for x in cuts), 'Actual default candidate cut/input/completion receipts mismatch')
+    # Reuse the existing CPU checkpoint inspector, not an endpoint quality oracle.
+    from inspect_native_checkpoint import inspect, clean
+    inspection=clean(inspect(cp,10000+n,30000,SOURCE,actual_proof,reference_proof))
+    # Retain the actual finiteness/schema diagnostics even when inspection fails.
+    result={'scope':s,'result':r,'steps':steps,'protected_integrity':integrity,'candidate_actual_cut_receipts':cuts,'checkpoint_inspection':inspection,'quality_equivalence_claim':False}
+    if n==4:
+        obs=one(records,'native_topology_observation_result')
+        events=[x for x in records if x.get('type')=='native_topology_event']
+        require(obs['completed_updates']==4 and obs['forced_event'] is False and obs['final_full_checkpoint_verified'] is True and obs['actual_events']==len(events) and obs['actual_appended']==sum(x['actual_appended'] for x in events), 'Topology diagnostic accounting mismatch')
+        result.update(topology_result=obs,topology_events=events)
+    else:
+        require(r['completion_blocks_accepted'] is True, 'Completion blocks not accepted')
+        t=one(records,'image_strip_completion_blocks')['completion_blocks']
+        require(t['completed_updates']==32 and t['warm_updates']==8 and t['continuous_updates']==24 and len(t['blocks'])==2, 'Warm/window/update count mismatch')
+        for b,(first,last) in zip(t['blocks'],[(9,20),(21,32)]):
+            require((b['first_update'],b['last_update'],b['updates'])==(first,last,12), 'Block bounds changed')
+            require(number(b['seconds'])>0 and number(b['drain_seconds'])>0, 'Nonpositive block/drain duration')
+        require(number(t['continuous_seconds'])>0 and number(t['warm_drain_seconds'])>0, 'Invalid completion timing')
+        for key in ('boundary_bookkeeping_seconds','profile_snapshot_bookkeeping_seconds'):number(t[key])
+        result['completion_blocks']=t
+        if row['profile_expected']:
+            result['profile']=profile(records,t,logs,candidate)
+        else:
+            require('kernel_profile_boundaries' not in t and 'transfer_profile_boundaries' not in t and not any(x.get('type') in ('root_kernel_profile','root_transfer_profile') for x in records) and '"workerKernelScope":"cumulative_only"' not in logs['stderr'] and t['profile_snapshot_bookkeeping_seconds']==0, 'Unprofiled arm emitted profiler data')
+    return result
+
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('manifest');p.add_argument('build_label');p.add_argument('--output',required=True)
+    p.add_argument('--helper-archive', type=Path, help='Explicit content-addressed historical helper evidence directory; never executed')
+    args=p.parse_args(); report={'accepted':False,'quality_equivalence_claim':False,'errors':[],'arms':[],'pairs':[]}
+    report['current_evaluator'] = {'path': str(Path(__file__).resolve()), 'identity': identity(Path(__file__))}
+    report['helper_archive'] = str(args.helper_archive.resolve()) if args.helper_archive is not None else None
+    try:
+        path=HERE/args.manifest; manifest=load(path); bound_path=HERE/(args.build_label+'.bound.json')
+        validate_bound(bound_path)
+        require(identity(HERE/'w4-w5-g1-frozen-contract.json')==manifest['contract_identity'],'Frozen G1 contract changed')
+        protected=load(ROOT/'protected-source.json')['identities']
+        for name,expected in protected.items():require(identity(Path(name))==expected,'Protected source changed: '+name)
+        report.update(manifest=str(path),manifest_identity=identity(path),bound_build=str(bound_path),bound_build_identity=identity(bound_path),frozen_totals=manifest.get('totals'))
+        helpers = load(HERE / (manifest['sequence'][0]['label'] + '-spec.json'))['campaign_helpers']
+        require(set(helpers) == {'execute_world_campaign.py', 'evaluate_world_campaign.py', 'run_native.py', 'inspect_native_checkpoint.py'},
+                'Campaign helper identity set incomplete or unexpected')
+        report['helper_bindings'] = resolve_helper_bindings(helpers, args.helper_archive)
+        proof_rows = campaign_proofs(manifest, path)
+        report['auxiliary_cpu_config_proofs'] = []
+        proof_paths = {}
+        packet_end = max(load(HERE / (row['label'] + '.json'))['utc'] for row in manifest['sequence'])
+        for proof_row in proof_rows:
+            proof = verify_config_proof(proof_row, path, bound_path, helpers, args.helper_archive)
+            require(load(HERE / (proof_row['label'] + '.started.json'))['utc'] > packet_end,
+                    'Auxiliary CPU proof ran before GPU packet finished')
+            report['auxiliary_cpu_config_proofs'].append(proof)
+            proof_paths[Path(proof_row['checkpoint']).resolve()] = Path(proof_row['output'])
+        for row in manifest['sequence']:
+            item={'label':row['label'],'accepted':False}
+            try:
+                artifact,logs,records=common(manifest,row,path,bound_path,helpers,args.helper_archive);item.update(artifact)
+                mode=row['arguments'][0]
+                if mode in ('replicated-world-finite','replicated-world-parent-death'):item['evaluation']=finite(row,records)
+                elif mode=='image-strip-source-run' and not row.get('negative_contract'):
+                    cp = Path(one(records, 'image_strip_run_result')['final_full_checkpoint'])
+                    item['evaluation']=source(row,records,logs,proof_paths[cp.resolve()],proof_paths[SOURCE.resolve()])
+                elif records:item['evaluation']=regression(row,records)
+                item['accepted']=True
+            except Exception as e:
+                item['error']=type(e).__name__+': '+str(e);report['errors'].append(row['label']+': '+item['error'])
+                # Keep observed failure counters/witnesses; never convert bounds to completions.
+                item['failure_artifacts'] = []
+                for evidence in Path(row['output_directory']).rglob('*.jsonl'):
+                    observed = {'path':str(evidence), 'identity':identity(evidence), 'records':[]}
+                    for line in evidence.read_text(encoding='utf-8', errors='replace').splitlines():
+                        try:
+                            observed['records'].append(json.loads(line))
+                        except (ValueError, TypeError):
+                            observed.setdefault('malformed_lines', []).append(line)
+                    item['failure_artifacts'].append(observed)
+            report['arms'].append(item)
+        arms={a['label']:a for a in report['arms']}
+        scopes=[a['evaluation']['scope'] for a in report['arms'] if a.get('accepted') and a.get('evaluation',{}).get('scope',{}).get('type')=='image_strip_run_scope']
+        if scopes:
+            for key in ('source_state_sha256','source_config_sha256','effective_config_sha256','width','height','fetched_inputs'):
+                require(all(s[key]==scopes[0][key] for s in scopes),'Cross-arm source/config/input differs: '+key)
+        if manifest['stage']=='W6':
+            for pair in manifest['pairs']:
+                actual=[arms[label] for label in pair['ordered_labels']]
+                require(all(a['accepted'] for a in actual),'Pair data incomplete')
+                native=next(a for a in actual if a['evaluation']['scope']['arm']=='native')['evaluation']['completion_blocks']
+                candidate=next(a for a in actual if a['evaluation']['scope']['arm']=='replicated_world')['evaluation']['completion_blocks']
+                # Equal 24-update continuous durations: pair mean includes existing bookkeeping.
+                gain=1-candidate['continuous_seconds']/native['continuous_seconds']
+                late=[c['seconds']<n['seconds'] for n,c in zip(native['blocks'],candidate['blocks'])]
+                passed=gain>=0.05 and all(late)
+                report['pairs'].append({'pair':pair['pair'],'ordered_labels':pair['ordered_labels'],'mean_speedup_fraction':gain,'each_candidate_12_update_block_faster':late,'accepted':passed})
+                if not passed:report['errors'].append('W6 pair '+str(pair['pair'])+' missed fixed speed gate; no averaging/resampling')
+        checkpoint_failures = [a['label'] for a in report['arms'] if a.get('evaluation', {}).get('checkpoint_inspection', {}).get('ok') is False]
+        for arm in report['arms']:
+            if arm['label'] in checkpoint_failures:
+                arm['accepted'] = False
+        report['errors'].extend(label + ': native checkpoint schema/finiteness/config inspection failed (see retained diagnostics)' for label in checkpoint_failures)
+        report['accepted']=not report['errors'] and all(a['accepted'] for a in report['arms'])
+    except Exception as e:
+        report['errors'].append(type(e).__name__+': '+str(e))
+    destination=Path(args.output)
+    require(not destination.exists(),'Evaluation output already exists; use a fresh explicit evidence path')
+    destination.write_text(json.dumps(clean(report),indent=2,allow_nan=False)+'\n',encoding='utf-8')
+    print(json.dumps({'accepted':report['accepted'],'report':str(destination),'errors':report['errors']},indent=2))
+    return 0 if report['accepted'] else 1
+
+
+if __name__=='__main__':
+    sys.exit(main())

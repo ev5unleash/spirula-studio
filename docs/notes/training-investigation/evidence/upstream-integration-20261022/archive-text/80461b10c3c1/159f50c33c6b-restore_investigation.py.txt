@@ -1,0 +1,60 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import zipfile
+
+ROOT = Path('<HOST_PATH>')
+EVIDENCE = Path('<HOST_PATH>')
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT).decode('utf-8').strip()
+
+
+def main():
+    before = json.loads((EVIDENCE / 'before.json').read_text(encoding='utf-8'))
+    merged = json.loads((EVIDENCE / 'merge-commit-result.json').read_text(encoding='utf-8'))
+    if git('rev-parse', 'HEAD') != merged['merge_commit']:
+        raise RuntimeError('HEAD no longer matches the preserved merge commit')
+    if git('status', '--porcelain', '--untracked-files=all'):
+        raise RuntimeError('Merge worktree is not clean; preserve intervening work before applying stash')
+    if git('rev-parse', 'HEAD:AGENTS.md') != before['policy_blob']:
+        raise RuntimeError('Committed policy differs from original')
+    inventory = before['inventory']['AGENTS.md']
+    if hashlib.sha256((ROOT / 'AGENTS.md').read_bytes()).hexdigest() != inventory['sha256']:
+        raise RuntimeError('Working policy differs from original')
+    if git('rev-parse', before['stash']) != before['stash']:
+        raise RuntimeError('Recovery stash is unavailable')
+    with zipfile.ZipFile(EVIDENCE / 'before-worktree.zip') as archive:
+        for relative in before['untracked']:
+            if (ROOT / relative).exists():
+                raise RuntimeError('Upstream now owns a previously untracked path: ' + relative)
+            data = archive.read(relative)
+            if hashlib.sha256(data).hexdigest() != before['inventory'][relative]['sha256']:
+                raise RuntimeError('Preserved file integrity mismatch: ' + relative)
+    log_path = EVIDENCE / 'restore-investigation.log'
+    if log_path.exists():
+        raise RuntimeError('Restoration already attempted; inspect its result rather than reapply')
+    command = ['git', 'stash', 'apply', before['stash']]
+    with log_path.open('wb') as log:
+        result = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+    conflicts = [p for p in git('diff', '--name-only', '--diff-filter=U').splitlines() if p]
+    untracked = {}
+    for relative in before['untracked']:
+        path = ROOT / relative
+        untracked[relative] = {'present': path.is_file(), 'exact': path.is_file() and
+                              hashlib.sha256(path.read_bytes()).hexdigest() == before['inventory'][relative]['sha256']}
+    report = {'merge_commit': merged['merge_commit'], 'stash': before['stash'],
+              'command': command, 'exit_code': result.returncode, 'conflicts': conflicts,
+              'restored_untracked': untracked, 'log': str(log_path)}
+    (EVIDENCE / 'restore-investigation-result.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps(report, indent=2))
+    if not all(item['exact'] for item in untracked.values()):
+        raise RuntimeError('Not every previously untracked file was restored exactly')
+    if result.returncode and not conflicts:
+        raise RuntimeError('Stash apply failed without an ordinary conflict to reconcile')
+
+
+if __name__ == '__main__':
+    main()

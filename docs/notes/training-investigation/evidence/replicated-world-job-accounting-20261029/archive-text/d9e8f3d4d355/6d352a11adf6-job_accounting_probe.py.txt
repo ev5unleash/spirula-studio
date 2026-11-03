@@ -1,0 +1,496 @@
+import argparse
+import ctypes as C
+from ctypes import wintypes as W
+import datetime as DT
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+import uuid
+
+if os.name != 'nt':
+    raise SystemExit('Windows only; no probe launched')
+k = C.WinDLL('kernel32', use_last_error=True)
+n = C.WinDLL('ntdll')
+P = C.c_void_p
+SIZE = C.c_size_t
+DWORD = W.DWORD
+HANDLE = W.HANDLE
+
+class STARTUPINFO(C.Structure):
+    _fields_ = [('cb', DWORD), ('reserved', W.LPWSTR), ('desktop', W.LPWSTR),
+                ('title', W.LPWSTR), ('x', DWORD), ('y', DWORD), ('xs', DWORD),
+                ('ys', DWORD), ('xc', DWORD), ('yc', DWORD), ('fill', DWORD),
+                ('flags', DWORD), ('show', W.WORD), ('reserved2size', W.WORD),
+                ('reserved2', P), ('stdin', HANDLE), ('stdout', HANDLE), ('stderr', HANDLE)]
+
+class STARTUPINFOEX(C.Structure):
+    _fields_ = [('startup', STARTUPINFO), ('attributes', P)]
+
+class PROCESS_INFORMATION(C.Structure):
+    _fields_ = [('process', HANDLE), ('thread', HANDLE), ('pid', DWORD), ('tid', DWORD)]
+
+class ACCOUNTING(C.Structure):
+    _fields_ = [('user', C.c_int64), ('kernel', C.c_int64), ('period_user', C.c_int64),
+                ('period_kernel', C.c_int64), ('faults', DWORD), ('total', DWORD),
+                ('active', DWORD), ('terminated', DWORD)]
+
+class LIMIT(C.Structure):
+    _fields_ = [('process_time', C.c_int64), ('job_time', C.c_int64), ('flags', DWORD),
+                ('min_ws', SIZE), ('max_ws', SIZE), ('active_limit', DWORD),
+                ('affinity', SIZE), ('priority', DWORD), ('scheduling', DWORD)]
+
+class IO(C.Structure):
+    _fields_ = [(x, C.c_uint64) for x in ('read_ops', 'write_ops', 'other_ops', 'read_bytes', 'write_bytes', 'other_bytes')]
+
+class EXT_LIMIT(C.Structure):
+    _fields_ = [('basic', LIMIT), ('io', IO), ('process_memory', SIZE), ('job_memory', SIZE),
+                ('peak_process_memory', SIZE), ('peak_job_memory', SIZE)]
+
+class PORT(C.Structure):
+    _fields_ = [('key', P), ('port', HANDLE)]
+
+class BASIC(C.Structure):
+    _fields_ = [('exit', P), ('peb', P), ('affinity', P), ('priority', P), ('pid', P), ('parent', P)]
+
+class UNICODE(C.Structure):
+    _fields_ = [('length', W.USHORT), ('maximum', W.USHORT), ('buffer', P)]
+
+class FILETIME(C.Structure):
+    _fields_ = [('low', DWORD), ('high', DWORD)]
+
+def bind(dll, name, result, *args):
+    f = getattr(dll, name)
+    f.restype, f.argtypes = result, args
+    return f
+
+close = bind(k, 'CloseHandle', W.BOOL, HANDLE)
+create_job = bind(k, 'CreateJobObjectW', HANDLE, P, W.LPCWSTR)
+set_job = bind(k, 'SetInformationJobObject', W.BOOL, HANDLE, C.c_int, P, DWORD)
+query_job = bind(k, 'QueryInformationJobObject', W.BOOL, HANDLE, C.c_int, P, DWORD, P)
+assign = bind(k, 'AssignProcessToJobObject', W.BOOL, HANDLE, HANDLE)
+terminate_job = bind(k, 'TerminateJobObject', W.BOOL, HANDLE, W.UINT)
+create_port = bind(k, 'CreateIoCompletionPort', HANDLE, HANDLE, HANDLE, SIZE, DWORD)
+get_packet = bind(k, 'GetQueuedCompletionStatus', W.BOOL, HANDLE, C.POINTER(DWORD), C.POINTER(SIZE), C.POINTER(P), DWORD)
+open_process = bind(k, 'OpenProcess', HANDLE, DWORD, W.BOOL, DWORD)
+image_name = bind(k, 'QueryFullProcessImageNameW', W.BOOL, HANDLE, DWORD, W.LPWSTR, C.POINTER(DWORD))
+process_times = bind(k, 'GetProcessTimes', W.BOOL, HANDLE, P, P, P, P)
+in_job = bind(k, 'IsProcessInJob', W.BOOL, HANDLE, HANDLE, C.POINTER(W.BOOL))
+wait_one = bind(k, 'WaitForSingleObject', DWORD, HANDLE, DWORD)
+exit_code = bind(k, 'GetExitCodeProcess', W.BOOL, HANDLE, C.POINTER(DWORD))
+create_process = bind(k, 'CreateProcessW', W.BOOL, W.LPCWSTR, W.LPWSTR, P, P, W.BOOL, DWORD, P, W.LPCWSTR, P, P)
+resume_thread = bind(k, 'ResumeThread', DWORD, HANDLE)
+init_attrs = bind(k, 'InitializeProcThreadAttributeList', W.BOOL, P, DWORD, DWORD, C.POINTER(SIZE))
+delete_attrs = bind(k, 'DeleteProcThreadAttributeList', None, P)
+nt_query = bind(n, 'NtQueryInformationProcess', C.c_long, HANDLE, DWORD, P, DWORD, P)
+nt_resume = bind(n, 'NtResumeProcess', C.c_long, HANDLE)
+
+
+def check(ok, operation):
+    if not ok:
+        raise C.WinError(C.get_last_error(), operation)
+
+
+def unavailable(api, error, kind='win32'):
+    return {'available': False, 'api': api, kind + '_error': error}
+
+
+def identity(pid, job, handles):
+    h = handles.get(pid)
+    if not h:
+        h = open_process(0x1000 | 0x0400 | 0x100000, False, pid)
+        if not h:
+            h = open_process(0x1000 | 0x100000, False, pid)
+        if not h:
+            error = C.get_last_error()
+            return {'pid': pid, 'image': unavailable('OpenProcess', error),
+                    'parent_pid': unavailable('OpenProcess', error),
+                    'command_line': unavailable('OpenProcess', error),
+                    'creation_filetime': unavailable('OpenProcess', error),
+                    'member': unavailable('OpenProcess', error)}
+        handles[pid] = h
+    result = {'pid': pid}
+    buf = C.create_unicode_buffer(32768)
+    length = DWORD(len(buf))
+    result['image'] = {'available': True, 'value': buf.value} if image_name(h, 0, buf, C.byref(length)) else unavailable('QueryFullProcessImageNameW', C.get_last_error())
+    # Read value after the API has populated the buffer.
+    if result['image']['available']:
+        result['image']['value'] = buf.value
+    basic = BASIC()
+    status = nt_query(h, 0, C.byref(basic), C.sizeof(basic), None)
+    result['parent_pid'] = {'available': True, 'value': basic.parent or 0} if status >= 0 else unavailable('NtQueryInformationProcess(0)', status & 0xffffffff, 'ntstatus')
+    needed = DWORD()
+    status = nt_query(h, 60, None, 0, C.byref(needed))
+    if needed.value and needed.value <= 1024 * 1024:
+        command = C.create_string_buffer(needed.value)
+        status = nt_query(h, 60, command, len(command), C.byref(needed))
+        if status >= 0:
+            value = UNICODE.from_buffer(command)
+            start, end = C.addressof(command), C.addressof(command) + len(command)
+            if value.buffer and start <= value.buffer <= end and value.buffer + value.length <= end and value.length % 2 == 0:
+                result['command_line'] = {'available': True, 'value': C.wstring_at(value.buffer, value.length // 2)}
+            elif not value.length:
+                result['command_line'] = {'available': True, 'value': ''}
+            else:
+                result['command_line'] = unavailable('NtQueryInformationProcess(60): invalid buffer bounds', 0, 'probe')
+        else:
+            result['command_line'] = unavailable('NtQueryInformationProcess(60)', status & 0xffffffff, 'ntstatus')
+    else:
+        result['command_line'] = unavailable('NtQueryInformationProcess(60)', status & 0xffffffff, 'ntstatus')
+    times = [FILETIME() for _ in range(4)]
+    result['creation_filetime'] = ({'available': True, 'value': (times[0].high << 32) | times[0].low}
+                                 if process_times(h, *(C.byref(t) for t in times))
+                                 else unavailable('GetProcessTimes', C.get_last_error()))
+    member = W.BOOL()
+    result['member'] = {'available': True, 'value': bool(member.value)} if in_job(h, job, C.byref(member)) else unavailable('IsProcessInJob', C.get_last_error())
+    if result['member']['available']:
+        result['member']['value'] = bool(member.value)
+    return result
+
+
+def accounting(job):
+    a = ACCOUNTING()
+    check(query_job(job, 1, C.byref(a), C.sizeof(a), None), 'QueryInformationJobObject(accounting)')
+    return {'total': a.total, 'active': a.active, 'terminated': a.terminated}
+
+
+def members(job):
+    capacity = 64
+    while capacity <= 65536:
+        b = C.create_string_buffer(8 + C.sizeof(SIZE) * capacity)
+        if query_job(job, 3, b, len(b), None):
+            assigned, count = (DWORD * 2).from_buffer(b)
+            return {'assigned': int(assigned), 'pids': list((SIZE * int(count)).from_buffer(b, 8))}
+        error = C.get_last_error()
+        if error != 234:
+            return {'error': error, 'pids': []}
+        capacity *= 2
+    return {'error': 'membership buffer bound exceeded', 'pids': []}
+
+
+def save(path, data):
+    with Path(path).open('x', encoding='utf-8') as f:
+        json.dump(data, f, indent=2)
+        f.write('\n')
+
+
+def checkpoint(args, stage, inner=None):
+    base = Path(args.child_record)
+    ready = base.with_name(base.name + '.' + stage + '.ready.json')
+    ack = base.with_name(base.name + '.' + stage + '.ack')
+    save(ready, {'stage': stage, 'authority_pid': os.getpid(),
+                 'inner_accounting': accounting(inner) if inner else None,
+                 'inner_membership': members(inner) if inner else None})
+    deadline = time.monotonic() + 5
+    while not ack.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError('observer checkpoint timeout: ' + stage)
+        time.sleep(0.02)
+
+
+def child(args):
+    if args.role == 'worker':
+        time.sleep(2.0)
+        return 0
+    launch = {'authority_pid': os.getpid(), 'mode': args.mode, 'worker_count_requested': 0 if args.mode == 'solo' else 1}
+    if args.mode == 'solo':
+        save(args.child_record, launch)
+        time.sleep(3.0)
+        return 0
+    flags = 0 if args.mode == 'control' else 0x08000000 | 0x00000400 | 0x00000004 | 0x00080000
+    if args.mode == 'matched_without_no_window':
+        flags &= ~0x08000000
+    command = subprocess.list2cmdline([sys.executable, str(Path(__file__).resolve()), '--role', 'worker'])
+    launch.update({'worker_command': command, 'worker_executable': sys.executable,
+                   'worker_flags': flags, 'inherit_handles': False,
+                   'handle_list': 'omitted; empty initialized attribute list for production-flags case',
+                   'environment': 'inherited; no explicit environment block'})
+    pi = PROCESS_INFORMATION()
+    si = STARTUPINFOEX()
+    si.startup.cb = C.sizeof(si) if flags & 0x80000 else C.sizeof(STARTUPINFO)
+    attrs = None
+    initialized = False
+    inner = None
+    try:
+        if flags & 0x80000:
+            size = SIZE()
+            init_attrs(None, 1, 0, C.byref(size))
+            attrs = C.create_string_buffer(size.value)
+            check(init_attrs(attrs, 1, 0, C.byref(size)), 'InitializeProcThreadAttributeList')
+            initialized = True
+            si.attributes = C.cast(attrs, P)
+        check(create_process(sys.executable, C.create_unicode_buffer(command), None, None, False, flags, None, None, C.byref(si), C.byref(pi)), 'CreateProcessW(worker)')
+        launch.update({'worker_pid': pi.pid, 'worker_tid': pi.tid})
+        save(args.child_record, launch)
+        if flags & 4:
+            checkpoint(args, 'before_inner_assignment')
+        if args.mode == 'nested_no_window':
+            inner = create_job(None, None)
+            check(inner, 'CreateJobObjectW(inner)')
+            limits = EXT_LIMIT()
+            limits.basic.flags = 0x2000
+            check(set_job(inner, 9, C.byref(limits), C.sizeof(limits)), 'SetInformationJobObject(inner limits)')
+            check(assign(inner, pi.process), 'AssignProcessToJobObject(inner worker)')
+            checkpoint(args, 'after_inner_assignment_before_resume', inner)
+        if flags & 4:
+            check(resume_thread(pi.thread) != 0xffffffff, 'ResumeThread(worker)')
+        check(wait_one(pi.process, 8000) == 0, 'WaitForSingleObject(worker)')
+        code = DWORD()
+        check(exit_code(pi.process, C.byref(code)), 'GetExitCodeProcess(worker)')
+        checkpoint(args, 'after_worker_exit', inner)
+        time.sleep(0.5)
+        return int(code.value)
+    finally:
+        if inner:
+            close(inner)
+        if pi.thread:
+            close(pi.thread)
+        if pi.process:
+            close(pi.process)
+        if initialized:
+            delete_attrs(attrs)
+
+
+def run_case(mode, folder):
+    record = {'case': mode, 'authority_flags': 4, 'events': [], 'snapshots': [], 'identities': {}, 'errors': [],
+              'notification_delivery_guaranteed': False, 'cleanup': {}}
+    job = port = None
+    proc = None
+    handles = {}
+    completed = False
+    begin = time.monotonic()
+    new_pids, exit_pids, seen_pids = set(), set(), set()
+    zero = False
+    case_key = {'solo': 1, 'no_window': 2, 'control': 3, 'nested_no_window': 4,
+                'matched_without_no_window': 5}[mode]
+
+    def observe(source, pid):
+        if pid:
+            seen_pids.add(pid)
+            detail = identity(pid, job, handles)
+            detail.update({'source': source, 'elapsed_seconds': round(time.monotonic() - begin, 6)})
+            record['identities'].setdefault(str(pid), []).append(detail)
+
+    def snapshot(source):
+        a, m = accounting(job), members(job)
+        record['snapshots'].append({'elapsed_seconds': round(time.monotonic() - begin, 6), 'source': source, 'accounting': a, 'membership': m})
+        if 'error' in m:
+            record['errors'].append({'membership_query': m['error']})
+        for pid in m['pids']:
+            if pid not in seen_pids:
+                observe('membership:' + source, pid)
+        return a
+
+    def drain(milliseconds):
+        nonlocal zero
+        code, key, payload = DWORD(), SIZE(), P()
+        ok = get_packet(port, C.byref(code), C.byref(key), C.byref(payload), milliseconds)
+        if not ok:
+            error = C.get_last_error()
+            if error != 258:
+                record['errors'].append({'GetQueuedCompletionStatus': error})
+            return False
+        pid = int(payload.value or 0)
+        names = {4: 'ACTIVE_PROCESS_ZERO', 6: 'NEW_PROCESS', 7: 'EXIT_PROCESS', 8: 'ABNORMAL_EXIT_PROCESS'}
+        event = {'message': names.get(code.value, 'OTHER'), 'message_code': code.value,
+                 'completion_key': key.value, 'pid_payload': pid, 'elapsed_seconds': round(time.monotonic() - begin, 6)}
+        record['events'].append(event)
+        if key.value != case_key:
+            record['errors'].append({'unexpected_completion_key': key.value})
+        if code.value == 6:
+            if pid in new_pids:
+                record['errors'].append({'duplicate_NEW_PROCESS_pid': pid})
+            new_pids.add(pid)
+            observe('NEW_PROCESS', pid)
+        elif code.value in (7, 8):
+            exit_pids.add(pid)
+            observe(names[code.value], pid)
+        elif code.value == 4:
+            zero = True
+        snapshot('event:' + event['message'])
+        return True
+
+    try:
+        job = create_job(None, None)
+        check(job, 'CreateJobObjectW')
+        limit = EXT_LIMIT()
+        limit.basic.flags = 0x2000
+        check(set_job(job, 9, C.byref(limit), C.sizeof(limit)), 'SetInformationJobObject(KILL_ON_JOB_CLOSE)')
+        port = create_port(HANDLE(-1), None, 0, 1)
+        check(port, 'CreateIoCompletionPort')
+        association = PORT(case_key, port)
+        check(set_job(job, 7, C.byref(association), C.sizeof(association)), 'SetInformationJobObject(completion port)')
+        record['port_associated_before_authority_creation'] = True
+        child_record = folder / (mode + '-child-launch.json')
+        command = [sys.executable, str(Path(__file__).resolve()), '--role', 'authority', '--mode', mode, '--child-record', str(child_record)]
+        record['authority_command'] = subprocess.list2cmdline(command)
+        proc = subprocess.Popen(command, cwd=str(folder), env=os.environ.copy(),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=4)
+        record['authority_pid'] = proc.pid
+        check(assign(job, HANDLE(int(proc._handle))), 'AssignProcessToJobObject(authority)')
+        observe('authority_assigned_suspended', proc.pid)
+        snapshot('authority_assigned_suspended')
+        while drain(0):
+            pass
+        status = nt_resume(HANDLE(int(proc._handle)))
+        if status < 0:
+            raise RuntimeError('NtResumeProcess status 0x%08x' % (status & 0xffffffff))
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            drain(100)
+            for stage in ('before_inner_assignment', 'after_inner_assignment_before_resume', 'after_worker_exit'):
+                ready = child_record.with_name(child_record.name + '.' + stage + '.ready.json')
+                ack = child_record.with_name(child_record.name + '.' + stage + '.ack')
+                if ready.exists() and not ack.exists():
+                    try:
+                        stage_data = json.loads(ready.read_text(encoding='utf-8'))
+                    except json.JSONDecodeError:
+                        continue
+                    record.setdefault('worker_checkpoints', []).append(stage_data)
+                    snapshot('checkpoint:' + stage)
+                    ack.write_text('observed\n', encoding='utf-8')
+            a = snapshot('interval')
+            if a['active'] == 0 and proc.poll() is not None:
+                quiet = time.monotonic() + 0.5
+                while time.monotonic() < quiet:
+                    drain(50)
+                completed = True
+                break
+        if not completed:
+            record['errors'].append({'timeout_seconds': 15})
+        else:
+            record['authority_exit_code'] = proc.wait(timeout=2)
+            if record['authority_exit_code'] != 0:
+                record['errors'].append({'authority_nonzero_exit': record['authority_exit_code']})
+        if child_record.exists():
+            record['child_launch'] = json.loads(child_record.read_text(encoding='utf-8'))
+        else:
+            record['errors'].append({'child_launch_record': 'unavailable'})
+    except BaseException:
+        record['errors'].append({'exception': traceback.format_exc()})
+    finally:
+        if job:
+            try:
+                a = snapshot('before_cleanup')
+                if a['active']:
+                    check(terminate_job(job, 125), 'TerminateJobObject(owned job only)')
+                    record['cleanup']['owned_job_terminated'] = True
+                    until = time.monotonic() + 5
+                    while time.monotonic() < until and accounting(job)['active']:
+                        drain(50)
+                while port and drain(0):
+                    pass
+                record['final_accounting'] = snapshot('final')
+                record['cleanup']['active_zero'] = record['final_accounting']['active'] == 0
+            except BaseException:
+                record['errors'].append({'cleanup_exception': traceback.format_exc()})
+            close(job)
+            job = None
+            for pid, handle in handles.items():
+                samples = record['identities'].get(str(pid), [])
+                if any(s['member'].get('available') and s['member'].get('value') for s in samples):
+                    result = wait_one(handle, 5000)
+                    record['cleanup'].setdefault('retained_member_waits', {})[str(pid)] = result
+                    if result != 0:
+                        record['cleanup']['active_zero'] = False
+                        record['errors'].append({'owned_member_wait_failed': pid, 'wait_result': result,
+                                                 'win32_error': C.get_last_error() if result == 0xffffffff else None})
+        if proc:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    record['cleanup']['owned_authority_fallback_terminated'] = True
+                out, err = proc.communicate(timeout=5)
+                (folder / (mode + '-stdout.log')).write_bytes(out)
+                (folder / (mode + '-stderr.log')).write_bytes(err)
+                record['cleanup']['authority_reaped'] = True
+            except BaseException:
+                record['errors'].append({'authority_cleanup': traceback.format_exc()})
+                for stream in (proc.stdout, proc.stderr):
+                    if stream:
+                        stream.close()
+            proc._handle.Close()
+        for h in handles.values():
+            close(h)
+        if port:
+            close(port)
+    final = record.get('final_accounting', {})
+    missing_identity = []
+    for pid in seen_pids:
+        samples = record['identities'].get(str(pid), [])
+        if not any(s['image'].get('available') and s['creation_filetime'].get('available')
+                   and s['member'].get('available') and s['member'].get('value') for s in samples):
+            missing_identity.append(pid)
+    launch = record.get('child_launch', {})
+    declared = {record['authority_pid']} if 'authority_pid' in record else set()
+    if launch.get('worker_pid'):
+        declared.add(launch['worker_pid'])
+    record['reconciliation'] = {'aggregate_total': final.get('total'), 'unique_NEW_PROCESS_pids': sorted(new_pids),
+                                'unique_EXIT_PROCESS_pids': sorted(exit_pids), 'all_observed_pids': sorted(seen_pids),
+                                'declared_python_pids': sorted(declared), 'additional_observed_pids': sorted(seen_pids - declared),
+                                'identity_unavailable_pids': sorted(missing_identity), 'ACTIVE_PROCESS_ZERO_received': zero,
+                                'pid_reuse_protection': 'retained OpenProcess handles until completion; unavailable opens fail reconciliation'}
+    record['reconciled'] = (completed and not record['errors'] and final.get('active') == 0 and zero
+                            and final.get('total') == len(new_pids) == len(seen_pids)
+                            and exit_pids == new_pids and not missing_identity
+                            and len(declared) == (1 if mode == 'solo' else 2) and declared <= seen_pids)
+    record['elapsed_seconds'] = round(time.monotonic() - begin, 6)
+    return record
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--role', choices=['probe', 'authority', 'worker'], default='probe')
+    modes = ['solo', 'no_window', 'nested_no_window', 'control', 'matched_without_no_window']
+    p.add_argument('--mode', choices=modes, default='solo')
+    p.add_argument('--cases', nargs='+', choices=modes,
+                   default=['solo', 'no_window', 'nested_no_window', 'control'])
+    p.add_argument('--child-record')
+    p.add_argument('--output', type=Path, default=Path(__file__).resolve().with_name('job-accounting-proof.json'))
+    args = p.parse_args()
+    if args.role != 'probe':
+        return child(args)
+    if args.output.exists():
+        raise SystemExit('Refusing to overwrite existing proof: ' + str(args.output))
+    folder = args.output.parent / ('run-' + DT.datetime.now(DT.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
+    folder.mkdir(parents=False, exist_ok=False)
+    proof = {'schema': 1, 'cpu_only': True, 'utc': DT.datetime.now(DT.timezone.utc).isoformat(),
+             'exact_command': subprocess.list2cmdline([sys.executable, *sys.argv]), 'python_executable': sys.executable,
+             'observer_pid': os.getpid(), 'artifact_directory': str(folder),
+             'probe_source': str(Path(__file__).resolve()),
+             'probe_source_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+             'requested_cases': args.cases,
+             'constraints': ['No native/GPU execution, shell children, ETW, packages, or hardware queries.',
+                             'Authority uses Popen CREATE_SUSPENDED then job assignment then NtResumeProcess.',
+                             'Production-flags worker uses direct CreateProcessW with CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT.',
+                             'Worker handle list omitted, bInheritHandles=False, empty initialized attribute list; no explicit environment block.',
+                             'Control worker flags are exactly 0, starts unsuspended; authority launch unchanged.',
+                             'matched_without_no_window differs from no_window only by removing CREATE_NO_WINDOW; outer job only.',
+                             'Worker uses explicit Python application name and no STARTF_USESTDHANDLES or production pipes/extra inherited handles.',
+                             'Paired no_window and nested_no_window differ only by inner kill-on-close job assignment before ResumeThread.',
+                             'Authority cwd is fresh artifact folder and env is inherited copy; production clean_env filtering is not replicated.',
+                             'Job notifications are not guaranteed; missing events/identities fail reconciliation. No historical-process identity inference.',
+                             'Additional members are evidence only; no acceptance cap/gate is reclassified.'],
+             'cases': []}
+    for mode in args.cases:
+        result = run_case(mode, folder)
+        proof['cases'].append(result)
+        save(folder / (mode + '-result.json'), result)
+        if not result.get('cleanup', {}).get('active_zero') or not result.get('cleanup', {}).get('authority_reaped'):
+            break
+    proof['passed'] = len(proof['cases']) == len(args.cases) and all(c['reconciled'] for c in proof['cases'])
+    save(args.output, proof)
+    print(json.dumps({'proof': str(args.output), 'passed': proof['passed'],
+                      'cases': [{'case': c['case'], 'reconciled': c['reconciled'], 'aggregate': c.get('final_accounting'),
+                                 'new_pids': c['reconciliation']['unique_NEW_PROCESS_pids'],
+                                 'additional_pids': c['reconciliation']['additional_observed_pids'],
+                                 'errors': len(c['errors'])} for c in proof['cases']]}, separators=(',', ':')))
+    return 0 if proof['passed'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

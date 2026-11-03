@@ -1,0 +1,1 @@
+{"utc":"2026-10-22T18:46:44.630231+00:00","command":["cmd.exe","/d","/c","build_develop.bat -DSS_BACKEND=vulkan -DSS_BUILD_GUI=OFF -DSS_ENABLE_PATENTED=OFF"],"exit_code":1,"elapsed_s":0.025937500002328306}

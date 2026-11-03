@@ -1,0 +1,1 @@
+{"utc":"2026-10-23T13:14:12.741319+00:00","state":"C0","action":"invocation_start","label":"initial-static","spec":"<HOST_PATH>","spec_sha256":"fb1e2469ee812393650423192ee08b634aa7197c61e51ff1cc5fe76faaf6132e","command":["python","<HOST_PATH>"],"environment":{},"preparation_repairs_used":1,"substantive_repairs_used":0,"budgets_reset":false}

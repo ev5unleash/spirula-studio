@@ -1,0 +1,8 @@
+$ErrorActionPreference = 'Stop'
+$gpu = & nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits
+if ($LASTEXITCODE -ne 0) { throw 'GPU inventory failed' }
+$apps = & nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory,gpu_uuid --format=csv,noheader,nounits
+if ($LASTEXITCODE -ne 0) { throw 'GPU process inventory failed' }
+$native = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(spirula|g1_native_proof|msloss_parity|pixel_format_parity|raster_bwd_parity)\.exe$' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine)
+$disks = @(Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DeviceID -in @('C:', 'Y:') } | Select-Object DeviceID,FreeSpace,Size)
+[pscustomobject]@{ utc = [DateTime]::UtcNow.ToString('o'); gpu = @($gpu); compute_processes = @($apps); native_processes = $native; disks = $disks } | ConvertTo-Json -Depth 5

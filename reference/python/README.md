@@ -8,6 +8,7 @@ behaviour that has not been ported, and tools you run by hand.
 |---|---|
 | [eval_lpips.py](eval_lpips.py) | Adds LPIPS to a run's `metrics.json`. `spirula train --save-eval-images 1` writes `eval-gt-*.png` / `eval-render-*.png` pairs and scores everything except LPIPS natively; this reads those PNGs and fills in `lpips_alex`, `lpips_vgg` and their `cc_` variants. Needs only torch + torchmetrics + pillow — the colour correction is reproduced in the file, so `fused_bilagrid` is not required. |
 | [equirect_ba_periodicity.ipynb](equirect_ba_periodicity.ipynb) | Demonstrates periodic equirectangular BA residuals, runs the native CPU/Vulkan seam regression, and provides a CLI harness for a real COLMAP sparse model. |
+| [quality_gate.py](quality_gate.py) | Scores a candidate training arm against native repeats from their `metrics.json` files under the preregistered rule of [the camera-parallel gate](../../docs/notes/multi-gpu-training-camera-parallel-gate.md): six metrics, aggregate tolerance with a floor, per-view regression fraction, worst-view floor. Exit 0 pass, 1 fail. Standard library only. |
 
 ## Why LPIPS is not native
 

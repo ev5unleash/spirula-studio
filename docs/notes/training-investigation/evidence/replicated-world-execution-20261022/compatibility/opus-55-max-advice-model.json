@@ -1,0 +1,1 @@
+{"provider":"anthropic","model":"claude-opus-5-5","requestControls":{"messageIndex":1,"tools":{"declared":[],"deferred":[],"active":[]},"effort":{"topLevel":"max","tail":"max"}}}

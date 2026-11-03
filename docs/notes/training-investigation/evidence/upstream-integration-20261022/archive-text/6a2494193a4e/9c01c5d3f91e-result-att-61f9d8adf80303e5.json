@@ -1,0 +1,1 @@
+{"schema_version":2,"job_id":"job-33d72ef07652a6f3","attempt_id":"att-61f9d8adf80303e5","phase":"sfm","outcome":"failed","exit_code":2,"message":"unknown option --definitely-invalid","partial":false,"metric":true,"registered":0,"images":0,"points":0,"models":0,"mean_reprojection":0,"median_reprojection":0,"sparse_path":"","outputs":[]}

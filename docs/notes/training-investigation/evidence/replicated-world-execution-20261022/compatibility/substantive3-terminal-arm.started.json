@@ -1,0 +1,1 @@
+{"utc":"2026-10-23T14:57:44.349979+00:00","state":"W7-substantive3","action":"invocation_start","label":"substantive3-terminal-arm","spec":"<HOST_PATH>","spec_sha256":"7210832a2ab8a617958702a207e3b69d3b0f7d7d40f2f337016fcf983ff36489","command":["<HOST_PATH>","source-run-arm-check"],"environment":{},"preparation_repairs_used":4,"substantive_repairs_used":3,"budgets_reset":false}

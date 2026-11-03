@@ -1,0 +1,1 @@
+{"utc":"2026-10-23T13:55:28.948193+00:00","state":"W7","action":"invocation_start","label":"terminal-native-arm","spec":"<HOST_PATH>","spec_sha256":"3fb273411460cbefb4e90002a4dbbc26960db2532abf77d46c60d86b63ca004c","command":["<HOST_PATH>","source-run-arm-check"],"environment":{},"preparation_repairs_used":3,"substantive_repairs_used":2,"budgets_reset":false}

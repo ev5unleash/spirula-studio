@@ -1,0 +1,107 @@
+import csv
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+base = Path(__file__).resolve().parent
+root = Path('<HOST_PATH>')
+stem = 'd4-world-causal'
+contract_path = base / f'{stem}-contract.json'
+contract = json.loads(contract_path.read_text(encoding='utf-8'))
+expected = contract['extraDiagnosticSources']
+expected_devices = {'GPU-<IDENTITY>',
+                    'GPU-<IDENTITY>'}
+if set(expected) != {'src/app/ImageStripExecutor.cpp',
+                     'src/backend/vulkan/kernels/PerPixelLoss.cpp'}:
+    raise SystemExit('unexpected diagnostic source set')
+
+def check_sources(phase):
+    actual = {}
+    for name in expected:
+        data = (root / name).read_bytes()
+        actual[name] = {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+    report = {'diagnostic_only': True, 'ineligible_for_acceptance': True,
+              'phase': phase, 'matched': actual == expected,
+              'actual': actual, 'expected': expected}
+    with (base / f'{stem}-{phase}-source-check.json').open('x', encoding='utf-8') as handle:
+        json.dump(report, handle, indent=2)
+        handle.write('\n')
+    if actual != expected:
+        raise RuntimeError('diagnostic source mismatch')
+
+def read_caps():
+    command = ['nvidia-smi', '--query-gpu=uuid,power.limit',
+               '--format=csv,noheader,nounits']
+    text = subprocess.check_output(command, text=True, timeout=30)
+    values = {row[0].strip(): float(row[1]) for row in csv.reader(text.splitlines())}
+    if set(values) != expected_devices or any(value != 130.0 for value in values.values()):
+        raise RuntimeError('both existing 130W caps must remain unchanged: ' + repr(values))
+    return {'utc': datetime.now(timezone.utc).isoformat(), 'values_w': values,
+            'command': command, 'read_only': True}
+
+check_sources('before')
+fields = ['timestamp', 'uuid', 'pstate', 'clocks.current.sm', 'clocks.current.memory',
+          'power.draw', 'power.limit', 'temperature.gpu', 'fan.speed',
+          'utilization.gpu', 'utilization.memory', 'memory.total', 'memory.used',
+          'clocks_event_reasons.active', 'pcie.link.gen.current', 'pcie.link.width.current']
+command = ['nvidia-smi', '--query-gpu=' + ','.join(fields),
+           '--format=csv,noheader,nounits', '--loop-ms=100']
+csv_path = base / f'{stem}-samples.csv'
+err_path = base / f'{stem}-sampler.stderr.log'
+meta_path = base / f'{stem}-sampler.json'
+if meta_path.exists():
+    raise RuntimeError('refusing to overwrite sampler metadata')
+meta = {'diagnostic_only': True, 'ineligible_for_acceptance': True,
+        'fields': fields, 'command': command, 'read_only': True,
+        'utc_start': datetime.now(timezone.utc).isoformat(),
+        'local_utc_offset_seconds': datetime.now().astimezone().utcoffset().total_seconds(),
+        'caps_before': read_caps(),
+        'contract_sha256': hashlib.sha256(contract_path.read_bytes()).hexdigest()}
+with csv_path.open('xb') as out, err_path.open('xb') as err:
+    sampler = subprocess.Popen(command, stdout=out, stderr=err)
+    meta['pid'] = sampler.pid
+    try:
+        result = subprocess.run([sys.executable, str(base / 'execute_world_campaign.py'),
+                                 str(base / f'{stem}-manifest.json'),
+                                 f'{stem}-build'], cwd=base)
+        meta['campaign_exit_code'] = result.returncode
+    finally:
+        meta['exit_before_stop'] = sampler.poll()
+        if meta['exit_before_stop'] is None:
+            sampler.terminate()
+            meta['owned_sampler_stop_requested'] = True
+        try:
+            meta['sampler_exit_code'] = sampler.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            sampler.kill()
+            meta['owned_sampler_kill_requested'] = True
+            meta['sampler_exit_code'] = sampler.wait(timeout=10)
+        meta['utc_end'] = datetime.now(timezone.utc).isoformat()
+        try:
+            meta['caps_after'] = read_caps()
+        except Exception as exc:
+            meta['caps_after_error'] = str(exc)
+        with meta_path.open('x', encoding='utf-8') as handle:
+            json.dump(meta, handle, indent=2)
+            handle.write('\n')
+check_sources('after')
+records = 0
+observed_devices = set()
+with csv_path.open(encoding='utf-8') as handle:
+    for row in csv.reader(handle):
+        if len(row) != len(fields):
+            raise RuntimeError('incomplete sampler CSV record')
+        values = dict(zip(fields, (value.strip() for value in row)))
+        if float(values['power.limit']) != 130.0:
+            raise RuntimeError('sampled cap changed: ' + repr(values))
+        observed_devices.add(values['uuid'])
+        records += 1
+print(json.dumps({'diagnostic_only': True, 'records': records, 'metadata': str(meta_path),
+                  'samples': str(csv_path), 'campaign_exit_code': meta.get('campaign_exit_code'),
+                  'sampler_stopped': True, 'all_sampled_power_limits_w': 130}, indent=2))
+if (meta.get('campaign_exit_code') != 0 or records == 0 or observed_devices != expected_devices
+        or meta['exit_before_stop'] is not None or 'caps_after_error' in meta):
+    raise SystemExit('causal diagnostic incomplete; no acceptance or performance claim')

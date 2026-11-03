@@ -1,0 +1,1 @@
+{"label":"initial-c3-resources","state":"C3","command":["<HOST_PATH>","-NoProfile","-ExecutionPolicy","Bypass","-File","<HOST_PATH>"],"timeout_seconds":120,"log_cap_bytes":8388608,"preparation_repairs_used":4,"substantive_repairs_used":3}

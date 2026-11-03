@@ -1,0 +1,259 @@
+"""CPU-only owner-approved reassessment. Never launches native/GPU processes.
+Original receipts remain failed and untouched. Output is exclusive-create.
+"""
+from pathlib import Path
+import copy
+import hashlib
+import importlib.util
+import json
+import sys
+import zipfile
+from datetime import datetime, timezone
+import owned_job
+
+BASE = Path(__file__).resolve().parent
+R3 = BASE.with_name('replicated-world-h100-20261029-r3')
+LABEL = 'h100-r3-h1-numerical1280'
+AUTH_ID = {'bytes': 1611, 'sha256': 'e2699c07c6df4381f25650f3264b0c863388aca9202cbc9325bab10d157c93fd'}
+AUTHORITY = 'owner-approved post-run evidence reassessment,not original frozen contract'
+SOLE_ERROR = 'native evidence: RuntimeError("Owned member admission failed: [\'unrecognized descendant identity: 15852\']")'
+RAW = {'completed_updates': 3, 'checkpoints': 0, 'cpu_proofs': 1, 'references': 2,
+       'native_processes': 4, 'worker_children': 2, 'os_helper_children': 0,
+       'other_native_children': 1, 'unknown_processes': 1,
+       'reference_attempts': 2, 'references_completion_unknown': 0}
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+
+def identity(path):
+    h = hashlib.sha256()
+    size = 0
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+            size += len(block)
+    return {'bytes': size, 'sha256': h.hexdigest()}
+
+def import_original():
+    # This driver has no import-time I/O. Force its observer import to the original,
+    # not the amended local module; only process_admission is substituted explicitly.
+    spec = importlib.util.spec_from_file_location('r3_original_owned_job', R3 / 'owned_job.py')
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+    previous = sys.modules.get('owned_job')
+    sys.modules['owned_job'] = observer
+    try:
+        spec = importlib.util.spec_from_file_location('r3_original_validator', R3 / 'h100_driver.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        if previous is None:
+            del sys.modules['owned_job']
+        else:
+            sys.modules['owned_job'] = previous
+    return module
+
+def sole_error_gate(original):
+    require(original.get('passed') is False and original.get('exit_code') == 0,
+            'Original result must remain failed with clean native exit')
+    require(original.get('errors') == [SOLE_ERROR], 'Additional/unknown original error; cannot supplement')
+    admission = original.get('process_admission', {})
+    require(admission.get('accepted') is False and admission.get('errors') ==
+            ['unrecognized descendant identity: 15852'], 'Original failure is not solely helper grammar')
+    require(admission.get('unknown_processes') == 1 and admission.get('os_helper_children') == 0 and
+            admission.get('worker_children') == 1 and admission.get('other_native_children') == 0,
+            'Unexpected original process classification')
+    require([p.get('pid') for p in admission.get('unknown_process_records', [])] == [15852],
+            'Original unknown process is not the recorded helper')
+
+def packet_gate(packet):
+    require(packet.get('passed') is False and packet.get('phase') == 'H1' and
+            packet.get('arms') == [LABEL] and packet.get('errors') ==
+            ["RuntimeError('Failed arm: " + LABEL + "')"], 'Additional/unknown packet error')
+    require(packet['retained_seconds_after_last_native_outcome'] >= 60, 'Post-outcome window incomplete')
+    fault = packet['fault_query']
+    require(not fault['events'] and {c['name'] for c in fault['channels']} == {'System', 'Application'} and
+            all(c['query_completed'] is True for c in fault['channels']), 'Fault query incomplete/nonempty')
+    startup, watchdog = packet['watchdog_startup'], packet['watchdog']
+    require(startup['status'] == 'watching' and startup['startup']['ready'] is True,
+            'Original watchdog not ready')
+    require(watchdog['status'] == 'stopped' and not watchdog['failures'] and not watchdog['snapshots'] and
+            watchdog['cleanup_complete'] is True and watchdog['worker_exitcode'] == 0 and
+            watchdog['forced_worker_termination'] is False and watchdog['byte_accounting_complete'] is True,
+            'Watchdog fault/incomplete cleanup')
+    sampler = packet['sampler']
+    require(not sampler['errors'] and sampler['exit_before_owned_stop'] is None and
+            sampler['reader_complete'] is True, 'Sampler incomplete')
+    require(len(sampler['actual_coverage']) == 2 and all(c['samples'] > 0 and c['gaps_over_200ms'] == 0 and
+            c['max_gap_seconds'] <= .2 for c in sampler['actual_coverage'].values()), 'Sampler coverage gap')
+    for snapshot in (packet['power_after_packet'],):
+        require(len(snapshot['devices']) == 2 and all(float(d['power.limit']) == 100 and
+                float(d['enforced.power.limit']) == 100 for d in snapshot['devices'].values()), 'Power limit changed')
+
+def reassess():
+    files = {}
+    def bind(path, expected=None):
+        path = Path(path).resolve()
+        actual = identity(path)
+        require(expected is None or actual == expected, 'Evidence identity mismatch: ' + str(path))
+        files[str(path)] = actual
+        return path
+    authpath = bind(BASE / 'authorization.json', AUTH_ID)
+    auth = load(authpath)
+    require(auth['schema'] == 'h100_r4_authorization_v1' and auth['scope'] ==
+            'supplemental_r3_admission_then_finite_h1_conditional_h2_h3' and
+            auth['post_run_acceptance_amendment'] is True and auth['preserve_failed_original_receipts'] is True and
+            auth['caps_unchanged'] is True and auth['no_retries'] is True and
+            auth['no_numerical_route_map_h1_cpu_replay'] is True, 'Missing owner amendment')
+    require(auth['helper_commands'] == ['conhost.exe 0x4', 'conhost.exe 0xffffffff -ForceV1'], 'Unapproved helper grammar')
+    require(auth['caps'] == {'updates':329,'checkpoints':10,'cpu_config_proofs':13,'references':2}, 'Caps changed')
+    require(Path(auth['supplemental_admission_path']) == BASE / 'supplemental_admission.json', 'Wrong receipt destination')
+    bind(auth['plan_path'], auth['plan_identity'])
+    smoke = load(bind(BASE / 'supplemental-cpu-smoke.json'))
+    require(smoke.get('passed') is True and smoke.get('schema') == 'h100_r4_supplemental_cpu_smoke_v1' and
+            smoke['observer_identity'] == identity(BASE / 'owned_job.py') and
+            all(case['passed'] is True for case in smoke['cases']) and len(smoke['cases']) >= 19 and
+            smoke['new_processes_launched'] == smoke['new_gpu_queries'] == smoke['new_references'] == 0,
+            'CPU regression evidence missing or stale')
+    bind(smoke['recorded_modern_result'], smoke['recorded_modern_identity'])
+    bind(smoke['recorded_legacy_result'], smoke['recorded_legacy_identity'])
+    sealpath = bind(R3 / 'manifest.seal.json')
+    manifestpath = bind(R3 / 'manifest.frozen.json', load(sealpath)['identity'])
+    manifest = load(manifestpath)
+    bind(R3 / 'h100_driver.py', manifest['driver_identity'])
+    bind(R3 / 'owned_job.py', manifest['observer_identity'])
+    bind(manifest['authorization_path'], manifest['authorization_identity'])
+    bind(manifest['binding_input_path'], manifest['binding_input_identity'])
+    bind(manifest['provenance_path'], manifest['provenance_identity'])
+    bind(R3 / 'h0-watchdog-admission.json', manifest['watchdog_admission_identity'])
+    bind(manifest['watchdog_file'], manifest['watchdog_identity'])
+    for path, expected in manifest['spec_identities'].items():
+        bind(path, expected)
+    archive = bind(R3 / 'r3-exercised-source-provenance.zip')
+    archived = {}
+    with zipfile.ZipFile(archive) as z:
+        for name in ('h100_driver.py', 'owned_job.py', 'authorization.json', 'binding.candidate.json', 'provenance.json', 'check_watchdog_admission.py'):
+            data = z.read(name)
+            actual = {'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+            expected = manifest['binding']['identities'].get(str(R3 / name))
+            if name != 'check_watchdog_admission.py':
+                expected = identity(R3 / name)
+            require(expected == actual, 'Archived frozen source differs: ' + name)
+            archived[name] = actual
+    original_validator = import_original()
+    provenance = original_validator.verify_provenance(manifest)
+    original_validator.closure_baseline()
+    for path, expected in provenance['files'].items():
+        bind(path, expected)
+    require(identity(BASE / 'provenance.json') == manifest['provenance_identity'], 'r4 inherited provenance differs')
+    bind(BASE / 'provenance.json')
+    closepath = bind(R3 / 'close.json', auth['prior_closure_identity'])
+    closure = load(closepath)
+    require(closure['status'] == 'FAILED_OR_INCONCLUSIVE_STOPPED' and closure['accounting']['observed'] == RAW,
+            'Original failed close/accounting changed')
+    resultpath = bind(R3 / (LABEL + '.result.json'))
+    original = load(resultpath)
+    sole_error_gate(original)
+    packetpath = bind(R3 / 'h100-r3-h1.packet.json')
+    packet_gate(load(packetpath))
+    for name in ('parent-continuation-close.json','h100-r3-h1.gate.json','h100-r3-h1.samples.jsonl',
+                 'h100-r3-h1.samples.jsonl.stderr.log','h100-r3-h1.started.json',LABEL+'.started.json',
+                 'h100-r3-h1-watchdog-capture/capture.jsonl','attempt-ledger.jsonl'):
+        bind(R3 / name)
+    row = next(r for r in manifest['arms'] if r['label'] == LABEL)
+    require(row['mode'] == 'replicated-world-source-numerical-proof' and row['references'] == 2 and
+            row['updates'] == 1 and row['worker_children_max'] == row['os_helper_children_max'] == 1,
+            'Original numerical row changed')
+    stdout = bind(R3 / (LABEL + '.stdout.log')).read_text(encoding='utf-8', errors='replace')
+    stderr = bind(R3 / (LABEL + '.stderr.log')).read_text(encoding='utf-8', errors='replace')
+    bind(Path(row['output']) / 'replicated-world-route.jsonl')
+    receipts = original_validator.receipt_rows(row)
+    derived = copy.deepcopy(original)
+    derived['errors'] = []  # Only after exact sole_error_gate; original is never changed.
+    derived['actual'] = original_validator.actuals(row, receipts, stdout)
+    require(derived['actual']['completed_updates'] == 1 and derived['actual']['references'] == 2 and
+            derived['actual']['reference_attempts'] == 2 and derived['actual']['references_completion_unknown'] == 0,
+            'Incomplete update/reference evidence')
+    require(all(w['wait_result'] == 0 and w['exit_code'] == 0 for w in original['owned_job']['retained_member_waits']) and
+            {w['pid'] for w in original['owned_job']['retained_member_waits']} == {11152,2564,15852},
+            'Retained process handles not all cleanly signaled')
+    old_observer = (R3 / 'owned_job.py').read_text(encoding='utf-8')
+    amended_observer = (BASE / 'owned_job.py').read_text(encoding='utf-8')
+    old_lines, amended_lines = old_observer.splitlines(), amended_observer.splitlines()
+    require(len(old_lines) == len(amended_lines) and
+            [i for i,(a,b) in enumerate(zip(old_lines,amended_lines),1) if a != b] == [426],
+            'Observer changed outside the approved command parser')
+    original_check = copy.deepcopy(derived)
+    try:
+        original_validator.process_admission(manifest, row, original_check, receipts, stderr)
+    except RuntimeError as exc:
+        require(str(exc) == "Owned member admission failed: ['unrecognized descendant identity: 15852']",
+                'Original wrapper fails for an additional/unknown reason')
+        require(original_check['process_admission'] == original['process_admission'],
+                'Original admission cannot be reproduced from intact raw evidence')
+    else:
+        raise RuntimeError('Original frozen parser unexpectedly accepts modern helper')
+    # Complete unchanged process wrapper and native validator, with ONLY amended observer admission.
+    original_validator.admit_members = owned_job.admit_members
+    admission = original_validator.process_admission(manifest, row, derived, receipts, stderr)
+    require(admission['os_helper_children'] == 1 and admission['unknown_processes'] == 0 and
+            admission['other_native_children'] == 0, 'Amended admission did not classify exactly one helper')
+    evidence = original_validator.validate(row, receipts, derived, stdout, stderr)
+    expected_actual = dict(original['actual'], unknown_processes=0, os_helper_children=1)
+    require(derived['actual'] == expected_actual, 'Additional actual accounting discrepancy')
+    packet = load(packetpath)
+    coverage = {uuid: [] for uuid in original_validator.GPU.values()}
+    samplepath = R3 / 'h100-r3-h1.samples.jsonl'
+    for line in samplepath.read_text(encoding='utf-8').splitlines():
+        sample = json.loads(line)
+        values, stamp = sample['values'], sample['anchor']
+        require(set(values) == set(original_validator.FIELDS), 'Malformed raw sampler fields')
+        uuid = values['uuid']
+        if uuid in coverage:
+            require(float(values['power.limit']) == float(values['enforced.power.limit']) == 100,
+                    'Raw sampled power limit drift')
+            coverage[uuid].append(stamp['qpc_after'] / stamp['qpc_frequency'])
+    for uuid, times in coverage.items():
+        summary = packet['sampler']['actual_coverage'][uuid]
+        require(len(times) == summary['samples'] and times[0] == summary['first_qpc_seconds'] and
+                times[-1] == summary['last_qpc_seconds'] and
+                max(b-a for a,b in zip(times,times[1:])) == summary['max_gap_seconds'] and
+                all(0 < b-a <= .2 for a,b in zip(times,times[1:])),
+                'Raw sampler coverage differs from retained summary')
+    effective = dict(RAW, unknown_processes=0, os_helper_children=1)
+    for path in (Path(__file__), BASE / 'owned_job.py', BASE / 'supplemental_cpu_smoke.py'):
+        bind(path)
+    # Detect concurrent evidence changes before publishing immutable decision.
+    for path, expected in files.items():
+        require(identity(path) == expected, 'Evidence changed during reassessment: ' + path)
+    return {'schema':'h100_r4_supplemental_v1','accepted':True,'authority':AUTHORITY,
+            'utc':datetime.now(timezone.utc).isoformat(),'files':files,
+            'original_r3_close_path':str(closepath),'original_r3_close_identity':identity(closepath),
+            'original_r3_result_path':str(resultpath),'original_r3_result_identity':identity(resultpath),
+            'original_r3_passed':False,'original_r3_status':closure['status'],
+            'raw_consumed':RAW,'effective_consumed':effective,
+            'classification_delta':{'unknown_processes':-1,'os_helper_children':1},
+            'historical_r2_excess_identity':'UNKNOWN','historical_r2_reclassified':False,
+            'process_admission':admission,'native_validation':{'accepted':True,
+                'validator_path':str(R3/'h100_driver.py'),'validator_identity':manifest['driver_identity'],'evidence':evidence},
+            'prior_provenance_path':str(R3/'provenance.json'),'archived_frozen_sources':archived,
+            'new_native_launches':0,'new_references':0,'new_updates':0,
+            'original_receipts_rewritten':False,'packet_safety_accepted':True,
+            'original_seal_valid':True,'reference_completions':2,'reference_completion_unknown':0}
+
+def main():
+    destination = BASE / 'supplemental_admission.json'
+    require(not destination.exists(), 'Receipt already exists; no overwrite/retry')
+    receipt = reassess()
+    with destination.open('x', encoding='utf-8') as stream:
+        json.dump(receipt, stream, indent=2)
+        stream.write('\n')
+    print(json.dumps({'accepted':True,'receipt':str(destination),'identity':identity(destination),
+                      'new_native_launches':0,'new_references':0}))
+
+if __name__ == '__main__':
+    main()

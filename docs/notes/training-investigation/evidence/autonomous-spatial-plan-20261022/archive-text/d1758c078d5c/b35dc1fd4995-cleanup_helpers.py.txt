@@ -1,0 +1,23 @@
+import hashlib
+import json
+from pathlib import Path
+import zipfile
+
+root = Path(__file__).resolve().parent
+names = ['consult.py', 'validate_plan.py', 'cleanup_helpers.py']
+archive = root / 'planning-helper-evidence.zip'
+manifest = root / 'planning-helper-cleanup.json'
+assert not archive.exists() and not manifest.exists()
+hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+    for name in names:
+        zf.write(root / name, name)
+with zipfile.ZipFile(archive) as zf:
+    assert zf.testzip() is None
+    assert all(hashlib.sha256(zf.read(name)).hexdigest() == digest for name, digest in hashes.items())
+for name in names:
+    (root / name).unlink()
+assert all(not (root / name).exists() for name in names)
+receipt = {'files': hashes, 'verified_archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(), 'owned_disposable_helpers_removed': True, 'expert_drafts_reviews_receipts_and_plan_validation_preserved': True, 'planning_only': True}
+manifest.write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
+print(json.dumps(receipt, indent=2))

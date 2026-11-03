@@ -1,0 +1,99 @@
+"""CPU-only driver contract checks; never invokes native tools or GPU queries."""
+from __future__ import annotations
+import copy
+import json
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+import h100_driver as d
+
+
+def main():
+    checks = []
+    def check(name, condition):
+        if not condition:
+            raise AssertionError(name)
+        checks.append(name)
+    def refused(name, call):
+        try:
+            call()
+        except (RuntimeError, FileNotFoundError, KeyError):
+            checks.append(name)
+        else:
+            raise AssertionError('Did not refuse: ' + name)
+    rows = d.arms('UNLAUNCHED_NATIVE_EXECUTABLE')
+    check('exact_27_rows', len(rows) == 27)
+    check('exact_phase_gpu_cpu_shape', [(sum(r['phase'] == p and not r['cpu_proof'] for r in rows), sum(r['phase'] == p and r['cpu_proof'] for r in rows)) for p in ('H1','H2','H3')] == [(5,0),(4,5),(6,7)])
+    check('remaining_accounting', [sum(r['updates'] for r in rows), sum(r['cpu_proof'] for r in rows), sum(r['checkpoint_cap'] for r in rows), sum(r['references'] for r in rows)] == [326,12,10,0])
+    check('reference_exhaustion', d.PRIOR_CONSUMED['references'] == d.PRIOR_CONSUMED['reference_attempts'] == d.CAPS['references'] == 2 and all(r['references'] == r['internal_operations']['full_native_forward_backward_references'] == 0 for r in rows if not r['cpu_proof']))
+    check('no_replay_modes', all(r['mode'] in ('replicated-world-finite','image-strip-source-run','resume-config-proof') for r in rows))
+    check('historical_raw_preserved', d.PRIOR_RAW_CONSUMED['unknown_processes'] == 1 and d.PRIOR_RAW_CONSUMED['os_helper_children'] == 0 and d.PRIOR_CONSUMED['unknown_processes'] == 0 and d.PRIOR_CONSUMED['os_helper_children'] == 1 and d.PRIOR_CONSUMED['other_native_children'] == 1)
+    check('all_other_raw_counts_unchanged', all(d.PRIOR_RAW_CONSUMED[k] == d.PRIOR_CONSUMED[k] for k in d.PRIOR_RAW_CONSUMED if k not in ('unknown_processes','os_helper_children')))
+    check('helper_budgets', all(r['os_helper_children_max'] == r['worker_children_max'] in (0,1) for r in rows))
+    check('original_h3_order', [r['label'].split('h3-')[1] for r in rows if r['phase']=='H3' and not r['cpu_proof']] == ['pair1-native','pair1-candidate','pair2-candidate','pair2-native','pair3-native','pair3-candidate'])
+    with patch.object(d, 'identity', return_value={'bytes': 0, 'sha256': 'invalid'}):
+        refused('unauthorized_identity_refused', d.authorization)
+    with patch.object(d, 'load', side_effect=FileNotFoundError('missing supplemental')):
+        refused('missing_supplemental_refused', d.verify_supplemental)
+    with patch.object(d, 'load', return_value={'schema':'h100_r4_supplemental_v1','accepted':False}):
+        refused('false_supplemental_refused', d.verify_supplemental)
+    with patch.object(d, 'verify_authority'), patch.object(d, 'frozen', side_effect=RuntimeError('unsealed')):
+        refused('unfrozen_run_arm_refused', lambda: d.run_arm({'arms':rows}, rows[0]))
+        refused('unfrozen_packet_refused', lambda: d.packet({'arms':rows}, 'H1', rows[:5]))
+    baseline = {'consumed':dict(d.PRIOR_CONSUMED)}
+    with tempfile.TemporaryDirectory(prefix='h100-r4-driver-cpu-') as tmp, patch.object(d,'BASE',Path(tmp)), patch.object(d,'verify_authority'), patch.object(d,'closure_baseline',return_value=baseline):
+        root = Path(tmp)
+        h1 = [r for r in rows if r['phase']=='H1']
+        manifest = {'arms': h1}
+        check('h1_missing_all_not_all_empty_success', d.h1_gate(manifest) is False)
+        for row in h1:
+            (root/(row['label']+'.result.json')).write_text(json.dumps({'passed':True,'native_receipts':[]}), encoding='utf-8')
+            for suffix in ('.stdout.log','.stderr.log'):
+                (root/(row['label']+suffix)).write_text('',encoding='utf-8')
+        with patch.object(d,'validate',return_value={}):
+            check('h1_exact_five_positive_control', d.h1_gate(manifest) is True)
+            for row in h1:
+                p = root/(row['label']+'.result.json')
+                original = p.read_text()
+                p.unlink()
+                check('h1_missing_'+row['case']+'_refused', d.h1_gate(manifest) is False)
+                p.write_text(original,encoding='utf-8')
+            (root/(h1[0]['label']+'.result.json')).write_text(json.dumps({'passed':False,'native_receipts':[]}),encoding='utf-8')
+            check('h1_failed_finite_refused', d.h1_gate(manifest) is False)
+        for p in root.iterdir():
+            p.unlink()
+        check('baseline_seeded_exactly_once', d.totals({'arms':[]})['observed'] == d.PRIOR_CONSUMED)
+        first = rows[0]
+        (root/(first['label']+'.started.json')).write_text('{}',encoding='utf-8')
+        check('missing_result_blocks_accounting', not d.totals({'arms':[first]})['within_caps'])
+        actual = {k:0 for k in (*d.CAPS,*d.PROCESS_COUNTS)}
+        result = {'actual':actual,'actual_accounting_incomplete':False,'process_admission':{'accepted':True}}
+        result_path = root/(first['label']+'.result.json')
+        result_path.write_text(json.dumps(result),encoding='utf-8')
+        check('zero_new_reference_positive_control', d.totals({'arms':[first]})['within_caps'])
+        for field in ('references','reference_attempts','references_completion_unknown'):
+            bad = copy.deepcopy(result)
+            bad['actual'][field] = 1
+            result_path.write_text(json.dumps(bad),encoding='utf-8')
+            check('new_'+field+'_refused', not d.totals({'arms':[first]})['within_caps'])
+        bad = copy.deepcopy(result)
+        bad['actual_accounting_incomplete'] = True
+        result_path.write_text(json.dumps(bad),encoding='utf-8')
+        check('incomplete_owned_cleanup_accounting_refused', not d.totals({'arms':[first]})['within_caps'])
+        bad = copy.deepcopy(result)
+        bad['process_admission']['accepted'] = False
+        result_path.write_text(json.dumps(bad),encoding='utf-8')
+        check('unadmitted_member_refused', not d.totals({'arms':[first]})['within_caps'])
+    contract = d.cpu_validation()
+    receipt = d.load(d.SUPPLEMENTAL)
+    original_load = d.load
+    stale = copy.deepcopy(receipt)
+    dependency = next(iter(stale['files']))
+    stale['files'][dependency] = {'bytes':0,'sha256':'invalid'}
+    with patch.object(d,'load',side_effect=lambda p: stale if Path(p)==d.SUPPLEMENTAL else original_load(p)):
+        refused('stale_supplemental_dependency_refused', d.verify_supplemental)
+    print(json.dumps({'status':'CPU_ONLY_CONTRACT_CHECKS_PASSED','checks':checks,'count':len(checks),'native_gpu_launches':0,'contract':contract},indent=2))
+
+
+if __name__ == '__main__':
+    main()

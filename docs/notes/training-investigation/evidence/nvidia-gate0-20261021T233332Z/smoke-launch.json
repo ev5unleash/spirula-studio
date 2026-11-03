@@ -1,0 +1,1 @@
+{"utc":"2026-10-21T23:39:55.870204+00:00","command":["<HOST_PATH>","completion-block-smoke","--device","uuid:6fd345f7412111720f865c1655e51660","--output","<HOST_PATH>"],"cwd":"<HOST_PATH>","environment_set":{"SS_PPISP_REDUCTION":"staged"},"cuda_path":null,"timeout_s":90}

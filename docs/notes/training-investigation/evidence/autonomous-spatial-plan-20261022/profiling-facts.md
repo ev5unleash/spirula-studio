@@ -1,0 +1,16 @@
+# Confirmed source facts for reciprocal review
+
+Read-only scout ProfilePlanFacts inspected the current worktree, no execution.
+
+- backend/common/Profiler.h:55-67 enables SS_PROFILE by presence at static initialization. SS_PROFILE=0 STILL ENABLES. core/Env.h:21-45 resolves SS_ then deprecated SSPLAT_. Unset both to disable.
+- Profiler.h has no start/stop/reset API; exit wall/copy/wait buckets process-wide. GPU time is not additive wall time.
+- VulkanPipelines.cpp:241-244 brackets dispatch by entry_name; VulkanRuntime.cpp:1242-1271 timestamps only with support; both boundaries BOTTOM_OF_PIPE. Pool exhaustion permits untimed dispatches. VulkanRuntime.cpp:1285-1348 cumulative counts/ns never reset by query-slot recycle; shutdown stderr prints entry/count/gpu_ms/us-per-call. Invalid pairs not accumulated. Must check warnings/coverage.
+- Authority and worker process state separate. Subprocess.cpp:118-142,249-253 inherits parent environment. ImageStripExecutor.cpp:652-656 clears selectors not PROFILE, forwards child stdout/stderr with [image-strip-worker]. Role can be separated by provenance, not table columns. No role-specific profile switch found.
+- Existing image-strip-source-run accepts fixed input, update count, UUID and optional row worker. --completion-blocks requires32 updates:8warm+12+12, drains boundaries and saves cooperatively; DOES NOT reset profiler. g1_native_proof.cpp:5616-5649,5689-5690,5790-5828.
+- Eight-update native+row profiles can identify per-process ENTRY hotspots, not warm-window/per-update/spatial/critical-path costs. Captures include setup/warmup/save/teardown.
+- Minimal instrumentation, ONLY if existing evidence can't decide: completed-update snapshot/difference or scoped deltas in BOTH processes; per-update/phase/role identity for shared entries; record missing timestamps. Common-clock dependency/fork/join boundaries needed for critical path. Do not change ordinary semantics or leave active overhead when unset.
+
+Additional plan constraints needing explicit disposition:
+- Existing plan acceptance ledger: appearance/loss maxabs<=1e-6 AND relRMS<=1e-3; raster maxabs<=1e-4+1e-4*referenceL2 AND relRMS<=5e-4; exact RGB/IDs against two native references, exact-zero controls, native-repeat gates unchanged. Any NEW numerical/quality threshold requires explicit approval BEFORE candidate results; none approved by this planning request. Therefore autonomous plan can deliver correctness/timing-screen outcomes without calling them deployable/full-quality equivalence. Must not turn thresholds into routine later approval pauses: define a truthful finite terminal report.
+- docs/testing.md:263-265 warns SS_BILAGRID_BWD=off is an admitted proof seam, NOT justification to handicap future native timing. Choose the strongest applicable native selector prospectively. If a candidate needs off but auto takes a distinct optimized path, retain admitted-off fidelity reference AND optimized-auto performance control (or justify from actual selector dispatch evidence that they coincide). Current matched raw trials used off.
+- No new profiling run/build/implementation now; this turn delivers a jointly reviewed plan only. Execution later should be autonomous within its stated scope.

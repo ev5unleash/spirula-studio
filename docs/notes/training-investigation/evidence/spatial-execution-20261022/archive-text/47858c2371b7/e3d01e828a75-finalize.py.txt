@@ -1,0 +1,50 @@
+import argparse, datetime, hashlib, json, os, re, shutil, subprocess, zipfile
+from pathlib import Path
+R=Path(__file__).resolve().parent
+W=Path('<HOST_PATH>')
+P=W/'docs/notes/multi-gpu-training-execution-plan.md'
+def sha(p):
+    h=hashlib.sha256()
+    with Path(p).open('rb') as f:
+        for b in iter(lambda:f.read(8*1024*1024),b''):h.update(b)
+    return h.hexdigest()
+def save(name,v): (R/name).write_text(json.dumps(v,indent=2),encoding='utf-8')
+def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+a=argparse.ArgumentParser();a.add_argument('action',choices=['verify','cleanup']);args=a.parse_args()
+if args.action=='verify':
+    pre=json.loads((R/'preflight.json').read_text())
+    inputs={n:sha(v['path'])==v['expected'] for n,v in pre['inputs'].items()}
+    restored={}
+    for line in (R/'profiler-before/SHA256SUMS.txt').read_text().splitlines():
+        expected,relative=line.split('  ',1);restored[relative]=sha(W/relative)==expected
+    assert all(inputs.values()) and all(restored.values()),(inputs,restored)
+    receipts={n:json.loads((R/(n+'-receipt.json')).read_text())['exit_code'] for n in ('profiler-build-initial','profiler-build-repaired','final-restored-build','final-arm-check')}
+    assert receipts=={'profiler-build-initial':1,'profiler-build-repaired':1,'final-restored-build':0,'final-arm-check':0},receipts
+    command=['powershell.exe','-NoProfile','-Command',"Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(spirula|g1_native_proof|raster_bench|fpbo_bench)(<UNC_PATH>)?$' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress"]
+    raw=subprocess.run(command,capture_output=True,text=True,check=True).stdout.strip();processes=json.loads(raw) if raw else []
+    assert not processes,processes
+    free={d:shutil.disk_usage(d+':/').free for d in ('C','Y')};assert free['C']>=10*1024**3,free
+    sizing=json.loads((R/'state-sizing.json').read_text());meta=sizing['metadata']['state.json'];f=sizing['candidate_component_formulas']
+    assert meta['max_num_splats']==meta['cur_num_splats']==1_000_000 and meta['num_sh']==15 and meta['sh_value_bits']==16
+    assert f['actual_source_sh16_world_value_bytes']==56_000_000+2*f['fpbo_padded_sh_cells']+8*f['fpbo_splat_blocks']==148048920
+    assert f['actual_source_world_plus_adam_component_bytes']==f['actual_source_sh16_world_value_bytes']+f['fpbo_nonsh16_sh8_adam_allocated_bytes']
+    text=P.read_text(encoding='utf-8');active=text[text.index('## Current execution —'):]
+    assert not re.search(r'(?i)([A-Z]:[<UNC_PATH>]|<HOST_PATH>|<UNC_PATH>[A-Za-z0-9])',active),'private path in active section'
+    assert '### Execution result — 2026-10-22 spatial portfolio' in active
+    assert 'S2–S6 were bypassed' in active and 'Zero new GPU arms and one repair cycle' in active
+    result={'utc':now(),'graph':['S0_pass','S1_inconclusive','S7_complete'],'conditional_phases':'S2-S6 bypassed; no candidate/performance acceptance','protected_inputs_unchanged':inputs,'source_restored_byte_exact':restored,'exit_receipts':receipts,'remaining_trainer_proof_processes':processes,'free_bytes':free,'new_gpu_training_profile_arms':0,'cpu_sizing_probes':1,'repair_cycles_used':1,'plan_active_section_private_paths':False,'plan_sha256':sha(P),'final_binary_sha256':{n:sha(W/'build_vulkan'/n) for n in ('spirula.exe','g1_native_proof.exe')},'limits':['No new GPU measurements, numerical gates or speedup result.','Failed profiler never compiled; all task-owned instrumentation retired.','No CUDA, full suite, long campaign, commit, push or PR.']}
+    save('final-verification.json',result)
+    ledger=json.loads((R/'phase-ledger.json').read_text());ledger.update(state='complete_inconclusive',completed_utc=now(),final_verification='final-verification.json',owned_pids=[]);save('phase-ledger.json',ledger)
+    save('closeout-index.json',{'plan':str(P),'ledger':'phase-ledger.json','verification':'final-verification.json','preflight':'preflight.json','sizing':'state-sizing.json','architecture':'architecture-feasibility.md','failed_instrumentation':'profiler-retired/profiler-scope-vs-baseline.patch','restore_manifest':'profiler-retired/RESTORED-SHA256SUMS.txt','verdict':'S0 passed; S1 attribution failed build gate after one repair; S2-S6 bypassed; S7 complete. No new GPU speedup evidence.'})
+    print(json.dumps({'source_files_restored':len(restored),'protected_inputs_unchanged':inputs,'free_bytes':free,'receipts':receipts,'new_gpu_arms':0,'state':'complete_inconclusive'},indent=2))
+else:
+    verification=json.loads((R/'final-verification.json').read_text());verification['plan_sha256']=sha(P);verification['final_plan_identity_utc']=now();save('final-verification.json',verification)
+    owned=['execution.py','size_state.py','build.cmd','finalize.py'];assert all((R/n).is_file() for n in owned)
+    identities={n:sha(R/n) for n in owned};archive=R/'disposable-helper-evidence.zip';assert not archive.exists()
+    with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
+        for n in owned:z.write(R/n,n)
+    with zipfile.ZipFile(archive) as z:
+        assert all(hashlib.sha256(z.read(n)).hexdigest()==v for n,v in identities.items())
+    for n in owned:(R/n).unlink()
+    save('cleanup.json',{'utc':now(),'archive':archive.name,'archive_sha256':sha(archive),'files':identities,'removed_owned_helpers':True,'retained_all_failed_patch_source_logs_receipts_and_input_evidence':True,'removed_worktrees_or_foreign_resources':False})
+    print('Archived and removed four owned helper entrypoints; evidence and existing worktree retained.')

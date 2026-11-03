@@ -1,0 +1,10 @@
+$ErrorActionPreference = 'Stop'
+$start = [DateTimeOffset]::Parse('2026-10-24T14:12:35Z').LocalDateTime
+$end = [DateTimeOffset]::Parse('2026-10-24T14:18:00Z').LocalDateTime
+$events = @(Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$start;EndTime=$end} -ErrorAction SilentlyContinue)
+[ordered]@{
+    utc = [DateTimeOffset]::UtcNow.ToString('o')
+    read_only = $true
+    interval_utc = @('2026-10-24T14:12:35Z','2026-10-24T14:18:00Z')
+    events = @($events | Select-Object TimeCreated,ProviderName,Id,LevelDisplayName,RecordId,Message,@{Name='xml';Expression={$_.ToXml()}})
+} | ConvertTo-Json -Depth 5

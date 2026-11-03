@@ -1,0 +1,91 @@
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import zipfile
+
+from run_native import BASE, HERE, ROOT, WORK, identity, record, snapshot, utc
+
+bound = json.loads((HERE / 'substantive2-build.bound.json').read_text())
+native_mismatches = [name for name, expected in bound['native_source_files'].items()
+                     if identity(WORK / name) != expected]
+binary_mismatches = [name for name, expected in bound['binaries'].items()
+                     if identity(WORK / 'build_vulkan' / name) != expected]
+documentation_differences = [name for name in native_mismatches if name == 'src/backend/vulkan/README.md']
+native_code_mismatches = [name for name in native_mismatches if name not in documentation_differences]
+assert not native_code_mismatches and not binary_mismatches, (native_code_mismatches, binary_mismatches)
+protected = json.loads((ROOT / 'protected-source.json').read_text())['identities']
+assert all(identity(Path(name)) == expected for name, expected in protected.items())
+source = snapshot(HERE / 'terminal-source.json')
+changed = [name for name, expected in BASE['files'].items() if source['files'][name] != expected]
+archived = json.loads((HERE / 'terminal-c2a-preparation' / 'archive.json').read_text())
+assert set(changed) == set(archived['changed_paths']), changed
+index = Path(subprocess.check_output(['git', 'rev-parse', '--git-path', 'index'], cwd=WORK, text=True).strip())
+if not index.is_absolute():
+    index = WORK / index
+static = json.loads((HERE / 'initial-static-checks.json').read_text())
+assert identity(index) == static['real_index_before'], 'Pre-existing real index changed'
+head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=WORK, text=True).strip()
+assert head == BASE['head'], 'HEAD changed'
+resources = json.loads((HERE / 'terminal-resources.stdout.log').read_text(encoding='utf-8-sig'))
+assert not resources['native_processes'], resources['native_processes']
+assert json.loads((HERE / 'terminal-native-arm.json').read_text())['exit_code'] == 0
+assert json.loads((HERE / 'terminal-native-arm.json').read_text())['protected_source_unchanged'] is True
+output_root = Path('<HOST_PATH>')
+assert not output_root.exists(), 'Unexpected output root; preserve and inspect'
+with zipfile.ZipFile(HERE / 'terminal-source-and-notes.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+    for name in changed:
+        archive.write(WORK / name, name)
+with (HERE / 'terminal-worktree.patch').open('wb') as stream:
+    subprocess.run(['git', 'diff', '--binary', 'HEAD'], cwd=WORK, stdout=stream, check=True)
+helpers = [HERE / name for name in [
+    'snapshot.py', 'static_checks.py', 'run_native.py', 'resources.ps1',
+    'execute_manifest.py', 'bind_build.py', 'archive_repair.py',
+    'make_repair_manifest.py', 'finalize_closeout.py']]
+cache = HERE / '__pycache__'
+cache_files = list(cache.glob('*.pyc')) if cache.exists() else []
+helper_archive = HERE / 'compatibility-helper-evidence.zip'
+with zipfile.ZipFile(helper_archive, 'x', zipfile.ZIP_DEFLATED) as archive:
+    for path in helpers + cache_files:
+        archive.write(path, str(path.relative_to(HERE)))
+helper_identities = {str(path.relative_to(HERE)): identity(path) for path in helpers + cache_files}
+with zipfile.ZipFile(helper_archive) as archive:
+    assert set(archive.namelist()) == set(helper_identities)
+    assert archive.testzip() is None
+for path in helpers + cache_files:
+    path.unlink()
+if cache.exists():
+    cache.rmdir()
+result = {
+    'utc': utc(), 'state': 'W7', 'disposition': 'preparation-budget-exhausted/incomplete',
+    'head': head, 'baseline': str(HERE / 'baseline.json'),
+    'native_build_binding': str(HERE / 'substantive2-build.bound.json'),
+    'native_compiled_code_matches_build': True, 'binaries_match_build': True,
+    'build_binding_documentation_differences': documentation_differences,
+    'documentation_dependency_closure': 'Only backend README closeout prose differs; no compiled/codegen input or operator test changed.',
+    'protected_source_unchanged': True, 'real_index_unchanged': True,
+    'known_baseline_paths_preserved_outside_declared_changes': True,
+    'changed_source_paths': changed,
+    'retained_source': 'unchanged diagnostic compatibility implementation; integrated worker support UNQUALIFIED',
+    'C1': 'all six frozen native operator commands passed on both devices',
+    'C2A': 'initial invocation failed before fixture/session setup: missing output parent directory',
+    'C2B_C3_W0_W1_W6': 'unlaunched/bypassed, not passed',
+    'preparation_repairs_used': 3, 'preparation_repairs_remaining': 0,
+    'substantive_repairs_used': 2, 'substantive_repairs_remaining': 0,
+    'W1_W6_qualification_invocations': 0, 'profile_arms': 0, 'timing_arms': 0,
+    'C2_training_updates': 0, 'C2_checkpoint_publications': 0,
+    'output_root_created': False, 'owned_native_jobs_remaining': 0,
+    'native_default_smoke': str(HERE / 'terminal-native-arm.json'),
+    'terminal_resources': str(HERE / 'terminal-resources.json'),
+    'failed_source_and_binary_archive': str(HERE / 'terminal-c2a-preparation'),
+    'helper_archive': {'path': str(helper_archive), **identity(helper_archive)},
+    'removed_owned_helpers': helper_identities,
+    'cleanup_limits': 'existing worktree/build/corpus retained; no containers, clones, credentials or bulk output were created',
+    'quality_or_speed_claim': False,
+    'next_prerequisite': 'explicitly authorize a bounded preparation repair and replacement C2A invocation; preserve fixed manifest and exhausted semantic budget',
+}
+(HERE / 'closeout.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+record({'state': 'W7', 'action': 'terminal_closeout', 'receipt': str(HERE / 'closeout.json'),
+        'disposition': result['disposition'], 'budgets_reset': False,
+        'preparation_repairs_used': 3, 'substantive_repairs_used': 2})
+print(json.dumps(result, indent=2))

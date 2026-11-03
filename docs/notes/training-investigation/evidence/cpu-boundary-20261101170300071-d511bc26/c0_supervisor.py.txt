@@ -1,0 +1,3350 @@
+"""Controlled-subtree CPU readiness source; runtime remains hard-refused.
+Current-role capture is a separate read-only operation, never launch admission.
+Historical modules are read-only dependencies; no work is started on import.
+"""
+import argparse
+import ctypes
+from contextlib import contextmanager
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import threading
+
+SOURCE_ROOT = Path(__file__).resolve().parent
+ROOT = SOURCE_ROOT
+AUTHORITY = SOURCE_ROOT
+OLD = Path('<HOST_PATH>')
+HELPER = Path('<HOST_PATH>')
+SAMPLER = OLD / 'cpu-observer-r2-20261030.py'
+CASES = ['normal_blocking_ready', 'real_parser_failure', 'early_observer_exit',
+         'stale_gap_read_error', 'missing_sample', 'descendant', 'low_space',
+         'real_writer_overflow', 'publication_worker_shutdown', 'observer_shutdown_seal']
+PROBES = ['guard_owner_loss', 'guard_supervisor_exit', 'guard_supervisor_hang']
+PROBE_ROLES = {'guard_owner_loss': ('lossowner', 'lossworker'),
+               'guard_supervisor_exit': ('probetarget',),
+               'guard_supervisor_hang': ('probetarget',)}
+ROLES = ('observer', 'worker', 'leaf', 'lossowner', 'lossworker', 'probetarget')
+PROBE_EXIT = 31
+PROBE_HANG_EXIT = 0xE111
+
+
+def role_graph():
+    no_worker = {'early_observer_exit', 'stale_gap_read_error', 'missing_sample', 'low_space'}
+    original = [(case, ['observer'] + ([] if case in no_worker else ['worker'])
+                 + (['leaf'] if case == 'descendant' else [])) for case in CASES]
+    return [('batch', ['supervisor'])] + original + [(case, PROBE_ROLES[case]) for case in PROBES]
+
+
+LIMITS = {'batch_s': 240, 'work_s': 180, 'cleanup_s': 60, 'bytes': 16 * 1024**2,
+          'case_s':8, 'sample_s': 0.2, 'fresh_s': 1.0, 'ready_s': 2.0, 'seal_s': 2.0,
+          'min_free': 36 * 1024**3, 'min_ram': 8 * 1024**3}
+JOB_MEMORY_BYTES = 1024 ** 3
+JOURNAL_STATES = ('PENDING', 'JOB_READY', 'CREATED', 'RESUME_INTENT',
+                  'RUNNING', 'TERMINAL_PREPARED', 'CLOSED_OBSERVED')
+JOURNAL_RECORD_BYTES = 32768
+MAX_HASH_INPUT_BYTES = 256 * 1024 ** 2
+# DETACHED_PROCESS avoids implicit console attachment/allocation; unlike the
+# retired NO_WINDOW profile it does not rely on an invisible console helper.
+# Exact interpreter/stdio/profile still require the complete current CPU matrix.
+CREATE_FLAGS = 0x0008040C
+PYTHON_FLAGS = ["-I","-S","-B"]
+WORK_END = CLOSE_END = None
+# Main alone may publish a hash-bound source-conformance receipt after review.
+# A missing gate or mismatched frozen source refuses every owned creation.
+SOURCE_GATES = ('authority', 'topology_custody', 'journal_replay',
+                'accounting', 'compound_faults', 'return_finalization',
+                'physical_fit', 'matrix_regression_source', 'current_role', 'archive')
+CASE_END = None
+MAX_SAMPLES = 48
+SAMPLE_BYTES = 1344   # compact sample worst case 1205 + 64 allowance (witness)
+MAX_MEMBERS = 22  # S + original 17 roles + exactly four preregistered probe roles
+IMAGE_UNITS = 255      # fixed QueryFullProcessImageNameW destination minus NUL
+COMMAND_UNITS = 512    # fixed command payload; header+1024 bytes = 1040
+COMMAND_CAPACITY = 1040
+# Prospective capacities; prove_failure_envelopes must pass before any admission.
+ROLE_RAW_BYTES = {1: 16384, 2: 24576}  # compound faults plus whole retained member evidence
+OUTER_RAW_BYTES = 262144               # 22 identities, bounded census and full failures
+FAILURE_BYTES = 8192                   # whole compound identity/host/close evidence
+CENSUS_FAILURE_BYTES = 20480           # rejected bounded census observation
+RETURN_WITNESS_BYTES = 32768           # whole failures in both evidence references
+CASE_SEAL_BYTES = 131072               # cumulative whole failed-reference records
+CENSUS_RAW_FAULTS = 4 + 9 * 5          # snapshot 2 + tree 1 + 9 per identity row + unexpected 1
+CENSUS_OWNERSHIP_FAULTS = 12           # <= 2 per non-parent row (4) + post-acquisition exception <= 4
+
+# STRUCTURED FAILURE PROTOCOL. Evidence never contains formatted exception text.
+# An acquired failure is [operation id, exception class id, reason id, status].
+# Operation ids index OPS; class ids index EXC; reason ids index the literal
+# raise messages of the hash-bound sources (reason_registry). reason -1 means
+# the exception carried no detail; -2 means a detail existed that this protocol
+# does not acquire, so the evidence record is explicitly detail-incomplete.
+# All four values are integers with at most 11 JSON bytes each.
+OPS = ('none', 'unstructured_legacy', 'ambient_query', 'job_create', 'job_limits',
+       'port_create', 'port_associate', 'open_full', 'open_limited', 'image_query',
+       'parent_query', 'command_sizing', 'command_query', 'command_payload',
+       'times_query', 'membership_query', 'image_file', 'identity_incomplete',
+       'member_bound', 'packet_reservation', 'packet_dequeue', 'packet_key',
+       'packet_duplicate_new', 'packet_duplicate_exit', 'packet_message',
+       'snapshot_reservation', 'snapshot_accounting', 'snapshot_membership',
+       'observer_thread', 'attach_identity', 'attach_resume', 'terminate_lock',
+       'terminate', 'finish_accounting', 'finish_body', 'finish_terminate',
+       'capture_join', 'final_accounting', 'member_wait', 'member_exit_code',
+       'member_close', 'port_close', 'job_close', 'reconciliation',
+       'control_lock', 'fault_capacity', 'late_closure', 'wait_unattempted',
+       'census_tree', 'census_ownership', 'host_disk', 'host_memory',
+       'host_private_open', 'host_private_query', 'role_main', 'batch_main',
+       'case_body', 'case_worker_cleanup', 'case_observer_stop', 'case_observer_cleanup',
+       'parent_work', 'parent_closure', 'parent_controller', 'parent_termination',
+       'parent_publication', 'parent_join', 'parent_run', 'witness_publication',
+       'parent_retained_wait', 'parent_process_close', 'case_seal', 'batch_seal',
+       'identity_exception', 'identity_close', 'host_private_close',
+       'census_snapshot', 'census_snapshot_close', 'census_post_acquisition',
+       'mutex_release', 'mutex_close', 'nul_close', 'stream_close',
+       'census_exception', 'host_exception', 'process_handle_close',
+       'secondary_evidence_unretained', 'publish_identity')
+EXC = ('UNLISTED', 'OSError', 'FileNotFoundError', 'FileExistsError',
+       'PermissionError', 'TimeoutError', 'InterruptedError', 'IsADirectoryError',
+       'NotADirectoryError', 'BlockingIOError', 'RuntimeError', 'OverflowError',
+       'RecursionError', 'KeyError', 'IndexError', 'ValueError', 'JSONDecodeError',
+       'UnicodeError', 'UnicodeDecodeError', 'UnicodeEncodeError', 'TypeError',
+       'AttributeError', 'ZeroDivisionError', 'MemoryError', 'SystemExit',
+       'KeyboardInterrupt', 'StopIteration', 'AssertionError', 'NotImplementedError',
+       'ImportError', 'ModuleNotFoundError', 'NameError', 'LookupError',
+       'ArithmeticError', 'EOFError', 'BufferError', 'GeneratorExit', 'Exception',
+       'BaseException')
+FAULT_FIELDS = 4
+REASONS = None
+
+
+def reason_registry():
+    # Every string literal of the three hash-bound sources, in deterministic
+    # ast.walk order. Reason ids therefore name bytes of the frozen sources;
+    # they are never derived from an exception. Not executed at import time.
+    global REASONS
+    if REASONS is None:
+        import ast
+        found, seen = [], set()
+        for path in (SOURCE_ROOT / 'c0_supervisor.py', SOURCE_ROOT / 'c0_parent.py', HELPER):
+            data = read_bounded(path, 1048577)
+            if len(data) > 1048576:
+                raise OverflowError('reason registry source bound')
+            for node in ast.walk(ast.parse(data)):
+                if (isinstance(node, ast.Constant) and type(node.value) is str
+                        and node.value not in seen):
+                    seen.add(node.value)
+                    found.append(node.value)
+        if len(found) > 65535:
+            raise OverflowError('reason registry bound')
+        REASONS = tuple(found)
+    return REASONS
+
+
+def int32ish(value):
+    # Status integers are DWORD, NTSTATUS, errno or PID/position values. Any
+    # value outside [-2**31, 2**32) is not acquired as a number: -3 marks it.
+    return value if type(value) is int and -(1 << 31) <= value < (1 << 32) else -3
+
+
+def _detail_reason(text):
+    if type(text) is not str:
+        return -2
+    try:
+        registry = reason_registry()
+    except BaseException:
+        return -2  # registry unavailable: detail explicitly not acquired
+    return registry.index(text) if text in registry else -2
+
+
+def classify(exc):
+    # Acquires only class identity, integer status and registered literal ids.
+    name = type(exc).__name__
+    if is_refusal(exc):
+        cls = EXC.index('RuntimeError')  # carried row/faults: failure_record
+    else:
+        cls = (EXC.index(name) if name in EXC
+               and type(exc).__module__ in ('builtins', 'json.decoder') else 0)
+    args = getattr(exc, 'args', ())
+    reason, status = -1, -1
+    if isinstance(exc, OSError) and (getattr(exc, 'winerror', None) is not None
+                                     or exc.errno is not None):
+        code = exc.winerror if getattr(exc, 'winerror', None) is not None else exc.errno
+        status = int32ish(code)
+        text = exc.strerror
+        if exc.filename is not None or exc.filename2 is not None:
+            reason = -2  # path detail is not acquired by this protocol
+        elif text is None:
+            reason = -1
+        elif getattr(exc, 'winerror', None) is not None and text == ctypes.FormatError(exc.winerror).strip():
+            reason = -1  # system text is a function of the retained status
+        elif getattr(exc, 'winerror', None) is None and text == os.strerror(exc.errno):
+            reason = -1
+        else:
+            reason = _detail_reason(text)
+    elif isinstance(exc, SystemExit):
+        status = int32ish(exc.code) if exc.code is not None else -1
+        reason = -1 if exc.code is None or type(exc.code) is int else _detail_reason(exc.code)
+    elif type(exc).__name__ == 'JSONDecodeError':
+        status = int32ish(getattr(exc, 'pos', None))
+        reason = -2  # decoder message/document are not acquired
+    elif isinstance(exc, KeyError) and len(args) == 1 and type(args[0]) is int:
+        status = int32ish(args[0])
+        reason = -1 if status != -3 else -2
+    elif len(args) == 1:
+        reason = _detail_reason(args[0])
+    elif args:
+        reason = -2
+    if getattr(exc, 'c0_status', None) is not None and status == -1:
+        status = int32ish(exc.c0_status)  # observed integer attached at the raise site
+    return cls, reason, status
+
+
+def fault(op, exc=None, status=-1):
+    if op not in OPS:
+        raise RuntimeError('unregistered fault operation')
+    if exc is None:
+        return [OPS.index(op), -1, -1, int32ish(status)]  # status-only, no exception
+    cls, reason, code = classify(exc)
+    return [OPS.index(op), cls, reason, code]
+
+
+def fault_detail_complete(entries):
+    return all(entry[1] != 0 and entry[2] != -2 and entry[3] != -3 for entry in entries)
+
+
+def u16(text):
+    # Exact UTF-16 code units (lone surrogates included) as base64: at most
+    # 4*ceil(2n/3) ASCII bytes for n units, versus 6n for JSON escapes.
+    if text is None:
+        return None
+    import base64
+    return base64.b64encode(text.encode('utf-16-le', 'surrogatepass')).decode('ascii')
+
+
+def text16(value):
+    if value is None:
+        return None
+    import base64
+    return base64.b64decode(value.encode('ascii'), validate=True).decode('utf-16-le', 'surrogatepass')
+
+
+def persisted_row(row):
+    """Persisted identity row: every acquired field, text as exact UTF-16 units."""
+    return {'pid': row['pid'], 'parent_pid': row['parent_pid'],
+            'creation_filetime': row['creation_filetime'], 'image_u16': u16(row['image']),
+            'command_u16': u16(row['command_line']), 'member': row.get('member'),
+            'image_identity': dict(row['image_identity']) if row.get('image_identity') else None,
+            'acq': list(row['acq']), 'retained_handle': row.get('retained_handle')}
+
+
+def identity_view(row):
+    """Comparison view of a persisted row; decoding is exact, never lossy."""
+    return {'pid': row['pid'], 'parent_pid': row['parent_pid'],
+            'creation_filetime': row['creation_filetime'], 'image': text16(row['image_u16']),
+            'command_line': text16(row['command_u16']), 'member': row['member'],
+            'image_identity': row['image_identity'], 'acq': row['acq'],
+            'retained_handle': row['retained_handle']}
+
+
+# Inherited bounds await independent compound-path review; no admission claim.
+# The file read/close pair must both count in identity/census/job fault maxima.
+CARRIED_FAULTS = 12
+# Secondary faults attached to one primary by non-masking cleanup: release_exit
+# path 5 (stream 1 + writers mutex 2 + topology mutex 2), plus the leaf finish
+# exception 4 and the leaf process-close exception 3 on a worker primary => 12.
+SECONDARY_FAULTS = 16
+# Handle values whose single CloseHandle failed (still owned, never retried):
+# worker primary 2 (mutexes) + leaf finish 2 + leaf process pair 2 => 6.
+RETAINED_HANDLES = 20
+
+
+def attach_secondary(exc, faults, retained=()):
+    """Never mask a primary: append structured cleanup faults (and the values
+    of handles whose close failed, still owned) to it. Nothing is dropped."""
+    if getattr(exc, 'c0_secondary', None) is None:
+        exc.c0_secondary = []
+    exc.c0_secondary.extend(faults)
+    if retained:
+        if getattr(exc, 'c0_retained', None) is None:
+            exc.c0_retained = []
+        exc.c0_retained.extend(int(h) for h in retained)
+
+
+def exception_faults(op, exc):
+    """An exception's whole structure as faults: its own fault, its refusal
+    faults and its secondary faults. A row/host sample it might carry is not
+    copied here; an explicit detail-incomplete marker (reason -2) says so."""
+    faults = [fault(op, exc)] + (list(exc.faults) if is_refusal(exc) else [])
+    faults += list(getattr(exc, 'c0_secondary', None) or [])
+    if ((is_refusal(exc) and exc.row is not None) or getattr(exc, 'c0_host', None) is not None
+            or getattr(exc, 'c0_parent_result', None) is not None):
+        faults.append([OPS.index('secondary_evidence_unretained'), 0, -2, -1])
+    return faults
+
+
+def attach_exception(primary, op, exc):
+    """Ride a whole cleanup exception (faults and retained handles) on the
+    primary; nothing of either exception is dropped."""
+    attach_secondary(primary, exception_faults(op, exc), getattr(exc, 'c0_retained', None) or [])
+
+
+class HandleRefusal(RuntimeError):
+    """A handle/stream release failed with no primary in flight: terminal.
+    Structured faults (<= 2) ride in .faults; failed handle values stay
+    owned in .c0_retained and are never closed again."""
+    def __init__(self, reason, faults, retained=()):
+        super().__init__(reason)
+        self.row, self.faults = None, list(faults)
+        self.c0_retained = [int(h) for h in retained]
+
+
+class IdentityRefusal(RuntimeError):
+    """Carries the acquired bounded identity row and its structured faults."""
+    def __init__(self, reason, row, faults=()):
+        super().__init__(reason)
+        self.row, self.faults = row, list(faults)
+
+
+def is_refusal(exc):
+    # Duck-typed: the parent loads this module twice (run/witness instances).
+    return (type(exc).__name__ in ('IdentityRefusal', 'HandleRefusal')
+            and hasattr(exc, 'row') and hasattr(exc, 'faults'))
+
+
+def carried(op, row, exc):
+    """Refusal carrying an already acquired row through ANY later failure
+    (the row is never lost to a post-acquisition exception). exc's whole
+    structure becomes identity faults; its retained handles stay retained."""
+    faults = list(row.get('query_failures') or []) + exception_faults(op, exc)
+    refusal = IdentityRefusal('acquired identity refused after acquisition', row, faults)
+    attach_secondary(refusal, [], getattr(exc, 'c0_retained', None) or [])
+    return refusal
+
+
+def _carried_parts(exc):
+    return {'identity_faults': list(exc.faults) if is_refusal(exc) else [],
+            'secondary_faults': list(getattr(exc, 'c0_secondary', None) or []),
+            'retained_handles': list(getattr(exc, 'c0_retained', None) or [])}
+
+
+def failure_record(op, exc):
+    """Finite failure envelope: one fault, the carried refusal faults, the
+    acquired identity row and/or host sample, non-masked secondary faults and
+    retained handle values. Combined producers are covered conservatively by
+    the shared worst-case constructors; overflow always refuses admission."""
+    record = dict(_carried_parts(exc), fault=fault(op, exc), identity=None,
+                  host=getattr(exc, 'c0_host', None),
+                  parent_result_unretained=getattr(exc, 'c0_parent_result', None) is not None)
+    if is_refusal(exc) and exc.row is not None:
+        record['identity'] = persisted_row(exc.row)
+    return record
+
+
+def cleanup_record(op, exc):
+    """Cleanup/closure-path failure: every structured part except rows/hosts,
+    which these paths never acquire (static call graph); if one ever arrived
+    it is flagged unretained explicitly (never silent, never admitted)."""
+    record = dict(_carried_parts(exc), fault=fault(op, exc), identity=None)
+    if is_refusal(exc) and exc.row is not None:
+        record['identity_unretained'] = True
+    if getattr(exc, 'c0_host', None) is not None:
+        record['host_unretained'] = True
+    if getattr(exc, 'c0_parent_result', None) is not None:
+        record['parent_result_unretained'] = True
+    return record
+
+
+PARENT_RECORD_KEYS = ('error', 'closure_error', 'termination_error',
+                      'retained_close_error', 'retained_wait_error')          # whole exceptions
+PARENT_FAULT_KEYS = ('controller_error', 'reconciliation_error')             # single faults
+
+
+def terminal_wrapper(result, envelope):
+    """Outer raw pre-reconciliation evidence; same builder for the witness."""
+    record = {'status': 'RAW_PRE_RECONCILIATION_NOT_ADMISSION', 'admitted': False,
+              'forced_cleanup': bool(result['forced_cleanup']), 'owned_job': envelope,
+              'exit_code': result.get('exit_code'), 'retained_exit': result.get('retained_exit'),
+              'recorded_ns': time.monotonic_ns(),
+              'close_end_ns': int(result['close_end_monotonic'] * 1e9)}
+    for key in PARENT_RECORD_KEYS + PARENT_FAULT_KEYS:
+        record[key] = result.get(key)
+    return record
+
+
+def parent_failure_seal(result):
+    """Failure seal: structured records plus immutable references only."""
+    record = {'status': 'TERMINAL_INCOMPLETE_CLOSURE', 'admitted': False,
+              'evidence_complete': False, 'terminal_evidence': result.get('terminal_evidence'),
+              'unmatched_pids': result.get('unmatched_pids', []),
+              'forced_cleanup': bool(result['forced_cleanup']), 'recorded_ns': time.monotonic_ns()}
+    for key in PARENT_RECORD_KEYS + PARENT_FAULT_KEYS:
+        record[key] = result.get(key)
+    return record
+
+
+def ident_row(pid):
+    """Bounded live identity (no job membership); handle closed before return."""
+    identity_APIs()
+    api = H._API()
+    faults = []
+    row, handle = acquire_identity(api, pid, None, faults)
+    release_identity(api, row, handle, faults)
+    row['query_failures'] = faults
+    return row
+
+
+def ident(pid):
+    row = ident_row(pid)
+    if row['query_failures']:
+        raise IdentityRefusal('identity UNKNOWN', row, row['query_failures'])
+    return {k: row[k] for k in ('pid', 'parent_pid', 'creation_filetime', 'image', 'command_line')}
+
+
+def expect_identity(pid, expected, reason):
+    row = ident_row(pid)
+    if row['query_failures']:
+        raise IdentityRefusal('identity UNKNOWN', row, row['query_failures'])
+    if {k: row[k] for k in ('pid', 'parent_pid', 'creation_filetime', 'image', 'command_line')} != expected:
+        raise IdentityRefusal(reason, row)
+    return row
+
+
+def capture_current_owner(session_id, session_file):
+    """Read-only O/OMP capture; no job creation, worker, sampler or publication.
+
+    Caller supplies the actual current session path/id, not a historical PID.
+    Every acquired row survives a later read/close/session failure. This is
+    preparation evidence ONLY, never a frozen launch or session-authenticity
+    attestation: Main must independently bind the current session provenance.
+    """
+    if os.name != 'nt' or not sys.dont_write_bytecode:
+        raise RuntimeError('Windows and disabled bytecode required for owner capture')
+    result = {'schema': 'controlled-subtree/owner-capture-1', 'complete': False,
+              'runtime_admitted': False, 'started_ns': time.monotonic_ns(),
+              'session': session_id, 'session_file': str(session_file),
+              'eval': None, 'omp': None, 'failures': [],
+              'ancestor_contract': 'UNKNOWN_ACCEPTED_ENVIRONMENT_NOT_ROOT_PROOF'}
+    try:
+        path = Path(session_file).resolve(strict=True)
+        if (type(session_id) is not str or not session_id
+                or not path.stem.endswith('_' + session_id) or not path.is_file()):
+            raise RuntimeError('current session path and id mismatch')
+        result['session_file'] = str(path)
+        me = ident_row(os.getpid())
+        result['eval'] = persisted_row(me)
+        result['eval']['query_failures'] = me['query_failures']
+        if me['query_failures']:
+            raise IdentityRefusal('current Eval identity incomplete', me, me['query_failures'])
+        omp = ident_row(me['parent_pid'])
+        result['omp'] = persisted_row(omp)
+        result['omp']['query_failures'] = omp['query_failures']
+        if omp['query_failures']:
+            raise IdentityRefusal('current OMP identity incomplete', omp, omp['query_failures'])
+        if os.path.normcase(me['image']) != os.path.normcase(sys.executable):
+            raise RuntimeError('actual Eval image differs from interpreter')
+        result['windows_session'] = process_session(me['pid'])
+        result['omp_windows_session'] = process_session(omp['pid'])
+        result['console_window'] = console()
+        if result['windows_session'] != result['omp_windows_session']:
+            raise RuntimeError('current Eval and OMP Windows sessions differ')
+        result['activation'] = bind(AUTHORITY / 'activation.json')
+        result['source'] = bind(__file__)
+        result['helper'] = bind(HELPER)
+        result['complete'] = True
+    except BaseException as exc:
+        result['failures'].append(failure_record('parent_work', exc))
+    result['finished_ns'] = time.monotonic_ns()
+    return result
+
+
+
+def require_source_admission():
+    """No single boolean bypass: every gate and exact source binding is checked.
+
+    This permits only separately frozen CPU qualification, never A0 or hardware.
+    Main is the trusted writer of the reviewed source-conformance receipts.
+    No such receipt is produced by this module, preparation or regression code.
+    """
+    path = AUTHORITY / 'source-admission.json'
+    receipt = load(path)
+    bindings = [bind(SOURCE_ROOT / name) for name in
+                ('c0_supervisor.py', 'c0_parent.py', 'source-proof-worksheet.txt',
+                 'c0_regressions.py')] + [bind(HELPER), bind(SAMPLER)]
+    manifest_hash = json_digest(bindings)
+    if (receipt['schema'] != 'controlled-subtree/source-admission-1'
+            or receipt['status'] != 'SOURCE_CONFORMANCE_ACCEPTED_FOR_CPU_QUALIFICATION'
+            or receipt['activation'] != bind(AUTHORITY / 'activation.json')
+            or receipt['sources'] != bindings
+            or receipt['limits'] != LIMITS or receipt['cases'] != CASES
+            or set(receipt['gates']) != set(SOURCE_GATES)):
+        raise RuntimeError('complete current-source admission absent')
+    for name in SOURCE_GATES:
+        proof = load(verify_binding(receipt['gates'][name]))
+        if (proof['gate'] != name or proof['status'] != 'PASS'
+                or proof['source_manifest_sha256'] != manifest_hash
+                or proof['activation'] != receipt['activation']):
+            raise RuntimeError('source conformance gate missing failed or stale')
+    return bind(path)
+
+
+H = R = M = J = None
+FROZEN = None
+
+
+def encoded(x):
+    return (json.dumps(x, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+
+
+def close_stream(stream, primary):
+    """Close without masking: a close failure with a primary in flight rides on
+    it as a secondary fault; alone it raises (structured by the caller)."""
+    try:
+        stream.close()
+    except BaseException as exc:
+        if primary is None:
+            raise
+        attach_exception(primary, 'stream_close', exc)
+
+
+def read_bounded(p, limit):
+    stream = open(p, 'rb')
+    primary = None
+    try:
+        return stream.read(limit)
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        close_stream(stream, primary)
+
+
+def file_identity(p):
+    """{bytes, sha256} of a file with non-masking close (replaces the helper's
+    _file_identity in every acquisition path; path itself is the image row)."""
+    h, size = hashlib.sha256(), 0
+    stream = open(p, 'rb')
+    primary = None
+    try:
+        for block in iter(lambda: stream.read(1048576), b''):
+            size += len(block)
+            if size > MAX_HASH_INPUT_BYTES:
+                raise OverflowError('identity hash input exceeds supported bound')
+            h.update(block)
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        close_stream(stream, primary)
+    return {'bytes': size, 'sha256': h.hexdigest()}
+
+
+def digest(p):
+    return file_identity(p)['sha256']
+
+
+def load(p):
+    b = read_bounded(p, 131073)
+    if len(b) > 131072:
+        raise RuntimeError('bounded record read')
+    return json.loads(b)
+
+
+# Each batch-created pathname owns a disjoint, nonrefundable reservation.
+# Staging and final are mutually exclusive under the shared writer mutex.
+def reservations():
+    result = {'c0-frozen.json': 16384, 'c0-batch-consumed.json': 2048}
+    for index, state in enumerate(JOURNAL_STATES):
+        result['journal-%02d-%s.json' % (index, state)] = JOURNAL_RECORD_BYTES
+    def reserve(case, suffix, capacity):
+        name = 'c0-run-' + case + '-' + suffix + '.json'
+        if name in result:
+            raise RuntimeError('duplicate reservation')
+        result[name] = capacity
+    no_worker = {'early_observer_exit', 'stale_gap_read_error', 'missing_sample', 'low_space'}
+    for case in PROBES:
+        for role in PROBE_ROLES[case]:
+            for suffix, capacity in (('frozen', 2048), ('identity', 2048),
+                                     ('outer-captured', 1024), ('closure', 8192),
+                                     ('terminal-evidence', ROLE_RAW_BYTES[2]),
+                                     ('failure', FAILURE_BYTES)):
+                reserve(case, role + '-' + suffix, capacity)
+        for suffix, capacity in (('armed', 1024), ('release', 512),
+                                 ('worker-armed', 1024), ('proof', 32768),
+                                 ('loss-job-ready', 2048)):
+            reserve(case, suffix, capacity)
+    reserve('batch', 'boundary-probes', 32768)
+    for case in CASES:
+        roles = ['observer'] + ([] if case in no_worker else ['worker']) + (['leaf'] if case == 'descendant' else [])
+        for role in roles:
+            members = 2 if (case, role) == ('descendant', 'worker') else 1
+            reserve(case, role + '-frozen', 2048)
+            reserve(case, role + '-identity', 2048)
+            reserve(case, role + '-outer-captured', 1024)
+            reserve(case, role + '-closure', 4096)
+            reserve(case, role + '-terminal-evidence', ROLE_RAW_BYTES[members])
+            reserve(case, role + '-failure', FAILURE_BYTES)
+            if role in ('worker', 'leaf'):
+                reserve(case, role + '-exit-ready', 512)
+                reserve(case, role + '-exit-grant', 512)
+        reserve(case, 'samples', MAX_SAMPLES * SAMPLE_BYTES)
+        for suffix, capacity in [('seal',CASE_SEAL_BYTES), ('stop',512), ('coverage',512),
+                                 ('census-failure', CENSUS_FAILURE_BYTES)]:
+            reserve(case, suffix, capacity)
+        if case != 'early_observer_exit':
+            for suffix, capacity in [('WORK',2048), ('final-request',512), ('final',1024), ('ready',512)]:
+                reserve(case, suffix, capacity)
+        if case not in no_worker:
+            reserve(case, 'worker-publication',512)
+    for suffix, capacity in [('supervisor-frozen',2048), ('supervisor-identity',2048),
+                             ('supervisor-failure',FAILURE_BYTES), ('started',512), ('seal',65536),
+                             ('parent-seal',262144), ('terminal-evidence',OUTER_RAW_BYTES),
+                             ('prepared-evidence',OUTER_RAW_BYTES),
+                             ('return-witness',RETURN_WITNESS_BYTES)]:
+        reserve('batch',suffix,capacity)
+    for case,suffix,capacity in [('descendant','descendant-refused',1024),
+                                 ('low_space','capacity-demand',512),
+                                 ('real_writer_overflow','writer-refusal',512),
+                                 ('observer_shutdown_seal','shutdown-probe',512),
+                                 ('observer_shutdown_seal','probe-refused',512),
+                                 ('missing_sample','recover-request',512),
+                                 ('missing_sample','prework-refused',512)]:
+        reserve(case,suffix,capacity)
+    result['c0-run-real_writer_overflow-payload.bin'] = 4096
+    reserve('batch', 'regressions', 32768)
+    return result
+
+
+SLOTS = reservations()
+RESERVED_BYTES = sum(SLOTS.values())
+if RESERVED_BYTES > LIMITS['bytes']:
+    raise RuntimeError('static reservation worksheet exceeds batch cap')
+
+
+REGRESSION_BOUNDS = None
+
+
+def regression_bounds():
+    global REGRESSION_BOUNDS
+    if REGRESSION_BOUNDS is None:
+        candidate = module('c0_regression_costs', SOURCE_ROOT / 'c0_regressions.py').output_bounds()
+        if (len(candidate) > 128 or sum(candidate.values()) > 4 * 1024 ** 2
+                or any(not name.startswith(('regressions/', 'loss-journal/')) or '..' in Path(name).parts
+                       or type(cap) is not int or cap < 0 or cap > JOURNAL_RECORD_BYTES
+                       for name, cap in candidate.items())):
+            raise RuntimeError('regression output graph exceeds supported envelope')
+        REGRESSION_BOUNDS = candidate
+    return REGRESSION_BOUNDS
+
+
+def prove_total_fit(control_receipt, unit):
+    """Cost bytes from every producer, not an allocation-slot pass assertion.
+
+    The supplied metadata/allocation geometry proof is independently reviewed
+    by Main; its bound is not manufactured by this arithmetic helper.
+    """
+    proof = load(verify_binding(control_receipt))
+    if (proof['schema'] != 'controlled-subtree/physical-cost-1'
+            or proof['status'] != 'SOURCE_PROVED_METADATA_AND_CONTROL_GRAPH'
+            or proof['allocation_unit'] != unit or type(unit) is not int or unit <= 0
+            or type(proof['metadata_upper_bytes']) is not int
+            or proof['metadata_upper_bytes'] < 0 or len(proof['controls']) > 64):
+        raise RuntimeError('physical allocation/control proof absent')
+    verify_binding(proof['metadata_evidence'])
+    controls = {}
+    for item in proof['controls']:
+        path = verify_binding(item['binding'])
+        if path.parent != SOURCE_ROOT or path.name in controls:
+            raise RuntimeError('control graph path or duplicate')
+        identity = file_identity(path)
+        if identity['bytes'] != item['bytes']:
+            raise RuntimeError('control graph source bytes drift')
+        controls[path.name] = item['bytes']
+    required = {'c0_supervisor.py', 'c0_parent.py', 'c0_regressions.py',
+                'source-proof-worksheet.txt', 'activation.json'}
+    if not required <= set(controls):
+        raise RuntimeError('source and authority bytes absent from physical graph')
+    rounded = lambda count: ((count + unit - 1) // unit) * unit
+    outputs = sum(rounded(cap) for cap in SLOTS.values())
+    regressions = sum(rounded(cap) for cap in regression_bounds().values())
+    control_bytes = sum(rounded(count) for count in controls.values())
+    # Includes separately costed late control receipts and their staging, not
+    # assumed free because an immutable receipt cannot hash its own final bytes.
+    tail = proof['control_tail_upper_bytes']
+    if type(tail) is not int or tail < 0:
+        raise RuntimeError('control finalization tail bound absent')
+    tail_files = proof['tail_files']
+    if (not isinstance(tail_files, dict) or len(tail_files) > 64
+            or any(Path(name).name != name or name in controls
+                   or type(cap) is not int or cap < 0 or cap > 1048576
+                   for name, cap in tail_files.items())
+            or tail != sum(rounded(cap) for cap in tail_files.values())
+            or Path(control_receipt['path']).name not in tail_files):
+        raise RuntimeError('control tail lacks exact bounded physical file graph')
+    for path in SOURCE_ROOT.iterdir():
+        if path.name in ('generation-01', 'generation-02') and path.is_dir():
+            continue  # Prior generations remain charged in Main's aggregate ledger.
+        if path.name not in controls and path.name not in tail_files:
+            raise RuntimeError('uncosted source-root control artifact')
+        if not path.is_file() or path.is_symlink() or getattr(path.lstat(), 'st_file_attributes', 0) & 0x400:
+            raise RuntimeError('control graph contains reparse or nondisk entry')
+        if path.name in tail_files and path.stat().st_size > tail_files[path.name]:
+            raise RuntimeError('control tail exceeded declared file capacity')
+    total = outputs + regressions + control_bytes + tail + proof['metadata_upper_bytes']
+    if total > LIMITS['bytes']:
+        raise RuntimeError('complete physical batch graph exceeds 16 MiB')
+    return {'outputs': outputs, 'regressions': regressions, 'controls': control_bytes,
+            'control_tail': tail, 'metadata': proof['metadata_upper_bytes'], 'total': total,
+            'proof': control_receipt}
+
+
+def size():
+    total = 0
+    entries = [(name, cap, True) for name, cap in SLOTS.items()]
+    entries.extend((name, cap, False) for name, cap in regression_bounds().items())
+    for name, capacity, staged in entries:
+        final = ROOT / name
+        candidates = (final, ROOT / (name + '.pending')) if staged else (final,)
+        present = [p for p in candidates if p.exists()]
+        if len(present) > 1:
+            raise RuntimeError('duplicate reservation occupancy')
+        for p in present:
+            st = p.lstat()
+            if p.is_symlink() or getattr(st, 'st_file_attributes', 0) & 0x400 or st.st_size > capacity:
+                raise RuntimeError('reservation/reparse violation')
+            total += st.st_size
+    return total
+
+
+def audit_files():
+    files = set(SLOTS) | {name + '.pending' for name in SLOTS} | set(regression_bounds())
+    directories = {str(parent).replace('\\', '/') for name in files
+                   for parent in Path(name).parents if str(parent) != '.'}
+    for directory in [ROOT] + [ROOT / name for name in sorted(directories)]:
+        if not directory.exists():
+            continue
+        if directory.is_symlink() or getattr(directory.lstat(), 'st_file_attributes', 0) & 0x400:
+            raise RuntimeError('output directory reparse violation')
+        for path in directory.iterdir():
+            relative = path.relative_to(ROOT).as_posix()
+            if relative in directories and path.is_dir():
+                continue
+            if relative not in files or not path.is_file():
+                raise RuntimeError('unregistered batch artifact')
+    return size()
+
+
+def record_bytes(value, capacity):
+    out = bytearray()
+    encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False)
+    for token in encoder.iterencode(value):
+        data = token.encode('utf-8')
+        if len(out) + len(data) + 1 > capacity:
+            raise OverflowError('reserved record capacity')
+        out.extend(data)
+    out.extend(b'\n')
+    return out
+
+
+@contextmanager
+def slot_writer(p):
+    p = Path(p)
+    if p.parent != ROOT or p.name not in SLOTS:
+        raise RuntimeError('unreserved writer')
+    # Static reservation is acquired exclusively, once, across ALL OS writers.
+    with named_lock('writers'):
+        for ancestor in (ROOT,) + tuple(ROOT.parents):
+            if getattr(ancestor.lstat(), 'st_file_attributes', 0) & 0x400:
+                raise RuntimeError('reparse ancestry')
+        staging = ROOT / (p.name + '.pending')
+        if p.exists() or staging.exists():
+            raise RuntimeError('reservation already consumed; no overwrite/retry')
+        stream = open(staging, 'xb', buffering=0)
+        primary = None
+        try:
+            yield stream, SLOTS[p.name]
+            os.fsync(stream.fileno())
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            close_stream(stream, primary)
+        os.rename(staging, p)  # Windows same-directory, no replacement.
+
+
+def json_digest(value):
+    h = hashlib.sha256()
+    for token in json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False).iterencode(value):
+        h.update(token.encode('utf-8'))
+    return h.hexdigest()
+
+
+def put(p, x, seal=False):
+    p = Path(p)
+    capacity = SLOTS.get(p.name)
+    if p.parent != ROOT or capacity is None:
+        raise RuntimeError('unreserved record')
+    complete = True
+    try:
+        b = record_bytes(x, capacity)
+    except OverflowError:
+        if not seal:
+            raise
+        complete = False
+        b = record_bytes({'status': 'TERMINAL_INCOMPLETE_OVERSIZE_EVIDENCE',
+                          'admitted': False, 'evidence_complete': False,
+                          'original_sha256': json_digest(x),
+                          'original_not_retained': True,
+                          'reserved_capacity': capacity}, capacity)
+    with slot_writer(p) as (stream, capacity):
+        bounded_append(stream, b, capacity)
+    return complete
+
+
+def artifact(case, suffix):
+    if case not in CASES + PROBES + ['batch'] or not suffix.replace('-', '').isalnum():
+        raise RuntimeError('artifact grammar')
+    return ROOT / ('c0-run-' + case + '-' + suffix + '.json')
+
+
+def module(name, p):
+    spec = importlib.util.spec_from_file_location(name, p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# Identity acquisition status vector (all integers; -1 = not attempted):
+# 0 open_full_error 1 open_limited_error 2 image_ok 3 image_reported_chars
+# 4 image_error 5 parent_status 6 command_sizing_status 7 command_required_bytes
+# 8 command_query_status 9 command_returned_bytes 10 command_length_bytes
+# 11 command_maximum_bytes 12 command_payload_read 13 times_error 14 membership_error
+ACQ_FIELDS = 16  # 15 close_status (0 closed, -1 retained by caller, else GetLastError)
+IDENTITY_FAULTS = 10  # open, image, parent, command, times, membership, file,
+                      # unexpected exception, close, incomplete
+
+
+def acquire_identity(api, pid, job_handle, faults):
+    """Fixed-capacity identity acquisition. Every buffer is allocated before the
+    query at its final size; no variable-size retry; refused payloads are never
+    read. Unexpected exceptions retain their structured faults with the partial
+    row. Returns (row, OPEN handle or None): the caller owns the handle (job:
+    retained until finish; others: release_identity). Compound-fault path bounds
+    require fresh proof; inherited constants are not an admission assertion."""
+    row = {'pid': pid, 'parent_pid': None, 'creation_filetime': None, 'image': None,
+           'command_line': None, 'member': None, 'image_identity': None,
+           'acq': [-1] * ACQ_FIELDS, 'retained_handle': None}
+    acq = row['acq']
+    h = api.open_process(0x1000 | 0x0400 | 0x100000, False, pid)
+    acq[0] = 0 if h else ctypes.get_last_error()
+    if not h:
+        h = api.open_process(0x1000 | 0x100000, False, pid)
+        acq[1] = 0 if h else ctypes.get_last_error()
+    if not h:
+        faults.append(fault('open_limited', status=acq[1]))
+        return row, None
+    try:
+        _identity_fields(api, h, row, job_handle, faults)
+    except BaseException as exc:
+        faults.extend(exception_faults('identity_exception', exc))
+        if getattr(exc, 'c0_retained', None):
+            faults.append([OPS.index('secondary_evidence_unretained'), 0, -2, -1])
+    required = ('image', 'parent_pid', 'command_line', 'creation_filetime', 'image_identity')
+    if any(row[key] is None for key in required) or (job_handle is not None and row['member'] is None):
+        faults.append(fault('identity_incomplete', status=pid))
+    return row, h
+
+
+def _identity_fields(api, h, row, job_handle, faults):
+    acq = row['acq']
+    image = ctypes.create_unicode_buffer(IMAGE_UNITS + 1)
+    chars = H.DWORD(IMAGE_UNITS + 1)
+    okay = bool(api.image_name(h, 0, image, ctypes.byref(chars)))
+    acq[2], acq[4] = int(okay), 0 if okay else ctypes.get_last_error()
+    acq[3] = int(chars.value)
+    if okay and chars.value <= IMAGE_UNITS:
+        row['image'] = image[:chars.value]
+    else:
+        # Insufficient-buffer output is not a proved required length.
+        faults.append(fault('image_query', status=acq[4]))
+    basic = H.BASIC()
+    acq[5] = int(api.nt_query(h, 0, ctypes.byref(basic), ctypes.sizeof(basic), None))
+    if acq[5] >= 0:
+        row['parent_pid'] = int(basic.parent or 0)
+    else:
+        faults.append(fault('parent_query', status=acq[5]))
+    needed = H.DWORD()
+    acq[6] = int(api.nt_query(h, 60, None, 0, ctypes.byref(needed)))
+    acq[7] = int(needed.value)
+    if ctypes.sizeof(H.UNICODE) <= needed.value <= COMMAND_CAPACITY:
+        payload = ctypes.create_string_buffer(needed.value)
+        acq[8] = int(api.nt_query(h, 60, payload, len(payload), ctypes.byref(needed)))
+        acq[9] = int(needed.value)
+        if acq[8] >= 0:
+            text = H.UNICODE.from_buffer(payload)
+            acq[10], acq[11] = int(text.length), int(text.maximum)
+            start = ctypes.addressof(payload)
+            if (text.length <= 2 * COMMAND_UNITS and text.length % 2 == 0
+                    and (text.length == 0 or (text.buffer and start <= text.buffer
+                                              <= start + len(payload) - text.length))):
+                row['command_line'] = (ctypes.wstring_at(text.buffer, text.length // 2)
+                                       if text.length else '')
+                acq[12] = 1
+            else:
+                acq[12] = 0
+                faults.append(fault('command_payload', status=acq[10]))
+        else:
+            faults.append(fault('command_query', status=acq[8]))
+    else:
+        faults.append(fault('command_sizing', status=acq[7]))
+    times = [H.FILETIME() for _ in range(4)]
+    okay = bool(api.times(h, *(ctypes.byref(t) for t in times)))
+    acq[13] = 0 if okay else ctypes.get_last_error()
+    if okay:
+        row['creation_filetime'] = (times[0].high << 32) | times[0].low
+    else:
+        faults.append(fault('times_query', status=acq[13]))
+    if job_handle is not None:
+        member = ctypes.c_int()
+        okay = bool(api.in_job(h, job_handle, ctypes.byref(member)))
+        acq[14] = 0 if okay else ctypes.get_last_error()
+        if okay:
+            row['member'] = bool(member.value)
+        else:
+            faults.append(fault('membership_query', status=acq[14]))
+    if row['image']:
+        try:
+            row['image_identity'] = file_identity(row['image'])
+        except BaseException as exc:
+            faults.extend(exception_faults('image_file', exc))
+            if getattr(exc, 'c0_retained', None):
+                faults.append([OPS.index('secondary_evidence_unretained'), 0, -2, -1])
+
+
+def release_identity(api, row, handle, faults):
+    """Close a non-job identity handle. Failure retains the handle value in the
+    row (still owned, never reused) and adds a terminal close fault."""
+    if not handle:
+        return
+    if api.close(handle):
+        row['acq'][15] = 0
+    else:
+        row['acq'][15] = int32ish(ctypes.get_last_error())
+        row['retained_handle'] = int(handle)
+        faults.append(fault('identity_close', status=row['acq'][15]))
+
+
+def job_fault_capacity(max_members):
+    # Original leaf sites: 18+11m. Compound image read/close adds <=2m.
+    # The one terminal-preparation callback carries <=14 acquired faults;
+    # finite-lock/return-finalization additions reserve another 32 fixed.
+    # Excess stays explicitly detail-incomplete/overflow, never truncated into
+    # an accepted record. All bounds are exercised by the source witnesses.
+    return 64 + 16 * max_members
+
+
+def job_envelope(job, final, waits, forced, finished):
+    """Fixed-key raw job evidence; identical builder for live, finished and
+    worst-case witness records. Rows/arrays are copied, never trimmed."""
+    alive = bool(job.thread and job.thread.is_alive())
+    faults = list(job.errors)
+    detail = fault_detail_complete(faults)
+    return {'schema': 'c0-job-evidence/2', 'max_members': job.max_members,
+            'ambient_job_flags': job.ambient_job_flags,
+            'processes': [persisted_row(row) for row in dict(job.processes).values()],
+            'notifications': [list(row) for row in list(job.notifications)],
+            'snapshots': [list(row[:-1]) + [list(row[-1])] for row in list(job.snapshots)],
+            'observer_errors': faults, 'faults_beyond_capacity': job.faults_beyond_capacity,
+            'packet_anomalies': job.packet_anomalies, 'detail_complete': detail,
+            'new_pids': sorted(job.new), 'exit_pids': sorted(job.exits),
+            'active_zero_seen': bool(job.zero), 'capture_thread_joined': not alive,
+            'deferred_reaper': False, 'handles_retained': bool(job.job or job.port or job.handles),
+            'retained_handle_pids': sorted(dict(job.handles)),
+            'total_processes': final.get('total_processes'),
+            'active_processes': final.get('active_processes'),
+            'terminated_processes': final.get('terminated_processes'),
+            'required_owned_cleanup': bool(forced), 'retained_member_waits': [list(w) for w in waits],
+            'reconciled': bool(finished and not faults and not job.faults_beyond_capacity
+                               and not job.packet_anomalies and not alive),
+            'evidence_complete': bool(finished and not alive and detail
+                                      and not job.faults_beyond_capacity),
+            'port_associated_before_assignment': True,
+            'created_ns': job.created_ns, 'finish_deadline_ns': job.finish_deadline_ns,
+            'finished_ns': time.monotonic_ns() if finished else None}
+
+
+@contextmanager
+def bounded_thread_lock(lock):
+    """Finite application wait; failure keeps existing resource custody."""
+    if not lock.acquire(timeout=0.05):
+        raise RuntimeError('owned thread lock acquisition deadline')
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def identity_APIs():
+    """Load identity declarations only; never construct an owned job."""
+    global H
+    if H is None:
+        H = module('c0_owned_job', HELPER)
+
+
+def APIs():
+    global H, R, J
+    identity_APIs()
+    if J is None:
+        R = module('c0_sample_api', SAMPLER)
+        R.H = H
+        class SynchronizedOwnedJob(H.OwnedJob):
+            # No inherited acquisition, packet, snapshot, observer or finish:
+            # every overridden producer reserves fixed evidence before acting.
+            def __init__(self, max_members=MAX_MEMBERS):
+                require_source_admission()
+                self.max_members = max_members
+                self.max_notifications = 3 * max_members
+                self.max_snapshots = 4 * max_members + 2
+                self.max_faults = job_fault_capacity(max_members)
+                self.faults_beyond_capacity = 0
+                self.packet_anomalies = 0
+                self.fault_lock = threading.Lock()
+                self.identity_lock = threading.RLock()
+                self.control_lock = threading.RLock()
+                self.drain_end = CLOSE_END
+                self.created_ns = time.monotonic_ns()
+                self.finish_deadline_ns = None
+                self.api = H._API()
+                # Ambient flags describe inheritance only; record, never mutate.
+                ambient = H.EXT_LIMIT()
+                if not self.api.query_job(None, 9, ctypes.byref(ambient), ctypes.sizeof(ambient), None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.ambient_job_flags = int(ambient.basic.flags)
+                # Inherited fields, but NOT the inherited constructor: its
+                # failure cleanup ignores CloseHandle status. Here a failed
+                # release is a secondary fault plus a retained handle value on
+                # the creation exception (never retried, never masking it).
+                self.job = self.port = None
+                self.proc = None
+                self.handles, self.processes = {}, {}
+                self.notifications, self.errors, self.snapshots = [], [], []
+                self.new, self.exits, self.zero = set(), set(), False
+                self.stop = threading.Event()
+                self.thread = self.result = None
+                self.finish_started = False
+                self.before_resume = self.after_resume = self.before_release = None
+                self.started = time.monotonic()
+                try:
+                    self.job = self.api.create_job(None, None)
+                    H._check(self.job, 'CreateJobObjectW')
+                    limits = H.EXT_LIMIT()
+                    limits.basic.flags = 0x2000 | 0x8 | 0x200
+                    limits.basic.active_limit = max_members
+                    limits.job_memory = JOB_MEMORY_BYTES
+                    H._check(self.api.set_job(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits)),
+                             'job finite limits and kill-on-close')
+                    observed = H.EXT_LIMIT()
+                    H._check(self.api.query_job(self.job, 9, ctypes.byref(observed), ctypes.sizeof(observed), None),
+                             'job configured limits readback')
+                    if (observed.basic.flags != limits.basic.flags
+                            or observed.basic.active_limit != max_members
+                            or observed.job_memory != JOB_MEMORY_BYTES):
+                        raise RuntimeError('owned job limits readback mismatch')
+                    self.port = self.api.create_port(H.HANDLE(-1), None, 0, 1)
+                    H._check(self.port, 'CreateIoCompletionPort')
+                    association = H.PORT(1, self.port)
+                    H._check(self.api.set_job(self.job, 7, ctypes.byref(association), ctypes.sizeof(association)),
+                             'associate completion port')
+                except BaseException as exc:
+                    problems, held = [], []
+                    for name, op in (('port', 'port_close'), ('job', 'job_close')):
+                        handle = getattr(self, name)
+                        setattr(self, name, None)
+                        if handle and not self.api.close(handle):
+                            problems.append(fault(op, status=ctypes.get_last_error()))
+                            held.append(int(handle))
+                    attach_secondary(exc, problems, held)
+                    raise
+
+            def _append(self, entry):
+                if not self.fault_lock.acquire(timeout=0.05):
+                    # Do not block or silently claim the omitted fault retained.
+                    # A positive count makes the envelope explicitly incomplete.
+                    self.faults_beyond_capacity += 1
+                    return
+                try:
+                    if len(self.errors) < self.max_faults:
+                        self.errors.append(entry)
+                    else:
+                        # Statically unreachable (worksheet); never silent.
+                        self.faults_beyond_capacity += 1
+                finally:
+                    self.fault_lock.release()
+
+            def _fault(self, op, exc=None, status=-1):
+                if exc is None:
+                    self._append(fault(op, status=status))
+                    return
+                for entry in exception_faults(op, exc):
+                    self._append(entry)
+                if getattr(exc, 'c0_retained', None):
+                    self._append([OPS.index('secondary_evidence_unretained'), 0, -2, -1])
+
+            def _error(self, operation, error):
+                # Inherited producers are all overridden; any residual call is
+                # recorded structurally and makes the record unreconciled.
+                self._fault('unstructured_legacy', error if isinstance(error, BaseException) else None,
+                            error if type(error) is int else -1)
+
+            def _capture(self, pid):
+                with bounded_thread_lock(self.identity_lock):
+                    if pid in self.processes:
+                        return
+                    if len(self.processes) >= self.max_members:
+                        self._fault('member_bound', status=pid)
+                        raise RuntimeError('frozen process bound exceeded')
+                    faults = []
+                    row, handle = acquire_identity(self.api, pid, self.job, faults)
+                    if handle:
+                        self.handles[pid] = handle
+                    self.processes[pid] = row
+                    for entry in faults:
+                        self._append(entry)
+
+            def _packet(self, milliseconds):
+                # Reserve BEFORE dequeue; every dequeued packet is retained as
+                # [ok, error, message, key, payload] before interpretation.
+                if len(self.notifications) >= self.max_notifications:
+                    self._fault('packet_reservation', status=len(self.notifications))
+                    raise RuntimeError('notification capacity before dequeue')
+                code, key, payload = H.DWORD(), H.SIZE(), H.P()
+                ok = bool(self.api.get_packet(self.port, ctypes.byref(code), ctypes.byref(key),
+                                              ctypes.byref(payload), milliseconds))
+                error = 0 if ok else ctypes.get_last_error()
+                pid = int(payload.value or 0)
+                if not ok and not payload.value:
+                    if error == 258:
+                        return False
+                    self._fault('packet_dequeue', status=error)
+                    raise RuntimeError('completion dequeue failed')
+                self.notifications.append([int(ok), error, int(code.value), int(key.value), pid])
+                if not ok or key.value != 1 or pid >= (1 << 32):
+                    self.packet_anomalies += 1  # full packet retained above
+                    return True
+                if code.value == 6:
+                    if pid in self.new:
+                        self.packet_anomalies += 1
+                    self.new.add(pid)
+                    self._capture(pid)
+                elif code.value in (7, 8):
+                    if pid in self.exits:
+                        self.packet_anomalies += 1
+                    self.exits.add(pid)
+                    self._capture(pid)
+                elif code.value == 4:
+                    self.zero = True
+                else:
+                    self.packet_anomalies += 1
+                return True
+
+            def _snapshot(self):
+                # Row: [acct_ok, acct_error, total, active, terminated, member_ok,
+                # member_error, assigned, returned, repeat_count, pids]. Reserved
+                # before either query; failed/partial membership never yields PIDs.
+                if len(self.snapshots) >= self.max_snapshots:
+                    self._fault('snapshot_reservation', status=len(self.snapshots))
+                    raise RuntimeError('snapshot capacity before query')
+                a = H.ACCOUNTING()
+                okay = bool(self.api.query_job(self.job, 1, ctypes.byref(a), ctypes.sizeof(a), None))
+                row = [int(okay), 0 if okay else ctypes.get_last_error(), int(a.total),
+                       int(a.active), int(a.terminated), -1, -1, -1, -1, 1, []]
+                if not okay:
+                    self.snapshots.append(row)
+                    self._fault('snapshot_accounting', status=row[1])
+                    raise RuntimeError('snapshot accounting query failed')
+                buf = ctypes.create_string_buffer(8 + ctypes.sizeof(H.SIZE) * self.max_members)
+                okay = bool(self.api.query_job(self.job, 3, buf, len(buf), None))
+                assigned, count = (H.DWORD * 2).from_buffer(buf)
+                row[5:9] = [int(okay), 0 if okay else ctypes.get_last_error(), int(assigned), int(count)]
+                if not okay or count > self.max_members or assigned != count:
+                    self.snapshots.append(row)
+                    self._fault('snapshot_membership', status=row[6] if not okay else row[7])
+                    raise RuntimeError('bounded membership query refused')
+                row[10] = sorted(int(pid) for pid in (H.SIZE * int(count)).from_buffer(buf, 8))
+                previous = self.snapshots[-1] if self.snapshots else None
+                if previous is not None and previous[:9] == row[:9] and previous[10] == row[10]:
+                    previous[9] += 1  # exact run-length retention, never removal
+                else:
+                    self.snapshots.append(row)
+                for pid in row[10]:
+                    self._capture(pid)
+                return {'total_processes': row[2], 'active_processes': row[3],
+                        'terminated_processes': row[4]}
+
+            def _accounting(self):
+                a = H.ACCOUNTING()
+                if not self.api.query_job(self.job, 1, ctypes.byref(a), ctypes.sizeof(a), None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                return {'total_processes': int(a.total), 'active_processes': int(a.active),
+                        'terminated_processes': int(a.terminated)}
+
+            def frozen_records(self):
+                if not self.identity_lock.acquire(timeout=0.05):
+                    raise RuntimeError('live identity capture unavailable')
+                try:
+                    return [(pid, dict(row), self.handles.get(pid))
+                            for pid, row in self.processes.items()]
+                finally:
+                    self.identity_lock.release()
+
+            def attach_resume(self, proc):
+                # CreateProcessW JOB_LIST already assigned the suspended child.
+                if self.proc is not None:
+                    raise RuntimeError('one authority only')
+                self.proc = proc
+                self._capture(proc.pid)
+                snapshot = self._snapshot()
+                row = self.processes.get(proc.pid, {})
+                if (self.errors or self.packet_anomalies or not row.get('member')
+                        or not row.get('image_identity') or not row.get('command_line')
+                        or not row.get('creation_filetime') or proc.pid not in self.handles
+                        or snapshot['active_processes'] != 1 or snapshot['total_processes'] != 1
+                        or self.snapshots[-1][10] != [proc.pid]):
+                    self._fault('attach_identity', status=proc.pid)
+                    raise RuntimeError('atomic job assignment/identity incomplete; no resume')
+                self.thread = threading.Thread(target=self._observe, name='owned-job-observer', daemon=True)
+                self.thread.start()
+                if self.before_resume is not None:
+                    self.before_resume(self, row, snapshot)
+                status = int(self.api.resume(H.HANDLE(int(proc._handle))))
+                if status < 0:
+                    self._fault('attach_resume', status=status)
+                    raise RuntimeError('NtResumeProcess failed')
+                if self.after_resume is not None:
+                    self.after_resume(self, row)
+
+            def terminate_owned(self, code):
+                if not self.control_lock.acquire(timeout=0.05):
+                    self._fault('terminate_lock')
+                    raise RuntimeError('controller/handle coordination unavailable; terminal')
+                try:
+                    if self.job is None:
+                        return False
+                    if not self.api.terminate(self.job, code):
+                        error = ctypes.get_last_error()
+                        self._fault('terminate', status=error)
+                        raise ctypes.WinError(error)
+                    return True
+                finally:
+                    self.control_lock.release()
+
+            def _observe(self):
+                # No inherited fresh 300ms tail after stop; first fault ends it.
+                try:
+                    while not self.stop.is_set() and time.monotonic() < self.drain_end:
+                        milliseconds = min(20, max(0, int((self.drain_end - time.monotonic()) * 1000)))
+                        self._packet(milliseconds)
+                        self._snapshot()
+                except BaseException as exc:
+                    self._fault('observer_thread', exc)
+
+            def raw_evidence(self):
+                # Unfinished view: explicitly neither complete nor reconciled.
+                return self.result if self.result is not None else job_envelope(self, {}, [], False, False)
+
+            def finish(self, deadline=None):
+                if self.result is not None:
+                    return self.result
+                if self.finish_started:
+                    # A previous finish raised before sealing its envelope: no
+                    # second wait/terminate/CloseHandle on any retained handle.
+                    raise RuntimeError('owned job finish already attempted; handles stay retained')
+                self.finish_started = True
+                deadline = min(deadline if deadline is not None else CLOSE_END, CLOSE_END)
+                self.finish_deadline_ns = int(deadline * 1e9)
+                # Absolute drain, then two reserved seconds for join/waits/close.
+                self.drain_end = min(self.drain_end, deadline - 2.0)
+                terminate_end = self.drain_end - 1.0
+                final = {}
+                forced, waits = False, []
+                try:
+                    try:
+                        final = self._accounting()
+                    except BaseException as exc:
+                        self._fault('finish_accounting', exc)
+                        raise
+                    while final['active_processes'] and time.monotonic() < terminate_end:
+                        time.sleep(min(0.02, max(0, terminate_end - time.monotonic())))
+                        final = self._accounting()
+                    if final['active_processes']:
+                        forced = True
+                        self.terminate_owned(0xE001)
+                    while time.monotonic() < self.drain_end:
+                        if self.new == set(self.processes) == self.exits and self.zero:
+                            break
+                        if self.thread is None or not self.thread.is_alive():
+                            break
+                        time.sleep(min(0.02, max(0, self.drain_end - time.monotonic())))
+                except BaseException as exc:
+                    self._fault('finish_body', exc)
+                    forced = True
+                    try:
+                        self.terminate_owned(0xE001)
+                    except BaseException as cleanup:
+                        self._fault('finish_terminate', cleanup)
+                finally:
+                    self.stop.set()
+                    if self.thread:
+                        self.thread.join(max(0, deadline - 1.0 - time.monotonic()))
+                    alive = bool(self.thread and self.thread.is_alive())
+                    if alive:
+                        self._fault('capture_join')  # handles retained; no reaper
+                    else:
+                        try:
+                            final = self._accounting()
+                        except BaseException as exc:
+                            self._fault('final_accounting', exc)
+                        for pid, handle in list(self.handles.items()):
+                            # [pid, wait_result, exit_ok, exit_code_or_error, close_ok, close_error]
+                            item = [pid, -1, -1, -1, -1, -1]
+                            waits.append(item)
+                            try:
+                                item[1] = int(self.api.wait_one(handle, max(0, int((deadline - time.monotonic()) * 1000))))
+                                code = H.DWORD()
+                                okay = bool(self.api.exit_code(handle, ctypes.byref(code)))
+                                item[2], item[3] = int(okay), int(code.value) if okay else ctypes.get_last_error()
+                            except BaseException as exc:
+                                self._fault('member_wait', exc)
+                                continue
+                            if item[1] != 0:
+                                self._fault('member_wait', status=item[1])
+                            if not item[2]:
+                                self._fault('member_exit_code', status=item[3])
+                    seen = set(self.processes)
+                    late = time.monotonic() >= deadline
+                    mask = sum(bit for bit, failed in (
+                        (1, not self.proc), (2, final.get('active_processes') != 0),
+                        (4, final.get('total_processes') != len(seen)), (8, self.new != seen),
+                        (16, self.exits != seen), (32, not self.zero), (64, alive),
+                        (128, forced), (256, late), (512, bool(self.packet_anomalies))) if failed)
+                    if mask:
+                        self._fault('reconciliation', status=mask)
+                    if self.before_release is not None:
+                        try:
+                            self.before_release(job_envelope(self, final, waits, forced, True))
+                        except BaseException as exc:
+                            self._fault('parent_closure', exc)
+                            # Failed preparation never prevents already-owned
+                            # cleanup, but no CLOSED_OBSERVED can follow it.
+                    if not alive:
+                        with bounded_thread_lock(self.control_lock):
+                            for item in waits:
+                                okay = bool(self.api.close(self.handles[item[0]]))
+                                item[4], item[5] = int(okay), 0 if okay else ctypes.get_last_error()
+                                if okay:
+                                    del self.handles[item[0]]
+                                else:
+                                    self._fault('member_close', status=item[5])
+                            for name, op in (('port', 'port_close'), ('job', 'job_close')):
+                                handle = getattr(self, name)
+                                if handle:
+                                    if self.api.close(handle):
+                                        setattr(self, name, None)
+                                    else:
+                                        self._fault(op, status=ctypes.get_last_error())
+                    if time.monotonic() >= deadline and not late:
+                        self._fault('late_closure')
+                    self.result = job_envelope(self, final, waits, forced, True)
+                return self.result
+        J = SynchronizedOwnedJob
+
+
+def bind(p):
+    path=str(Path(p).resolve(strict=True))
+    if len(json.dumps(path).encode())>512:
+        raise RuntimeError('bound path encoding exceeds worksheet')
+    return {'path':path,'sha256':digest(p)}
+
+
+def reference(path):
+    """Immutable evidence reference. A final create-only slot is bound by its
+    SHA-256; otherwise absence/pending staging is explicit (never complete).
+    A failed bind retains its whole failure record; fit must be proved afresh."""
+    path = Path(path)
+    try:
+        if path.exists():
+            return dict(bind(path), state='final')
+        pending = path.with_name(path.name + '.pending').exists()
+        return {'path': str(path), 'sha256': None, 'state': 'pending' if pending else 'absent'}
+    except BaseException as exc:
+        return {'path': str(path), 'sha256': None, 'state': 'unbound',
+                'failure': failure_record('parent_publication', exc)}
+
+
+def verify_binding(b):
+    p = Path(b['path'])
+    if p.is_symlink() or digest(p) != b['sha256']:
+        raise RuntimeError('source/asset identity drift')
+    return p
+
+
+def console():
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetConsoleWindow.restype = ctypes.c_void_p
+    return int(k.GetConsoleWindow() or 0)
+
+
+def allocation_unit():
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    query = k.GetDiskFreeSpaceW
+    query.argtypes = [ctypes.c_wchar_p] + [ctypes.POINTER(ctypes.c_ulong)] * 4
+    query.restype = ctypes.c_int
+    values = [ctypes.c_ulong() for _ in range(4)]
+    if not query(ROOT.anchor, *(ctypes.byref(v) for v in values)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    unit = values[0].value * values[1].value
+    if not 0 < unit <= 4096:
+        raise RuntimeError('allocation worksheet unit unsupported')
+    return unit
+
+
+def process_session(pid):
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.ProcessIdToSessionId.argtypes = [ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+    k.ProcessIdToSessionId.restype = ctypes.c_int
+    value = ctypes.c_ulong()
+    if not k.ProcessIdToSessionId(pid, ctypes.byref(value)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return value.value
+
+
+@contextmanager
+def named_lock(purpose):
+    # Prevent census from seeing a newly created suspended child before its
+    # complete creation identity is durably published. No extra process/helper.
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    k.WaitForSingleObject.restype = ctypes.c_ulong
+    k.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    k.ReleaseMutex.restype = ctypes.c_int
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    name = 'Local<UNC_PATH>' + hashlib.sha256(str(ROOT).encode()).hexdigest() + '-' + purpose
+    handle = k.CreateMutexW(None, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    acquired = False
+    primary = None
+    try:
+        milliseconds = 500 if purpose == 'topology' else 2000
+        if CLOSE_END is not None:
+            milliseconds = min(milliseconds, max(0, int((CLOSE_END-time.monotonic())*1000)))
+        status = k.WaitForSingleObject(handle, milliseconds)
+        acquired = status in (0, 0x80)
+        if status != 0:  # Abandoned ownership is a fault, never recovery authority.
+            refusal = RuntimeError('topology mutex unavailable/abandoned')
+            # Observed wait result (WAIT_FAILED: its GetLastError) kept as status.
+            refusal.c0_status = ctypes.get_last_error() if status == 0xFFFFFFFF else status
+            raise refusal
+        yield
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        # Release/close statuses are recorded; a failure never masks a primary
+        # (secondary faults) and alone is a terminal HandleRefusal. A handle
+        # whose single CloseHandle failed stays owned (value retained).
+        problems, held = [], []
+        if acquired and not k.ReleaseMutex(handle):
+            problems.append(fault('mutex_release', status=ctypes.get_last_error()))
+        if not k.CloseHandle(handle):
+            problems.append(fault('mutex_close', status=ctypes.get_last_error()))
+            held.append(handle)
+        if problems:
+            if primary is not None:
+                attach_secondary(primary, problems, held)
+            else:
+                raise HandleRefusal('named mutex release/close failed; handle retained', problems, held)
+
+
+def publish_identity(case, role, proc, ticket):
+    # Parent first: each refusal then carries exactly one acquired row, and the
+    # child's row survives any later failure (carried), never lost.
+    expect_identity(ticket['parent']['pid'], ticket['parent'],
+                    'suspended frozen role/parent identity mismatch')
+    full = ident_row(proc.pid)
+    if full['query_failures']:
+        raise IdentityRefusal('identity UNKNOWN', full, full['query_failures'])
+    try:
+        row = {k: full[k] for k in ('pid', 'parent_pid', 'creation_filetime', 'image', 'command_line')}
+        session = process_session(row['pid'])
+        if (row['parent_pid'] != ticket['parent']['pid']
+                or row['command_line'] != ticket['command']
+                or os.path.normcase(row['image']) != os.path.normcase(M['files'][3]['path'])
+                or (full['image_identity'] or {}).get('sha256') != M['files'][3]['sha256']
+                or session != M['windows_session']
+                or row['creation_filetime'] < ticket['parent']['creation_filetime']):
+            # Every compared value is in the carried row except the observed
+            # session id, which rides as the status of an explicit fault.
+            raise IdentityRefusal('suspended frozen role/parent identity mismatch', full,
+                                  [fault('publish_identity', status=session)])
+        for key in ('pid','parent_pid'):
+            uint(row[key],32)
+        uint(row['creation_filetime'])
+        put(artifact(case, role + '-identity'), {'identity': row, 'ticket': bind(artifact(case, role + '-frozen'))})
+    except BaseException as exc:
+        if is_refusal(exc) and exc.row is full:
+            raise
+        raise carried('publish_identity', full, exc) from exc
+    return row
+
+
+def check_member(row, case, role, live=False):
+    ticket_path = artifact(case, role + '-frozen')
+    ticket = load(ticket_path)
+    admitted = load(artifact(case, role + '-identity'))
+    if (admitted['ticket'] != bind(ticket_path)
+            or ticket['manifest_sha256'] != digest(FROZEN)
+            or ticket['role'] != role or ticket['interpreter'] != M['files'][3]
+            or ticket['flags'] != CREATE_FLAGS
+            or ticket['env_sha256'] != hashlib.sha256(encoded(M['environment'])).hexdigest()
+            or any(row.get(k) != v for k, v in admitted['identity'].items())
+            or row['parent_pid'] != ticket['parent']['pid']):
+        raise RuntimeError('unfrozen role creation/parent identity')
+    parent_role = 'worker' if role == 'leaf' else 'lossowner' if role == 'lossworker' else 'supervisor'
+    parent_case = case if role in ('leaf', 'lossworker') else 'batch'
+    parent_identity = load(artifact(parent_case, parent_role + '-identity'))['identity']
+    if ticket['parent'] != parent_identity:
+        raise RuntimeError('parent creation identity drift')
+    if live:
+        # live: a dict of parent rows ALREADY acquired (same bounded census, or
+        # the role main's parent-first check); check_member never acquires one.
+        parent = live.get(ticket['parent']['pid'])
+        current = (None if parent is None or parent['query_failures'] else
+                   {k: parent[k] for k in ('pid', 'parent_pid', 'creation_filetime', 'image', 'command_line')})
+        session = process_session(row['pid'])
+        if current != ticket['parent'] or row.get('query_failures') or session != M['windows_session']:
+            drift = RuntimeError('live role/parent identity drift')
+            drift.c0_status = session  # the observed session id is kept as status
+            raise drift
+    if not live and (not row.get('member') or not row.get('image_identity')
+                     or row['image_identity']['sha256'] != M['files'][3]['sha256']):
+        raise RuntimeError('unbound job member image')
+
+
+def attempt_directory(generation):
+    if type(generation) is not int or generation not in (1, 2):
+        raise RuntimeError('only two prospectively reserved CPU generations')
+    return SOURCE_ROOT / ('generation-%02d' % generation)
+
+
+def preparation_contract(session_id, session_provenance, attempt_authority):
+    """Read-only validation of current control inputs; never creates a job.
+
+    Main alone provisions genesis, exclusive-lock file and fresh generation
+    directory, and binds their identities in the immutable attempt authority.
+    This function returns input bindings, never an approval or consumption.
+    """
+    a = load(AUTHORITY / 'activation.json')
+    p = load(session_provenance)
+    ticket = load(attempt_authority)
+    if (a['state'] != 'CPU_READINESS_APPROVED_SOURCE_PREPARATION'
+            or ticket['schema'] != 'controlled-subtree/attempt-1'
+            or ticket['activation'] != bind(AUTHORITY / 'activation.json')
+            or ticket['action'] != 'CPU_QUALIFICATION'
+            or ticket['limits'] != LIMITS or ticket['cases'] != CASES
+            or ticket['probes'] != PROBES or ticket['max_members'] != MAX_MEMBERS
+            or ticket['max_completed_corrections'] != 2
+            or not 0 <= ticket['completed_corrections'] < 2
+            or ticket['reserved_seconds'] != LIMITS['batch_s']
+            or ticket['reserved_output_bytes'] != LIMITS['bytes']):
+        raise RuntimeError('current activation or attempt reservation mismatch')
+    directory = attempt_directory(ticket['generation'])
+    if (Path(ticket['directory']) != directory or not directory.is_dir()
+            or any(directory.iterdir())):
+        raise RuntimeError('generation directory must be fresh and exact')
+    for b in (ticket['master'], ticket['genesis'], ticket['lock']):
+        verify_binding(b)
+    if (p['schema'] != 'controlled-subtree/owner-capture-1' or not p['complete']
+            or p['runtime_admitted'] or p['session'] != session_id
+            or p['activation'] != ticket['activation']
+            or p['source'] != bind(__file__) or p['helper'] != bind(HELPER)
+            or not Path(p['session_file']).stem.endswith('_' + session_id)
+            or not Path(p['session_file']).is_file()):
+        raise RuntimeError('current session capture incomplete or stale source')
+    rows = {}
+    for key in ('eval', 'omp'):
+        row = identity_view(p[key])
+        if p[key]['query_failures'] or row['retained_handle'] is not None:
+            raise IdentityRefusal('current owner capture failed', row, p[key]['query_failures'])
+        rows[key] = {k: row[k] for k in
+                     ('pid', 'parent_pid', 'creation_filetime', 'image', 'command_line')}
+        expect_identity(row['pid'], rows[key], 'current owner creation identity drift')
+    if (rows['eval']['pid'] != os.getpid()
+            or rows['eval']['parent_pid'] != rows['omp']['pid']
+            or ticket['owner'] != rows['eval'] or ticket['omp'] != rows['omp']
+            or ticket['session'] != session_id
+            or process_session(rows['eval']['pid']) != p['windows_session']
+            or process_session(rows['omp']['pid']) != p['windows_session']
+            or console() != p['console_window'] or console() != 0):
+        raise RuntimeError('actual invoking owner or no-console profile drift')
+    return a, p, ticket, rows
+
+
+def prepare(session_id, session_provenance, attempt_authority):
+    """Return an unadmitted frozen candidate; Main publishes it create-only."""
+    global ROOT
+    if os.name != 'nt' or not sys.dont_write_bytecode:
+        raise RuntimeError('Windows and -B required')
+    a, provenance, ticket, rows = preparation_contract(
+        session_id, session_provenance, attempt_authority)
+    ROOT = attempt_directory(ticket['generation'])
+    path = ROOT / 'c0-frozen.json'
+    command = [sys.executable, *PYTHON_FLAGS, str(Path(__file__).resolve()), 'batch', str(path)]
+    unit = allocation_unit()
+    frozen = {'schema': 'controlled-subtree/cpu-batch-1', 'session': session_id,
+              'session_provenance': bind(session_provenance),
+              'activation': bind(AUTHORITY / 'activation.json'),
+              'attempt_authority': bind(attempt_authority), 'generation': ticket['generation'],
+              'master': ticket['master'], 'genesis': ticket['genesis'], 'lock': ticket['lock'],
+              'caller': rows['eval'], 'omp': rows['omp'], 'console': console(),
+              'windows_session': provenance['windows_session'], 'environment': dict(os.environ),
+              'files': [bind(__file__), bind(HELPER), bind(SAMPLER), bind(sys.executable),
+                        bind(SOURCE_ROOT / 'c0_parent.py'), bind(SOURCE_ROOT / 'source-proof-worksheet.txt'),
+                        bind(SOURCE_ROOT / 'c0_regressions.py')],
+              'cases': CASES, 'probes': PROBES, 'max_members': MAX_MEMBERS, 'limits': LIMITS,
+              'slots_sha256': hashlib.sha256(encoded(SLOTS)).hexdigest(), 'reserved_bytes': RESERVED_BYTES,
+              'allocation_unit': unit,
+              'allocation_bound': prove_total_fit(ticket['physical_fit'], unit)['total'],
+              'physical_fit': ticket['physical_fit'],
+              'regression_graph_sha256': json_digest(regression_bounds()),
+              'argv': command, 'roles': ['supervisor', *ROLES],
+              'python_flags': PYTHON_FLAGS, 'creationflags': CREATE_FLAGS,
+              'stdio': 'explicit inherited NUL only', 'helper_roles': [],
+              'workload': 'bounded CPU hashing and filesystem/parser failures only', 'case_s': 8,
+              'initial_resources': fresh_resources(initial=True), 'start_ns': time.monotonic_ns()}
+    frozen['encoding_proof'] = prove_preflight_encodings(frozen)
+    record_bytes(frozen, SLOTS['c0-frozen.json'])
+    return frozen
+
+
+def validate(path):
+    global M, FROZEN, ROOT
+    if os.name != 'nt' or not sys.dont_write_bytecode:
+        raise RuntimeError('platform/-B')
+    FROZEN = Path(path).resolve(strict=True)
+    M = load(FROZEN)
+    ROOT = attempt_directory(M['generation'])
+    if FROZEN != ROOT / 'c0-frozen.json':
+        raise RuntimeError('manifest location')
+    for b in M['files'] + [M['activation'], M['session_provenance'], M['attempt_authority'],
+                           M['master'], M['genesis'], M['lock'], M['physical_fit']]:
+        verify_binding(b)
+    ticket = load(verify_binding(M['attempt_authority']))
+    if (ticket['generation'] != M['generation'] or ticket['owner'] != M['caller']
+            or ticket['omp'] != M['omp'] or ticket['session'] != M['session']
+            or ticket['action'] != 'CPU_QUALIFICATION' or ticket['limits'] != LIMITS
+            or ticket['probes'] != PROBES or ticket['max_members'] != MAX_MEMBERS
+            or ticket['physical_fit'] != M['physical_fit']
+            or ticket['activation'] != M['activation'] or ticket['master'] != M['master']
+            or ticket['genesis'] != M['genesis'] or ticket['lock'] != M['lock']
+            or ticket['reserved_seconds'] != LIMITS['batch_s']
+            or ticket['reserved_output_bytes'] != LIMITS['bytes']):
+        raise RuntimeError('frozen attempt authority mismatch')
+    if (M['schema'] != 'controlled-subtree/cpu-batch-1' or M['cases'] != CASES
+            or M['probes'] != PROBES or M['max_members'] != MAX_MEMBERS
+            or M['regression_graph_sha256'] != json_digest(regression_bounds())
+            or M['limits'] != LIMITS or M['slots_sha256'] != hashlib.sha256(encoded(SLOTS)).hexdigest()
+            or M['reserved_bytes'] != RESERVED_BYTES or M['environment'] != dict(os.environ)
+            or M['creationflags'] != CREATE_FLAGS or M['python_flags'] != PYTHON_FLAGS
+            or M['helper_roles'] != [] or M['roles'] != ['supervisor', *ROLES]
+            or str(Path(__file__).resolve()) != M['files'][0]['path']
+            or str(Path(sys.executable).resolve()) != M['files'][3]['path']):
+        raise RuntimeError('frozen scope drift')
+    if M['encoding_proof'] != prove_preflight_encodings(
+            {key: value for key, value in M.items() if key != 'encoding_proof'}):
+        raise RuntimeError('preflight encoding proof drift')
+    if (allocation_unit() != M['allocation_unit']
+            or prove_total_fit(M['physical_fit'], M['allocation_unit'])['total'] != M['allocation_bound']):
+        raise RuntimeError('physical allocation proof binding drift')
+    APIs()
+    reason_registry()
+    fresh_resources()
+    if (ROOT / 'c0-batch-consumed.json').exists():
+        set_deadlines()
+    expect_identity(M['caller']['pid'], M['caller'], 'calling context drift')
+    expect_identity(M['omp']['pid'], M['omp'], 'calling context drift')
+    provenance = load(verify_binding(M['session_provenance']))
+    if (not provenance['complete'] or provenance['session'] != M['session']
+            or not Path(provenance['session_file']).is_file()
+            or not Path(provenance['session_file']).stem.endswith('_' + M['session'])
+            or provenance['activation'] != M['activation']):
+        raise RuntimeError('session drift')
+    for pid in (M['caller']['pid'], M['omp']['pid']):
+        observed = process_session(pid)
+        if observed != M['windows_session']:
+            drift = RuntimeError('windows session drift')
+            drift.c0_status = observed
+            raise drift
+
+
+def spin(seconds):
+    end = time.monotonic() + seconds
+    value = b'C0 CPU fixture'
+    while time.monotonic() < end:
+        value = hashlib.sha256(value).digest()
+
+
+
+class CreatedProcess:
+    """Retained CreateProcessW handles; no implicit cleanup or reaper. Each
+    handle gets ONE CloseHandle attempt; a failed one stays in .retained
+    (still owned, never retried, never reused) and the close is a refusal."""
+    def __init__(self, process, thread, pid):
+        self._handle, self.thread_handle, self.pid = process, thread, pid
+        self.returncode = None
+        self.retained = []
+        self.close_attempted = False
+
+    def held(self):
+        return [int(h) for h in (self.thread_handle, self._handle) if h] + list(self.retained)
+
+    def poll(self):
+        if self.returncode is not None:
+            return self.returncode  # exit is final; no handle use after close
+        status = int(H._API().wait_one(self._handle, 0))
+        if status == 258:
+            return None
+        if status != 0:
+            raise ctypes.WinError(ctypes.get_last_error(), 'retained process wait failed')
+        code = H.DWORD()
+        H._check(H._API().exit_code(self._handle, ctypes.byref(code)), 'retained exit code')
+        self.returncode = int(code.value)
+        return self.returncode
+
+    def wait(self, timeout=None):
+        deadline = min(time.monotonic() + timeout if timeout is not None else CLOSE_END, CLOSE_END)
+        while self.poll() is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('absolute retained process wait')
+            time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+        return self.returncode
+
+    def close(self):
+        if self.close_attempted:
+            raise RuntimeError('created process close already attempted; failed handles stay retained')
+        try:
+            live = self.poll() is None
+        except BaseException as exc:
+            attach_secondary(exc, [], self.held())  # nothing closed: all still owned
+            raise
+        if live:
+            refusal = RuntimeError('cannot close retained live process')
+            attach_secondary(refusal, [], self.held())
+            raise refusal
+        self.close_attempted = True
+        problems = []
+        for name in ('thread_handle', '_handle'):
+            handle = getattr(self, name)
+            setattr(self, name, None)
+            if handle and not H._API().close(handle):
+                problems.append(fault('process_handle_close', status=ctypes.get_last_error()))
+                self.retained.append(int(handle))
+        if problems:
+            raise HandleRefusal('created process handle close failed; handle retained',
+                                problems, self.retained)
+
+
+def create_owned(argv, job):
+    require_source_admission()
+    if FROZEN is None:
+        raise RuntimeError('owned creator requires exact checked freeze')
+    validate(FROZEN)
+    # Windows 10+ JOB_LIST is documented, not proved on this host by source.
+    # Failed attribute setup/creation is a refusal; never Popen+late assignment.
+    from ctypes import wintypes as W
+    C = ctypes
+    P = C.c_void_p
+    class SA(C.Structure):
+        _fields_ = [('length', W.DWORD), ('descriptor', P), ('inherit', W.BOOL)]
+    class SI(C.Structure):
+        _fields_ = [('cb', W.DWORD), ('reserved', W.LPWSTR), ('desktop', W.LPWSTR),
+                    ('title', W.LPWSTR), ('x', W.DWORD), ('y', W.DWORD),
+                    ('xsize', W.DWORD), ('ysize', W.DWORD), ('xchars', W.DWORD),
+                    ('ychars', W.DWORD), ('fill', W.DWORD), ('flags', W.DWORD),
+                    ('show', W.WORD), ('reserved2size', W.WORD), ('reserved2', P),
+                    ('stdin', W.HANDLE), ('stdout', W.HANDLE), ('stderr', W.HANDLE)]
+    class SIX(C.Structure):
+        _fields_ = [('startup', SI), ('attributes', P)]
+    class PI(C.Structure):
+        _fields_ = [('process', W.HANDLE), ('thread', W.HANDLE), ('pid', W.DWORD), ('tid', W.DWORD)]
+    k = C.WinDLL('kernel32', use_last_error=True)
+    initialize = k.InitializeProcThreadAttributeList
+    initialize.argtypes = [P, W.DWORD, W.DWORD, C.POINTER(C.c_size_t)]
+    initialize.restype = W.BOOL
+    update = k.UpdateProcThreadAttribute
+    update.argtypes = [P, W.DWORD, C.c_size_t, P, C.c_size_t, P, P]
+    update.restype = W.BOOL
+    delete = k.DeleteProcThreadAttributeList
+    delete.argtypes, delete.restype = [P], None
+    create = k.CreateProcessW
+    create.argtypes = [W.LPCWSTR, W.LPWSTR, P, P, W.BOOL, W.DWORD, P, W.LPCWSTR, C.POINTER(SIX), C.POINTER(PI)]
+    create.restype = W.BOOL
+    create_file = k.CreateFileW
+    create_file.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.POINTER(SA), W.DWORD, W.DWORD, W.HANDLE]
+    create_file.restype = W.HANDLE
+    needed = C.c_size_t()
+    initialize(None, 2, 0, C.byref(needed))
+    if C.get_last_error() != 122 or not 0 < needed.value <= 65536:
+        raise RuntimeError('attribute-list sizing unavailable')
+    storage = C.create_string_buffer(needed.value)
+    H._check(initialize(storage, 2, 0, C.byref(needed)), 'InitializeProcThreadAttributeList')
+    nul = None
+    primary = None
+    try:
+        security = SA(C.sizeof(SA), None, True)
+        nul = create_file('NUL', 0xC0000000, 3, C.byref(security), 3, 0, None)
+        if nul in (None, C.c_void_p(-1).value):
+            raise C.WinError(C.get_last_error())
+        inherited = (W.HANDLE * 1)(nul)
+        jobs = (W.HANDLE * 1)(job.job)
+        H._check(update(storage, 0, 0x20002, inherited, C.sizeof(inherited), None, None), 'explicit NUL handle list')
+        H._check(update(storage, 0, 0x2000D, jobs, C.sizeof(jobs), None, None), 'creation-time JOB_LIST')
+        startup = SIX()
+        startup.startup.cb = C.sizeof(SIX)
+        startup.startup.flags = 0x100
+        startup.startup.stdin = startup.startup.stdout = startup.startup.stderr = nul
+        startup.attributes = C.addressof(storage)
+        info = PI()
+        environment = C.create_unicode_buffer('\0'.join(k + '=' + v for k, v in sorted(M['environment'].items(), key=lambda kv: kv[0].upper())) + '\0\0')
+        command = C.create_unicode_buffer(subprocess.list2cmdline(argv))
+        # CREATE_UNICODE_ENVIRONMENT is part of the frozen actual flag word.
+        H._check(create(argv[0], command, None, None, True, CREATE_FLAGS, environment, None,
+                        C.byref(startup), C.byref(info)), 'CreateProcessW atomic owned suspended child')
+        job.creation=CreatedProcess(info.process,info.thread,int(info.pid))
+        return job.creation
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        delete(storage)
+        if nul not in (None, C.c_void_p(-1).value):
+            # Distinct outcomes, none masked: a creation failure stays primary
+            # and carries a failed NUL close as a secondary fault; after a
+            # successful creation (job.creation set, child owned by its job) a
+            # failed NUL close is a terminal HandleRefusal. Never retried.
+            if not job.api.close(nul):
+                problems = [fault('nul_close', status=ctypes.get_last_error())]
+                if primary is not None:
+                    attach_secondary(primary, problems, [nul])
+                else:
+                    raise HandleRefusal('parent NUL close failed; handle retained', problems, [nul])
+
+
+def set_deadlines():
+    global WORK_END, CLOSE_END, CASE_END
+    consumed = load(ROOT / 'c0-batch-consumed.json')
+    WORK_END = consumed['work_end_monotonic']
+    CLOSE_END = consumed['close_end_monotonic']
+    if (CLOSE_END - WORK_END != LIMITS['cleanup_s']
+            or CLOSE_END - consumed['began_monotonic'] != LIMITS['batch_s']):
+        raise RuntimeError('absolute deadline binding')
+
+
+def remaining(seconds, closure=False):
+    end = min(CLOSE_END if closure else WORK_END, CASE_END if CASE_END is not None else CLOSE_END)
+    value = min(seconds, end - time.monotonic())
+    if value <= 0:
+        raise TimeoutError('absolute closure/work deadline')
+    return value
+
+
+def coordinated_exit(case, role):
+    put(artifact(case, role + '-exit-ready'), {'pid': os.getpid(), 'ns': time.monotonic_ns()})
+    end = time.monotonic() + remaining(2)
+    while time.monotonic() < end:
+        if artifact(case, role + '-exit-grant').exists():
+            return
+        time.sleep(0.01)
+    raise TimeoutError('graceful exit grant absent')
+
+
+def release_exit(owner, expected=0):
+    # Observer sampling and every graceful worker/leaf exit are serialized.
+    # No exited PID is queried as though it were live; unexpected crash is fatal.
+    wait_file(artifact(owner.case, owner.role + '-exit-ready'), owner, remaining(2))
+    with named_lock('topology'):
+        put(artifact(owner.case, owner.role + '-exit-grant'), {'ns': time.monotonic_ns()})
+        code = owner.proc.wait(timeout=remaining(0.2))
+    if code != expected:
+        raise RuntimeError('graceful exit code mismatch')
+
+
+class Owned:
+    def __init__(self, case, role):
+        self.case, self.role = case, role
+        self.proc = None
+        self.close_exc = None   # process-handle close failure (structured at seal)
+        self.outcome = None     # first finish outcome; finish is single-shot
+        self.job = None
+        self.pre_resume = None
+        self.argv = [sys.executable, *PYTHON_FLAGS, str(Path(__file__).resolve()), role,
+                     str(FROZEN), case, str(os.getpid())]
+        # Exact command and role are durable BEFORE CreateProcess; no wildcard helper.
+        self.ticket = {'role': role, 'argv': self.argv, 'command': subprocess.list2cmdline(self.argv),
+                       'parent': ident(os.getpid()), 'case_end_monotonic': CASE_END, 'flags': CREATE_FLAGS, 'env_sha256': hashlib.sha256(encoded(M['environment'])).hexdigest(),
+                       'manifest_sha256': digest(FROZEN), 'interpreter': M['files'][3]}
+        put(artifact(case, role + '-frozen'), self.ticket)
+
+    def launch(self):
+        validate(FROZEN)
+        remaining(1)
+        self.job = J(2 if (self.case, self.role) in
+                     (('descendant', 'worker'), ('guard_owner_loss', 'lossowner')) else 1)
+        # Creation-time assignment precedes ALL identity/hash/filesystem work.
+        try:
+            with named_lock('topology'):
+                self.proc = create_owned(self.argv,self.job)
+                publish_identity(self.case,self.role,self.proc,self.ticket)
+            captured=wait_file(artifact(self.case,self.role+'-outer-captured'),self,remaining(2))
+            if captured['identity']!=bind(artifact(self.case,self.role+'-identity')):
+                raise RuntimeError('outer retained capture acknowledgment mismatch')
+            remaining(1)
+            if self.role in ('worker','leaf'):
+                journal=samples(self.case)
+                if not journal or journal[-1]['unexpected_failures'] or guards(journal[-1],journal[-1]['raw']['descendant_pids']):
+                    raise RuntimeError('work resume refused: no current accepted monitor evidence')
+                observer_identity=load(artifact(self.case,'observer-identity'))['identity']
+                expect_identity(observer_identity['pid'], observer_identity,
+                                'work resume refused: actual observer creation identity lost')
+            if self.pre_resume is not None:
+                self.pre_resume(self)
+            self.job.attach_resume(self.proc)
+        except BaseException:
+            self.proc=getattr(self.job,'creation',self.proc)
+            raise
+        return self
+
+    def finish(self, expected=0):
+        # Single-shot: a repeated call returns or re-raises the FIRST outcome
+        # and never repeats a wait, slot write or CloseHandle. A close failure
+        # never masks the primary: the close exception is kept in close_exc
+        # (the case seal records it); without a primary it is the outcome.
+        if self.outcome is not None:
+            if self.outcome[0] == 'ok':
+                return self.outcome[1]
+            raise self.outcome[1]
+        primary, value = None, None
+        try:
+            value = self._finish(expected)
+        except BaseException as exc:
+            primary = exc
+        if self.proc is not None:
+            try:
+                self.proc.close()
+            except BaseException as exc:
+                self.close_exc = exc
+                if primary is None:
+                    primary = exc
+                else:
+                    attach_exception(primary, 'parent_process_close', exc)
+        self.outcome = ('ok', value) if primary is None else ('error', primary)
+        if primary is not None:
+            raise primary
+        return value
+
+    def _finish(self, expected):
+        if self.job is None:
+            raise RuntimeError('owned job never created; nothing to close')
+        evidence = self.job.finish(deadline=min(CLOSE_END-4.0,CASE_END-1.0))
+        self.evidence = evidence
+        raw_path = artifact(self.case,self.role+'-terminal-evidence')
+        if not raw_path.exists() and not raw_path.with_name(raw_path.name+'.pending').exists():
+            if not put(raw_path, evidence, seal=True):
+                raise RuntimeError('incomplete retained role evidence; terminal')
+        if self.proc is None:
+            raise RuntimeError('launch incomplete')
+        code = self.proc.wait(timeout=remaining(1, closure=True))
+        if (not evidence['reconciled'] or evidence['observer_errors'] or evidence['required_owned_cleanup']
+                or evidence['active_processes'] != 0 or code != expected
+                or not evidence['capture_thread_joined'] or evidence['deferred_reaper']
+                or not evidence['evidence_complete']):
+            raise RuntimeError('unsafe closure: authority ends')
+        for row in evidence['processes']:
+            expected_role = (self.role if row['pid'] == self.proc.pid else
+                             'leaf' if (self.case, self.role) == ('descendant', 'worker') else
+                             'lossworker' if (self.case, self.role) == ('guard_owner_loss', 'lossowner') else None)
+            if expected_role is None:
+                raise RuntimeError('unknown ownership: authority ends; raw evidence retained')
+            check_member(identity_view(row), self.case, expected_role)
+        closure=artifact(self.case,self.role+'-closure')
+        put(closure,compact_job(evidence),seal=True)
+        if load(closure).get('status')=='TERMINAL_INCOMPLETE_OVERSIZE_EVIDENCE':
+            raise RuntimeError('incomplete role closure')
+        return bind(closure)
+
+
+def compact_job(evidence):
+    if (not evidence.get('reconciled') or evidence.get('observer_errors')
+            or evidence.get('required_owned_cleanup') or not evidence.get('capture_thread_joined')
+            or evidence.get('deferred_reaper') or evidence.get('active_processes')!=0
+            or not evidence.get('evidence_complete') or evidence.get('packet_anomalies')
+            or evidence.get('retained_handle_pids')):
+        raise RuntimeError('cannot compact incomplete/unsafe job evidence')
+    count=len(evidence['processes'])
+    if not 1<=count<=MAX_MEMBERS or len(evidence['notifications'])>3*count or len(evidence['snapshots'])>4*count+2:
+        raise RuntimeError('job evidence cardinality bound')
+    processes=[]
+    for persisted in evidence['processes']:
+        row=identity_view(persisted)
+        found=[]
+        for case, roles in role_graph():
+            for role in roles:
+                path=artifact(case,role+'-identity')
+                if path.exists():
+                    identity=load(path)['identity']
+                    if identity['pid']==row['pid']:
+                        if any(row.get(key)!=value for key,value in identity.items()):
+                            raise RuntimeError('retained job identity mismatch')
+                        if not row['member'] or row['image_identity']['sha256']!=M['files'][3]['sha256']:
+                            raise RuntimeError('retained job image/membership mismatch')
+                        found.append({'pid':uint(row['pid'],32),'identity':bind(path),'member':True})
+        if len(found)!=1:
+            raise RuntimeError('ambiguous/unknown job identity')
+        processes.extend(found)
+    notifications=[]
+    for ok,error,code,key,pid in evidence['notifications']:
+        if ok!=1 or error!=0 or code not in (4,6,7,8) or key!=1:
+            raise RuntimeError('unexpected job notification')
+        notifications.append({'code':code,'key':1,'pid':uint(pid,32)})
+    snapshots=[]
+    for row in evidence['snapshots']:
+        if row[0]!=1 or row[5]!=1 or len(row[10])>count or row[7]!=row[8]:
+            raise RuntimeError('snapshot membership bound')
+        snapshots.append({'total':uint(row[2],32),'active':uint(row[3],32),'terminated':uint(row[4],32),
+                          'repeat':uint(row[9],32),'pids':[uint(pid,32) for pid in row[10]]})
+    waits=[]
+    for pid,result,exit_ok,exit_code,close_ok,close_error in evidence['retained_member_waits']:
+        if result!=0 or exit_ok!=1 or close_ok!=1:
+            raise RuntimeError('unresolved retained process')
+        waits.append({'pid':uint(pid,32),'wait':0,'exit':uint(exit_code,32)})
+    if len(waits)!=count:
+        raise RuntimeError('retained handle count mismatch')
+    return {'total_processes':count,'active_processes':0,'terminated_processes':uint(evidence['terminated_processes'],32),
+            'required_owned_cleanup':False,'reconciled':True,'observer_errors':[],
+            'capture_thread_joined':True,'deferred_reaper':False,'port_associated_before_assignment':True,
+            'processes':processes,'notifications':notifications,'snapshots':snapshots,'retained_member_waits':waits}
+
+
+CENSUS_NODES = 5        # supervisor plus at most observer, worker and leaf (+1 spare)
+HOST_PIDS = CENSUS_NODES
+
+
+def empty_host():
+    return {'free_bytes': None, 'ram_available': None, 'ram_total': None,
+            'private_bytes': {}, 'query_failures': [], 'retained_handles': []}
+
+
+def host_bounded(pids):
+    """Fixed host sample with integer statuses only: faults <= 3 + 2*HOST_PIDS
+    (disk, memory, unexpected exception; per PID open|query plus close). A
+    failed CloseHandle keeps the handle value in retained_handles (terminal)."""
+    host = empty_host()
+    pids = sorted(set(pids))
+    if len(pids) > HOST_PIDS:
+        host['query_failures'].append(fault('host_private_open', status=len(pids)))
+        return host
+    try:
+        _host_queries(host, pids)
+    except BaseException as exc:
+        host['query_failures'].append(fault('host_exception', exc))
+    return host
+
+
+def _host_queries(host, pids):
+    from ctypes import wintypes as W
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    disk = k.GetDiskFreeSpaceExW
+    disk.argtypes = [W.LPCWSTR, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_void_p, ctypes.c_void_p]
+    disk.restype = W.BOOL
+    free = ctypes.c_ulonglong()
+    if disk('<HOST_PATH>', ctypes.byref(free), None, None):
+        host['free_bytes'] = int(free.value)
+    else:
+        host['query_failures'].append(fault('host_disk', status=ctypes.get_last_error()))
+    class Memory(ctypes.Structure):
+        _fields_ = [('length', W.DWORD), ('load', W.DWORD)] + [
+            (x, ctypes.c_ulonglong) for x in ('total', 'available', 'page_total', 'page_available',
+                                             'virtual_total', 'virtual_available', 'extended')]
+    class Counters(ctypes.Structure):
+        _fields_ = [('cb', W.DWORD), ('faults', W.DWORD)] + [
+            (x, ctypes.c_size_t) for x in ('peakws', 'ws', 'peakpaged', 'paged', 'peaknonpaged',
+                                           'nonpaged', 'pagefile', 'peakpagefile', 'private')]
+    memory = k.GlobalMemoryStatusEx
+    memory.argtypes, memory.restype = [ctypes.POINTER(Memory)], W.BOOL
+    m = Memory()
+    m.length = ctypes.sizeof(m)
+    if memory(ctypes.byref(m)):
+        host['ram_available'], host['ram_total'] = int(m.available), int(m.total)
+    else:
+        host['query_failures'].append(fault('host_memory', status=ctypes.get_last_error()))
+    query = ctypes.WinDLL('psapi', use_last_error=True).GetProcessMemoryInfo
+    query.argtypes, query.restype = [W.HANDLE, ctypes.POINTER(Counters), W.DWORD], W.BOOL
+    api = H._API()
+    for pid in pids:
+        host['private_bytes'][str(pid)] = None
+        handle = api.open_process(0x1000 | 0x10, False, pid)
+        if not handle:
+            host['query_failures'].append(fault('host_private_open', status=ctypes.get_last_error()))
+            continue
+        try:
+            counters = Counters()
+            counters.cb = ctypes.sizeof(counters)
+            if query(handle, ctypes.byref(counters), counters.cb):
+                host['private_bytes'][str(pid)] = int(counters.private)
+            else:
+                host['query_failures'].append(fault('host_private_query', status=ctypes.get_last_error()))
+        finally:
+            # Status recorded even if the query raised (host_exception follows).
+            if not api.close(handle):
+                host['query_failures'].append(fault('host_private_close', status=ctypes.get_last_error()))
+                host['retained_handles'].append(int(handle))
+
+
+def fresh_resources(initial=False):
+    sample=host_bounded([os.getpid()])
+    if sample['query_failures'] or (
+            sample['free_bytes']<(71*1024**3 if initial else LIMITS['min_free'])
+            or sample['ram_available']<LIMITS['min_ram']
+            or sum(sample['private_bytes'].values())>min(48*1024**3,sample['ram_total']*4//5)):
+        # The complete acquired host sample (values, faults, retained handles)
+        # rides on the refusal; failure_record persists it.
+        refusal = IdentityRefusal('fresh capacity/RAM admission refusal' if not sample['query_failures']
+                                  else 'current resource admission read error',
+                                  None, sample['query_failures'])
+        refusal.c0_host = sample
+        raise refusal
+    return {'acquired_ns':time.monotonic_ns(),'free_bytes':uint(sample['free_bytes']),
+            'ram_available':uint(sample['ram_available']),'ram_total':uint(sample['ram_total']),
+            'private_bytes':{str(uint(int(pid),32)):uint(value) for pid,value in sample['private_bytes'].items()}}
+
+
+def prove_preflight_encodings(frozen):
+    # Exact admission strings, not a guessed host/string bound. Every published
+    # binding path may use at most 512 JSON-encoded bytes including quoting.
+    paths=[ROOT/name for name in SLOTS]+[Path(item['path']) for item in frozen['files']]
+    if any(len(json.dumps(str(path),ensure_ascii=True).encode())>512 for path in paths):
+        raise RuntimeError('frozen path exceeds source worksheet')
+    if (len(frozen['environment']) > 1024
+            or any(type(key) is not str or type(value) is not str
+                   or '\0' in key + value or not key or '=' in key
+                   for key, value in frozen['environment'].items())
+            or len({key.upper() for key in frozen['environment']}) != len(frozen['environment'])
+            or sum(len((key + '=' + value + '\0').encode('utf-16-le'))
+                   for key, value in frozen['environment'].items()) + 2 > 65534):
+        raise RuntimeError('environment shape')
+    record_bytes(frozen,SLOTS['c0-frozen.json'])
+    # Freeze every exact role command, identity/ticket and parent binding envelope
+    # before any creation. Runtime publication additionally enforces uint fields.
+    identity={'pid':4294967295,'parent_pid':4294967295,'creation_filetime':18446744073709551615,
+              'image':frozen['files'][3]['path'],'command_line':''}
+    commands=[frozen['caller']['command_line']]
+    for c, roles in role_graph():
+        for r in roles:
+            commands.append(subprocess.list2cmdline([frozen['argv'][0],*PYTHON_FLAGS,str(Path(__file__).resolve()),r,str(ROOT/'c0-frozen.json'),c,'4294967295']))
+    longest=max(commands,key=lambda text:len(json.dumps(text)))
+    for case, roles in role_graph():
+        for role in roles:
+            argv=frozen['argv'] if role=='supervisor' else [frozen['argv'][0],*PYTHON_FLAGS,str(Path(__file__).resolve()),role,str(ROOT/'c0-frozen.json'),case,'4294967295']
+            if (len(subprocess.list2cmdline(argv).encode('utf-16-le')) > 1024
+                    or len(frozen['files'][3]['path'].encode('utf-16-le')) > 510):
+                raise RuntimeError('known role exceeds bounded identity acquisition envelope')
+            identity['command_line']=subprocess.list2cmdline(argv)
+            ticket={'role':role,'argv':argv,'command':identity['command_line'],'parent':dict(identity),
+                    'case_end_monotonic':999999999999999.9,'flags':CREATE_FLAGS,
+                    'env_sha256':'f'*64,'manifest_sha256':'f'*64,'interpreter':frozen['files'][3]}
+            ticket['parent']['command_line']=longest
+            record_bytes(ticket,2048)
+            record_bytes({'identity':dict(identity),'ticket':{'path':str(artifact(case,role+'-frozen')),'sha256':'f'*64}},2048)
+    return {'path_json_bytes_max':512,'pid_bits':32,'metric_bits':64,
+            'sample_record_bytes':SAMPLE_BYTES,'samples_per_case':MAX_SAMPLES,
+            'case_s':8,'logical_reserved_bytes':RESERVED_BYTES,
+            'failure_envelopes':prove_failure_envelopes()}
+
+
+U64, U32, I32_MIN, WIDE_FLOAT = (1 << 64) - 1, (1 << 32) - 1, -(1 << 31), -1.2345678901234567e-300
+BOOL_MARGIN = 64  # bool/None width variation versus witness values (<=1 byte each)
+
+
+def _worst_fault():
+    return [len(OPS) - 1, len(EXC) - 1, 65534, I32_MIN]
+
+
+def _worst_row():
+    return {'pid': U64, 'parent_pid': U64, 'creation_filetime': U64,
+            'image': '\uffff' * IMAGE_UNITS, 'command_line': '\uffff' * COMMAND_UNITS,
+            'member': False, 'image_identity': {'bytes': U64, 'sha256': 'f' * 64},
+            'acq': [I32_MIN] * ACQ_FIELDS, 'retained_handle': U64}
+
+
+def _worst_host(pids):
+    return {'free_bytes': U64, 'ram_available': U64, 'ram_total': U64,
+            'private_bytes': {str(U32 - i): U64 for i in range(pids)},
+            'query_failures': [_worst_fault()] * (3 + 2 * pids),
+            'retained_handles': [U64] * pids}
+
+
+def _witness_exception(row, host):
+    """An exception carrying every structured part at its static maximum."""
+    exc = IdentityRefusal('witness', row, [_worst_fault()] * CARRIED_FAULTS)
+    attach_secondary(exc, [_worst_fault()] * SECONDARY_FAULTS, [U64] * RETAINED_HANDLES)
+    if host is not None:
+        exc.c0_host = host
+    return exc
+
+
+def _worst_failure(host=False):
+    # The combined variant covers identity AND maximum-cardinality host data,
+    # even though current ordinary producers acquire only one of those.
+    exc = _witness_exception(_worst_row(), _worst_host(HOST_PIDS) if host else None)
+    return dict(failure_record('case_body', exc), fault=_worst_fault())
+
+
+def _worst_cleanup():
+    exc = _witness_exception(_worst_row(), _worst_host(1))  # sets both unretained flags
+    exc.c0_parent_result = {'unretained': True}
+    return dict(cleanup_record('case_body', exc), fault=_worst_fault())
+
+
+def _worst_reference(name):
+    return {'path': str(ROOT / name), 'sha256': 'f' * 64, 'state': 'unbound',
+            'failure': _worst_failure()}
+
+
+def _witness_job(m):
+    from types import SimpleNamespace
+    rows = {U64 - i: dict(_worst_row(), pid=U64 - i) for i in range(m)}
+    job = SimpleNamespace(
+        thread=None, errors=[_worst_fault()] * job_fault_capacity(m), faults_beyond_capacity=U64,
+        packet_anomalies=U64, max_members=m, ambient_job_flags=U32, processes=rows,
+        notifications=[[1, U32, U32, U64, U64]] * (3 * m),
+        snapshots=[[1, U32, U32, U32, U32, 1, U32, U32, U32, U64, [U64] * m]] * (4 * m + 2),
+        new={U64 - i for i in range(3 * m)}, exits={U64 - i for i in range(3 * m)}, zero=False,
+        job=1, port=1, handles={U64 - i: 1 for i in range(m)}, created_ns=U64, finish_deadline_ns=U64)
+    final = {'total_processes': U32, 'active_processes': U32, 'terminated_processes': U32}
+    waits = [[U64 - i, U32, 1, U32, 1, U32] for i in range(m)]
+    return job_envelope(job, final, waits, True, True)
+
+
+def _worst_parent_result(host=False):
+    result = {'forced_cleanup': True, 'exit_code': U32, 'retained_exit': U32,
+              'close_end_monotonic': 1e10, 'error': _worst_failure(host),
+              'terminal_evidence': _worst_reference('c0-run-batch-terminal-evidence.json'),
+              'unmatched_pids': [U64] * MAX_MEMBERS}
+    for key in PARENT_RECORD_KEYS[1:]:
+        result[key] = _worst_cleanup()
+    for key in PARENT_FAULT_KEYS:
+        result[key] = _worst_fault()
+    return result
+
+
+def prove_failure_envelopes():
+    """Worst-case witnesses through the SAME builders as runtime records.
+    JSON size is monotone in each fixed-key field's encoded width; each
+    witness takes every array at its static reservation and every scalar at
+    its widest encoding. Raises before any launch if any slot cannot hold it."""
+    longest = max(CASES, key=len)
+    proofs = {}
+    def check(name, value, capacity):
+        record_bytes(value, capacity - BOOL_MARGIN)  # OverflowError refuses prepare/validate
+        proofs[name] = {'capacity': capacity, 'margin': BOOL_MARGIN, 'fits': True}
+    check('role_raw_1', _witness_job(1), ROLE_RAW_BYTES[1])
+    check('role_raw_2', _witness_job(2), ROLE_RAW_BYTES[2])
+    for host in (False, True):
+        tag = '_host' if host else '_identity'
+        worst = _worst_parent_result(host)
+        check('outer_raw' + tag, terminal_wrapper(worst, _witness_job(MAX_MEMBERS)), OUTER_RAW_BYTES)
+        check('parent_failure_seal' + tag, parent_failure_seal(worst), SLOTS['c0-run-batch-parent-seal.json'])
+        check('role_failure' + tag, {'status': 'TERMINAL_ROLE_FAILURE_NOT_ADMISSION', 'admitted': False,
+                                     'pid': U32, 'ns': U64, 'failure': _worst_failure(host)}, FAILURE_BYTES)
+    names = ['descendant_topology', 'gap', 'interpreter_hash', 'low_ram', 'low_space',
+             'private_memory', 'read_error', 'stale', 'unknown_ownership']
+    rows = [dict(_worst_row(), query_failures=[]) for _ in range(CENSUS_NODES)]
+    raw = {'acquired_ns': U64, 'finished_ns': U64, 'parent_pid': U32, 'tree_excess_pid': U64,
+           'observer_excess_pid': U64, 'descendant_pids': [U64] * (CENSUS_NODES - 1),
+           'identities': rows, 'query_failures': [_worst_fault()] * CENSUS_RAW_FAULTS,
+           'snapshot_retained_handle': U64, 'host': _worst_host(HOST_PIDS)}
+    record = {'raw': raw, 'count': U32, 'gap_ns': U64, 'failures': names,
+              'unexpected_failures': names, 'ownership_faults': [_worst_fault()] * CENSUS_OWNERSHIP_FAULTS,
+              'retained_handles': [U64] * RETAINED_HANDLES}
+    check('census_failure', census_failure_record(longest, record), CENSUS_FAILURE_BYTES)
+    ref = lambda suffix: _worst_reference('c0-run-' + longest + '-' + suffix + '.json')
+    events = {key: True for key in ('early_exit_refused', 'missing_refused', 'recovered_before_refusal_WORK',
+                                    'read_error', 'stale_gap_refused', 'low_space_refused',
+                                    'early_shutdown_refused', 'descendant_refused', 'parser_exit_2',
+                                    'writer_overflow_refused', 'ready_before_work', 'observer_reconciled')}
+    events['read_error_rejection'] = {'accepted': False, 'failures': names,
+                                      'error_type': 'X' * 32, 'work_admitted': False}
+    events['initial_refusal'] = names
+    for host in (False, True):
+        seal = {'case': longest, 'expected': False, 'admitted': False, 'events': events,
+                'error': _worst_failure(host), 'worker_cleanup_error': _worst_cleanup(),
+                'observer_stop_error': _worst_cleanup(), 'observer_cleanup_error': _worst_cleanup(),
+                'worker_failure_evidence': {'closure_complete': False, 'see': 'evidence_references'},
+                'observer_failure_evidence': {'closure_complete': False, 'see': 'evidence_references'},
+                'worker_closure': ref('worker-closure'), 'observer_closure': ref('observer-closure'),
+                'worker_failure_closure': ref('worker-closure'), 'observer_failure_closure': ref('observer-closure'),
+                'coverage': {'covered_end_ns': U64, 'final_sample': {'case': longest, 'count': U32, 'sha256': 'f' * 64},
+                             'work': ref('WORK'), 'worker_closed_before_sample': True},
+                'seal_boundary': 'retrospective only; excludes observer reconciliation and this seal from continuous coverage',
+                'case_wall_s': WIDE_FLOAT, 'seal_started_ns': U64,
+                'close_records': [_worst_cleanup()] * 2,
+                'evidence_references': {name: ref(name) for name in
+                                        ['census-failure'] + [role + suffix for role in ('observer', 'worker', 'leaf')
+                                                              for suffix in ('-failure', '-terminal-evidence')]}}
+        check('case_seal' + ('_host' if host else '_identity'), seal, SLOTS['c0-run-' + longest + '-seal.json'])
+    batch_ref = lambda name: _worst_reference('c0-run-batch-' + name + '.json')
+    activity = 'X' * 40  # longest explicit owned-activity state is 37 characters
+    for host in (False, True):
+        check('return_witness_raise' + ('_host' if host else '_identity'),
+              {'status': 'RUN_RAISED_OBSERVED_NOT_ADMISSION', 'admitted': False,
+               'observed_raise_ns': U64, 'failure': _worst_failure(host),
+               'parent_seal': batch_ref('parent-seal'), 'terminal_evidence': batch_ref('terminal-evidence'),
+               'ongoing_owned_activity': activity, 'no_owned_work_follows': False},
+              SLOTS['c0-run-batch-return-witness.json'])
+    check('return_witness_return', {'status': 'RUN_RETURN_OBSERVED_BEFORE_WITNESS_SEAL_NOT_ADMISSION',
+                                    'observed_return_ns': U64, 'observed_run_elapsed_s': WIDE_FLOAT,
+                                    'run_return_ready_status': 'CPU_FIXTURES_COMPLETE_RETURN_READY_NOT_ADMISSION',
+                                    'parent_seal': batch_ref('parent-seal'),
+                                    'terminal_evidence': batch_ref('terminal-evidence'),
+                                    'within_deadline_at_observed_return': False, 'admitted': False,
+                                    'ongoing_owned_activity': activity, 'no_owned_work_follows': False},
+          SLOTS['c0-run-batch-return-witness.json'])
+    # compact_job emits successful bind(path) references, NOT reference(path)
+    # failure envelopes. Bound the longest encoded path in the actual role
+    # graph without opening identity artifacts that do not exist pre-launch.
+    identity_path = max(
+        (str(artifact(case, role + '-identity')) for case, roles in role_graph() for role in roles),
+        key=lambda path: len(json.dumps(path).encode('utf-8')))
+    def compact_witness(count):
+        return {'total_processes': count, 'active_processes': 0, 'terminated_processes': U32,
+                'required_owned_cleanup': False, 'reconciled': True, 'observer_errors': [],
+                'capture_thread_joined': True, 'deferred_reaper': False,
+                'port_associated_before_assignment': True,
+                'processes': [{'pid': U32, 'identity': {'path': identity_path, 'sha256': 'f' * 64},
+                               'member': True}] * count,
+                'notifications': [{'code': 8, 'key': 1, 'pid': U32}] * (3 * count),
+                'snapshots': [{'total': U32, 'active': U32, 'terminated': U32, 'repeat': U32,
+                               'pids': [U32] * count}] * (4 * count + 2),
+                'retained_member_waits': [{'pid': U32, 'wait': 0, 'exit': U32}] * count}
+    check('role_closure_1', compact_witness(1),
+          SLOTS['c0-run-normal_blocking_ready-observer-closure.json'])
+    check('role_closure_2', compact_witness(2),
+          SLOTS['c0-run-descendant-worker-closure.json'])
+    compact = compact_witness(MAX_MEMBERS)
+    success = {'status': 'CPU_FIXTURES_CLOSED_BEFORE_SEAL_NOT_ADMISSION', 'admitted': False,
+               'forced_cleanup': False, 'began_monotonic': WIDE_FLOAT, 'work_end_monotonic': WIDE_FLOAT,
+               'close_end_monotonic': WIDE_FLOAT, 'generation': 2, 'exit_code': U32,
+               'activation': batch_ref('activation'), 'attempt_authority': batch_ref('attempt'),
+               'consumed_cpu_fixture_batches': 1, 'retry_authorized': False,
+               'runtime_admitted': False, 'regressions': batch_ref('regressions'),
+               'boundary_probes': batch_ref('boundary-probes'),
+               'retained_exit': U32, 'owned_job': compact,
+               'terminal_evidence': batch_ref('terminal-evidence'),
+               'inner_batch': {'reference': batch_ref('seal'), 'status': 'CPU_FIXTURES_PASS_NOT_ADMISSION',
+                               'cases': [{'case': longest, 'expected': False}] * len(CASES)},
+               'role_closures': [ref('worker-closure')] * 17,
+               'sample_journals': [ref('samples')] * (len(CASES) - 1),
+               'occupied_reserved_bytes': U64, 'elapsed_before_seal_s': WIDE_FLOAT,
+               'boundary': 'retrospective; not observed return or native admission',
+               'error': _worst_failure(), 'controller_error': _worst_fault(),
+               'termination_error': _worst_cleanup(), 'controller_termination_delivered': False}
+    check('parent_success_seal', success, SLOTS['c0-run-batch-parent-seal.json'])
+    check('batch_seal', {'status': 'CPU_FIXTURES_PASS_NOT_ADMISSION',
+                         'cases': [{'case': longest, 'expected': False, 'complete_case_wall_s': WIDE_FLOAT,
+                                    'seal': ref('seal')}] * len(CASES),
+                         'wall_s': WIDE_FLOAT, 'bytes_before_seal': U64, 'admitted': False,
+                         'boundary_probes': batch_ref('boundary-probes'),
+                         'boundary': 'retrospective seals only; ten distinct covered intervals, not whole-batch coverage'},
+          SLOTS['c0-run-batch-seal.json'])
+    check('compact_sample', {'count': U32, 'gap_ns': U64, 'accepted_ns': U64, 'failures': ['gap'],
+                             'expected_failures': ['gap'], 'unexpected_failures': [],
+                             'raw': {'acquired_ns': U64, 'finished_ns': U64, 'descendant_pids': [U32] * 3,
+                                     'observer_descendants': [], 'query_failures': [],
+                                     'identities': [{'pid': U32, 'creation_filetime': U64,
+                                                     'image_sha256': 'f' * 64}] * 4,
+                                     'host': {'free_bytes': U64, 'ram_available': U64, 'ram_total': U64,
+                                              'private_bytes': {str(U32 - i): U64 for i in range(4)},
+                                              'query_failures': []}}}, SAMPLE_BYTES)
+    return proofs
+
+
+def process_links():
+    """Toolhelp pid->parent links (exe text is never read). Host-only
+    derivation input, never persisted. Returns (links|None, faults<=2,
+    retained snapshot handle|None); close status is always checked and a
+    failed close retains the handle value (terminal for the census)."""
+    from ctypes import wintypes as W
+    faults = []
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    snap = k.CreateToolhelp32Snapshot
+    snap.argtypes, snap.restype = [W.DWORD, W.DWORD], W.HANDLE
+    first, nxt = k.Process32FirstW, k.Process32NextW
+    for fn in (first, nxt):
+        fn.argtypes, fn.restype = [W.HANDLE, ctypes.POINTER(R.Entry)], W.BOOL
+    close = k.CloseHandle
+    close.argtypes, close.restype = [W.HANDLE], W.BOOL
+    handle = snap(2, 0)
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        faults.append(fault('census_snapshot', status=ctypes.get_last_error()))
+        return None, faults, None
+    links, retained = {}, None
+    try:
+        entry = R.Entry()
+        entry.size = ctypes.sizeof(entry)
+        ok = first(handle, ctypes.byref(entry))
+        while ok:
+            links[int(entry.pid)] = int(entry.parent)
+            ok = nxt(handle, ctypes.byref(entry))
+        error = ctypes.get_last_error()
+        if error != 18:
+            faults.append(fault('census_snapshot', status=error))
+            links = None
+    except BaseException as exc:
+        faults.append(fault('census_snapshot', exc))
+        links = None
+    finally:
+        if not close(handle):
+            faults.append(fault('census_snapshot_close', status=ctypes.get_last_error()))
+            retained = int(handle)
+    return links, faults, retained
+
+
+def bounded_tree(links, root, cap):
+    """Breadth-first descendants, stopping at the FIRST node beyond cap; only
+    the cap retained nodes plus that one excess PID are ever acquired."""
+    tree, members, excess = [root], {root}, None
+    while excess is None:
+        grew = False
+        for pid in sorted(links):
+            if pid not in members and links[pid] in members:
+                if len(tree) >= cap:
+                    excess = pid
+                    break
+                tree.append(pid)
+                members.add(pid)
+                grew = True
+        if not grew:
+            break
+    return tree, excess
+
+
+def sample(parent):
+    """Bounded census. Never raises: every phase's failure is a structured
+    fault in raw['query_failures'] and everything acquired before it is kept
+    (faults <= 2 snapshot + 1 tree + 9*CENSUS_NODES identity + 1 unexpected)."""
+    faults, rows = [], []
+    raw = {'acquired_ns': time.monotonic_ns(), 'parent_pid': parent, 'tree_excess_pid': None,
+           'observer_excess_pid': None, 'descendant_pids': [], 'observer_descendants': [],
+           'identities': rows, 'query_failures': faults, 'snapshot_retained_handle': None,
+           'host': None, 'finished_ns': None}
+    try:
+        links, table_faults, retained = process_links()
+        faults.extend(table_faults)
+        raw['snapshot_retained_handle'] = retained
+        if links is not None:
+            tree, excess = bounded_tree(links, parent, CENSUS_NODES)
+            _, observer_excess = bounded_tree(links, os.getpid(), 1)
+            raw['tree_excess_pid'], raw['observer_excess_pid'] = excess, observer_excess
+            raw['observer_descendants'] = [] if observer_excess is None else [observer_excess]
+            raw['descendant_pids'] = sorted(pid for pid in tree if pid != parent)
+            if excess is not None:
+                faults.append(fault('census_tree', status=excess))
+            else:
+                api = H._API()
+                for pid in tree:
+                    own = []
+                    row, handle = acquire_identity(api, pid, None, own)
+                    row['query_failures'] = own
+                    rows.append(row)  # kept before release: no later step can drop it
+                    release_identity(api, row, handle, own)
+                    faults.extend(own)
+        raw['host'] = host_bounded([parent] + raw['descendant_pids'])
+    except BaseException as exc:
+        faults.append(fault('census_exception', exc))
+    if raw['host'] is None:
+        raw['host'] = empty_host()
+    raw['finished_ns'] = time.monotonic_ns()
+    return raw
+
+
+def census_failure_record(case, record):
+    """Complete bounded raw census evidence for a rejected observation."""
+    raw = record['raw']
+    return {'status': 'TERMINAL_REJECTED_OBSERVATION_NOT_ADMISSION', 'admitted': False,
+            'case': case, 'count': record['count'], 'gap_ns': record['gap_ns'],
+            'failures': record['failures'], 'unexpected_failures': record['unexpected_failures'],
+            'acquired_ns': raw['acquired_ns'], 'finished_ns': raw['finished_ns'],
+            'parent_pid': raw['parent_pid'], 'tree_excess_pid': raw['tree_excess_pid'],
+            'observer_excess_pid': raw['observer_excess_pid'], 'descendant_pids': raw['descendant_pids'],
+            'identities': [persisted_row(row) for row in raw['identities']],
+            'query_failures': raw['query_failures'], 'host': raw['host'],
+            'snapshot_retained_handle': raw['snapshot_retained_handle'],
+            'ownership_faults': record['ownership_faults'],
+            'retained_handles': record['retained_handles']}
+
+
+def uint(value, bits=64):
+    if type(value) is not int or not 0 <= value < (1 << bits):
+        raise RuntimeError('out-of-schema numeric observation')
+    return value
+
+
+def compact_sample(record):
+    raw = record['raw']
+    if raw['query_failures'] or raw['host']['query_failures']:
+        raise RuntimeError('actual sample read error; no missing metric substitution')
+    if len(raw['identities']) > 4 or len(raw['descendant_pids']) > 3 or raw['observer_descendants']:
+        raise RuntimeError('unfrozen sample topology')
+    host = raw['host']
+    private = {str(uint(int(pid),32)):uint(value) for pid,value in host['private_bytes'].items()}
+    if len(private) > 4:
+        raise RuntimeError('unfrozen private-memory topology')
+    identities = [{'pid':uint(row['pid'],32), 'creation_filetime':uint(row['creation_filetime']),
+                   'image_sha256':M['files'][3]['sha256']} for row in raw['identities']]
+    compact = {'count':uint(record['count'],32), 'gap_ns':record['gap_ns'],
+               'accepted_ns':uint(record['accepted_ns']),
+               'failures':record['failures'], 'expected_failures':record['expected_failures'],
+               'unexpected_failures':record['unexpected_failures'],
+               'raw':{'acquired_ns':uint(raw['acquired_ns']), 'finished_ns':uint(raw['finished_ns']),
+                      'descendant_pids':[uint(pid,32) for pid in raw['descendant_pids']],
+                      'observer_descendants':[], 'query_failures':[], 'identities':identities,
+                      'host':{'free_bytes':uint(host['free_bytes']), 'ram_available':uint(host['ram_available']),
+                              'ram_total':uint(host['ram_total']), 'private_bytes':private, 'query_failures':[]}}}
+    if compact['gap_ns'] is not None:
+        uint(compact['gap_ns'])
+    # Only the frozen gap can qualify as negative in an observer sample. Other
+    # failures terminate and use the separately reserved case/parent stop seals.
+    if set(compact['failures']) - {'gap'} or compact['unexpected_failures']:
+        raise RuntimeError('unexpected actual monitor failure')
+    return compact
+
+
+def append_sample(case, record):
+    record['accepted_ns']=time.monotonic_ns()
+    if record['accepted_ns']-record['raw']['acquired_ns']>1000000000:
+        raise RuntimeError('actual acquisition stale after complete identity validation')
+    data = record_bytes(compact_sample(record), SAMPLE_BYTES)
+    path = artifact(case,'samples')
+    with named_lock('writers'):
+        if any(getattr(ancestor.lstat(),'st_file_attributes',0)&0x400 for ancestor in (ROOT,)+tuple(ROOT.parents)):
+            raise RuntimeError('sample journal reparse ancestry')
+        if path.is_symlink() or getattr(path.lstat() if path.exists() else ROOT.lstat(),'st_file_attributes',0) & 0x400:
+            raise RuntimeError('sample journal reparse')
+        # One writer, monotonic append; record count and byte ownership never refunded.
+        expected = record['count']
+        if not 1 <= expected <= MAX_SAMPLES:
+            raise RuntimeError('sample count bound')
+        stream = open(path,'a+b',buffering=0)
+        primary = None
+        try:
+            stream.seek(0)
+            prior = stream.read(SLOTS[path.name]+1)
+            if len(prior) > SLOTS[path.name] or len(prior.splitlines()) != expected-1:
+                raise RuntimeError('sample journal sequence/capacity')
+            stream.seek(0,2)
+            bounded_append(stream,data,SLOTS[path.name])
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            close_stream(stream, primary)
+    return {'case':case,'count':expected,'sha256':hashlib.sha256(data).hexdigest()}
+
+
+def samples(case):
+    path=artifact(case,'samples')
+    with named_lock('writers'):
+        if not path.exists():
+            return []
+        data=read_bounded(path, SLOTS[path.name]+1)
+    lines=data.splitlines(keepends=True)
+    if len(data)>SLOTS[path.name] or len(lines)>MAX_SAMPLES or any(not line.endswith(b'\n') or len(line)>SAMPLE_BYTES for line in lines):
+        raise RuntimeError('incomplete/bounded sample journal')
+    result=[json.loads(line) for line in lines]
+    if [row['count'] for row in result] != list(range(1,len(result)+1)):
+        raise RuntimeError('sample sequence drift')
+    return result
+
+
+def sample_load(reference):
+    rows=samples(reference['case'])
+    index=reference['count']-1
+    if not 0 <= index < len(rows):
+        raise RuntimeError('sample reference absent')
+    row=rows[index]
+    if hashlib.sha256(bytes(record_bytes(row,SAMPLE_BYTES))).hexdigest()!=reference['sha256']:
+        raise RuntimeError('sample reference drift')
+    return row
+
+
+def sample_ref(case, count):
+    rows=samples(case)
+    if not 1 <= count <= len(rows):
+        raise RuntimeError('required sample absent')
+    return {'case':case,'count':count,'sha256':hashlib.sha256(bytes(record_bytes(rows[count-1],SAMPLE_BYTES))).hexdigest()}
+
+
+def wait_sample(case,count,owner):
+    end=time.monotonic()+remaining(2)
+    while time.monotonic()<end:
+        rows=samples(case)
+        if len(rows)>=count:
+            return rows[count-1]
+        if owner.proc.poll() is not None:
+            raise RuntimeError('observer exited before sample')
+        time.sleep(0.02)
+    raise TimeoutError('required sample absent')
+
+
+def observer(case, parent):
+    began = time.monotonic()
+    previous = None
+    count = 0
+    observed_failures = set()
+    deadline_ns = int(min(WORK_END, CASE_END) * 1e9)
+    while time.monotonic_ns() < deadline_ns:
+        if case == 'early_observer_exit':
+            return 23
+        if (case == 'missing_sample' and not artifact(case, 'stop').exists()
+                and not artifact(case, 'recover-request').exists()):
+            time.sleep(0.05)
+            continue
+        if count >= MAX_SAMPLES:
+            raise RuntimeError('case sample reservation exhausted')
+        raw = record = None
+        census_attempted = False
+        failures = []
+        try:
+            with named_lock('topology'):
+                raw = sample(parent)  # never raises; failures are structured in raw
+                count += 1
+                record = {'raw': raw, 'count': count,
+                          'gap_ns': None if previous is None else raw['acquired_ns'] - previous,
+                          'failures': [], 'expected_failures': [], 'unexpected_failures': [],
+                          'ownership_faults': [], 'retained_handles': []}
+                failures = guards(record, raw['descendant_pids'])
+                known = {}
+                for role in ('observer', 'worker', 'leaf'):
+                    ticket_path = artifact(case, role + '-frozen')
+                    if ticket_path.exists():
+                        ticket = load(ticket_path)
+                        known[ticket['command']] = role
+                parent_identity = load(artifact('batch', 'supervisor-identity'))['identity']
+                acquired_rows = {row['pid']: row for row in raw['identities']}
+                for row in raw['identities']:
+                    if row['pid'] == parent:
+                        if any(row.get(k) != v for k, v in parent_identity.items()) or row['query_failures']:
+                            failures.append('unknown_ownership')
+                        continue
+                    role = known.get(row['command_line'])
+                    if role is None:
+                        failures.append('unknown_ownership')
+                    else:
+                        try:
+                            check_member(row, case, role, live=acquired_rows)
+                        except BaseException as exc:
+                            # Parent rows come from this same bounded census; the
+                            # refusal is retained whole (exception_faults, <= 2/row).
+                            record['ownership_faults'].extend(exception_faults('census_ownership', exc))
+                            failures.append('unknown_ownership')
+            if (len(raw['identities']) > 4 or len(raw['descendant_pids']) > 3
+                    or len(raw['host']['private_bytes']) > 4):
+                failures.append('descendant_topology')  # compact schema bound; retained below
+            if raw['observer_descendants']:
+                failures.append('unknown_ownership')
+            allowed = set()
+            if (case == 'stale_gap_read_error' and count == 2
+                    and record['gap_ns'] is not None and 1000000000 < record['gap_ns'] <= 1600000000
+                    and set(failures) == {'gap'}):
+                allowed = {'gap'}  # ONLY the frozen first-to-second delay, once.
+            unexpected = set(failures) - allowed
+            observed_failures.update(unexpected)
+            record['failures'] = sorted(set(failures))
+            record['expected_failures'] = sorted(allowed)
+            record['unexpected_failures'] = sorted(unexpected)
+            previous = raw['acquired_ns']
+            if unexpected:
+                # Rejected observation: the complete bounded raw census is retained
+                # once (create-only slot), never compacted away; observer stops.
+                census_attempted = True
+                put(artifact(case, 'census-failure'), census_failure_record(case, record))
+                return 24
+            published=append_sample(case,record)
+        except BaseException as exc:
+            if raw is None:
+                raise  # topology lock never acquired: nothing was sampled
+            if record is None:
+                record = {'raw': raw, 'count': count, 'gap_ns': None, 'failures': [],
+                          'expected_failures': [], 'unexpected_failures': [],
+                          'ownership_faults': [], 'retained_handles': []}
+            if census_attempted:
+                # The census slot write itself failed (exc rides out whole): the
+                # durable channel cannot record its own failure; never complete.
+                raise
+            # ANY failure after acquisition (guards, ticket/identity reads,
+            # decoding, lock release, journal append) keeps the complete raw
+            # census plus exc's whole structure in its create-only slot, once.
+            record['failures'] = sorted(set(failures))  # partial predicates (<= 9 names)
+            record['ownership_faults'].extend(exception_faults('census_post_acquisition', exc))
+            record['retained_handles'].extend(getattr(exc, 'c0_retained', None) or [])
+            try:
+                put(artifact(case, 'census-failure'), census_failure_record(case, record))
+            except BaseException as stored:
+                attach_exception(stored, 'census_post_acquisition', exc)
+                raise
+            raise
+        if case == 'descendant' and len(raw['descendant_pids']) > 2 and not artifact(case, 'descendant-refused').exists():
+            worker_identity = load(artifact(case, 'worker-identity'))['identity']
+            predicate = guards(record, [os.getpid(), worker_identity['pid']])
+            if failures or predicate != ['descendant_topology']:
+                raise RuntimeError('unexpected descendant observation fault')
+            put(artifact(case, 'descendant-refused'), {
+                'sample': published,
+                'predicate_failures': predicate, 'additional_work_admitted': False,
+                'reason': 'real sampled descendant rejected by ordinary topology admission'})
+
+        if (case == 'observer_shutdown_seal' and artifact(case, 'shutdown-probe').exists()
+                and not artifact(case, 'probe-refused').exists()):
+            if len(raw['descendant_pids']) > 1:
+                put(artifact(case, 'probe-refused'), {'ns': time.monotonic_ns(), 'reason': 'worker still live'})
+        if count == 1 and not failures:
+            put(artifact(case, 'ready'), {'sample': published, 'ns': time.monotonic_ns()})
+        if artifact(case, 'final-request').exists():
+            # A NEW sample acquired after request/publication/worker closure, not cached.
+            request = load(artifact(case, 'final-request'))
+            if (raw['acquired_ns'] >= request['ns'] and request['worker_closed']
+                    and raw['descendant_pids'] == [os.getpid()]
+                    and digest(artifact(case, 'WORK')) == request['work_sha256']):
+                put(artifact(case, 'final'), {'sample': published,
+                                             'request': request, 'unexpected_failures': sorted(observed_failures)})
+                return 0
+        if artifact(case, 'stop').exists():
+            return 0
+        if unexpected:
+            return 24
+        if case == 'stale_gap_read_error' and count == 1:
+            time.sleep(1.25)  # genuine delayed sampling, not a fabricated timestamp
+        else:
+            time.sleep(0.2)
+    return 24
+
+
+def worker(case, parent):
+    if case == 'real_parser_failure':
+        parser = argparse.ArgumentParser()
+        parser.parse_args(['--unrecognized-c0-option'])  # actual parser SystemExit(2)
+    if case == 'descendant':
+        leaf = Owned(case, 'leaf')
+        try:
+            leaf.launch()
+            release_exit(leaf)
+        except BaseException as primary:
+            # Cleanup never masks the primary: the leaf finish failure and a
+            # distinct process-close failure ride on it whole (attach_exception;
+            # worksheet path bound: secondary faults <= 12, retained <= 7).
+            try:
+                leaf.finish()
+            except BaseException as cleanup:
+                attach_exception(primary, 'case_worker_cleanup', cleanup)
+                if leaf.close_exc is not None and leaf.close_exc is not cleanup:
+                    attach_exception(primary, 'parent_process_close', leaf.close_exc)
+            raise
+        try:
+            leaf.finish()  # finish publishes the single reserved role closure
+        except BaseException as primary:
+            if leaf.close_exc is not None and leaf.close_exc is not primary:
+                attach_exception(primary, 'parent_process_close', leaf.close_exc)
+            raise
+    elif case == 'real_writer_overflow':
+        target = ROOT / 'c0-run-real_writer_overflow-payload.bin'
+        refused = False
+        with slot_writer(target) as (f, capacity):
+            bounded_append(f, b'x' * capacity, capacity)
+            try:
+                bounded_append(f, b'x', capacity)
+            except OverflowError:
+                refused = True
+            else:
+                raise RuntimeError('overflow accepted')
+        if not refused:
+            raise RuntimeError('overflow refusal absent')
+        put(artifact(case, 'writer-refusal'), {'bytes': target.stat().st_size, 'cap': 4096, 'refused_bytes': 1})
+    else:
+        spin(0.55)
+    put(artifact(case, 'worker-publication'), {'ns': time.monotonic_ns(), 'case': case})
+    return 0
+
+
+def bounded_append(stream, data, capacity):
+    if os.fstat(stream.fileno()).st_size + len(data) > capacity:
+        raise OverflowError('actual bounded writer capacity')
+    if stream.write(data) != len(data):
+        raise RuntimeError('short bounded append')
+    os.fsync(stream.fileno())
+
+
+def wait_file(path, observer_owner, seconds=2):
+    deadline = time.monotonic() + remaining(seconds)
+    while time.monotonic() < deadline:
+        if path.exists():
+            return load(path)
+        if observer_owner.proc.poll() is not None:
+            raise RuntimeError('observer exited before required sample')
+        time.sleep(0.02)
+    raise TimeoutError('missing required sample')
+
+
+def admission(path, expected, minimum_free=LIMITS['min_free']):
+    # The same boundary rejects ordinary and intentionally unreadable evidence.
+    try:
+        record = sample_load(path) if isinstance(path,dict) else load(path)
+    except (OSError, ValueError, TypeError) as exc:
+        return {'accepted': False, 'failures': ['read_error'], 'error_type': type(exc).__name__, 'work_admitted': False}
+    failures = guards(record, expected, minimum_free) + record.get('unexpected_failures', record.get('failures', []))
+    return {'accepted': not failures, 'failures': sorted(set(failures)), 'work_admitted': False}
+
+
+def guards(record, expected, minimum_free=LIMITS['min_free']):
+    raw = record['raw']
+    failures = []
+    if raw['query_failures'] or raw['host']['query_failures']:
+        return ['read_error']  # UNKNOWN numeric fields must never enter arithmetic.
+    if time.monotonic_ns() - raw['acquired_ns'] > 1000000000:
+        failures.append('stale')
+    if record['gap_ns'] is not None and record['gap_ns'] > 1000000000:
+        failures.append('gap')
+    if raw['host']['free_bytes'] < minimum_free:
+        failures.append('low_space')
+    if raw['host']['ram_available'] < LIMITS['min_ram']:
+        failures.append('low_ram')
+    if sum(raw['host']['private_bytes'].values()) > min(48 * 1024**3, raw['host']['ram_total'] * 4 // 5):
+        failures.append('private_memory')
+    if set(raw['descendant_pids']) != set(expected) or raw['observer_descendants']:
+        failures.append('descendant_topology')
+    for row in raw['identities']:
+        sha = ((row.get('image_identity') or {}).get('sha256') if 'image_identity' in row
+               else row['image_sha256'])
+        if row['pid'] in expected and sha != M['files'][3]['sha256']:
+            failures.append('interpreter_hash')
+    return failures
+
+
+def run_case(case):
+    ob = None
+    wk = None
+    result = {'case': case, 'expected': False, 'events': {}, 'admitted': False}
+    covered = False
+    global CASE_END
+    closing = time.monotonic()
+    CASE_END = min(WORK_END, closing+8.0)
+    seal_start = None
+    try:
+        ob = Owned(case, 'observer')
+        ob.launch()
+        if case == 'early_observer_exit':
+            ob.proc.wait(timeout=remaining(2, closure=True))
+            try:
+                wait_file(artifact(case, 'ready'), ob)
+            except RuntimeError:
+                result['events']['early_exit_refused'] = ob.proc.returncode == 23
+        elif case == 'missing_sample':
+            try:
+                wait_file(artifact(case,'ready'),ob,2)
+                raise RuntimeError('suppressed readiness unexpectedly admitted')
+            except TimeoutError:
+                result['events']['missing_refused']=True
+                put(artifact(case,'prework-refused'),{'ns':time.monotonic_ns(),'work_admitted':False,'worker_created':False})
+            put(artifact(case,'recover-request'),{'ns':time.monotonic_ns(),'reason':'frozen post-refusal monitor recovery; still no worker'})
+            ready=wait_file(artifact(case,'ready'),ob,2)
+            first=sample_load(ready['sample'])
+            rejected=admission(ready['sample'],[ob.proc.pid])
+            if not rejected['accepted'] or ready['sample']['count']!=1 or ob.proc.poll() is not None:
+                raise RuntimeError('post-refusal monitor recovery rejected')
+            put(artifact(case,'coverage'),{'began_ns':first['raw']['acquired_ns'],'sample':ready['sample'],'required_until':'fresh final after refusal WORK'})
+            result['events']['recovered_before_refusal_WORK']=True
+        else:
+            ready = wait_file(artifact(case, 'ready'), ob)
+            first = sample_load(ready['sample'])
+            initial_admission = admission(ready['sample'], [ob.proc.pid])
+            initial = initial_admission['failures']
+            if ready['sample']['count'] != 1 or ready['sample']['case'] != case or ob.proc.poll() is not None:
+                raise RuntimeError('ready sample/observer identity mismatch')
+            if initial:
+                result['events']['initial_refusal'] = sorted(initial)
+                raise RuntimeError('initial ready sample refused')
+            put(artifact(case, 'coverage'), {'began_ns': first['raw']['acquired_ns'],
+                                          'sample': ready['sample'], 'required_until': 'fresh final after worker closure and WORK'})
+            # No monitored work is started before the validated real ready sample.
+            if case == 'stale_gap_read_error':
+                time.sleep(1.1)
+                stale = guards(first, [ob.proc.pid])
+                second = wait_sample(case,2,ob)
+                gap = guards(second, [ob.proc.pid])
+                rejected = admission(ROOT, [ob.proc.pid])
+                result['events']['read_error'] = (not rejected['accepted']
+                    and rejected['failures'] == ['read_error'] and not rejected['work_admitted'])
+                result['events']['read_error_rejection'] = rejected
+                result['events']['stale_gap_refused'] = 'stale' in stale and 'gap' in gap
+            elif case == 'low_space':
+                # An impossible prospective demand exercises the actual fresh disk
+                # guard without filling the disk or falsifying a free-byte sample.
+                threshold = first['raw']['host']['free_bytes'] + 1
+                result['events']['low_space_refused'] = 'low_space' in guards(first, [ob.proc.pid], threshold)
+                put(artifact(case, 'capacity-demand'), {'minimum_free': threshold, 'actual_sample': ready['sample']})
+            else:
+                wk = Owned(case, 'worker')
+                wk.launch()
+                if case == 'observer_shutdown_seal':
+                    put(artifact(case, 'shutdown-probe'), {'ns': time.monotonic_ns(), 'requested_early': True})
+                    wait_file(artifact(case, 'probe-refused'), ob)
+                    result['events']['early_shutdown_refused'] = True
+                if case == 'descendant':
+                    refusal = wait_file(artifact(case, 'descendant-refused'), ob)
+                    result['events']['descendant_refused'] = (
+                        refusal['predicate_failures'] == ['descendant_topology']
+                        and refusal['additional_work_admitted'] is False)
+                deadline = time.monotonic() + remaining(2)
+                while not artifact(case, 'worker-exit-ready').exists():
+                    if ob.proc.poll() is not None:
+                        raise RuntimeError('observer lost while worker running')
+                    journal=samples(case)
+                    latest=journal[-1] if journal else first
+                    if latest['failures'] or guards(latest, latest['raw']['descendant_pids']):
+                        raise RuntimeError('live observer sample rejected')
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('worker deadline')
+                    time.sleep(0.02)
+                release_exit(wk, 2 if case == 'real_parser_failure' else 0)
+                if ob.proc.poll() is not None:
+                    raise RuntimeError('observer lost at worker exit')
+                result['worker_closure'] = wk.finish(2 if case == 'real_parser_failure' else 0)
+                wk = None
+                if case == 'real_parser_failure':
+                    result['events']['parser_exit_2'] = True
+                if case == 'real_writer_overflow':
+                    result['events']['writer_overflow_refused'] = load(artifact(case, 'writer-refusal'))['bytes'] == 4096
+            if ob.proc.poll() is not None:
+                raise RuntimeError('observer lost during worker closure')
+            result['events']['ready_before_work'] = True
+        # Every success/refusal ends with observer still covering final WORK
+        # publication and graceful worker closure, except the intentional early exit.
+        if case != 'early_observer_exit':
+            put(artifact(case, 'WORK'), {'ns':time.monotonic_ns(),'case':case,'events':result['events'],
+                                       'worker_closure':result.get('worker_closure'), 'admitted':False,
+                                       'scope':'last work/refusal publication; no further work writes'})
+            request = {'ns': time.monotonic_ns(), 'worker_closed': wk is None, 'work_sha256': digest(artifact(case, 'WORK'))}
+            put(artifact(case, 'final-request'), request)
+            final = wait_file(artifact(case, 'final'), ob)
+            record = sample_load(final['sample'])
+            if guards(record, [ob.proc.pid]) or final['unexpected_failures']:
+                raise RuntimeError('final fresh sample refused')
+            covered = (record['raw']['acquired_ns'] >= request['ns'] and request['worker_closed'])
+            result['coverage'] = {'covered_end_ns': record['raw']['finished_ns'], 'final_sample': final['sample'],
+                                  'work': bind(artifact(case, 'WORK')), 'worker_closed_before_sample': True}
+        seal_start = time.monotonic()
+        result['observer_closure'] = ob.finish(23 if case == 'early_observer_exit' else 0)
+        result['events']['observer_reconciled'] = True
+        ordinary = (case in ['normal_blocking_ready', 'publication_worker_shutdown']
+                    or (case == 'observer_shutdown_seal' and result['events'].get('early_shutdown_refused')))
+        events = result['events']
+        specific = (ordinary or (case == 'real_parser_failure' and events.get('parser_exit_2'))
+                    or (case == 'early_observer_exit' and events.get('early_exit_refused'))
+                    or (case == 'missing_sample' and events.get('missing_refused') and events.get('recovered_before_refusal_WORK'))
+                    or (case == 'stale_gap_read_error' and events.get('stale_gap_refused') and events.get('read_error'))
+                    or (case == 'descendant' and events.get('descendant_refused'))
+                    or (case == 'low_space' and events.get('low_space_refused'))
+                    or (case == 'real_writer_overflow' and events.get('writer_overflow_refused')))
+        result['expected'] = bool(specific and (covered or case == 'early_observer_exit'))
+    except BaseException as exc:
+        result['error'] = failure_record('case_body', exc)
+        # Failure cleanup remains owned; any forced cleanup is terminal, never pass.
+        if wk is not None:
+            try:
+                result['worker_failure_closure'] = wk.finish()
+            except BaseException as cleanup:
+                result['worker_cleanup_error'] = cleanup_record('case_worker_cleanup', cleanup)
+                result['worker_failure_evidence'] = {
+                    'closure_complete': False, 'see': 'evidence_references'}
+        if ob is not None and (ob.proc is not None or ob.job is not None):
+            try:
+                if ob.proc is not None and ob.proc.poll() is None:
+                    stop_error = None
+                    try:
+                        put(artifact(case, 'stop'), {'ns': time.monotonic_ns(), 'failure_only': True})
+                    except BaseException as exc:
+                        stop_error = exc
+                        raise
+                    finally:
+                        try:
+                            ob.proc.wait(timeout=remaining(2, closure=True))
+                        except BaseException as wait_error:
+                            if stop_error is None:
+                                raise
+                            attach_exception(stop_error, 'case_observer_stop', wait_error)
+            except BaseException as cleanup:
+                result['observer_stop_error'] = cleanup_record('case_observer_stop', cleanup)
+            finally:
+                try:
+                    result['observer_failure_closure'] = ob.finish()
+                except BaseException as cleanup:
+                    result['observer_cleanup_error'] = cleanup_record('case_observer_cleanup', cleanup)
+                    result['observer_failure_evidence'] = {
+                        'closure_complete': False, 'see': 'evidence_references'}
+        result['expected'] = False
+    # ONLY a bounded retrospective seal after observer shutdown. No child,
+    # workload, sample or WORK publication follows inside this case's scope.
+    seal_start = seal_start if seal_start is not None else time.monotonic()
+    result['seal_boundary'] = 'retrospective only; excludes observer reconciliation and this seal from continuous coverage'
+    result['case_wall_s'] = seal_start - closing
+    result['seal_started_ns'] = time.monotonic_ns()
+    # Immutable references (path+SHA-256, or explicit absent/pending) to every
+    # retained failure channel of this case; content is never copied here.
+    # Process-handle close failures of this case's owners, whole (faults and
+    # retained handle values); a close that was the outcome is also in error.
+    result['close_records'] = [cleanup_record('parent_process_close', owner.close_exc)
+                               for owner in (ob, wk)
+                               if owner is not None and owner.close_exc is not None]
+    result['evidence_references'] = {
+        name: reference(artifact(case, name)) for name in
+        ['census-failure'] + [role + suffix for role in ('observer', 'worker', 'leaf')
+                              for suffix in ('-failure', '-terminal-evidence')
+                              if 'c0-run-' + case + '-' + role + suffix + '.json' in SLOTS]
+        if artifact(case, name).exists() or artifact(case, name).with_name(
+            artifact(case, name).name + '.pending').exists()}
+    if not put(artifact(case, 'seal'), result, seal=True):
+        raise RuntimeError('terminal incomplete case evidence; never a pass')
+    if time.monotonic() >= CASE_END or time.monotonic() - seal_start > LIMITS['seal_s']:
+        raise RuntimeError('retrospective seal exceeded bound')
+    return result
+
+
+def write_probe_control(path, value):
+    """Create-only bounded fixture controls; never campaign genesis repair."""
+    path = Path(path)
+    relative = path.relative_to(ROOT).as_posix()
+    capacity = regression_bounds().get(relative)
+    if capacity is None:
+        raise RuntimeError('unregistered probe control')
+    data = value if isinstance(value, bytes) else record_bytes(value, capacity)
+    if len(data) > capacity:
+        raise OverflowError('probe control capacity')
+    stream = open(path, 'xb', buffering=0)
+    primary = None
+    try:
+        if stream.write(data) != len(data):
+            raise OSError('short probe control write')
+        os.fsync(stream.fileno())
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        close_stream(stream, primary)
+
+
+def prepare_loss_journal(owner):
+    directory = ROOT / 'loss-journal'
+    directory.mkdir(exist_ok=False)
+    identity = load(artifact('guard_owner_loss', 'lossowner-identity'))['identity']
+    write_probe_control(directory / 'lock.bin', b'\0')
+    write_probe_control(directory / 'genesis.json', {
+        'schema': 'controlled-subtree/genesis-1', 'generation': 1,
+        'owner': identity, 'activation': M['activation'], 'session': M['session'],
+        'directory': str(directory), 'identity': 'declared-surrogate-owner-loss',
+        'previous_accepted_closure': None})
+
+
+def loss_journal_context():
+    # A distinct module context prevents changing the real generation ROOT.
+    context = module('c0_loss_journal_context', SOURCE_ROOT / 'c0_supervisor.py')
+    context.ROOT, context.FROZEN = ROOT / 'loss-journal', FROZEN
+    genesis = load(context.ROOT / 'genesis.json')
+    manifest = {'generation': 1, 'caller': genesis['owner'], 'session': M['session'],
+                'activation': M['activation'], 'genesis': bind(context.ROOT / 'genesis.json'),
+                'lock': bind(context.ROOT / 'lock.bin')}
+    parent = module('c0_loss_journal_parent', SOURCE_ROOT / 'c0_parent.py')
+    return context, parent.AttemptJournal(context, manifest, min(CASE_END, WORK_END))
+
+
+def boundary_probe_role(case, role):
+    if case == 'guard_owner_loss' and role == 'lossowner':
+        context, journal = loss_journal_context()
+        loss = None
+        try:
+            journal.open()
+            journal.transition('PENDING', {'scope': 'surrogate-only-expected-owner-loss',
+                                           'campaign_generation': M['generation']})
+            loss = Owned(case, 'lossworker')
+            loss.launch()
+            wait_file(artifact(case, 'worker-armed'), loss, remaining(2))
+            put(artifact(case, 'loss-job-ready'), {
+                'owner': ident(os.getpid()), 'job_handle': int(loss.job.job),
+                'worker_identity': bind(artifact(case, 'lossworker-identity')),
+                'sole_job_handle_custodian': True,
+                'journal_pending': context.bind(context.ROOT / 'journal-00-PENDING.json')})
+            put(artifact(case, 'armed'), {'ns': time.monotonic_ns(), 'pid': os.getpid()})
+            wait_file(artifact(case, 'release'), loss, remaining(2))
+            # Intentional real owner loss: no Python finally or explicit Jloss
+            # close. OS handle teardown is the scoped mitigation under test.
+            os._exit(PROBE_EXIT)
+        except BaseException as exc:
+            if loss is not None and loss.job is not None:
+                try:
+                    loss.finish()
+                except BaseException as cleanup:
+                    attach_exception(exc, 'case_worker_cleanup', cleanup)
+            if not journal.close_attempted:
+                journal.close(primary=exc)
+            raise
+    if case == 'guard_owner_loss' and role == 'lossworker':
+        put(artifact(case, 'worker-armed'), {'ns': time.monotonic_ns(), 'pid': os.getpid()})
+        while time.monotonic() < CASE_END:
+            time.sleep(min(0.02, max(0, CASE_END - time.monotonic())))
+        raise TimeoutError('loss worker survived declared owner-loss horizon')
+    if role == 'probetarget' and case in ('guard_supervisor_exit', 'guard_supervisor_hang'):
+        put(artifact(case, 'armed'), {'ns': time.monotonic_ns(), 'pid': os.getpid()})
+        if case == 'guard_supervisor_exit':
+            end = min(CASE_END, time.monotonic() + 2)
+            while time.monotonic() < end:
+                if artifact(case, 'release').exists():
+                    return PROBE_EXIT
+                time.sleep(0.02)
+            raise TimeoutError('declared supervisor exit grant absent')
+        # Actual unresponsive owned target, not an injected IsAlive result.
+        while time.monotonic() < CASE_END:
+            time.sleep(min(0.02, max(0, CASE_END - time.monotonic())))
+        raise TimeoutError('hang target survived reserved parent termination')
+    raise RuntimeError('undeclared boundary probe role')
+
+
+def run_boundary_probes():
+    global CASE_END
+    proofs = []
+    for case in PROBES:
+        started = time.monotonic()
+        CASE_END = min(WORK_END - 4, started + 8)
+        if CASE_END - started < 8:
+            raise TimeoutError('complete boundary probe does not fit remaining work')
+        fresh_resources()
+        role = 'lossowner' if case == 'guard_owner_loss' else 'probetarget'
+        owner = Owned(case, role)
+        if role == 'lossowner':
+            owner.pre_resume = prepare_loss_journal
+        primary = None
+        try:
+            owner.launch()
+            armed = wait_file(artifact(case, 'armed'), owner, remaining(2))
+            if armed['pid'] != owner.proc.pid:
+                raise RuntimeError('boundary target readiness identity mismatch')
+            captured = owner.job.frozen_records()
+            expected_members = 2 if role == 'lossowner' else 1
+            end = min(CASE_END - 2, time.monotonic() + 2)
+            while len(captured) != expected_members and time.monotonic() < end:
+                time.sleep(0.02)
+                captured = owner.job.frozen_records()
+            if len(captured) != expected_members:
+                raise RuntimeError('probe identities not retained before stimulus')
+            for pid, row, handle in captured:
+                expected_role = role if pid == owner.proc.pid else 'lossworker'
+                check_member(row, case, expected_role)
+                if not handle or owner.job.api.wait_one(handle, 0) != 258:
+                    raise RuntimeError('probe member not live before declared stimulus')
+                acknowledgement = load(artifact(case, expected_role + '-outer-captured'))
+                if acknowledgement['identity'] != bind(artifact(case, expected_role + '-identity')):
+                    raise RuntimeError('outer probe capture missing before stimulus')
+            accounting = owner.job._accounting()
+            if accounting['total_processes'] != expected_members or accounting['active_processes'] != expected_members:
+                raise RuntimeError('probe pre-stimulus accounting mismatch')
+            expected = PROBE_EXIT
+            if case == 'guard_supervisor_hang':
+                # Predeclared finite hang interval, then EXACT owned-job target.
+                until = min(CASE_END - 2, time.monotonic() + 0.25)
+                while time.monotonic() < until:
+                    if owner.proc.poll() is not None:
+                        raise RuntimeError('hang target exited before expected termination')
+                    time.sleep(0.02)
+                expected = PROBE_HANG_EXIT
+                put(artifact(case, 'release'), {'expected_termination': expected,
+                                               'ns': time.monotonic_ns()})
+                if not owner.job.terminate_owned(expected):
+                    raise RuntimeError('declared hang termination not delivered')
+            else:
+                put(artifact(case, 'release'), {'expected_owner_exit': expected,
+                                               'ns': time.monotonic_ns()})
+            owner.proc.wait(timeout=remaining(2, closure=True))
+            closure = owner.finish(expected)
+            proof = {'case': case, 'scope': 'owned-surrogate-only-not-ancestor-independence',
+                     'expected_processes': expected_members, 'closure': closure,
+                     'target_exit': expected, 'actual_elapsed_s': time.monotonic() - started,
+                     'preregistered_termination': case == 'guard_supervisor_hang'}
+            if role == 'lossowner':
+                ready = load(artifact(case, 'loss-job-ready'))
+                verify_binding(ready['worker_identity'])
+                verify_binding(ready['journal_pending'])
+                context, replay = loss_journal_context()
+                try:
+                    replay.open()
+                except RuntimeError as exc:
+                    if str(exc) != 'existing or partial generation journal refuses replay':
+                        raise
+                    proof['incomplete_surrogate_replay_refused'] = True
+                else:
+                    raise RuntimeError('lost-owner surrogate journal permitted replay')
+                finally:
+                    replay.close()
+                proof['surrogate_journal'] = ready['journal_pending']
+                proof['surrogate_final_closure'] = 'UNPROVED_EXPECTED_NO_RECEIPT'
+                if (context.ROOT / 'journal-06-CLOSED_OBSERVED.json').exists():
+                    raise RuntimeError('surrogate owner loss falsely claimed closure')
+            if time.monotonic() >= CASE_END:
+                raise TimeoutError('boundary probe including proof exceeded eight seconds')
+            put(artifact(case, 'proof'), proof)
+            proofs.append(bind(artifact(case, 'proof')))
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            if primary is not None and owner.job is not None:
+                try:
+                    owner.finish()
+                except BaseException as cleanup:
+                    if cleanup is not primary:
+                        attach_exception(primary, 'case_worker_cleanup', cleanup)
+    CASE_END = None
+    put(artifact('batch', 'boundary-probes'), {'proofs': proofs, 'cases': PROBES})
+    return bind(artifact('batch', 'boundary-probes'))
+
+
+def batch():
+    if [sys.executable, *PYTHON_FLAGS] + sys.argv != M['argv']:
+        raise RuntimeError('batch argv mismatch')
+    ticket = load(artifact('batch', 'supervisor-frozen'))
+    admitted = load(artifact('batch', 'supervisor-identity'))
+    expect_identity(os.getpid(), admitted['identity'], 'actual supervisor creation/parent/console mismatch')
+    if (admitted['ticket'] != bind(artifact('batch', 'supervisor-frozen'))
+            or ticket['parent'] != M['caller'] or ticket['command'] != subprocess.list2cmdline(M['argv'])
+            or console() != M['console']):
+        raise RuntimeError('actual supervisor creation/parent/console mismatch')
+    consumed = load(ROOT / 'c0-batch-consumed.json')
+    if (consumed.get('manifest_sha256') != digest(FROZEN) or consumed.get('fixture_batches_consumed') != 1
+            or consumed.get('generation') != M['generation'] or consumed.get('retry_authorized') is not False
+            or consumed.get('attempt') != M['attempt_authority']):
+        raise RuntimeError('single batch consumption absent')
+    put(artifact('batch', 'started'), {'ns': time.monotonic_ns(), 'manifest_sha256': digest(FROZEN),
+                                        'work_end_monotonic': consumed['work_end_monotonic'],
+                                        'close_end_monotonic': consumed['close_end_monotonic']})
+    case_total_s=0.0
+    results = []
+    for case in CASES:
+        if time.monotonic() - consumed['began_monotonic'] - case_total_s > 60:
+            break  # Shared 20s regressions + 24s probes + 16s setup, within 180s.
+        if time.monotonic() >= load(ROOT / 'c0-batch-consumed.json')['work_end_monotonic'] - 12:
+            break  # Leave 12s work and the unchanged 60s closure reserve.
+        case_began=time.monotonic()
+        result = run_case(case)
+        case_wall=time.monotonic()-case_began
+        case_total_s+=case_wall
+        results.append({'case':case,'expected':result['expected'] and case_wall<8,
+                        'complete_case_wall_s':case_wall,'seal':bind(artifact(case,'seal'))})
+        if not results[-1]['expected']:
+            break
+    okay = len(results) == 10 and all(x['expected'] for x in results) and time.monotonic() < WORK_END
+    probe_started = time.monotonic()
+    probes = run_boundary_probes() if okay else None
+    probe_wall = time.monotonic() - probe_started
+    okay = okay and probes is not None and probe_wall <= 24
+    complete_seal = put(artifact('batch', 'seal'), {'status': 'CPU_FIXTURES_PASS_NOT_ADMISSION' if okay else 'STOPPED_NO_RETRY',
+                                  'cases': results, 'wall_s': time.monotonic() - consumed['began_monotonic'],
+                                  'bytes_before_seal': size(), 'admitted': False,
+                                  'boundary_probes': probes,
+                                  'boundary': 'retrospective seals only; ten distinct covered intervals, not whole-batch coverage'}, seal=True)
+    within_overhead = time.monotonic() - consumed['began_monotonic'] - case_total_s <= 60
+    return 0 if okay and complete_seal and within_overhead and time.monotonic()<WORK_END else 1
+
+
+def main():
+    require_source_admission()
+    if len(sys.argv) == 3 and sys.argv[1] == 'batch':
+        validate(sys.argv[2])
+        return batch()
+    if (len(sys.argv) == 5 and sys.argv[1] in ROLES
+            and (sys.argv[3], sys.argv[1]) in
+                {(case, role) for case, roles in role_graph() for role in roles}):
+        validate(sys.argv[2])
+        global CASE_END
+        parent = int(sys.argv[4])
+        ticket = load(artifact(sys.argv[3], sys.argv[1] + '-frozen'))
+        CASE_END = ticket['case_end_monotonic']
+        if not time.monotonic() < CASE_END <= WORK_END:
+            raise RuntimeError('absolute case deadline drift')
+        role, case = sys.argv[1], sys.argv[3]
+        # Parent first (its refusal carries the parent row); then the role's own
+        # row, carried through every later check failure (never lost).
+        parent_row = expect_identity(ticket['parent']['pid'], ticket['parent'],
+                                     'live role/parent identity drift')
+        own = ident_row(os.getpid())
+        if own['query_failures'] or own['parent_pid'] != parent:
+            raise IdentityRefusal('role parent mismatch', own, own['query_failures'])
+        try:
+            check_member(own, case, role, live={parent_row['pid']: parent_row})
+        except BaseException as exc:
+            raise carried('role_main', own, exc) from exc
+        if case in PROBES:
+            return boundary_probe_role(case, role)
+        if role == 'leaf':
+            if case != 'descendant':
+                raise RuntimeError('leaf scope')
+            spin(0.8)
+            coordinated_exit(case, role)
+            return 0
+        if role == 'observer':
+            return observer(case, parent)
+        code = 0
+        try:
+            code = worker(case, parent)
+        except SystemExit as exc:
+            code = int(exc.code)
+        coordinated_exit(case, role)
+        return code
+    raise RuntimeError('CPU-only fixed CLI refused')
+
+
+def publish_failure(exc):
+    """Durable structured role/supervisor failure record, then exit status.
+    25: record durable; 26: record publication failed (the exit status is then
+    the only surviving channel; never complete); 27: no admitted batch slot."""
+    try:
+        if FROZEN is None or not (ROOT / 'c0-batch-consumed.json').exists():
+            return 27
+        if len(sys.argv) == 3 and sys.argv[1] == 'batch':
+            path, op = artifact('batch', 'supervisor-failure'), 'batch_main'
+        elif len(sys.argv) == 5 and sys.argv[1] in ROLES and sys.argv[3] in CASES + PROBES:
+            path, op = artifact(sys.argv[3], sys.argv[1] + '-failure'), 'role_main'
+        else:
+            return 27
+        put(path, {'status': 'TERMINAL_ROLE_FAILURE_NOT_ADMISSION', 'admitted': False,
+                   'pid': os.getpid(), 'ns': time.monotonic_ns(), 'failure': failure_record(op, exc)})
+        return 25
+    except BaseException:
+        return 26
+
+
+if __name__ == '__main__':
+    try:
+        code = main()
+    except BaseException as exc:
+        sys.exit(publish_failure(exc))
+    sys.exit(code)

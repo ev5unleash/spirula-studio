@@ -1,0 +1,53 @@
+# Two-or-more GPU training brainstorm — shared evidence brief
+
+## Request and authority
+User asks: brainstorm with Fable 5.1 and Astra; find paths to distribute ONE training job across two or more GPUs to decrease training time; open to all ideas. This is research/design only. No edits to repository source/docs, builds, profiles, GPU probes, training, benchmarks, tests, campaigns, commits or pushes. Do not spawn subagents. CUDA is explicitly forbidden. NVIDIA Vulkan is now explicitly authorized (historical AMD-only restrictions are not this brainstorm's hardware restriction).
+
+Separate (A) preserving the existing synchronous training objective from (B) intentional optimization/semantic changes needing new user decisions and quality controls. Being open to ideas is not approval to silently change semantics. The target is time to acceptable quality for one model, not independent-job throughput or capacity alone.
+
+## Environment and evidence provenance
+Current Windows worktree: <HOST_PATH> Feature baseline9c56cfb9cf7f69cce5c84699149b707e0340b645 contains implementationd1a829af and resultsef89ab3d. Local uncommitted change removes NVIDIA-name rejection only, retains usability/distinct-device/config/numerical checks. No math/shader/gate changes. MSVC19.44.35229.0, Slang2026.12.0.1 Release, headless Vulkan, patentedvideoOFF. Two RTX3060 12GiB devices, driver617.14. Existing source checkpoint: step10000, 1M capacity, horizon30000, packed3DGS/FPBO, active topology and PPISP, quantized RGBgrid/AdaGrad. Dataset1083registered,975train/108heldout, fixed diagnostic input847 at2880x2880. Original source immutable; only data/output paths relocated in a separate config copy. No hardware topology/P2P capabilities measured on these NVIDIA cards. Do not transfer old AMD capability findings to NVIDIA.
+
+## Latest actual outcomes (not a win claim)
+1. Unchanged image-strip-source-proof passed one update10000→10001 on twoRTX3060s: owned RGB and lastIDs byte-exact for BOTH roles against TWO full-native pixel references; native-repeat and loss/raster/appearance gradient gates unchanged and passed; active appearance state finite; injected pre-fetch exception preserved sampler and serialized state and allowed retry. Prepared GT RGB SHA matches historical fixed847. Not full-native-update parity, eight-update equivalence, ordinary asynchronous sampler, quality, or recovery certification.
+2. Profiling/auditing OFF, existing source-run, each independently10000→10008, same authority/input/stagedPPISP/horizon; full endpoints retained. One native, one strip, one native repeat. Updates1–2 excluded prospectively; six host-wall updates3–8:
+
+|arm|six step_wall_ms|mean|median|
+|native original|409.236,323.275,307.974,286.935,273.001,277.261|312.947|297.4545|
+|strip|315.405,240.744,244.784,238.592,252.891,269.829|260.374167|248.8375|
+|native repeat|413.173,321.454,306.823,286.946,271.243,275.079|312.453|296.8845|
+
+Native mean reproduced within0.16%; strip mean16.80%/16.67% lower versus controls. Only native repeated, not strip. At update8 strip advantage is only1.91% vs native repeat. Native downward pattern repeats; NO demonstrated steady-state convergence or sustained/whole-training win. Windows desktop/browser/agent contexts active, not dedicated headless host. Same TrainerProgress host timer placement, but strip explicitly fences extra work; NOT established equivalent GPU-completion intervals. Full-path startup/save totals are not a speed control. Do not pool/cherry-pick windows or invent post-hoc numerical thresholds.
+3. Separate earlier native SS_PROFILE=1 run: cumulative GPU kernel table (includes setup/all8/save/teardown): raster849.314ms49.88%, RGBgrid269.554ms15.83%, loss/SSIM230.626ms13.54%, FPBO169.751ms9.97%, PPISP42.067ms2.47% after staged optimization. Total1702.821ms. NOT updates3–8-only, NOT additive critical path; derived queue latency was negative−567.576ms. Do not compare its profiled wall to current unprofiled baseline.
+4. Current strip updates3–8 diagnostic medians: snapshot18.7275ms, authority_pixels131.217ms, worker_H2D7.6195ms, worker_pixels80.986ms, worker_D2H2.7715ms, authority_collective13.3875ms, join30.799ms, legacy whole_step248.794ms. These overlap and have different boundaries: DO NOT SUM. Legacy whole_step is pixel fork→join, not full trainer step. Across8: input83.515–83.663MB, output34.523–34.639MB, collectives1.105928MB. No proof audit RGB/ID payloads in timing runs.
+
+Private machine-readable evidence (read selected fields if needed, not whole logs):
+<HOST_PATH>
+<HOST_PATH>
+<HOST_PATH>
+<HOST_PATH>
+
+## Concrete current architecture (scout findings)
+- A projects/bins once and owns model, optimizers, sampler and topology. B receives prepared tensors and runs pixel forward/backward; B has neither world model nor optimizer. Persistent process/buffers do not mean persistent valid model contents.
+- Per update A→B: ALL prepared screen[P,S]float, GaussianIDs[P], tileoffsets[T], flattened intersections[I]; region+halo GT RGB float32 plus optional mask; intrinsics; current-camera PPISP and quantized RGBgrid/bounds and color transform. B→A: dense projected screen gradients[P,S], optional world-row density[N,lanes], current-camera PPISP/grid gradients. Audit-only RGB/lastIDs absent normally. Device→pinnedCPU→shared-memoryCPU copy→other pinnedCPU→device, both directions. Static/per-view data distinct from update-dependent projection/appearance. GT already region+halo limited; don't promise savings by assuming full-frame transfer.
+- Global loss collectives: full-height raw-stat rows, scalar, per-scale raw-statrows, optional full-resolution loss normalization map. Both devices fence/download, A CPU-adds, uploads sum to both, fence before continuation. Keep global SSIM/multiscale halo phase/normalization and once-only regularizers.
+Sources: src/app/ImageStripExecutor.cpp:148-195,257-267,562-750,799-1040; src/app/TrainerCore.cpp:1062-1125; backend/vulkan/README.md:76-106.
+- One process-wide Vulkan Context::get(), one selected device/queue/timeline. Once initialized, selecting another UUID requires restart. Streams share same device/queue; threads do not create multi-device contexts. Allocation registries key numerical addresses without a context owner; events lack owner. D2D is same-device vkCmdCopyBuffer, not peer. EngineState is singleton, tensors borrow globally pooled memory; engine_reset frees all pool memory. No exposed multi-context factory or demonstrated device-group/peer/external-memory transport. Existing processes are an isolation/reuse asset; same-process multi-device is a substantive refactor, not simply another thread.
+Sources: backend/vulkan/VulkanContext.cpp:313-395,416-420,534-549,601-633,697-743; VulkanRuntime.cpp:49-51,188-326,333-568,691-712,811-990,1083-1187; VulkanInternal.h:17-28; engine/EngineState.cpp:12-25; EngineState.h:576-666.
+
+## Historical lessons, not an execution queue
+- Closed AMD strip executor was slower (reversed role mean158.56ms vs96.88native), so old hardware outcome is not transferable or universal impossibility. Tail-only deletion still119.13ms in THAT experiment, not a universal bound.
+- B2 frozen/refresh1000: completewall1323.576/1624.831s vsnative2614.295s, but failedquality3/8aggregate and197/351named-viewchecks. Frozen SINGLE GPU control1337.949s: gain not solelysecondGPU. Equalrowupdate counts stillPSNRdeficits1.67/2.36dB. Frozen/stale context plus changed schedules not validated; cause not isolated. No re-run unchanged schedules.
+- Earlier file-stagedG1 about7xslower; 2.274TBlogicalwrites. Removing5.41%logicalbytes did notrepairtime. This rejects schedules, notalltransport.
+- O1 observations: all3907codec-blockunions and1Mclocks changed on everyobservedupdate despite sparsevisibility. Visibility-only/sparse-delta writeback assumption unsafe; fullstateshards should honor codecblocks, bounds, rowclocks, topology identities. NativeFPBO capture/consume seams exist but dense sixfp32worldgradient arrays236MB at1M/SH3; fullgradient all-reduce is notfree.
+- B2 mergedPLY is not a resumable native optimizer checkpoint, so 'independent blocks then native polish' needs state/trajectory policy, not just loadmerge.
+- Existing numerical contract preserves same batch/objective, active appearance/topology, global depth contributors and stencil losses, one synchronous authoritative native update, proper reductions, identity/codecbounds/clocks. Not bitidentical optimizer state. No declared full-update trajectory tolerance; slotclockequality is not stableidentity. Fresh matched quality controls needed for changedbaseline; old envelopes cannotbe reused. Historicalquality metric means/medians and namedviewqualityboth mattered.
+Sources: docs/notes/multi-gpu-training-comparison-20260929.md:23-73,94-180,218-285,679-701; multi-gpu-training-b2-causal-20261001.md:422-497; multi-gpu-training-o1-screen-20260930.md:80-146; multi-gpu-training-brainstorm-handoff.md:261-364.
+
+## Architectural references, NOT performance guarantees/dependencies
+Grendel: https://arxiv.org/html/2406.18533v2 (Gaussian/optimizer sharding + pixel routing/reversegradients + balancing; largerbatchoptimizer scaling not sequentialAdam equivalence).
+gsplat distributed rasterization: https://docs.gsplat.studio/main/apis/rasterization.html (jointscene render + ownerreturngradients; Python/CUDA implementation NOT a dependency proposal).
+VastGaussian: https://arxiv.org/html/2402.17427v1 (overlapping spatialcells, independent optimization/merge; different algorithm).
+
+## Requested expert output
+Independently brainstorm broadly (strictsync/imagepixels/tiles, transfer/residency, projection/optimizer/state sharding, loss/stat placement, data preparation/pipeline overlap, multiview/microbatch, localSGD/staleness, blockdecomposition/globalrefine, hybrid schedules, 3+GPU scaling, other credible routes). You need not endorse every class. Give 4–7 meaningfully distinct candidates, rank top3 with physics/semantics/implementation tradeoffs and falsifiable criticalpath hypotheses. State concrete ownership/communication and what remainsserial; no bytefraction hardbounds or GPU-count scaling promises. Distinguish speculative inference from code/local evidence. Choose ONE smallest discriminating next experiment (proposal ONLY) plus prospective outcome/stop decisions. Critique measurement/quality traps, especially apparent short-run headroom narrowing atupdate8 and diagnostic-view cache traps. Include required user decisions only for new semantic/quality boundaries; routineengineering choices chooseconservatively. Answer ~1200words max. Identify your actual model/version if exposed; do not claim a version you cannot verify.

@@ -1,0 +1,93 @@
+"""CPU-only recorded-evidence regression. No process creation, GPU query or reference replay."""
+import copy
+import json
+from pathlib import Path
+import owned_job
+import supplemental_admission as supplement
+
+
+def main():
+    manifest = supplement.load(supplement.R3 / 'manifest.frozen.json')
+    original = supplement.load(supplement.R3 / (supplement.LABEL + '.result.json'))
+    fixture_path = Path('<HOST_PATH>')
+    legacy = supplement.load(fixture_path)
+    binding = manifest['os_helper_binding']
+    cases = []
+    def check(name, evidence, authority, native, worker, signed_binding, expected):
+        result = owned_job.admit_members(evidence, authority_pid=authority,
+            native_executable=native, worker_pids=[worker], worker_max=1,
+            helper_max=1, helper_binding=signed_binding)
+        supplement.require(result['accepted'] is expected, name + ': unexpected admission: ' + repr(result))
+        cases.append({'name':name,'passed':True,'accepted':result['accepted'],'errors':result['errors']})
+    evidence = original['owned_job']
+    args = (original['pid'], manifest['binding']['binary'], 2564, binding)
+    check('recorded-modern-0x4-admitted', copy.deepcopy(evidence), *args, True)
+    supplement.require(legacy['admission']['accepted'] is True and
+        legacy['admission']['os_helper_processes'][0]['command_line'].endswith('0xffffffff -ForceV1'),
+        'Legacy fixture is not recorded approved invocation')
+    check('recorded-real-legacy-admitted', legacy['evidence'], legacy['authority_pid'],
+          legacy['python_identity']['path'], legacy['launch']['worker_pid'], binding, True)
+    def negative(name, mutation, binding_mutation=None):
+        changed = copy.deepcopy(evidence)
+        signed = copy.deepcopy(binding)
+        mutation(changed)
+        if binding_mutation:
+            binding_mutation(signed)
+        check(name, changed, original['pid'], manifest['binding']['binary'], 2564, signed, False)
+    helper = lambda e: next(p for p in e['processes'] if p['pid'] == 15852)
+    negative('extra-command-argument-rejected', lambda e: helper(e).__setitem__('command_line', helper(e)['command_line']+' -ForceV1'))
+    negative('arbitrary-hex-rejected', lambda e: helper(e).__setitem__('command_line', helper(e)['command_line'].replace('0x4','0x8')))
+    negative('wrong-command-path-rejected', lambda e: helper(e).__setitem__('command_line', '<HOST_PATH> 0x4'))
+    negative('wrong-image-path-rejected', lambda e: helper(e).__setitem__('image', '<HOST_PATH>'))
+    negative('wrong-image-hash-rejected', lambda e: helper(e)['image_identity'].__setitem__('sha256','0'*64))
+    negative('wrong-parent-rejected', lambda e: helper(e).__setitem__('parent_pid',11152))
+    negative('unsigned-binding-rejected', lambda e: None, lambda b: b['signature'].__setitem__('status','NotSigned'))
+    negative('missing-live-identity-rejected', lambda e: helper(e).pop('creation_filetime'))
+    negative('missing-notifications-rejected', lambda e: e.__setitem__('notifications',[]))
+    negative('missing-exit-notification-rejected', lambda e: e.__setitem__('notifications',[
+        n for n in e['notifications'] if not(n['pid']==15852 and n['message_code']==7)]))
+    negative('observer-error-rejected', lambda e: e['observer_errors'].append({'operation':'capture','error':'incomplete'}))
+    negative('forced-cleanup-rejected', lambda e: e.__setitem__('required_owned_cleanup',True))
+    def add_process(e, native=False):
+        p = copy.deepcopy(next(p for p in e['processes'] if p['pid']==(2564 if native else 15852)))
+        p['pid']=99999
+        e['processes'].append(p)
+        e['total_processes']+=1
+        e['notifications'].extend([{'message_code':6,'completion_key':1,'pid':99999},
+                                   {'message_code':7,'completion_key':1,'pid':99999}])
+    negative('second-helper-rejected', add_process)
+    negative('additional-native-worker-rejected', lambda e: add_process(e,True))
+    supplement.sole_error_gate(original)
+    cases.append({'name':'exact-original-error-admissible','passed':True})
+    changed=copy.deepcopy(original)
+    changed['errors'].append('unrelated safety failure')
+    try:
+        supplement.sole_error_gate(changed)
+    except RuntimeError:
+        cases.append({'name':'additional-original-error-rejected','passed':True})
+    else:
+        raise RuntimeError('Additional original error was ignored')
+    packet=supplement.load(supplement.R3/'h100-r3-h1.packet.json')
+    supplement.packet_gate(packet)
+    cases.append({'name':'recorded-packet-safety-accepted','passed':True})
+    packet['errors'].append('additional packet failure')
+    try:
+        supplement.packet_gate(packet)
+    except RuntimeError:
+        cases.append({'name':'additional-packet-error-rejected','passed':True})
+    else:
+        raise RuntimeError('Additional packet error was ignored')
+    result={'schema':'h100_r4_supplemental_cpu_smoke_v1','passed':True,'cases':cases,
+            'recorded_modern_result':str(supplement.R3/(supplement.LABEL+'.result.json')),
+            'recorded_modern_identity':supplement.identity(supplement.R3/(supplement.LABEL+'.result.json')),
+            'recorded_legacy_result':str(fixture_path),'recorded_legacy_identity':supplement.identity(fixture_path),
+            'observer_identity':supplement.identity(supplement.BASE/'owned_job.py'),
+            'new_processes_launched':0,'new_gpu_queries':0,'new_references':0}
+    destination=supplement.BASE/'supplemental-cpu-smoke.json'
+    with destination.open('x',encoding='utf-8') as stream:
+        json.dump(result,stream,indent=2)
+        stream.write('\n')
+    print(json.dumps({'passed':True,'checks':len(cases),'receipt':str(destination)}))
+
+if __name__=='__main__':
+    main()

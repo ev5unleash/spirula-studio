@@ -1,0 +1,73 @@
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import zipfile
+
+ROOT = Path('<HOST_PATH>')
+EVIDENCE = Path('<HOST_PATH>')
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT)
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('mode', choices=['snapshot', 'verify'])
+    args = parser.parse_args()
+    before = json.loads((EVIDENCE / 'before.json').read_text(encoding='utf-8'))
+    merged = json.loads((EVIDENCE / 'merge-commit-result.json').read_text(encoding='utf-8'))
+    head = git('rev-parse', 'HEAD').decode().strip()
+    if head != merged['merge_commit']:
+        raise RuntimeError('Unexpected HEAD; preserve provenance before continuing')
+    if git('ls-files', '-u') or git('diff', '--cached', '--name-only'):
+        raise RuntimeError('Index must have no unresolved or staged work; original user index was empty')
+    for spec in ('HEAD:AGENTS.md', ':AGENTS.md'):
+        if git('rev-parse', spec).decode().strip() != before['policy_blob']:
+            raise RuntimeError('Protected policy mismatch: ' + spec)
+    if digest(ROOT / 'AGENTS.md') != before['inventory']['AGENTS.md']['sha256']:
+        raise RuntimeError('Original policy bytes changed')
+    for name in before['untracked'][:2]:
+        if digest(ROOT / name) != before['inventory'][name]['sha256']:
+            raise RuntimeError('Original untracked plan changed: ' + name)
+    tracked = [p.decode() for p in git('diff', '--name-only', '-z').split(b'\0') if p]
+    untracked = [p.decode() for p in git('ls-files', '--others', '--exclude-standard', '-z').split(b'\0') if p]
+    missing_original = set(before['tracked_modified']) - set(tracked)
+    if missing_original:
+        raise RuntimeError('Original dirty paths disappeared; inspect before accepting: ' + str(sorted(missing_original)))
+    inventory = {}
+    for name in sorted(set(tracked + untracked + ['AGENTS.md'])):
+        path = ROOT / name
+        inventory[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)} if path.is_file() else {'deleted': True}
+    identity = {'head': head, 'upstream_target': before['target'], 'policy_blob': before['policy_blob'],
+                'original_stash': before['stash'], 'tracked_dirty': tracked, 'untracked': untracked,
+                'files': inventory}
+    path = EVIDENCE / 'final-source-identity.json'
+    if args.mode == 'snapshot':
+        if path.exists():
+            raise RuntimeError('Final source snapshot already exists; preserve it before making a new one')
+        (EVIDENCE / 'final-worktree.patch').write_bytes(git('diff', 'HEAD', '--binary'))
+        with zipfile.ZipFile(EVIDENCE / 'final-untracked.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+            for name in untracked:
+                archive.write(ROOT / name, name)
+        path.write_text(json.dumps(identity, indent=2) + '\n', encoding='utf-8')
+        print(json.dumps({'snapshot': str(path), 'tracked_dirty': len(tracked), 'untracked': len(untracked)}))
+    else:
+        if identity != json.loads(path.read_text(encoding='utf-8')):
+            raise RuntimeError('Source changed since the final build snapshot; checks do not identify current source')
+        binary = ROOT / 'build_vulkan' / 'spirula.exe'
+        result = {'source_unchanged_since_snapshot': True, 'source_identity': str(path),
+                  'head': head, 'spirula_sha256': digest(binary), 'spirula_bytes': binary.stat().st_size}
+        (EVIDENCE / 'final-verification-identity.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+        print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,63 @@
+MASTER READINESS — EXPERT-DIRECTED PROSPECTIVE CORRECTION 1
+Disposition: SOURCE_DELTA_APPLIED; COMPLETE_CORRECTION_BLOCKED; NOT_ADMITTED.
+This is not source qualification, runtime qualification, a test receipt, or a launch grant.
+
+OWNERSHIP AND AUTHORITY
+Only this new directory is owned by this correction:
+<HOST_PATH>
+Files created: c0_supervisor.py, c0_parent.py, source-proof-worksheet.txt.
+Source ancestor: <HOST_PATH>{c0_supervisor.py,c0_parent.py}.
+Producer, existing helper/sampler, activation, and master ledger were not edited.
+Activation: <HOST_PATH>
+Its state is M0_ACTIVE_READ_ONLY_PREPARATION. It explicitly says execution-owner runtime creation identity is unproved and runtime admission is NONE.
+Sole mutable ledger: <HOST_PATH> section 2; this note is evidence, not a second ledger.
+Master section 4 preserves historical exhausted 2+2+2. This is the first prospective expert-directed correction; Main must account/dispose it under the new TWO completed corrections TOTAL and eight engineering-hour readiness limit. This assignment allowed at most one active hour. No precise elapsed measurement is claimed here; Main must charge its reservation conservatively where timing is unknown.
+
+OBSERVED ROOT CAUSE
+Producer close.json and evidence-escalation.json report the exhausted attempt's lost secondary stream-close failure. In the producer source, file_identity (443-458) re-raises the read exception, and close_stream (420-428) attaches the close failure as c0_secondary. _identity_fields (727-731) then calls fault(image_file, exc), which records only the primary class/reason/status and discards c0_secondary. identity_incomplete subsequently refuses the identity but cannot recover the lost failure.
+A second reachable instance: reference -> bind -> digest -> file_identity can acquire the same compound failure; reference's old catch (1127-1139) also flattened it to one fault. These locations were read directly; no behavioral reproduction was run.
+
+APPLIED DELTA
+1. _identity_fields and acquire_identity now extend their fault collection with exception_faults, preserving primary, refusal and secondary faults. Existing partial identity rows and handle ownership remain unchanged. A carried c0_retained payload at these scalar-list boundaries produces an explicit secondary_evidence_unretained marker; it is not silently treated as complete. Normal file-stream close exceptions have no retained Windows process handle supplied by this path. Whole row/host payloads not carried by exception_faults already receive its explicit incomplete marker.
+2. reference now stores failure_record(parent_publication, exc), not one scalar fault. Its failed-reference schema changes from fault to failure; _worst_reference uses the full _worst_failure builder. The inspected parent/witness sites retain references as records. Exhaustive consumer/schema review remains required; any external consumer must bind the new packet/schema, never assume old receipt equivalence.
+3. Affected cumulative-reference slots are prospectively enlarged within the NEW master envelope: outer raw 131072, return witness 32768, case seal 131072, inner batch seal 65536, parent seal 262144 bytes. Other reservation slots are unchanged. These are reserved capacities, NOT a measured encoding/physical-fit result. Runtime witness builders remain fail-closed.
+4. New LIMITS are batch 240 seconds, work 180 seconds, closure 60 seconds and 16 MiB. Parent work/close deadlines derive from LIMITS. Completion checks use the absolute close deadline. Runtime and witness field within_120_at_observed_return becomes within_deadline_at_observed_return. No original case, sampling/coverage requirement, eight-second case limit, process role, creation flag or helper grammar is removed/loosened.
+5. AUTHORITY points inside this new packet, not at the producer. require_source_admission unconditionally raises. Changing SOURCE_ADMISSION alone cannot enable launch. The obsolete old standing admission implementation is removed, not reinterpreted as new master authority.
+
+AUTHORITY ADAPTATION LIMIT — EXPLICIT BLOCKER
+The current activation cannot supply runtime creation identities or a current isolation receipt. Therefore no successful master admission branch was invented. The copied prepare/validate/consumption code still contains historical standing schema/counter/receipt assumptions behind the unconditional refusal. It is intentionally NOT a runnable master contract and must not be enabled as-is. Specific remaining migration sites: prepare/validate manifest and activation/session fields; parent consumption receipt and historical standing counters; source/worksheet bindings and schema/version fields; master reservation/attempt charging and complete all-output accounting. Unknown runtime identity prevents a truthful frozen current-owner receipt; it does not justify a fake identity, opening the gate, or claiming a completed runnable correction.
+The helper and sampler paths remain their existing absolute paths, read-only dependencies. Historical qualification cannot be imported without source/context equivalence evidence.
+
+SOURCE/FIT OBLIGATIONS BEFORE ADMISSION
+- Independent review of affected exception conversion boundaries, including close_stream's built-in leaf-close-exception assumption; enrich it through the existing attachment seam only if the supported producer can itself carry secondary payloads. No universal losslessness claim for arbitrary injected exception objects.
+- Re-derive IDENTITY_FAULTS, CARRIED_FAULTS, SECONDARY_FAULTS, retained-handle, census and per-member/job maxima with the compound read/close failure and later cleanup. Existing constants are not proof. Unsupported details must remain explicitly incomplete/nonadmitted.
+- Prove all runtime failure/reference builders and worst-case witnesses agree, including row/host variants and cumulative reference failures; current _worst_reference deliberately uses a conservative full failure witness, not a scalar-only approximation.
+- Execute the existing encoding witness functions only when Main permits the covering check; none was executed here. Individual slots, actual path lengths, frozen environment, manifest and reason registry must fit.
+- Prove the NEW 16 MiB cap covers ALL owned outputs, including source/evidence, compound/current-role/archive regressions, staging, journals and closure. The inherited slot-only reservation/audit is not this full proof. Actual allocation unit and fresh capacity remain unmeasured here.
+- Reserve/charge the complete new batch before first owned creation/resume. A failed spawn consumes its attempt. The original 10 cases PLUS declared regressions belong in the funded new <=240-second /60-second-closure batch. This source currently retains the original matrix; it does not claim the additional regressions are implemented or fitted.
+- Main must bind final bytes of supervisor, parent, worksheet, helper, sampler, interpreter, activation, current role/session, environment and exact launch path. No new hashes are claimed in this note.
+
+CURRENT-ROLE/ISOLATION OBLIGATIONS
+Bind actual Eval and OMP PIDs AND creation FILETIMEs/dates, executable paths/hashes, parent relationships, current session file/id, Windows session and console profile. Numeric PID alone is not identity. Establish relevant inherited/ancestor jobs, owners, permissions and accounting observability; QueryInformationJobObject(NULL) is insufficient. Bind all retained handles and writer/thread responsibilities.
+Prove completion-port association before creation; explicit NUL handle inheritance; creation-time JOB_LIST ownership of suspended roles; identity publication and outer capture acknowledgement before resume; exact role grammar and environment; job/member notification/accounting reconciliation; join/wait/exit/close and all deadlines. Do not introduce breakaway, mutate ambient containment, add helpers or infer inherited equivalence.
+Historical PID 14580 remains UNKNOWN in identity, job relationship and cause. No later absence or numeric-PID exit repairs historical closure.
+
+REQUIRED COMPOUND REGRESSION (NOT RUN)
+Use the actual production functions and evidence builders, not a serialization replica. Cover success, read-only failure, close-only failure, read+close failure, then a distinct process-handle-close failure. Assert both primary and acquired secondary operation/status records survive; prior acquired identity fields remain; missing hash refuses; failed process handle remains represented without retry. Exercise direct identity refusal, owned-job evidence, rejected census, reference binding, case/parent seals and observed return/raise witnesses. Exercise unsupported details, capacity refusal and durable-publication failure: never truncate, mask the original exception, fabricate durable completeness, or pass an incomplete channel. The compound test does not replace the ten-case matrix.
+
+COMPLETE ORIGINAL CPU MATRIX (NOT RUN)
+1 normal_blocking_ready: validated real ready sample precedes work; monitored closure.
+2 real_parser_failure: actual parser exit 2 and clean owned closure.
+3 early_observer_exit: actual exit 23 refuses readiness; no invented samples/work.
+4 stale_gap_read_error: stale, intentional gap and actual read-error boundaries refuse work.
+5 missing_sample: no worker before refusal; frozen recovery before monitored refusal publication.
+6 descendant: actual descendant topology refuses further work, ownership preserved.
+7 low_space: fresh actual capacity guard rejects prospective demand without fake measurements.
+8 real_writer_overflow: actual bounded writer rejects overflow with evidence/closure.
+9 publication_worker_shutdown: monitoring covers final WORK and worker shutdown.
+10 observer_shutdown_seal: premature shutdown refused; final sample and reconciliation before retrospective seal.
+All 17 role closures, full identities, notifications, snapshots, retained waits/exits/closes, joined capture/IO threads, zero active owned members, no deferred reaper/forced cleanup, fresh final coverage and bounded retrospective seals remain required. Witness actual return/raise and derive ongoing activity, then seal/bind the witness inside the SAME absolute close deadline. Preserve applicable archived regressions for unmatched identity/raw retention, drain reserve, census post-acquisition carriage, single-shot cleanup and truthful ongoing-activity state. No native/A0 admission follows automatically from CPU qualification.
+
+VERIFICATION AND LIMITATIONS
+Only read operations, filesystem copying of the two source texts, surgical edits and this evidence write were performed. No source module was imported or executed; no tests, builds, fixtures, native work, hardware queries or child-process launch were performed. The copying Eval cell performed text file I/O only. No measured fit, corrected runtime behavior, source admission, live isolation or qualification is claimed.
+Complete correction is BLOCKED, not passed: current-owner authority adaptation, complete source/fit proof and declared compound/current-role/archive qualification implementation remain unresolved. Main owns further disposition within the existing master limits; this note does not grant another correction or runtime attempt.

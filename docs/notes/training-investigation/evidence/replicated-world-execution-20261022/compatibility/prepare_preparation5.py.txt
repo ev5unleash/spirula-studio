@@ -1,0 +1,43 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+
+def load(name):
+    return json.loads((here / name).read_text(encoding='utf-8'))
+
+def store(name, value):
+    with (here / name).open('x', encoding='utf-8') as output:
+        json.dump(value, output, indent=2)
+
+failure = {
+    'label': 'substantive4-sampler', 'classification': 'preparation', 'ordinal': 5,
+    'failure': 'CreateProcess WinError2: cmake is not on the parent process PATH.',
+    'native_process_started': False, 'optimizer_updates': 0,
+    'remedy': 'Use CMAKE_COMMAND absolute path from the successful build CMakeCache.txt.',
+    'source_or_gate_changes': False,
+}
+store('substantive4-sampler.startup-failure.json', failure)
+spec = load('substantive4-sampler-spec.json')
+spec['label'] = 'preparation5-sampler'
+spec['command'][0] = '<HOST_PATH> Files (x86)/Microsoft Visual Studio/2022/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
+spec['preparation_repairs_used'] = 5
+spec['repair_of'] = 'substantive4-sampler'
+store('preparation5-sampler-spec.json', spec)
+manifest = load('substantive4-gpu-manifest.json')
+manifest['preparation_repairs_used'] = 5
+manifest['preparation_repair'] = failure
+manifest['parent_manifest_sha256'] = hashlib.sha256((here / 'substantive4-gpu-manifest.json').read_bytes()).hexdigest()
+store('preparation5-gpu-manifest.json', manifest)
+resources = load('substantive4-c1-resources-spec.json')
+resources['label'] = 'preparation5-c1-resources'
+resources['preparation_repairs_used'] = 5
+store('preparation5-c1-resources-spec.json', resources)
+event = {'event': 'preparation_repair', 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+         'preparation_repairs_used': 5, 'substantive_repairs_used': 4,
+         'authorization': 'compatibility/autonomous-goal-authorization.json', **failure}
+with (here.parent / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as output:
+    output.write(json.dumps(event) + '\n')
+print(json.dumps(event, indent=2))

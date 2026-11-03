@@ -1,0 +1,405 @@
+"""Private, notification-driven, read-only WATCHDOG retention for one packet."""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes as W
+import hashlib
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import struct
+import time
+
+SOURCE = Path("<HOST_PATH>")
+LIMIT = 1 << 30
+MAX_RECORDS = 8192
+
+
+def _api():
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", W.DWORD), ("OffsetHigh", W.DWORD), ("hEvent", W.HANDLE)]
+    class Info(ctypes.Structure):
+        _fields_ = [("attributes", W.DWORD), ("birth", W.FILETIME),
+                    ("access", W.FILETIME), ("mtime", W.FILETIME),
+                    ("volume", W.DWORD), ("size_high", W.DWORD),
+                    ("size_low", W.DWORD), ("links", W.DWORD),
+                    ("index_high", W.DWORD), ("index_low", W.DWORD)]
+    signatures = {
+        "CreateFileW": ([W.LPCWSTR, W.DWORD, W.DWORD, W.LPVOID, W.DWORD, W.DWORD, W.HANDLE], W.HANDLE),
+        "CreateEventW": ([W.LPVOID, W.BOOL, W.BOOL, W.LPCWSTR], W.HANDLE),
+        "ReadDirectoryChangesW": ([W.HANDLE, W.LPVOID, W.DWORD, W.BOOL, W.DWORD,
+                                  ctypes.POINTER(W.DWORD), ctypes.POINTER(Overlapped), W.LPVOID], W.BOOL),
+        "GetOverlappedResult": ([W.HANDLE, ctypes.POINTER(Overlapped), ctypes.POINTER(W.DWORD), W.BOOL], W.BOOL),
+        "WaitForSingleObject": ([W.HANDLE, W.DWORD], W.DWORD),
+        "ResetEvent": ([W.HANDLE], W.BOOL),
+        "CancelIoEx": ([W.HANDLE, ctypes.POINTER(Overlapped)], W.BOOL),
+        "CloseHandle": ([W.HANDLE], W.BOOL),
+        "ReadFile": ([W.HANDLE, W.LPVOID, W.DWORD, ctypes.POINTER(W.DWORD), W.LPVOID], W.BOOL),
+        "GetFileInformationByHandle": ([W.HANDLE, ctypes.POINTER(Info)], W.BOOL),
+    }
+    for name, (args, result) in signatures.items():
+        fn = getattr(k, name)
+        fn.argtypes, fn.restype = args, result
+    return k, Overlapped, Info
+
+
+def _worker(destination, stopped, ready):
+    directory = event = None
+    pending = False
+    log = None
+    records = 0
+    total = 0
+    k = None
+
+    def emit(kind, **fields):
+        nonlocal records
+        if records >= MAX_RECORDS and kind not in ("failure", "snapshot"):
+            raise RuntimeError("metadata record bound reached; notification coverage ended")
+        log.write(json.dumps({"kind": kind, "time_ns": time.time_ns(), **fields}) + "\n")
+        log.flush()
+        records += 1
+
+    def failure(stage, exc, **fields):
+        emit("failure", stage=stage, error=repr(exc), **fields)
+
+    def checked(value):
+        if not value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return value
+
+    def close(handle, label):
+        if handle is not None and not k.CloseHandle(handle):
+            failure("close_handle", ctypes.WinError(ctypes.get_last_error()), handle=label)
+
+    try:
+        log = open(Path(destination) / "capture.jsonl", "x", encoding="utf-8", buffering=1)
+        k, Overlapped, Info = _api()
+        invalid = ctypes.c_void_p(-1).value
+
+        def open_source(path, access, flags):
+            handle = k.CreateFileW(str(path), access, 1 | 2 | 4, None, 3, flags, None)
+            if handle == invalid:
+                raise ctypes.WinError(ctypes.get_last_error())
+            return handle
+
+        def metadata(handle):
+            info = Info()
+            checked(k.GetFileInformationByHandle(handle, ctypes.byref(info)))
+            def ticks(ft):
+                return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+            return {"birth_filetime_100ns": ticks(info.birth),
+                    "mtime_filetime_100ns": ticks(info.mtime),
+                    "bytes": (info.size_high << 32) | info.size_low,
+                    "identity": [info.volume, info.index_high, info.index_low],
+                    "attributes": info.attributes}
+
+        directory = open_source(SOURCE, 1, 0x02000000 | 0x40000000)
+        event = checked(k.CreateEventW(None, True, False, None))
+        overlap = Overlapped()
+        overlap.hEvent = event
+        buffer = ctypes.create_string_buffer(65536)
+        count = W.DWORD()
+
+        def arm():
+            nonlocal pending
+            checked(k.ResetEvent(event))
+            checked(k.ReadDirectoryChangesW(directory, buffer, len(buffer), False,
+                                            1 | 8 | 16 | 64, None, ctypes.byref(overlap), None))
+            pending = True
+
+        arm()
+        # One startup directory baseline only; no polling or recursive scan.
+        with os.scandir(SOURCE) as entries:
+            baseline_names = {entry.name.casefold() for entry in entries}
+        interval_ns = time.time_ns()
+        interval_ft = interval_ns // 100 + 116444736000000000
+        emit("baseline", names=sorted(baseline_names), interval_start_ns=interval_ns,
+             source=str(SOURCE), total_byte_limit=LIMIT)
+        known = {}
+        attempted = set()
+        created_names = set()
+        version = 0
+        ready.send({"ready": True, "interval_start_ns": interval_ns})
+        ready.close()
+
+        def snapshot(name):
+            nonlocal total, version
+            handle = None
+            record = None
+            try:
+                handle = open_source(SOURCE / name, 0x80000000, 0x00200000)
+                before = metadata(handle)
+                # Reparse points/directories are not dump files; never follow redirects.
+                if before["attributes"] & (0x400 | 0x10):
+                    emit("excluded", source=name, reason="reparse_point_or_directory", metadata=before)
+                    return
+                if (before["birth_filetime_100ns"] < interval_ft or
+                        name.casefold() in baseline_names):
+                    emit("excluded", source=name, reason="not_proven_new_in_interval", metadata=before)
+                    return
+                identity = tuple(before["identity"])
+                if name.casefold() in known and known[name.casefold()] != identity:
+                    emit("excluded", source=name, reason="identity_changed_without_new_creation_event", metadata=before)
+                    return
+                known[name.casefold()] = identity
+                key = (identity, before["bytes"], before["mtime_filetime_100ns"])
+                if key in attempted:
+                    return
+                attempted.add(key)
+                remaining = LIMIT - total
+                if before["bytes"] > remaining:
+                    emit("excluded", source=name, reason="total_copy_byte_bound", metadata=before,
+                         remaining_bytes=remaining)
+                    return
+                version += 1
+                target = Path(destination) / ("snapshot-%06d.dmp" % version)
+                record = {"source": str(SOURCE / name), "destination": str(target),
+                          "source_before": before, "source_after": None,
+                          "copy_start_ns": time.time_ns(), "copied_bytes": 0,
+                          "stability": "not_guaranteed", "completeness": "unknown",
+                          "metadata_equal": None, "sha256": None, "copy_error": None}
+                digest = hashlib.sha256()
+                emit("snapshot_started", **record)
+                chunk = ctypes.create_string_buffer(1 << 20)
+                read_count = W.DWORD()
+                # Exclusive creation and never reopening for writing: immutable-by-policy versions.
+                with open(target, "xb", buffering=0) as out:
+                    left = before["bytes"]
+                    while left and not stopped.is_set():
+                        checked(k.ReadFile(handle, chunk, min(left, len(chunk)),
+                                           ctypes.byref(read_count), None))
+                        if not read_count.value:
+                            break
+                        data = chunk.raw[:read_count.value]
+                        written = 0
+                        while written < len(data):
+                            amount = out.write(data[written:])
+                            if not amount:
+                                raise OSError("snapshot write made no progress")
+                            digest.update(data[written:written + amount])
+                            written += amount
+                            total += amount
+                            record["copied_bytes"] += amount
+                        left -= read_count.value
+                    if stopped.is_set() and left:
+                        record["copy_error"] = "stop requested; snapshot partial"
+                    elif left:
+                        record["copy_error"] = "source reached EOF before initial length"
+                record["sha256"] = digest.hexdigest()
+                record["source_after"] = metadata(handle)
+                record["metadata_equal"] = before == record["source_after"]
+            except Exception as exc:
+                failure("snapshot", exc, source=name)
+                if record is not None:
+                    record["copy_error"] = repr(exc)
+                    # Hash covers precisely the successfully written prefix, including partial files.
+                    record["sha256"] = digest.hexdigest()
+                    if handle is not None:
+                        try:
+                            record["source_after"] = metadata(handle)
+                        except Exception as after_exc:
+                            failure("source_after_metadata", after_exc, source=name)
+            finally:
+                if handle is not None:
+                    close(handle, name)
+                if record is not None:
+                    record["copy_end_ns"] = time.time_ns()
+                    record["total_copied_bytes"] = total
+                    emit("snapshot", **record)
+
+        while not stopped.is_set():
+            result = k.WaitForSingleObject(event, 100)
+            if result == 258:
+                continue
+            if result != 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+            checked(k.GetOverlappedResult(directory, ctypes.byref(overlap), ctypes.byref(count), False))
+            pending = False
+            payload = buffer.raw[:count.value]
+            # Rearm before processing/copying; the OS buffers changes during snapshot I/O.
+            arm()
+            if not payload:
+                raise RuntimeError("directory notification overflow; coverage lost; no rescan")
+            offset = 0
+            candidates = []
+            while offset < len(payload):
+                if len(payload) - offset < 12:
+                    raise RuntimeError("truncated directory notification")
+                following, action, length = struct.unpack_from("<III", payload, offset)
+                if length % 2 or offset + 12 + length > len(payload):
+                    raise RuntimeError("invalid directory notification name length")
+                name = payload[offset + 12:offset + 12 + length].decode("utf-16-le")
+                if (name and "/" not in name and "\\" not in name and
+                        Path(name).suffix.casefold() == ".dmp"):
+                    key = name.casefold()
+                    if action in (1, 5) and key not in baseline_names:
+                        known.pop(key, None)
+                        created_names.add(key)
+                        candidates.append(name)
+                    elif action == 3 and key in created_names:
+                        candidates.append(name)
+                    elif action == 2 and key in created_names:
+                        emit("source_removed", source=name)
+                        known.pop(key, None)
+                        created_names.discard(key)
+                if not following:
+                    break
+                if following < 12 + length or offset + following >= len(payload):
+                    raise RuntimeError("invalid directory notification offset")
+                offset += following
+            for name in dict.fromkeys(candidates):
+                if stopped.is_set():
+                    break
+                snapshot(name)
+        emit("watch_ended", total_copied_bytes=total,
+             note="time correlation only; no attribution; CDB readability validation required")
+    except BaseException as exc:
+        if log is not None:
+            try:
+                # Reserve a terminal failure even if the normal metadata bound was reached.
+                log.write(json.dumps({"kind": "failure", "time_ns": time.time_ns(),
+                                      "stage": "watcher", "error": repr(exc)}) + "\n")
+                log.flush()
+            except Exception:
+                pass
+        try:
+            ready.send({"ready": False, "error": repr(exc)})
+        except (OSError, ValueError):
+            pass
+    finally:
+        if k is not None:
+            if pending:
+                if not k.CancelIoEx(directory, ctypes.byref(overlap)):
+                    code = ctypes.get_last_error()
+                    if code != 1168:
+                        failure("cancel_directory_io", ctypes.WinError(code))
+                # Do not retain buffers/handles for outstanding directory notification I/O.
+                outcome = k.WaitForSingleObject(event, 1000)
+                if outcome != 0:
+                    failure("cancel_directory_wait", RuntimeError(str(outcome)))
+            close(directory, "directory")
+            close(event, "notification_event")
+        ready.close()
+        if log is not None:
+            log.close()
+
+
+class WatchdogCapture:
+    """start before children; always stop in parent's finally after both children."""
+
+    def __init__(self, base: Path, stem: str):
+        self.base = Path(base)
+        self.stem = stem
+        self._process = None
+        self._stop_event = None
+        self._started = False
+        self._report = {"source": str(SOURCE), "status": "not_started", "failures": [],
+                        "snapshots": [], "events": [], "total_copied_bytes": 0,
+                        "byte_limit": LIMIT, "stability": "not_guaranteed",
+                        "completeness": "unknown", "attribution": "time_correlation_only",
+                        "readability_validation": "CDB required after packet", "cleanup_complete": True}
+        self._final = False
+        self._destination = None
+
+    def start(self):
+        if self._started or self._final:
+            return self
+        self._started = True
+        self._report["start_requested_ns"] = time.time_ns()
+        receiver = sender = None
+        try:
+            if os.name != "nt":
+                raise RuntimeError("Windows directory notifications unavailable on this host")
+            if (not self.stem or self.stem in (".", "..") or
+                    any(c in self.stem for c in '/<UNC_PATH><>"|?*') or self.stem.endswith((" ", "."))):
+                raise ValueError("stem must be a single safe Windows filename component")
+            destination = self.base / (self.stem + "-watchdog-capture")
+            destination.mkdir(exist_ok=False)
+            self._destination = destination
+            self._report["destination"] = str(self._destination)
+            context = mp.get_context("spawn")
+            self._stop_event = context.Event()
+            receiver, sender = context.Pipe(duplex=False)
+            self._process = context.Process(target=_worker,
+                args=(str(self._destination), self._stop_event, sender),
+                name="watchdog-capture26", daemon=False)
+            self._process.start()
+            sender.close()
+            if not receiver.poll(5):
+                raise TimeoutError("watcher startup readiness timed out")
+            result = receiver.recv()
+            self._report["startup"] = result
+            if not result["ready"]:
+                raise RuntimeError(result.get("error", "watcher unavailable"))
+            self._report["status"] = "watching"
+            self._report["cleanup_complete"] = False
+        except Exception as exc:
+            self._report["status"] = "unavailable"
+            self._report["failures"].append({"stage": "start", "error": repr(exc)})
+            self.stop()
+        finally:
+            if receiver is not None:
+                receiver.close()
+            if sender is not None:
+                sender.close()
+        return self
+
+    def stop(self):
+        if self._final:
+            return self._report
+        self._report["stop_requested_ns"] = time.time_ns()
+        forced = False
+        if self._stop_event is not None:
+            self._stop_event.set()
+        process = self._process
+        if process is not None and process.pid is not None:
+            process.join(3)
+            if process.is_alive():
+                forced = True
+                self._report["failures"].append({"stage": "stop", "error":
+                    "graceful stop exceeded 3 seconds; terminating isolated filesystem worker; in-flight snapshot may be partial/unreported"})
+                process.terminate()
+                process.join(2)
+            if process.is_alive():
+                process.kill()
+                process.join(2)
+            self._report["worker_exitcode"] = process.exitcode
+            self._report["cleanup_complete"] = not process.is_alive()
+            if process.is_alive():
+                self._report["failures"].append({"stage": "stop", "error":
+                    "worker termination not confirmed; cleanup incomplete"})
+                self._report["status"] = "cleanup_failed"
+                return self._report
+            process.close()
+            self._process = None
+        self._stop_event = None
+        if self._destination is not None:
+            try:
+                with open(self._destination / "capture.jsonl", encoding="utf-8") as log:
+                    for line in log:
+                        try:
+                            item = json.loads(line)
+                        except Exception as exc:
+                            self._report["failures"].append({"stage": "journal_decode", "error": repr(exc)})
+                            continue
+                        if item["kind"] == "snapshot":
+                            self._report["snapshots"].append(item)
+                            self._report["total_copied_bytes"] = item["total_copied_bytes"]
+                        elif item["kind"] == "failure":
+                            self._report["failures"].append(item)
+                        else:
+                            self._report["events"].append(item)
+            except Exception as exc:
+                self._report["failures"].append({"stage": "journal_read", "error": repr(exc)})
+        self._report["forced_worker_termination"] = forced
+        self._report["byte_accounting_complete"] = not forced
+        self._report["cleanup_complete"] = True
+        if self._report["status"] != "unavailable":
+            ended = any(item["kind"] == "watch_ended" for item in self._report["events"])
+            self._report["status"] = "stopped" if ended and not self._report["failures"] else "failed"
+        self._report["stopped_ns"] = time.time_ns()
+        self._final = True
+        return self._report

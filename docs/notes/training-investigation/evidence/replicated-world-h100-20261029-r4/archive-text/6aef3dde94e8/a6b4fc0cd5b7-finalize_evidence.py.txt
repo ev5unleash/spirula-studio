@@ -1,0 +1,104 @@
+"""Preserve exercised sources and observed closure; remove only owned temporary files."""
+import hashlib
+import json
+from pathlib import Path
+import zipfile
+
+BASE = Path(__file__).resolve().parent
+INV = BASE.with_name('replicated-world-notification-20261029')
+PLAN = Path('<HOST_PATH>')
+
+def identity(path):
+    p = Path(path)
+    return {'bytes': p.stat().st_size, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+
+def create(path, obj):
+    with Path(path).open('x', encoding='utf-8') as f:
+        json.dump(obj, f, indent=2, allow_nan=False)
+        f.write('\n')
+
+def main():
+    closed = json.loads((BASE / 'close.json').read_text())
+    assert closed['status'] == 'FAILED_OR_INCONCLUSIVE_STOPPED'
+    packet = json.loads((BASE / 'h100-r4-h1.packet.json').read_text())
+    bad = json.loads((BASE / 'h100-r4-h1-finite-invalid_unaligned.result.json').read_text())
+    assert not bad['passed'] and bad['owned_job']['active_processes'] == 0
+    assert not bad['owned_job']['required_owned_cleanup']
+    assert all(x['wait_result'] == 0 for x in bad['owned_job']['retained_member_waits'])
+    fixture = json.loads((INV / 'v2/notification-observations.json').read_text())
+    assert fixture['cases_observed'] == ['sys-exit-0', 'sys-exit-1', 'os-exit-1']
+    assert all(x['admission']['accepted'] for x in fixture['observations'])
+    scripts = [BASE / n for n in ('h100_driver.py', 'owned_job.py', 'authorization.json', 'provenance.json',
+        'binding.candidate.json', 'supplemental_admission.py', 'supplemental_cpu_smoke.py',
+        'runner_cpu_validation.py', 'check_watchdog_admission.py', 'prepare_binding.py', 'finalize_evidence.py')]
+    scripts += [INV / 'notification_fixture.py', INV / 'notification_fixture_v2.py']
+    sources = {str(p): identity(p) for p in scripts}
+    archive = BASE / 'r4-exercised-source-provenance.zip'
+    with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED) as z:
+        for p in scripts:
+            z.write(p, ('notification/' if p.parent == INV else 'r4/') + p.name)
+    with zipfile.ZipFile(archive) as z:
+        assert z.testzip() is None
+        for p in scripts:
+            raw = z.read(('notification/' if p.parent == INV else 'r4/') + p.name)
+            assert {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()} == sources[str(p)]
+    inv_receipts = [p for p in INV.rglob('*.json')]
+    investigation = {'status': 'OFFLINE_INVESTIGATION_COMPLETE_CAUSE_NOT_PROVEN',
+        'original_r4_receipt_unchanged': identity(BASE / 'h100-r4-h1-finite-invalid_unaligned.result.json'),
+        'official_contract': 'https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_associate_completion_port',
+        'finding': 'Generic job notifications are best effort. R4 missing EXIT messages remain unreconciled under frozen contract; retained process handles prove exited lifetimes, not notification delivery.',
+        'cpu_fixture_first_setup_failure': 'CREATE_NO_WINDOW Python authority acquired its own console helper, unlike native GUI authority; first fixture stopped after one case. Preserved original output.',
+        'cpu_fixture_v2_difference': fixture['cpu_fixture_authority_difference'],
+        'cpu_fixture_v2_result': 'All three exit variants delivered complete notifications and reconciled; r4 missing-event mechanism was not reproduced.',
+        'native_gpu_invocations': 0, 'new_references': 0, 'notification_gate_changed': False,
+        'receipt_identities': {str(p): identity(p) for p in inv_receipts},
+        'source_archive_path': str(archive), 'source_archive_identity': identity(archive),
+        'source_identities': {p: v for p, v in sources.items() if 'notification_fixture' in p}}
+    create(INV / 'investigation-close.json', investigation)
+    dependencies = json.loads((BASE / 'supplemental_admission.json').read_text())['files']
+    remove = [BASE / n for n in ('runner_cpu_validation.py', 'check_watchdog_admission.py', 'prepare_binding.py', 'finalize_evidence.py')]
+    remove += [INV / 'notification_fixture.py', INV / 'notification_fixture_v2.py']
+    assert all(str(p) not in dependencies for p in remove)
+    for p in remove:
+        assert identity(p) == sources[str(p)]
+        p.unlink()
+    pycache = BASE / '__pycache__'
+    bytecode = pycache / 'owned_job.cpython-314.pyc'
+    if bytecode.exists():
+        bytecode.unlink()
+    if pycache.exists() and not any(pycache.iterdir()):
+        pycache.rmdir()
+    receipts = [BASE / n for n in ('close.json', 'manifest.frozen.json', 'manifest.seal.json',
+        'h100-r4-h1.packet.json', 'h100-r4-h1.gate.json', 'h100-r4-h1-finite-invalid_unaligned.result.json',
+        'supplemental_admission.json', 'supplemental-cpu-smoke.json', 'cpu-validation.json', 'attempt-ledger.jsonl')]
+    report = {'status': closed['status'], 'cumulative_accounting': closed['accounting'],
+        'r4_consumption': {'completed_updates': 6, 'native_processes': 4, 'worker_children': 4,
+            'os_helper_children': 4, 'cpu_proofs': 0, 'references': 0, 'checkpoints': 0},
+        'three_positive_finite_cases_passed': True, 'invalid_unaligned_native_refusal_emitted': True,
+        'invalid_unaligned_process_admission_failed': True, 'invalid_extent_launched': False,
+        'H2_H3_launched': False, 'native_retry_performed': False, 'notification_gate_changed': False,
+        'all_owned_process_handles_signaled': True, 'fourth_process_exit_codes': bad['owned_job']['retained_member_waits'],
+        'worker_helper_EXIT_notifications_missing': [5404, 9092], 'unknown_process_identities': 0,
+        'historical_r2_excess_identity': 'UNKNOWN', 'update_or_reference_completion_unknown': False,
+        'watchdog_retained_seconds': packet['retained_seconds_after_last_native_outcome'],
+        'watchdog': packet['watchdog'], 'sampler': packet['sampler'], 'fault_query': packet['fault_query'],
+        'power_after_packet': packet['power_after_packet'],
+        'post_campaign_plan_identity': identity(PLAN), 'old_frozen_manifest_not_reusable': True,
+        'preparation_refusals_without_native_launch': ['Missing r4 retained provenance, restored byte-exact from prior archive',
+            'Missing fresh output root, created before prepare/freeze'],
+        'receipt_identities': {str(p): identity(p) for p in receipts},
+        'raw_invalid_case_identity': identity(Path('<HOST_PATH>')),
+        'source_archive': {'path': str(archive), 'identity': identity(archive), 'members': sources, 'verified': True},
+        'removed_owned_temporary_files': [str(p) for p in remove],
+        'retained_admission_source_dependencies': [p for p in dependencies if str(BASE) in p],
+        'offline_investigation_close': {'path': str(INV / 'investigation-close.json'), 'identity': identity(INV / 'investigation-close.json')},
+        'next_gate': 'Separate owner decision on authoritative retained-handle closure versus mandatory best-effort notifications; closed r4 supplies no retry authority.',
+        'native_default': True, 'original_W6': 'FAILED', 'meaningful_training_speedup': 'UNVERIFIED'}
+    create(BASE / 'parent-continuation-close.json', report)
+    print(json.dumps({'parent_close': str(BASE / 'parent-continuation-close.json'),
+        'identity': identity(BASE / 'parent-continuation-close.json'), 'archive': identity(archive),
+        'status': report['status'], 'temporary_files_removed': len(remove),
+        'cpu_investigation': investigation['status']}, indent=2))
+
+if __name__ == '__main__':
+    main()

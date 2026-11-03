@@ -1,0 +1,5 @@
+@echo off
+call omp --model anthropic/claude-fable-5-1 --thinking xhigh --print --mode json --no-tools --no-lsp --no-pty --no-session --no-title --no-extensions --no-skills --max-time 600 "@<HOST_PATH>" "@<HOST_PATH>" > "<HOST_PATH>" 2> "<HOST_PATH>"
+set "RESULT=%ERRORLEVEL%"
+echo %RESULT%> "<HOST_PATH>"
+exit /b %RESULT%

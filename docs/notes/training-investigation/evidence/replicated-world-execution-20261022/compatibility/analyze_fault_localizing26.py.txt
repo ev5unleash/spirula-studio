@@ -1,0 +1,105 @@
+import csv
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import statistics
+
+base = Path(__file__).resolve().parent
+stem = 'd6-fault-localizing-native'
+manifest = json.loads((base / f'{stem}-manifest.json').read_text(encoding='utf-8'))
+meta = json.loads((base / f'{stem}-sampler.json').read_text(encoding='utf-8'))
+errors = []
+rows = []
+for line in csv.reader((base / f'{stem}-samples.csv').open(encoding='utf-8')):
+    if len(line) != len(meta['fields']):
+        errors.append('malformed sampler record')
+        continue
+    row = dict(zip(meta['fields'], (v.strip() for v in line)))
+    row['utc'] = datetime.strptime(row['timestamp'], '%Y/%m/%d %H:%M:%S.%f').replace(tzinfo=timezone(timedelta(seconds=meta['local_utc_offset_seconds']))).astimezone(timezone.utc)
+    if float(row['power.limit']) != 130:
+        errors.append('sampled power cap not130W')
+    rows.append(row)
+
+def fields(line):
+    return dict(re.findall(r'([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)', line))
+
+def metrics(samples):
+    return {k: {'min': min(v), 'median': statistics.median(v), 'max': max(v)} for k in ['clocks.current.sm', 'power.draw', 'temperature.gpu', 'memory.used'] if (v := [float(r[k]) for r in samples])}
+
+arms = []
+for arm in manifest['concurrent_arms']:
+    label = arm['label']
+    receipt = json.loads((base / f'{label}.json').read_text(encoding='utf-8'))
+    stdout = (base / f'{label}.stdout.log').read_text(encoding='utf-8', errors='replace')
+    stderr = (base / f'{label}.stderr.log').read_text(encoding='utf-8', errors='replace')
+    step_rows = [fields(s) for s in stdout.splitlines() if s.startswith('IMAGE_STRIP_SOURCE_RUN_STEP ')]
+    starts, completions, non_ok, ordering = [], [], [], []
+    pending = None
+    for index, line in enumerate(stderr.splitlines(), 1):
+        begin = re.match(r'^\[vk-sync\] (\S+) \((\d+),(\d+),(\d+)\)\.\.\.$', line)
+        finish = re.match(r'^\[vk-sync\] (\S+): (.*)$', line)
+        if begin:
+            if pending:
+                ordering.append({'line': index, 'uncompleted_before_next': pending})
+            pending = {'entry': begin[1], 'grid': [int(begin[i]) for i in [2, 3, 4]], 'line': index}
+            starts.append(pending)
+        elif finish:
+            item = {'entry': finish[1], 'detail': finish[2], 'line': index}
+            if not pending or pending['entry'] != item['entry']:
+                ordering.append({'line': index, 'unmatched_completion': item})
+            if item['detail'] != 'ok':
+                non_ok.append(item)
+            completions.append(item)
+            pending = None
+    if not receipt['protected_source_unchanged'] or receipt['source_changes_during_run']:
+        errors.append(label + ': source changed')
+    if len(step_rows) > 1:
+        errors.append(label + ': update budget exceeded')
+    if any(s.get('loss_finite') != '1' for s in step_rows):
+        errors.append(label + ': nonfinite loss')
+    if not starts:
+        errors.append(label + ': no wrapped-dispatch debug log observed')
+    if ordering:
+        errors.append(label + ': debug log pairing incomplete')
+    if receipt['exit_code'] == 0 and (len(step_rows) != 1 or non_ok or pending):
+        errors.append(label + ': successful invocation lacks complete one-update/debug evidence')
+    launch = json.loads((base / f'{label}-native-launch.json').read_text(encoding='utf-8'))
+    arms.append({'label': label, 'physical_device_requested': arm['physical_device'], 'native_pid': receipt['pid'],
+                 'exit_code': receipt['exit_code'], 'updates': step_rows,
+                 'published_checkpoint': (Path(arm['output_directory']) / 'session' / 'step-000010001.ckpt').is_dir(),
+                 'source_unchanged': receipt['protected_source_unchanged'] and not receipt['source_changes_during_run'],
+                 'native_launch': launch, 'wrapped_dispatch_starts': len(starts), 'wrapped_dispatch_completions': len(completions),
+                 'non_ok_debug_waits': non_ok, 'debug_pairing_errors': ordering, 'last_started': starts[-1:] or None,
+                 'last_completed_ok': [c for c in completions if c['detail'] == 'ok'][-1:] or None,
+                 'uncompleted_dispatch': pending, 'stderr_tail': stderr.splitlines()[-10:]})
+
+by_time = {}
+for row in rows:
+    by_time.setdefault(row['timestamp'], []).append(row)
+both_busy = [group for group in by_time.values() if len(group) == 2 and all(float(r['utilization.gpu']) >= 30 for r in group)]
+hardware = {}
+for device in sorted({r['uuid'] for r in rows}):
+    active = [r for r in rows if r['uuid'] == device and float(r['utilization.gpu']) >= 30]
+    hardware[device] = {'scope': 'whole packet rolling utilization>=30; includes initialization and waits, not isolated update execution',
+                        'busy_samples': len(active), 'metrics': metrics(active), 'reason_masks': sorted({r['clocks_event_reasons.active'] for r in active})}
+if meta['sampler_exit_before_owned_stop'] is not None or 'caps_after_error' in meta:
+    errors.append('observer lifecycle/cap check incomplete')
+result = {'diagnostic_only': True, 'ineligible_for_acceptance': True, 'errors': errors,
+          'authorized_packet_count': 1, 'retries': 0, 'arms': arms,
+          'completed_updates': sum(len(a['updates']) for a in arms), 'cpu_proofs': meta['cpu_proofs'],
+          'all_sampled_caps_130w': bool(rows) and all(float(r['power.limit']) == 130 for r in rows),
+          'sample_count': len(rows), 'both_busy_paired_samples': len(both_busy), 'hardware': hardware,
+          'watchdog_capture': meta.get('watchdog_capture'), 'watchdog_capture_error': meta.get('watchdog_capture_error'),
+          'limits': 'Debug synchronization changes scheduling; pass cannot exonerate D5 or establish clock cause/speed/quality. Wrapped-dispatch logging is not a trace of every GPU command. Rolling telemetry overlap is not proof of overlapping training updates. A named failed submit may report earlier asynchronous loss.'}
+with (base / f'{stem}-analysis.json').open('x', encoding='utf-8') as h:
+    json.dump(result, h, indent=2)
+    h.write('\n')
+print(json.dumps({'result': str(base / f'{stem}-analysis.json'), 'errors': errors, 'updates': result['completed_updates'],
+                  'arms': [{'label': a['label'], 'exit_code': a['exit_code'], 'starts': a['wrapped_dispatch_starts'],
+                            'completions': a['wrapped_dispatch_completions'], 'last_completed_ok': a['last_completed_ok'],
+                            'uncompleted': a['uncompleted_dispatch']} for a in arms],
+                  'sample_count': len(rows), 'all_sampled_caps_130w': result['all_sampled_caps_130w'],
+                  'both_busy_paired_samples': len(both_busy), 'watchdog_capture': result['watchdog_capture']}, indent=2))
+if errors:
+    raise SystemExit('fault-localizing evidence incomplete; no further GPU run authorized')

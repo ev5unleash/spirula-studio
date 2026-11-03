@@ -1,0 +1,160 @@
+"""Explicit CPU-only retained-data validation. Never invokes native/GPU commands."""
+from pathlib import Path
+import copy
+import hashlib
+import json
+import tempfile
+from unittest.mock import patch
+import h100_driver as d
+
+
+def reject(call):
+    try:
+        call()
+    except (RuntimeError, FileNotFoundError, KeyError):
+        return
+    raise AssertionError('Negative case unexpectedly accepted')
+
+
+def main():
+    checks = []
+    def passed(name):
+        checks.append(name)
+    # Actual immutable files, not synthetic successful receipts.
+    auth = d.authorization()
+    provenance = d.verify_provenance()
+    binding = d.load(d.BASE / 'binding.candidate.json')
+    manifest = {'binding': binding, 'provenance_path': str(d.PROVENANCE),
+                'provenance_identity': d.identity(d.PROVENANCE)}
+    d.verify_provenance(manifest)
+    passed('actual retained CPU/map/protected/input/native identities and literal metadata accepted')
+    observer_source = Path('<HOST_PATH>')
+    assert observer_source.read_bytes() == d.OBSERVER.read_bytes()
+    passed('observer byte-identical to approved helper-budget observer')
+    rows = d.arms(binding['binary'])
+    assert len(rows) == 28
+    assert {phase: sum(not r['cpu_proof'] and r['phase'] == phase for r in rows)
+            for phase in ('H1', 'H2', 'H3')} == {'H1': 6, 'H2': 4, 'H3': 6}
+    assert {key: sum(r[field] for r in rows) for key, field in
+            (('updates', 'updates'), ('cpu', 'cpu_proof'), ('refs', 'references'), ('checkpoints', 'checkpoint_cap'))} == {
+                'updates': 327, 'cpu': 12, 'refs': 2, 'checkpoints': 10}
+    assert not any(r['mode'] in ('replicated-world-source-route', 'replicated-world-native-map-source') or
+                   (r['phase'] == 'H1' and r['cpu_proof']) for r in rows)
+    numerical = next(r for r in rows if r['references'])
+    assert numerical['command'][numerical['command'].index('--native-mean-map') + 1] == provenance['map_metadata_path']
+    passed('finite28 schedule327/12/2/10 and retained map path; consumed rows absent')
+    original_base = d.BASE
+    with tempfile.TemporaryDirectory(prefix='h100-r3-cpu-') as tmp:
+        root = Path(tmp)
+        # Mutation affects private temporary copies only; never alter retained evidence.
+        altered = copy.deepcopy(provenance)
+        altered['files'][altered['cpu_proof_path']]['sha256'] = '0' * 64
+        mutation = root / 'mutated-provenance.json'
+        mutation.write_text(json.dumps(altered, allow_nan=True), encoding='utf-8')
+        with patch.object(d, 'PROVENANCE', mutation):
+            reject(d.verify_provenance)
+        passed('retained file hash mutation rejected')
+        altered = copy.deepcopy(provenance)
+        altered['map_context_literal'] += ' '
+        mutation.write_text(json.dumps(altered, allow_nan=True), encoding='utf-8')
+        with patch.object(d, 'PROVENANCE', mutation):
+            reject(d.verify_provenance)
+        passed('native map literal mutation rejected')
+        wrong = root / 'wrong-auth.json'
+        bad_auth = copy.deepcopy(auth)
+        bad_auth['scope'] = 'unapproved_route_replay'
+        wrong.write_text(json.dumps(bad_auth), encoding='utf-8')
+        # Any invocation of these is itself a validation failure, including ledger writes.
+        with patch.object(d.subprocess, 'Popen', side_effect=AssertionError('SPAWN FORBIDDEN')), \
+             patch.object(d, 'record', side_effect=AssertionError('LEDGER FORBIDDEN')), \
+             patch.object(d, 'create', side_effect=AssertionError('CAMPAIGN WRITE FORBIDDEN')):
+            for auth_path in (root / 'missing-auth.json', wrong):
+                with patch.object(d, 'AUTHORIZATION', auth_path):
+                    reject(lambda: d.run_arm({}, numerical))
+            passed('run_arm missing/wrong authorization refuses before spawn/ledger/artifact')
+            with patch.object(d, 'AUTHORIZATION', wrong), \
+                 patch.object(d, 'AUTHORIZATION_IDENTITY', d.identity(wrong)):
+                reject(lambda: d.run_arm({}, numerical))
+            passed('unknown scope rejects even with matching test identity')
+        prepared = {**manifest, 'schema': 'private_h100_r3_v1', 'arms': rows,
+                    'authorization_path': str(d.AUTHORIZATION),
+                    'authorization_identity': d.identity(d.AUTHORIZATION),
+                    'driver_identity': d.identity(Path(d.__file__)),
+                    'observer_path': str(d.OBSERVER), 'observer_identity': d.identity(d.OBSERVER),
+                    'os_helper_binding': d.capture_helper_binding(),
+                    'execution_policy': dict(d.EXECUTION_POLICY),
+                    'closure_baseline': d.closure_baseline(),
+                    'binding_input_path': str(original_base / 'binding.candidate.json'),
+                    'binding_input_identity': d.identity(original_base / 'binding.candidate.json'),
+                    'watchdog_admission_identity': d.identity(original_base / 'h0-watchdog-admission.json'),
+                    'watchdog_file': str(d.REUSE / 'watchdog_capture26.py'),
+                    'watchdog_identity': d.identity(d.REUSE / 'watchdog_capture26.py')}
+        # Valid current authorization/provenance must not confer pre-freeze launch authority.
+        # Only the temporary preparation artifact is written; no campaign/ledger action occurs.
+        d.verify_authority(prepared)
+        (root / 'manifest.prepared.json').write_text(json.dumps(prepared, allow_nan=True), encoding='utf-8')
+        snapshot = {path.name: d.identity(path) for path in root.iterdir() if path.is_file()}
+        with patch.object(d, 'BASE', root), \
+             patch.object(d.subprocess, 'Popen', side_effect=AssertionError('SPAWN FORBIDDEN')), \
+             patch.object(d, 'query_gpus', side_effect=AssertionError('GPU QUERY FORBIDDEN')), \
+             patch.object(d, 'preflight', side_effect=AssertionError('PREFLIGHT BEFORE FREEZE FORBIDDEN')), \
+             patch.object(d, 'record', side_effect=AssertionError('LEDGER FORBIDDEN')), \
+             patch.object(d, 'create', side_effect=AssertionError('CAMPAIGN WRITE FORBIDDEN')):
+            for launch in (lambda: d.packet(prepared, 'H1', [r for r in rows if r['phase'] == 'H1']),
+                           lambda: d.run_arm(prepared, numerical)):
+                try:
+                    launch()
+                except FileNotFoundError as exc:
+                    assert Path(exc.filename).name == 'manifest.frozen.json'
+                else:
+                    raise AssertionError('Prepared-but-unfrozen launch unexpectedly admitted')
+        assert snapshot == {path.name: d.identity(path) for path in root.iterdir() if path.is_file()}
+        passed('correct-authority prepared-but-unfrozen packet and arm refuse before spawn/preflight/write')
+        m = {**manifest, 'arms': rows, 'closure_baseline': d.closure_baseline()}
+        with patch.object(d, 'BASE', root):
+            first, second = d.totals(m), d.totals(m)
+            assert first == second and first['within_caps']
+            assert all(first['observed'][k] == d.PRIOR_CONSUMED[k] for k in d.CAPS)
+            assert first['remaining_caps'] == {'completed_updates': 327, 'checkpoints': 10, 'cpu_proofs': 12, 'references': 2}
+            passed('retained closure seed applied exactly once per accounting read')
+            assert d.h1_gate(m) is False
+            passed('no numerical/finite receipts cannot pass H1')
+            for missing in [r for r in rows if r['phase'] == 'H1']:
+                reduced = {**m, 'arms': [r for r in rows if r['label'] != missing['label']]}
+                reject(lambda: d.h1_gate(reduced))
+            passed('each of all six required H1 cases structurally mandatory')
+            # Actual historical map success is not a fresh numerical qualification.
+            destination = root / (numerical['label'] + '.result.json')
+            destination.write_bytes(Path(provenance['map_result_path']).read_bytes())
+            assert d.h1_gate(m) is False
+            passed('actual retained native-map success cannot replace fresh numerical receipts/process admission')
+            destination.unlink()
+            started = root / (numerical['label'] + '.started.json')
+            started.write_text('{}', encoding='utf-8')
+            assert not d.totals(m)['within_caps']
+            passed('started arm without result blocks accounting')
+            started.unlink()
+            incomplete = {'actual': {**{k: 0 for k in (*d.CAPS, *d.PROCESS_COUNTS)}, 'native_processes': 1},
+                          'actual_accounting_incomplete': True, 'process_admission': {'accepted': True}}
+            destination.write_text(json.dumps(incomplete), encoding='utf-8')
+            assert not d.totals(m)['within_caps']
+            passed('unknown/incomplete actuals block next launch')
+            incomplete['actual_accounting_incomplete'] = False
+            incomplete['actual']['references_completion_unknown'] = 1
+            destination.write_text(json.dumps(incomplete), encoding='utf-8')
+            assert not d.totals(m)['within_caps']
+            passed('missing reference completion stays blocker')
+            incomplete['actual']['references_completion_unknown'] = 0
+            incomplete['actual']['reference_attempts'] = 3
+            destination.write_text(json.dumps(incomplete), encoding='utf-8')
+            assert not d.totals(m)['within_caps']
+            passed('distinct reference-attempt cap blocks even without completed references')
+    assert d.BASE == original_base
+    print(json.dumps({'status': 'PASS_CPU_ONLY_NO_NATIVE_OR_GPU', 'checks': checks, 'count': len(checks),
+                      'driver_identity': d.identity(Path(d.__file__)),
+                      'provenance_identity': d.identity(d.PROVENANCE),
+                      'authorization_identity': d.identity(d.AUTHORIZATION)}, indent=2))
+
+
+if __name__ == '__main__':
+    main()

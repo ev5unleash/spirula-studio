@@ -1,0 +1,1 @@
+{"label":"substantive12-w3-world-resources","state":"W3-substantive12-resource-admission","command":["<HOST_PATH>","-NoProfile","-ExecutionPolicy","Bypass","-File","<HOST_PATH>"],"timeout_seconds":120,"log_cap_bytes":2097152,"preparation_repairs_used":7,"substantive_repairs_used":12,"source_snapshot":true}

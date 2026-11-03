@@ -1,0 +1,69 @@
+import copy
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+parent_path = here / 'w1-native-seam-manifest.json'
+manifest = json.loads(parent_path.read_text(encoding='utf-8'))
+manifest.pop('preparation_repair', None)
+manifest.update(schema='replicated_world_route_fit_manifest_v1',
+                implementation_schema='image_strip_wire_v13_world_schema_1',
+                wire_version=13, world_schema=1,
+                parent_manifest_sha256=hashlib.sha256(parent_path.read_bytes()).hexdigest())
+root = '<HOST_PATH>'
+source = '<HOST_PATH>'
+sequence = [{'label': 'w2-world-arm-check', 'stage': 'W2-arm',
+             'executable': 'g1_native_proof.exe', 'arguments': ['source-run-arm-check'],
+             'gpu': False, 'protect_source': True,
+             'full_training_updates': 0, 'worker_children': 0, 'checkpoint_publications': 0}]
+for fixture in (True, False):
+    label = 'w2-world-route-fixture' if fixture else 'w2-world-source-route'
+    arguments = ['replicated-world-route-fixture' if fixture else 'replicated-world-source-route']
+    if not fixture:
+        arguments += ['--resume', source]
+    arguments += ['--device', manifest['authority_device'], '--worker-device', manifest['worker_device'],
+                  '--output', root + '/' + label]
+    if not fixture:
+        arguments += ['--input-index', '847', '--cut', '1472']
+    updates = 2 if fixture else 1
+    sequence.append({'label': label, 'stage': 'W2-fixture' if fixture else 'W2-source',
+                     'executable': 'g1_native_proof.exe', 'arguments': arguments,
+                     'device': 'authority', 'protect_source': True,
+                     'named_subcases': 1, 'full_training_updates': updates,
+                     'native_projections': 2 * updates, 'native_binnings': 2 * updates,
+                     'native_forwards': 2 * updates, 'native_backwards': 2 * updates,
+                     'successful_capture_calls': 2 * updates,
+                     'authority_external_world_updates': updates,
+                     'world_only_seam_updates': 0, 'worker_children': 1,
+                     'checkpoint_publications': 0, 'prepared_screen_transport_bytes': 0,
+                     'diagnostic_screen_transport_bytes': 0,
+                     'output_cap_bytes': 8 * 1024 * 1024, 'log_cap_bytes': 8 * 1024 * 1024})
+manifest['sequence'] = sequence
+manifest['run_policy'] = ('Frozen W2 arm/fixture/source sequence; stop first failure, no retry or resampling. '
+    'Fixture2 and source1 completed full native updates; total6 each projection/binning/forward/backward/Capture, '
+    '3authorityExternal,2persistentchildren,0world-onlyseamupdates/checkpoints. '
+    'Actual native device routes/no-worker-optimizer, fullsource1M backing fit; no W3numerical or timingclaim. '
+    'W3diagnostic hooks may be compiled but callbackabsent: no diagnostic screen transport in these runs.')
+manifest['authorization'] = 'autonomous-goal-authorization.json'
+with (here / 'w2-world-route-manifest.json').open('x', encoding='utf-8') as out:
+    json.dump(manifest, out, indent=2)
+for previous, label, state in [('w1-native-seam-build-spec.json', 'w2-integrated-world-build', 'W2-W3-implementation'),
+                               ('w1-seam-resources-spec.json', 'w2-world-route-resources', 'W2-resource-admission')]:
+    spec = json.loads((here / previous).read_text())
+    spec.update(label=label, state=state, preparation_repairs_used=6, substantive_repairs_used=5)
+    if 'implementation' in spec:
+        spec.update(implementation='Persistent full-world refresh/native optimizer-free worker/GPU merge/authority External plus explicit dormant W3 proof audits.',
+                    archive='before-w2-replicated-world')
+    with (here / (label + '-spec.json')).open('x', encoding='utf-8') as out:
+        json.dump(spec, out, indent=2)
+event = {'event': 'W2_manifest_frozen', 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+         'manifest_sha256': hashlib.sha256((here / 'w2-world-route-manifest.json').read_bytes()).hexdigest(),
+         'preparation_repairs_used': 6, 'substantive_repairs_used': 5,
+         'full_training_updates': 3, 'native_forwards': 6, 'native_backwards': 6,
+         'successful_captures': 6, 'authority_external_world_updates': 3,
+         'children': 2, 'checkpoint_publications': 0}
+with (here.parent / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as out:
+    out.write(json.dumps(event) + '\n')
+print(json.dumps(event, indent=2))

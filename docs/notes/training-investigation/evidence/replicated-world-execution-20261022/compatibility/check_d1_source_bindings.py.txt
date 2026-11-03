@@ -1,0 +1,39 @@
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+base = Path(__file__).resolve().parent
+root = Path('<HOST_PATH>')
+phase = sys.argv[1]
+if phase not in ('before', 'after'):
+    raise SystemExit('expected before or after')
+contract = json.loads((base / 'd1-world-launch-contract.json').read_text(encoding='utf-8'))
+expected = contract['extraDiagnosticSources']
+actual = {}
+for name in expected:
+    payload = (root / name).read_bytes()
+    actual[name] = {'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
+report = {'diagnostic_only': True, 'ineligible_for_acceptance': True,
+          'phase': phase, 'expected': expected, 'actual': actual,
+          'matched': actual == expected,
+          'baseline_snapshot_does_not_cover_new_header': True}
+report_path = base / f'd1-world-launch-{phase}-source-check.json'
+if report_path.exists():
+    raise SystemExit(f'refusing to overwrite {report_path}')
+report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+if actual != expected:
+    raise SystemExit('diagnostic source mismatch; do not execute or accept this packet')
+bound_path = base / 'd1-world-launch-build.bound.json'
+bound = json.loads(bound_path.read_text(encoding='utf-8'))
+if phase == 'before':
+    if 'extraDiagnosticSources' in bound and bound['extraDiagnosticSources'] != actual:
+        raise SystemExit('conflicting diagnostic source binding')
+    bound['extraDiagnosticSources'] = actual
+    bound['diagnostic_only'] = True
+    bound['ineligible_for_acceptance'] = True
+    bound_path.write_text(json.dumps(bound, indent=2) + '\n', encoding='utf-8')
+elif bound.get('extraDiagnosticSources') != actual:
+    raise SystemExit('bound diagnostic source identities changed')
+print(json.dumps({'matched': True, 'sources': len(actual), 'phase': phase,
+                  'report': str(report_path), 'diagnostic_only': True}, indent=2))

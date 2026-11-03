@@ -1,0 +1,382 @@
+"""Disposable, stdlib-only r5 offline cost analysis. Never launches a process.
+
+Run only after the conditional chain ends and h100_driver.py close completes.
+Private paths and retained headers remain in this private report. This report
+cannot amend admission, retire/restore a candidate, or authorize another run.
+"""
+import hashlib
+import json
+import math
+import re
+import statistics
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+WINDOWS = {"continuous24": range(10008, 10032),
+           "early12": range(10008, 10020), "late12": range(10020, 10032)}
+METADATA = ("input_bytes", "output_bytes", "output_capacity_bytes",
+            "canonical_gradient_bytes", "gradient_wire_bytes", "collectives",
+            "collective_bytes", "root_shared_host_bytes", "worker_shared_host_bytes",
+            "world_transport", "worker_download_includes_world_pack", "rows",
+            "projected", "intersections", "width", "height", "camera", "horizon",
+            "raw_dataset_index", "raw_post_slot", "gpu_clock_profiled")
+SOURCES = {}
+ISSUES = []
+MISSING = []
+
+
+def problem(message):
+    ISSUES.append(message)
+
+
+def read_bytes(path, limit=64 << 20, required=False):
+    path = Path(path)
+    if not path.is_file():
+        if required:
+            raise RuntimeError("Required closed-campaign evidence missing: " + str(path))
+        MISSING.append(str(path))
+        return None
+    if path.stat().st_size > limit:
+        raise RuntimeError("Retained evidence exceeds bound: " + str(path))
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    key = str(path.resolve())
+    old = SOURCES.get(key)
+    identity = {"sha256": digest, "bytes": len(raw)}
+    if old is not None and old != identity:
+        raise RuntimeError("Evidence changed during offline analysis: " + key)
+    SOURCES[key] = identity
+    return raw
+
+
+def load(path, required=False):
+    raw = read_bytes(path, required=required)
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        problem(str(path) + ": invalid JSON: " + str(exc))
+        return None
+
+
+def jsonl(path):
+    raw = read_bytes(path, limit=16 << 20)
+    if raw is None:
+        return None
+    rows = []
+    for number, line in enumerate(raw.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("row is not an object")
+            rows.append(row)
+        except (ValueError, UnicodeError) as exc:
+            problem(str(path) + ":" + str(number) + ": " + str(exc))
+    return rows
+
+
+def finite(value, positive=False):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and (value > 0 if positive else True))
+
+
+def summary(values):
+    if not values:
+        return {"status": "UNKNOWN", "count": 0}
+    return {"count": len(values), "mean": statistics.mean(values),
+            "median": statistics.median(values), "min": min(values), "max": max(values)}
+
+
+def scalar(text):
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            value = float(text)
+            return value if math.isfinite(value) else text
+        except ValueError:
+            return text
+
+
+def timing(rows, label):
+    matches = [r.get("completion_blocks") for r in (rows or [])
+               if r.get("type") == "image_strip_completion_blocks"]
+    if not matches:
+        return {"status": "UNKNOWN", "reason": "No raw completion-block receipt"}
+    if len(matches) != 1 or not isinstance(matches[0], dict):
+        problem(label + ": completion-block receipt is not unique")
+        return {"status": "UNKNOWN"}
+    block = matches[0]
+    blocks = block.get("blocks", [])
+    valid = (block.get("schema") == "completion_blocks_v1"
+             and block.get("completed_updates") == 32
+             and block.get("warm_updates") == 8
+             and block.get("continuous_updates") == 24
+             and isinstance(blocks, list) and len(blocks) == 2
+             and all(isinstance(b, dict) for b in blocks)
+             and [(b.get("first_update"), b.get("last_update"), b.get("updates"))
+                  for b in blocks] == [(9, 20, 12), (21, 32, 12)]
+             and finite(block.get("continuous_seconds"), True)
+             and all(finite(b.get("seconds"), True) for b in blocks))
+    if not valid:
+        problem(label + ": raw completion-block boundaries or durations invalid")
+        return {"status": "UNKNOWN", "raw_completion_blocks": block}
+    return {"status": "AVAILABLE", "continuous24_mean_seconds": block["continuous_seconds"] / 24,
+            "late12_seconds": blocks[1]["seconds"], "early12_seconds": blocks[0]["seconds"],
+            "raw_completion_blocks": block,
+            "estimator": "continuous_seconds / 24; not sum(blocks) / 24",
+            "scope": "Post-warm8 drain through final drain; drains already inside blocks; setup/final save excluded",
+            "profile_snapshot_bookkeeping": ("DISABLED_PROFILE_OFF_NOT_AN_OPTIMIZATION"
+                if block.get("profile_snapshot_bookkeeping_seconds") == 0 else "RETAINED_VALUE_ONLY")}
+
+
+def diagnostics(raw, rows, label):
+    lines = []
+    for number, line in enumerate((raw or b"").splitlines(), 1):
+        text = line.decode("utf-8", errors="replace")
+        if not text.startswith("[image-strip] "):
+            continue
+        pairs = re.findall(r"([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)", text)
+        cuts = [value for key, value in pairs if key == "cut"]
+        if not cuts or cuts[0] != "replicated_world":
+            continue
+        values = {key: scalar(value) for key, value in pairs if key != "cut"}
+        values["cut_mode"] = cuts[0]
+        values["cut_numeric"] = scalar(cuts[1]) if len(cuts) == 2 else None
+        lines.append({"line_number": number, "raw_line": text,
+                      "raw_line_sha256": hashlib.sha256(line).hexdigest(),
+                      "key_value_pairs": pairs, "values": values})
+    steps = [r for r in (rows or []) if r.get("type") == "image_strip_run_step"]
+    expected = list(range(10000, 10032))
+    valid_steps = (len(steps) == 32
+                   and [r.get("completed_step") for r in steps] == list(range(10001, 10033))
+                   and [r.get("logical_updates") for r in steps] == list(range(1, 33)))
+    observed = [line["values"].get("step") for line in lines]
+    exact = (valid_steps and len(lines) == 32 and observed == expected
+             and all(line["values"].get("complete") == 1
+                     and line["values"]["cut_numeric"] is not None for line in lines))
+    report = {"coverage": "EXACT_32_MATCHED" if exact else "UNKNOWN",
+              "diagnostic_line_count": len(lines), "raw_step_row_count": len(steps),
+              "mapping": "stderr step + 1 = completed_step; logical_update = stderr step - 9999",
+              "lines": lines, "gpu_timing": "UNMEASURED_PROFILE_OFF",
+              "raw_step_rows": steps}
+    if not exact:
+        report["reason"] = "Exact 32 unique matching raw JSONL/stderr steps required; no window inference"
+        return report
+    by_step = {line["values"]["step"]: line["values"] for line in lines}
+    metrics = sorted({key for value in by_step.values() for key in value if key.endswith("_ms")})
+    report["windows"] = {}
+    for window, indices in WINDOWS.items():
+        selected = [by_step[i] for i in indices]
+        out = {"steps": list(indices), "cpu_metrics_ms": {}, "metadata": {}}
+        for metric in metrics:
+            values = [r.get(metric) for r in selected]
+            if "gpu" in metric:
+                out["cpu_metrics_ms"][metric] = {"status": "UNMEASURED", "raw_values": values}
+            elif all(finite(v) and v >= 0 for v in values):
+                out["cpu_metrics_ms"][metric] = summary(values)
+            else:
+                out["cpu_metrics_ms"][metric] = {"status": "UNKNOWN", "raw_values": values}
+        for key in METADATA:
+            values = [r.get(key) for r in selected]
+            out["metadata"][key] = {"per_step": values}
+            if all(finite(v) for v in values):
+                out["metadata"][key]["summary"] = summary(values)
+        report["windows"][window] = out
+    return report
+
+
+def analyze_arm(row):
+    label = row["label"]
+    result = load(BASE / (label + ".result.json"))
+    started = load(BASE / (label + ".started.json"))
+    stdout = read_bytes(BASE / (label + ".stdout.log"), limit=row.get("log_cap_bytes", 8 << 20))
+    stderr = read_bytes(BASE / (label + ".stderr.log"), limit=row.get("log_cap_bytes", 8 << 20))
+    report = {"label": label, "phase": row["phase"], "cpu_proof": row.get("cpu_proof"),
+              "status": "NOT_EXECUTED" if all(v is None for v in (result, started, stdout, stderr)) else
+                        "INCOMPLETE" if result is None else "PASSED" if result.get("passed") is True else "FAILED",
+              "frozen_row": row, "started": started, "result": result,
+              "stdout_available": stdout is not None, "stderr_available": stderr is not None}
+    if row.get("cpu_proof"):
+        report["raw_proof"] = load(row["output"])
+        if report["raw_proof"] is not None and report["status"] == "NOT_EXECUTED":
+            report["status"] = "INCOMPLETE"
+        return report
+    filename = ("image-strip-source-run.jsonl" if row["mode"] == "image-strip-source-run" else
+                "replicated-world-finite.jsonl" if row["mode"] == "replicated-world-finite" else
+                "replicated-world-route.jsonl")
+    raw_rows = jsonl(Path(row["output"]) / filename)
+    report["raw_native_rows"] = raw_rows
+    if raw_rows is not None and report["status"] == "NOT_EXECUTED":
+        report["status"] = "INCOMPLETE"
+    if result is not None and raw_rows is not None and result.get("native_receipts") != raw_rows:
+        problem(label + ": retained result native_receipts disagree with raw native JSONL")
+    if row["mode"] != "image-strip-source-run":
+        return report
+    report["timing"] = timing(raw_rows, label)
+    if result is not None and report["timing"].get("status") == "AVAILABLE":
+        evidence = result.get("evidence", {})
+        for key in ("continuous24_mean_seconds", "late12_seconds"):
+            if key in evidence and evidence[key] != report["timing"][key]:
+                problem(label + ": result evidence disagrees with raw " + key)
+    if row.get("worker_children_max"):
+        report["world_cpu_diagnostics"] = diagnostics(stderr, raw_rows, label)
+    return report
+
+
+def compare(left, relation, right):
+    if not finite(left, True) or not finite(right, True):
+        return {"left": left, "operator": relation, "right": right, "passed": None}
+    return {"left": left, "operator": relation, "right": right,
+            "passed": left < right if relation == "<" else left <= right}
+
+
+def get_time(arms, label):
+    return arms.get(label, {}).get("timing", {})
+
+
+def pair_checks(candidate, native):
+    n = native.get("continuous24_mean_seconds")
+    return {"continuous24_at_least_5_percent_lower": compare(
+                candidate.get("continuous24_mean_seconds"), "<=", .95*n if finite(n, True) else None),
+            "late12_strictly_faster": compare(candidate.get("late12_seconds"), "<", native.get("late12_seconds"))}
+
+
+def check_outcome(checks):
+    values = [v["passed"] for v in checks.values()]
+    return None if any(v is None for v in values) else all(values)
+
+
+def h2_analysis(arms, gate):
+    labels = ["native-a", "world1472", "world1280", "native-b"]
+    table = [{"arm": name, "execution_status": arms.get("h100-r5-h2-" + name, {}).get("status", "NOT_EXECUTED"),
+              **get_time(arms, "h100-r5-h2-" + name)} for name in labels]
+    a, old, c, b = [get_time(arms, "h100-r5-h2-" + name) for name in labels]
+    faster = None
+    if all(finite(t.get("continuous24_mean_seconds"), True) for t in (a, b)):
+        faster = "A" if a["continuous24_mean_seconds"] <= b["continuous24_mean_seconds"] else "B"
+    n = a if faster == "A" else b if faster == "B" else {}
+    checks = {"candidate_mean_lower_than_1472": compare(c.get("continuous24_mean_seconds"), "<", old.get("continuous24_mean_seconds")),
+              "candidate_late12_lower_than_1472": compare(c.get("late12_seconds"), "<", old.get("late12_seconds")),
+              **pair_checks(c, n)}
+    computed = check_outcome(checks)
+    report = {"four_arm_timing_table": table, "computed_faster_solo": faster,
+              "tie_policy": "A, matching frozen min(('A','B'), key=mean)",
+              "computed_checks": checks, "computed_timing_passed": computed,
+              "original_gate": gate, "original_gate_preserved": True}
+    if gate is not None and "packet_passed" in gate:
+        proofs = gate.get("cpu_proofs", [])
+        prereq = (gate.get("packet_passed") is True and len(proofs) == 5
+                  and all(r.get("passed") is True for r in proofs)
+                  and gate.get("accounting", {}).get("within_caps") is True)
+        expected = computed if prereq else False
+        report["computed_full_gate_passed"] = expected
+        if expected is not None and gate.get("passed") is not expected:
+            problem("H2 original admission disagrees with separately computed full gate")
+        if "timing" in gate:
+            for name in labels:
+                retained = gate["timing"].get(name, {})
+                measured = get_time(arms, "h100-r5-h2-" + name)
+                for key in ("continuous24_mean_seconds", "late12_seconds"):
+                    if retained.get(key) != measured.get(key):
+                        problem("H2 original timing disagrees with raw evidence: " + name + ": " + key)
+            if gate.get("faster_solo") != faster:
+                problem("H2 frozen faster solo disagrees with raw evidence")
+    report["offline_fixed_transport_analysis"] = {
+        "compensation": "UNKNOWN" if computed is None else "TIMING_CHECKS_PASS_ONLY" if computed else "FAILED_COMPENSATION_SCREEN",
+        "fixed_cpu_intervals": "World diagnostics report snapshot/mapping/prepare/collective/join independently where exact coverage exists",
+        "transport": "Per-step logical byte/count metadata and local H2D/D2H intervals retained; physical link traffic and pure transport overhead UNKNOWN",
+        "critical_path_attribution": "UNKNOWN: overlapping CPU intervals cannot decompose end-to-end latency",
+        "no_fallback_or_additional_execution_authorized": True}
+    if finite(c.get("continuous24_mean_seconds"), True) and finite(n.get("continuous24_mean_seconds"), True):
+        report["candidate_vs_faster_solo_mean_percent"] = 100*(1-c["continuous24_mean_seconds"]/n["continuous24_mean_seconds"])
+        report["candidate_minus_faster_solo_mean_seconds"] = c["continuous24_mean_seconds"]-n["continuous24_mean_seconds"]
+    return report
+
+
+def h3_analysis(arms, gate):
+    pairs = []
+    for pair in range(1, 4):
+        prefix = "h100-r5-h3-pair" + str(pair)
+        n, c = (get_time(arms, prefix + "-" + kind) for kind in ("native", "candidate"))
+        checks = pair_checks(c, n)
+        pairs.append({"pair": pair, "frozen_order": "CN" if pair == 2 else "NC",
+                      "native_status": arms.get(prefix + "-native", {}).get("status", "NOT_EXECUTED"),
+                      "candidate_status": arms.get(prefix + "-candidate", {}).get("status", "NOT_EXECUTED"),
+                      "native_timing": n, "candidate_timing": c,
+                      "checks": checks, "computed_timing_passed": check_outcome(checks)})
+    if gate is not None and gate.get("passed") is True and any(p["computed_timing_passed"] is not True for p in pairs):
+        problem("H3 passed gate disagrees with separately computed matched-pair timing checks")
+    return {"original_gate": gate, "pairs": pairs,
+            "authority": "Existing gate/packet decisions only; computed checks do not override retirement or admission",
+            "no_pooling_or_replacement": True}
+
+
+def main():
+    # This check precedes every other evidence read and every output write.
+    if not (BASE / "close.json").is_file():
+        raise RuntimeError("Refusing analysis before r5 close.json exists; wait for the phase chain AND campaign close")
+    close = load(BASE / "close.json", required=True)
+    manifest = load(BASE / "manifest.frozen.json", required=True)
+    if not isinstance(close, dict) or not isinstance(manifest, dict):
+        raise RuntimeError("Closed receipt and frozen manifest must be valid objects")
+    gates = {p: load(BASE / ("h100-r5-" + p.lower() + ".gate.json")) for p in ("H1", "H2", "H3")}
+    # No sample processing, GPU queries, driver imports, or clock/utilization inference.
+    packets = {p: load(BASE / ("h100-r5-" + p.lower() + ".packet.json")) for p in ("H1", "H2", "H3")}
+    arms = {r["label"]: analyze_arm(r) for r in manifest["arms"]}
+    report = {
+        "schema": "r5_closed_cost_analysis_v1", "utc": datetime.now(timezone.utc).isoformat(),
+        "offline_only": True, "close": close, "frozen_manifest": manifest,
+        "closed_packets": packets, "original_gates": gates, "arms": arms,
+        "H2": h2_analysis(arms, gates["H2"]), "H3": h3_analysis(arms, gates["H3"]),
+        "limits_and_safety": {
+            "source": "Only actual closed packet, close and frozen manifest receipts retained above; no assumed limits or fresh safety claims",
+            "closed_accounting": close.get("accounting"), "closed_h0_safety": close.get("h0_safety"),
+            "closed_phase_receipts": close.get("phases")},
+        "interpretation_limits": [
+            "All observed timing is observer-perturbed diagnostic evidence, not certified speedup.",
+            "CPU intervals overlap across ranks and subsets; never summed into a critical path or overhead stack.",
+            "join_wait is within join; worker prepare includes mapping; ingest is within upload; download includes world packing.",
+            "Collective intervals include protocol/copy/fence waits, not pure wire time.",
+            "GPU -1/profile-off is UNMEASURED; profile snapshot bookkeeping zero is disabled, not savings.",
+            "Logical transport bytes, capacities and collective counts are not physical link traffic.",
+            "Raw per-step latency and elapsed fields are legacy scopes, not the continuous24 estimator.",
+            "No clock/utilization causality, profile, quality, numerical equivalence, stability, goal completion or default promotion claim.",
+            "Missing or partial coverage remains UNKNOWN; absent arms are NOT_EXECUTED, never zero-duration observations."],
+        "claims": {"production_promotion": False, "goal_completion": False,
+                   "qualified_speedup": False, "new_execution_authorized": False}}
+    for phase, gate in gates.items():
+        retained = close.get("phases", {}).get(phase)
+        if gate is not None and retained != gate:
+            problem(phase + ": campaign close phase receipt disagrees with original gate file")
+    # Re-read hashes before emitting so mutation never silently produces a mixed report.
+    read_bytes(Path(__file__).resolve(), required=True)
+    for path, identity in list(SOURCES.items()):
+        raw = Path(path).read_bytes()
+        if len(raw) != identity["bytes"] or hashlib.sha256(raw).hexdigest() != identity["sha256"]:
+            raise RuntimeError("Closed evidence changed before output: " + path)
+    report["source_identities"] = SOURCES
+    report["missing_evidence_paths"] = sorted(set(MISSING))
+    report["evidence_disagreements"] = ISSUES
+    report["status"] = "FAIL_EVIDENCE_DISAGREEMENT" if ISSUES else "CLOSED_EVIDENCE_ANALYSIS_ONLY"
+    destination = BASE / "cost-analysis.json"
+    # Exclusive creation: no replacement of a prior report, driver receipts or manifest.
+    encoded = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    with destination.open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(encoded)
+    print(json.dumps({"report": str(destination), "status": report["status"],
+                      "disagreements": len(ISSUES)}))
+    return 1 if ISSUES else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        print("Cost analysis refused: " + str(exc), file=sys.stderr)
+        sys.exit(2)

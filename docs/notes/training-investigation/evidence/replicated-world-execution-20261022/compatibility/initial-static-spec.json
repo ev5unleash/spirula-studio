@@ -1,0 +1,1 @@
+{"label":"initial-static","state":"C0","command":["python","<HOST_PATH>"],"environment":{},"timeout_seconds":1800,"log_cap_bytes":8388608,"preparation_repairs_used":1,"substantive_repairs_used":0,"source_snapshot":true}

@@ -1,0 +1,57 @@
+"""No-process source checks; not a CPU batch or runtime admission."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import time
+
+
+def load_definitions(name, path, expected):
+    raw = Path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise RuntimeError('source-check binding mismatch')
+    compile(raw, str(path), 'exec')
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_session(S, path, expected_id):
+    stream = open(path, 'rb')
+    primary = None
+    try:
+        for index in range(16):
+            raw = stream.readline(16385)
+            if not raw or len(raw) > 16384:
+                raise RuntimeError('bounded session header unavailable')
+            row = json.loads(raw)
+            if row.get('type') == 'session':
+                if row.get('id') != expected_id or row.get('cwd') != '<HOST_PATH>':
+                    raise RuntimeError('current context session header mismatch')
+                return {'line': index + 1, 'sha256': hashlib.sha256(raw).hexdigest(),
+                        'header': {key: row.get(key) for key in ('type', 'version', 'id', 'cwd', 'timestamp', 'parentSession')}}
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        S.close_stream(stream, primary)
+    raise RuntimeError('current session header missing')
+
+
+def run_data_checks(S, root):
+    root = Path(root)
+    started = time.monotonic_ns()
+    R = load_definitions('cpu_boundary_data_regressions', root / 'c0_regressions.py',
+                         'e2e0e7064d2dd8549891f0d254f52e0c46940a97f915a389becf41439a2b5a19')
+    P = load_definitions('cpu_boundary_parent_data_proof', root / 'c0_parent.py',
+                         'e180e38f666b5fbd49cd406bbb502bf065916ab884a980d8d13b96f6c3a66ca3')
+    report = {'schema': 'controlled-subtree/source-data-checks-1',
+              'kind': 'SOURCE_ONLY_NOT_CPU_QUALIFICATION',
+              'source_sha256': hashlib.sha256((root / 'c0_supervisor.py').read_bytes()).hexdigest(),
+              'started_ns': started, 'runtime_admitted': False}
+    report['compound'] = R.run_compound(S, root / 'source-proof-compound')
+    report['conversion'] = R.run_conversion_negatives(S)
+    report['archive'] = R.run_archive_regressions(S, P.__dict__)
+    report['finished_ns'] = time.monotonic_ns()
+    return report

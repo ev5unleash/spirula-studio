@@ -1,0 +1,1 @@
+{"label":"substantive7-world-resources","state":"W2-substantive7-resource-admission","command":["<HOST_PATH>","-NoProfile","-ExecutionPolicy","Bypass","-File","<HOST_PATH>"],"timeout_seconds":120,"log_cap_bytes":2097152,"preparation_repairs_used":6,"substantive_repairs_used":7,"source_snapshot":true}

@@ -1,0 +1,63 @@
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path('<HOST_PATH>')
+EVIDENCE = Path('<HOST_PATH>')
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    private_index = EVIDENCE / 'citation-candidate.index'
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--citations-only', action='store_true')
+    args = parser.parse_args()
+    if private_index.exists():
+        raise RuntimeError('Private candidate index already exists; do not overwrite')
+    real_index = Path(subprocess.check_output(['git', 'rev-parse', '--git-path', 'index'], cwd=ROOT, text=True).strip())
+    if not real_index.is_absolute():
+        real_index = ROOT / real_index
+    original = digest(real_index)
+    report = {'real_index_sha256_before': original, 'checks': [],
+              'citation_scope': 'Current tracked and all restored untracked files using a disposable private GIT_INDEX_FILE; repository index untouched. Dated notes excluded from citation scanning by existing checker policy, but included in path resolution.'}
+    env = os.environ.copy()
+    env['GIT_INDEX_FILE'] = str(private_index)
+    try:
+        subprocess.run(['git', 'read-tree', 'HEAD'], cwd=ROOT, env=env, check=True)
+        raw = subprocess.check_output(['git', 'ls-files', '--others', '--exclude-standard', '-z'], cwd=ROOT)
+        source = [p.decode() for p in raw.split(b'\0') if p]
+        if source:
+            subprocess.run(['git', 'add', '--', *source], cwd=ROOT, env=env, check=True)
+        checks = [('font-coverage', [sys.executable, str(ROOT / 'tools/check_font_coverage.py')], os.environ.copy()),
+                  ('comment-citations', ['<HOST_PATH> Files/Git/bin/bash.exe', str(ROOT / 'tools/check_comments.sh')], env)]
+        if args.citations_only:
+            checks = checks[1:]
+        for name, command, child_env in checks:
+            log = EVIDENCE / (name + '.log')
+            if log.exists():
+                log = EVIDENCE / (name + '-corrected-candidate.log')
+            if log.exists():
+                raise RuntimeError('Corrected candidate gate was already attempted: ' + name)
+            with log.open('wb') as out:
+                result = subprocess.run(command, cwd=ROOT, env=child_env, stdout=out, stderr=subprocess.STDOUT)
+            report['checks'].append({'name': name, 'command': command, 'exit_code': result.returncode, 'log': str(log)})
+    finally:
+        private_index.unlink(missing_ok=True)
+        private_index.with_name(private_index.name + '.lock').unlink(missing_ok=True)
+        report['real_index_sha256_after'] = digest(real_index)
+        report['index_unchanged'] = report['real_index_sha256_after'] == original
+        report['passed'] = report['index_unchanged'] and len(report['checks']) == (1 if args.citations_only else 2) and all(r['exit_code'] == 0 for r in report['checks'])
+        report_path = EVIDENCE / ('static-gates-corrected-candidate-result.json' if args.citations_only else 'static-gates-result.json')
+        report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+        print(json.dumps(report, indent=2))
+    raise SystemExit(0 if report['passed'] else 1)
+
+if __name__ == '__main__':
+    main()

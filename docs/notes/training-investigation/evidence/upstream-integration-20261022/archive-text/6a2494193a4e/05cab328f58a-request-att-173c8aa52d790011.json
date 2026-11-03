@@ -1,0 +1,1 @@
+{"schema_version":2,"job_id":"job-eedbb1ecd5c317ee","attempt_id":"att-173c8aa52d790011","phase":"train","device":"gpu-a","device_name":"","work_dir":"<HOST_PATH>","workspace":"<HOST_PATH>","result_path":"<HOST_PATH>","args":["--help","--output-dir-name","job-eedbb1ecd5c317ee"],"expected_outputs":[],"payload":"{}","dataset_record":""}

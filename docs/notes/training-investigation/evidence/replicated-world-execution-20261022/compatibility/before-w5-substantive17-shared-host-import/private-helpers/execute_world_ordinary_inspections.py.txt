@@ -1,0 +1,104 @@
+"""Run fresh metadata-selected ordinary CPU proofs and strict inspections; no training replay."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from run_native import HERE, identity
+from execute_world_campaign import load, validate_bound, proof_row, fresh_proof, run_config_proof, verify_config_proof, validate_feature_contract
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('leg', choices=('first', 'second'))
+    parser.add_argument('build_label')
+    parser.add_argument('--manifest', required=True, type=Path)
+    args = parser.parse_args()
+    leg, build = args.leg, args.build_label
+    manifest_path = HERE / args.manifest
+    manifest = load(manifest_path)
+    manifest_identity = identity(manifest_path)
+    row = manifest['legs'][leg]
+    bound_path = HERE / (build + '.bound.json')
+    validate_bound(bound_path)
+    validate_feature_contract(manifest)
+    prior = load(HERE / (row['training_label'] + '.json'))
+    if not (prior['exit_code'] == 42 and prior['protected_source_unchanged'] is True
+            and prior['timed_out'] is False and prior['log_cap_exceeded'] is False
+            and prior['log_reader_incomplete'] is False and not prior['source_changes_during_run']):
+        raise ValueError('Original ordinary saved-stop receipt did not pass')
+    training_spec_path = HERE / (row['training_label'] + '-spec.json')
+    training_spec = load(training_spec_path)
+    training_start = load(HERE / (row['training_label'] + '.started.json'))
+    training_manifest_path = HERE / row['training_manifest']
+    training_build_path = HERE / (row['training_build_label'] + '.bound.json')
+    if not (training_start['spec_sha256'] == identity(training_spec_path)['sha256']
+            and training_spec['manifest_sha256'] == identity(training_manifest_path)['sha256']
+            and training_spec['bound_build_sha256'] == identity(training_build_path)['sha256']):
+        raise ValueError('Original training provenance binding mismatch')
+    provenance_paths = [training_spec_path, HERE / (row['training_label'] + '.json'),
+                        HERE / (row['training_label'] + '.started.json'), training_manifest_path,
+                        training_build_path, HERE / manifest['ordinary_manifest']]
+    provenance = {str(p): identity(p) for p in provenance_paths}
+    helpers = {name: identity(HERE / name) for name in (
+        'execute_world_ordinary_inspections.py', 'execute_world_campaign.py', 'run_native.py',
+        'inspect_native_checkpoint.py', 'inspect_world_ordinary_witness.py')}
+    proofs = [proof_row(row['source_proof_label'], Path(manifest['source'])),
+              proof_row(row['checkpoint_proof_label'], Path(row['checkpoint']))]
+    for proof in proofs:
+        fresh_proof(proof)
+    for label in (row['state_label'], row['sampling_label']):
+        for suffix in ('-spec.json', '.started.json', '.json', '.stdout.log', '.stderr.log'):
+            if (HERE / (label + suffix)).exists():
+                raise ValueError('Consumed inspection label: ' + label)
+    for proof in proofs:
+        run_config_proof(proof, manifest_path, bound_path, helpers)
+    commands = [
+        (row['state_label'], [sys.executable, str(HERE / 'inspect_native_checkpoint.py'), row['checkpoint'],
+          '--expected-step', str(row['expected_step']), '--expected-horizon', '30000',
+          '--reference', manifest['source'], '--native-config-proof', proofs[1]['output'],
+          '--reference-native-config-proof', proofs[0]['output']]),
+        (row['sampling_label'], [sys.executable, str(HERE / 'inspect_world_ordinary_witness.py'),
+          str(HERE / manifest['ordinary_manifest']), row['training_label']]),
+    ]
+    for label, command in commands:
+        validate_bound(bound_path)
+        if identity(manifest_path) != manifest_identity:
+            raise ValueError('Ordinary inspection manifest changed')
+        evidence = [verify_config_proof(proof, manifest_path, bound_path, helpers) for proof in proofs]
+        spec = dict(label=label, state='W4-ordinary-checkpoint-inspection', command=command, environment={},
+                    timeout_seconds=1200, log_cap_bytes=8 * 1024 * 1024,
+                    preparation_repairs_used=manifest['preparation_repairs_used'],
+                    substantive_repairs_used=manifest['substantive_repairs_used'], protect_source=True,
+                    manifest_sha256=manifest_identity['sha256'], bound_build=str(bound_path),
+                    bound_build_sha256=identity(bound_path)['sha256'], campaign_helpers=helpers,
+                    inspection_script=command[1], inspection_script_identity=identity(Path(command[1])),
+                    training_and_witness_provenance=provenance,
+                    native_config_proofs=[{'path': p['proof_path'], 'identity': p['proof_identity']} for p in evidence])
+        spec_path = HERE / (label + '-spec.json')
+        with spec_path.open('x', encoding='utf-8') as stream:
+            json.dump(spec, stream, indent=2)
+            stream.write('\n')
+        result = subprocess.run([sys.executable, str(HERE / 'run_native.py'), str(spec_path)])
+        if result.returncode:
+            raise SystemExit(result.returncode)
+        receipt = load(HERE / (label + '.json'))
+        if not (receipt['exit_code'] == 0 and receipt['timed_out'] is False
+                and receipt['log_cap_exceeded'] is False and receipt['log_reader_incomplete'] is False
+                and receipt['protected_source_unchanged'] is True and not receipt['source_changes_during_run']):
+            raise ValueError('Invalid inspection receipt: ' + label)
+        for path, expected in provenance.items():
+            if identity(Path(path)) != expected:
+                raise ValueError('Training/witness provenance changed: ' + path)
+        for name, expected in helpers.items():
+            if identity(HERE / name) != expected:
+                raise ValueError('Inspection helper changed: ' + name)
+        for proof, bound_evidence in zip(proofs, spec['native_config_proofs']):
+            if identity(Path(proof['output'])) != bound_evidence['identity']:
+                raise ValueError('Native proof changed during inspection')
+        print('Passed ' + label, flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,1 @@
+{"schema":"a0r1-fixture-consumed/v1","fixture_batches_consumed":1,"maximum_batches":1,"argv":["python","-B","<HOST_PATH>","fixture"],"timeout_seconds":60,"aggregate_output_limit":1048576,"repair_cycles_consumed":1,"on_unexpected_outcome":"STOP_NO_REPAIR_NO_RETRY_NO_AUDIT","command_charge_upper_bound_s":60}

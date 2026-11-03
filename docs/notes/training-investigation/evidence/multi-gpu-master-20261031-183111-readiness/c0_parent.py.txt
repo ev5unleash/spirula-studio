@@ -1,0 +1,487 @@
+"""Standing batch-01 corrected continuation parent; not runtime qualified.
+Only existing parent threads and frozen process roles; no watchdog process.
+"""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parent
+# The single IO thread run() starts and its live result dict; observed_run
+# reads them to state post-run owned activity explicitly (never assumed).
+RUN_STATE = {'io_thread': None, 'result': None}
+
+
+def monitor(S, M, job):
+    with S.named_lock('topology'):
+        return monitor_locked(S, M, job)
+
+
+def monitor_locked(S, M, job):
+    if job.errors or (job.thread is not None and not job.thread.is_alive()):
+        raise RuntimeError('owned-job live observation lost')
+    known_commands = {subprocess.list2cmdline(M['argv']): ('batch', 'supervisor')}
+    for case in S.CASES:
+        for role in ('observer', 'worker', 'leaf'):
+            path = S.artifact(case, role + '-frozen')
+            if path.exists():
+                ticket = S.load(path)
+                known_commands[ticket['command']] = (case, role)
+    active = {}
+    pending=[]
+    for pid, row, handle in job.frozen_records():
+        if not row.get('command_line') or not row.get('image_identity'):
+            raise RuntimeError('job live creation capture incomplete')
+        if row['command_line'] not in known_commands:
+            raise RuntimeError('unknown OS role/helper; authority ends')
+        case, role = known_commands[row['command_line']]
+        identity_path = S.artifact(case, role + '-identity')
+        if not identity_path.exists():
+            raise RuntimeError('live role identity publication missing')
+        admitted = S.load(identity_path)
+        if any(row.get(k) != v for k, v in admitted['identity'].items()):
+            raise RuntimeError('job role creation identity drift')
+        if row['image_identity']['sha256'] != M['files'][3]['sha256'] or not row['member']:
+            raise RuntimeError('job role image/membership drift')
+        if role != 'supervisor':
+            S.check_member(row, case, role)
+        if not handle:
+            raise RuntimeError('retained live identity handle missing')
+        waited = int(job.api.wait_one(handle, 0))
+        if waited == 258:
+            active.setdefault(case, {})[role] = pid
+        elif waited != 0:
+            raise RuntimeError('retained live identity wait failed')
+        if role!='supervisor':
+            captured=S.artifact(case,role+'-outer-captured')
+            if not captured.exists():
+                if waited!=258:
+                    raise RuntimeError('role exited before retained outer capture acknowledgment')
+                pending.append((captured,identity_path))
+    expiry = None
+    for case in S.CASES:
+        # Coverage is a PHASE, not synonymous with a live worker PID.
+        coverage = S.artifact(case, 'coverage')
+        if not coverage.exists() or S.artifact(case, 'final').exists():
+            continue
+        if case not in active or 'observer' not in active[case]:
+            raise RuntimeError('observer lost before covered final sample')
+        journal=S.samples(case)
+        if not journal:
+            raise RuntimeError('covered phase has no sample')
+        record=journal[-1]
+        if record['unexpected_failures']:
+            raise RuntimeError('unexpected live observer rejection')
+        end = record['raw']['acquired_ns'] / 1e9 + 1.0
+        if case == 'stale_gap_read_error' and record['count'] == 1:
+            # Only the declared first->second negative stimulus; no later waiver.
+            if 'worker' in active[case] or 'leaf' in active[case]:
+                raise RuntimeError('work admitted during intentional stale negative')
+            end = record['raw']['acquired_ns'] / 1e9 + 1.6
+        expiry = end if expiry is None else min(expiry, end)
+    declared=1+sum(S.artifact(case,role+'-identity').exists()
+                   for case in S.CASES for role in ('observer','worker','leaf'))
+    if job.errors or job._accounting()['total_processes']!=declared:
+        raise RuntimeError('authoritative outer census differs from declared creation graph')
+    if expiry is not None and time.monotonic()>=expiry:
+        raise RuntimeError('current acquisition expired before any resume acknowledgment')
+    for captured,identity_path in pending:
+        S.put(captured,{'identity':S.bind(identity_path)})
+    return expiry
+
+
+def run(manifest_path):
+    if not sys.dont_write_bytecode:
+        raise RuntimeError('set sys.dont_write_bytecode before import')
+    spec = importlib.util.spec_from_file_location('c0_continuation_supervisor', ROOT / 'c0_supervisor.py')
+    S = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(S)
+    S.require_source_admission()
+    consumed=ROOT/'c0-batch-consumed.json'
+    if consumed.exists() or consumed.with_name(consumed.name+'.pending').exists():
+        raise RuntimeError('batch irreversibly consumed; no replay')
+    S.validate(manifest_path)
+    M = S.M
+    S.expect_identity(os.getpid(), M['caller'], 'actual frozen owner/source drift')
+    if S.console() != M['console'] or S.bind(__file__) != M['files'][4]:
+        raise RuntimeError('actual frozen owner/source drift')
+    S.audit_files()
+    S.fresh_resources(initial=True)
+    # Read-only bindings, capacity, source checks, imports, and empty-job setup are
+    # preflight. Consumption/publication/creation and ALL closure are batch time.
+    job = S.J()
+    began = time.monotonic()
+    work_end, close_end = began + S.LIMITS['work_s'], began + S.LIMITS['batch_s']
+    S.WORK_END, S.CLOSE_END = work_end, close_end
+    job.drain_end = close_end - 6.0
+    result = {'status': 'STOPPED_NO_RETRY', 'admitted': False, 'forced_cleanup': False,
+              'began_monotonic': began, 'work_end_monotonic': work_end,
+              'close_end_monotonic': close_end, 'continuation_version': 2}
+    RUN_STATE['result'] = result
+    # Controller takes only the handle coordination lock; never topology/writer.
+    # finish releases handles under that same lock after capture thread join.
+    state = {'pulse': (began, None), 'done': False, 'error': None, 'proc': None, 'phase': 'work'}
+
+    def blocking_work():
+        ticket = None
+        try:
+            S.put(ROOT / 'c0-batch-consumed.json', {
+                'manifest_sha256': S.digest(manifest_path), 'fixture_batches_consumed': 1,
+                'implementation_count': 5, 'continuation_version': 2, 'retry_authorized': False,
+                'historical_cpu_source_versions_consumed':5,'standing_batches_consumed':1,
+                'standing_batch_limit':12,'standing_batch_charge_seconds':120,
+                'historical_counters_not_reset':True,
+                'authority': S.bind(S.AUTHORITY / 'activation.json'),
+                'admission': S.bind(S.AUTHORITY / 'batch-01-admission.json'),
+                'began_monotonic': began, 'started_ns': time.monotonic_ns(), 'caller': M['caller'],
+                'work_end_monotonic': work_end, 'close_end_monotonic': close_end})
+            argv = M['argv']
+            ticket = {'role': 'supervisor', 'argv': argv, 'command': subprocess.list2cmdline(argv),
+                      'flags': S.CREATE_FLAGS, 'parent': M['caller'],
+                      'manifest_sha256': S.digest(manifest_path), 'interpreter': M['files'][3],
+                      'env_sha256': S.hashlib.sha256(S.encoded(M['environment'])).hexdigest()}
+            S.put(S.artifact('batch', 'supervisor-frozen'), ticket)
+            S.validate(manifest_path)
+            if time.monotonic() >= work_end:
+                raise TimeoutError('work deadline before atomic creation')
+            proc = S.create_owned(argv, job)
+            state['proc'] = proc
+            S.publish_identity('batch', 'supervisor', proc, ticket)
+            job.attach_resume(proc)
+            while proc.poll() is None:
+                expiry = monitor(S, M, job)
+                state['pulse'] = (time.monotonic(), expiry)
+                if time.monotonic() >= work_end:
+                    raise TimeoutError('absolute work deadline')
+                time.sleep(0.02)
+            result['exit_code'] = proc.returncode
+            state['phase']='closure'
+            expiry=monitor(S,M,job)
+            if expiry is not None:
+                raise RuntimeError('supervisor exited before covered final')
+            state['pulse']=(time.monotonic(),None)
+        except BaseException as exc:
+            state['error'] = True
+            result['error'] = S.failure_record('parent_work', exc)
+        finally:
+            state['phase'] = 'closure'
+            try:
+                result['owned_job'] = job.finish(deadline=close_end-4.0)
+                retain_created(S, result, state['proc'] or getattr(job,'creation',None), close_end)
+                preserve_terminal_evidence(S, result, job)
+                reconcile(S, result, ticket, began, close_end)
+            except BaseException as exc:
+                result['closure_error'] = S.cleanup_record('parent_closure', exc)
+                try:
+                    preserve_terminal_evidence(S, result, job)
+                    path=S.artifact('batch','parent-seal')
+                    if not path.exists() and not path.with_name(path.name+'.pending').exists():
+                        S.put(path, S.parent_failure_seal(result), seal=True)
+                except BaseException as publication:
+                    # In-memory only: the failed durable channel cannot record
+                    # its own failure. Never complete, never admitted.
+                    result['terminal_publication_error'] = S.cleanup_record('parent_publication', publication)
+            finally:
+                state['done'] = True
+
+    work = threading.Thread(target=blocking_work, name='c0-existing-parent-io', daemon=True)
+    RUN_STATE['io_thread'] = work
+    work.start()
+    stopped = False
+    while not state['done']:
+        now = time.monotonic()
+        pulse, expiry = state['pulse']
+        # During closure the work path may block; independent close_end always
+        # remains live. Coverage expiry remains required until accepted final.
+        # Controller reasons: 1 closure deadline, 2 work deadline, 3 acquisition
+        # freshness lost, 4 responsiveness lost, 5 work failure.
+        problem = None
+        if now >= close_end:
+            problem = 1
+        elif not stopped and state['phase'] == 'work' and now >= work_end:
+            problem = 2
+        elif not stopped and expiry is not None and now >= expiry:
+            problem = 3
+        elif not stopped and state['phase'] == 'work' and now - pulse >= 1.0:
+            problem = 4
+        elif not stopped and state['error']:
+            problem = 5
+        if problem is not None and not stopped:
+            stopped = True
+            result['controller_error'] = S.fault('parent_controller', status=problem)
+            # One exact precreated authoritative job. No PID lookup or kill tree.
+            # Windows termination delivery itself is disclosed external risk.
+            result['forced_cleanup'] = True
+            try:
+                result['controller_termination_delivered'] = job.terminate_owned(0xE003)
+            except BaseException as exc:
+                result['termination_error'] = S.cleanup_record('parent_termination', exc)
+        if now >= close_end:
+            break
+        time.sleep(min(0.01, max(0, close_end - now)))
+    work.join(max(0, close_end - time.monotonic()))
+    result['requires_external_observed_return_receipt'] = True
+    if work.is_alive():
+        # Retain real objects/handles; no daemon/reaper is closure. Terminal,
+        # returned (not raised) so the caller's witness can reference it.
+        result['status'] = 'TERMINAL_INCOMPLETE_PARENT_THREAD_CLOSURE'
+        result['parent_join_fault'] = S.fault('parent_join', status=1)
+        return result
+    elapsed = time.monotonic() - began
+    inner = result.get('inner_batch', {})
+    if (not stopped and not any(k in result for k in (
+                'error', 'closure_error', 'reconciliation_error', 'termination_error',
+                'terminal_publication_error', 'retained_wait_error', 'retained_close_error'))
+            and result.get('owned_job', {}).get('reconciled')
+            and result.get('exit_code') == 0 and not result['forced_cleanup']
+            and len(inner.get('cases', [])) == 10
+            and all(x.get('expected') for x in inner['cases'])
+            and inner.get('status') == 'CPU_FIXTURES_PASS_NOT_ADMISSION'
+            and result.get('complete_parent_seal') and time.monotonic() < close_end):
+        result['status'] = 'CPU_FIXTURES_COMPLETE_RETURN_READY_NOT_ADMISSION'
+    result['elapsed_return_ready_s'] = elapsed
+    if time.monotonic() >= close_end:
+        result['status'] = 'TERMINAL_LATE_RETURN'
+        result['late_fault'] = S.fault('late_closure', status=int(elapsed * 1000))
+    return result
+
+
+def retain_created(S, result, proc, close_end):
+    """Retained wait and close are separate structured outcomes. A live
+    process keeps its handles (close refused); neither masks the other."""
+    if proc is None:
+        return
+    try:
+        result['retained_exit'] = proc.wait(timeout=max(0, close_end-3.0-time.monotonic()))
+    except BaseException as exc:
+        result['retained_wait_error'] = S.fault('parent_retained_wait', exc)
+    try:
+        proc.close()
+    except BaseException as exc:
+        # Whole record: faults plus handle values whose single close failed.
+        result['retained_close_error'] = S.cleanup_record('parent_process_close', exc)
+
+
+def preserve_terminal_evidence(S, result, job):
+    path = S.artifact('batch','terminal-evidence')
+    if not path.exists() and not path.with_name(path.name+'.pending').exists():
+        complete = S.put(path, S.terminal_wrapper(result, job.raw_evidence()), seal=True)
+        result['terminal_evidence'] = S.reference(path)
+        if not complete:
+            raise RuntimeError('terminal raw evidence exceeds reserved capacity; no admission')
+    else:
+        result['terminal_evidence'] = S.reference(path)
+
+
+def reconcile(S, result, ticket, began, close_end):
+    if 'retained_wait_error' in result or 'retained_close_error' in result:
+        raise RuntimeError('retained authority process closure incomplete')
+    evidence = result.get('owned_job', {})
+    if not evidence.get('evidence_complete'):
+        raise RuntimeError('raw owned-job evidence incomplete')
+    known = {}
+    for case, roles in [('batch', ('supervisor',))] + [(c, ('observer', 'worker', 'leaf')) for c in S.CASES]:
+        for role in roles:
+            path = S.artifact(case, role + '-identity')
+            if path.exists():
+                row = S.load(path)['identity']
+                if row['pid'] in known:
+                    raise RuntimeError('duplicate role PID')
+                known[row['pid']] = (case, role, row)
+    rows = [S.identity_view(row) for row in evidence.get('processes', [])]
+    unmatched = [row['pid'] for row in rows if row['pid'] not in known]
+    if unmatched:
+        # Full rows stay in the referenced terminal evidence; PIDs only here.
+        result['unmatched_pids'] = unmatched
+        result['reconciliation_error'] = S.fault('reconciliation', status=len(unmatched))
+        raise RuntimeError('TERMINAL_UNKNOWN_UNMATCHED_IDENTITY; raw evidence retained')
+    observed = set()
+    for row in rows:
+        case, role, identity = known[row['pid']]
+        if row['pid'] in observed or any(row.get(k) != v for k, v in identity.items()):
+            raise RuntimeError('outer creation identity mismatch')
+        observed.add(row['pid'])
+        if role != 'supervisor':
+            S.check_member(row, case, role)
+        elif (ticket['parent'] != S.M['caller'] or not row['member']
+              or row['image_identity']['sha256'] != S.M['files'][3]['sha256']):
+            raise RuntimeError('outer authority binding mismatch')
+    if observed != set(known):
+        raise RuntimeError('missing outer member evidence')
+    if (not evidence.get('capture_thread_joined') or evidence.get('deferred_reaper')
+            or evidence.get('required_owned_cleanup') or evidence.get('observer_errors')
+            or evidence.get('active_processes') != 0):
+        raise RuntimeError('actual helper shutdown/reconciliation incomplete')
+    inner = S.load(S.artifact('batch', 'seal'))
+    result['inner_batch'] = {'reference': S.reference(S.artifact('batch', 'seal')),
+                             'status': inner['status'],
+                             'cases': [{'case': x['case'], 'expected': x['expected']} for x in inner['cases']]}
+    if [x['case'] for x in inner['cases']] != S.CASES:
+        raise RuntimeError('ten-case witness missing or reordered')
+    for row in inner['cases']:
+        S.verify_binding(row['seal'])
+        case_result = S.load(row['seal']['path'])
+        if not case_result['expected'] or not row['expected']:
+            raise RuntimeError('negative or ordinary fixture failed')
+        if row['case'] != 'early_observer_exit':
+            cover = case_result['coverage']
+            S.sample_load(cover['final_sample'])
+            S.verify_binding(cover['work'])
+            if not cover['worker_closed_before_sample']:
+                raise RuntimeError('worker closure/final sample ordering absent')
+    closures=[]
+    for case in S.CASES:
+        for role in ('observer','worker','leaf'):
+            if S.artifact(case,role+'-identity').exists():
+                path=S.artifact(case,role+'-closure')
+                closure=S.load(path)
+                if (not closure.get('reconciled') or not closure.get('capture_thread_joined')
+                        or closure.get('deferred_reaper') or closure.get('required_owned_cleanup')
+                        or closure.get('active_processes')!=0):
+                    raise RuntimeError('role closure graph incomplete')
+                for member in closure['processes']:
+                    S.verify_binding(member['identity'])
+                closures.append(S.bind(path))
+    if len(closures)!=17:
+        raise RuntimeError('full role closure graph missing')
+    result['role_closures']=closures
+    result['sample_journals']=[verify_journal(S,case) for case in S.CASES if case!='early_observer_exit']
+    if S.artifact('early_observer_exit','samples').exists():
+        raise RuntimeError('early-exit stimulus unexpectedly sampled')
+    result['owned_job']=S.compact_job(evidence)
+    result['occupied_reserved_bytes'] = S.audit_files()
+    result['elapsed_before_seal_s'] = time.monotonic() - began
+    result['status'] = 'CPU_FIXTURES_CLOSED_BEFORE_SEAL_NOT_ADMISSION'
+    result['boundary'] = 'retrospective; not observed return or native admission'
+    result['complete_parent_seal'] = S.put(S.artifact('batch', 'parent-seal'), result, seal=True)
+    if not result['complete_parent_seal'] or time.monotonic() >= close_end:
+        raise RuntimeError('terminal incomplete or late parent seal')
+
+
+def ongoing_activity():
+    """Explicit post-run owned-activity state at witness time; never assumed.
+    NONE only if the IO thread never started (no owned process can exist), or
+    it has terminated AND the owned job's final evidence shows zero active
+    members, a joined capture thread and no retained job/member handles.
+    Anything else is reported UNKNOWN (activity may continue)."""
+    thread = RUN_STATE['io_thread']
+    if thread is None:
+        return 'NONE_IO_THREAD_NEVER_STARTED'
+    if thread.is_alive():
+        return 'UNKNOWN_ONGOING_IO_THREAD_ALIVE'
+    job = (RUN_STATE['result'] or {}).get('owned_job') or {}
+    if (job.get('active_processes') == 0 and job.get('capture_thread_joined') is True
+            and not job.get('handles_retained') and not job.get('retained_handle_pids')):
+        return 'NONE_IO_THREAD_JOINED_OWNED_JOB_EMPTY'
+    return 'UNKNOWN_OWNED_JOB_NOT_PROVED_EMPTY'
+
+
+def observed_run(manifest_path):
+    """Actual invoking Eval calls this; no additional process or hidden batch.
+
+    Every observed outcome after batch consumption (return OR raise) gets one
+    create-only witness with immutable references and an explicit owned-
+    activity state (UNKNOWN while the IO thread lives). The witness cannot
+    record its own publication failure durably; those faults stay in memory on
+    the raised exception/result and are never complete. No recursive self-proof.
+    """
+    spec=importlib.util.spec_from_file_location('c0_v2_witness_writer',ROOT/'c0_supervisor.py')
+    S=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(S)
+    consumed=ROOT/'c0-batch-consumed.json'
+    try:
+        result=run(manifest_path)
+    except BaseException as exc:
+        received_ns=time.monotonic_ns()
+        try:
+            if consumed.exists() or consumed.with_name(consumed.name+'.pending').exists():
+                activity=ongoing_activity()
+                S.put(S.artifact('batch','return-witness'),
+                      {'status':'RUN_RAISED_OBSERVED_NOT_ADMISSION','admitted':False,
+                       'observed_raise_ns':received_ns,'failure':S.failure_record('parent_run',exc),
+                       'parent_seal':S.reference(S.artifact('batch','parent-seal')),
+                       'terminal_evidence':S.reference(S.artifact('batch','terminal-evidence')),
+                       'ongoing_owned_activity':activity,
+                       'no_owned_work_follows':activity.startswith('NONE_')})
+        except BaseException as publication:
+            # In memory only, never masking the observed raise.
+            exc.c0_witness_faults=S.exception_faults('witness_publication',publication)
+        raise
+    received=time.monotonic()
+    received_ns=time.monotonic_ns()
+    try:
+        activity=ongoing_activity()
+        witness={'status':'RUN_RETURN_OBSERVED_BEFORE_WITNESS_SEAL_NOT_ADMISSION',
+                 'observed_return_ns':received_ns,'observed_run_elapsed_s':received-result['began_monotonic'],
+                 'run_return_ready_status':result['status'],
+                 'parent_seal':S.reference(S.artifact('batch','parent-seal')),
+                 'terminal_evidence':S.reference(S.artifact('batch','terminal-evidence')),
+                 'within_deadline_at_observed_return':received<result['close_end_monotonic'],
+                 'admitted':False,'ongoing_owned_activity':activity,
+                 'no_owned_work_follows':activity.startswith('NONE_')}
+        S.put(S.artifact('batch','return-witness'),witness)
+    except BaseException as publication:
+        result['witness_faults']=S.exception_faults('witness_publication',publication)
+        raise
+    after=time.monotonic()
+    if after>=result['close_end_monotonic']:
+        raise TimeoutError('terminal end-to-end including return witness over absolute closure deadline')
+    if (result['status']!='CPU_FIXTURES_COMPLETE_RETURN_READY_NOT_ADMISSION'
+            or not witness['no_owned_work_follows']):
+        raise RuntimeError('terminal CPU batch did not qualify')
+    result['status']='CPU_FIXTURES_END_TO_END_OBSERVED_NOT_NATIVE_ADMISSION'
+    result['elapsed_after_return_witness_s']=after-result['began_monotonic']
+    result['return_witness']=S.bind(S.artifact('batch','return-witness'))
+    # This final binding read also belongs to the frozen absolute closure clock.
+    if time.monotonic()>=result['close_end_monotonic']:
+        raise TimeoutError('terminal post-witness binding over closure deadline')
+    return result
+
+
+def verify_journal(S,case):
+    rows=S.samples(case)
+    if not rows or len(rows)>S.MAX_SAMPLES:
+        raise RuntimeError('missing/overbound acquisition journal')
+    previous=None
+    identities={}
+    for c,roles in [('batch',('supervisor',)),(case,('observer','worker','leaf'))]:
+        for role in roles:
+            path=S.artifact(c,role+'-identity')
+            if path.exists():
+                row=S.load(path)['identity']
+                identities[row['pid']]=row
+    for count,row in enumerate(rows,1):
+        raw=row['raw']
+        acquired=raw['acquired_ns']
+        gap=None if previous is None else acquired-previous
+        if (row['count']!=count or row['gap_ns']!=gap or row['unexpected_failures']
+                or not acquired<=raw['finished_ns']<=row['accepted_ns']<=acquired+1000000000):
+            raise RuntimeError('actual acquisition/acceptance evidence invalid')
+        intentional=(case=='stale_gap_read_error' and count==2
+                     and gap is not None and 1000000000<gap<=1600000000)
+        failures=['gap'] if intentional else []
+        if (row['failures']!=failures or row['expected_failures']!=failures
+                or (gap is not None and gap>1000000000 and not intentional)):
+            raise RuntimeError('unadmitted acquisition gap/negative waiver')
+        if (raw['query_failures'] or raw['host']['query_failures'] or raw['observer_descendants']
+                or raw['host']['free_bytes']<S.LIMITS['min_free']
+                or raw['host']['ram_available']<S.LIMITS['min_ram']
+                or sum(raw['host']['private_bytes'].values())>min(48*1024**3,raw['host']['ram_total']*4//5)):
+            raise RuntimeError('actual journal resource/read predicate rejected')
+        for identity in raw['identities']:
+            admitted=identities.get(identity['pid'])
+            if (admitted is None or identity['creation_filetime']!=admitted['creation_filetime']
+                    or identity['image_sha256']!=S.M['files'][3]['sha256']):
+                raise RuntimeError('journal creation identity not frozen')
+        previous=acquired
+    final=S.load(S.artifact(case,'final'))
+    record=S.sample_load(final['sample'])
+    work=S.load(S.artifact(case,'WORK'))
+    if (final['sample']['count']!=len(rows) or not final['request']['worker_closed']
+            or record['raw']['acquired_ns']<final['request']['ns']
+            or final['request']['ns']<work['ns'] or final['unexpected_failures']):
+        raise RuntimeError('actual publication/closure/final ordering invalid')
+    return S.bind(S.artifact(case,'samples'))

@@ -1,0 +1,49 @@
+import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+BASE = Path(__file__).resolve().parent
+WORK = Path('<HOST_PATH>')
+CMAKE = Path('<HOST_PATH> Files (x86)/Microsoft Visual Studio/2022/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe')
+CTEST = CMAKE.with_name('ctest.exe')
+EXE = WORK / 'build_vulkan/g1_native_proof.exe'
+
+
+def main():
+    result_path = BASE / 'h0b-build-cpu-headless.json'
+    if result_path.exists() or (BASE / 'h0b-build.log').exists():
+        raise SystemExit('H0 gate label consumed; retain failure without silent rerun')
+    environment = {k: v for k, v in os.environ.items() if not k.upper().startswith(('SS_', 'SSPLAT_'))}
+    environment['PATH'] = str(CMAKE.parent) + os.pathsep + environment['PATH']
+    commands = [
+        ('build', ['cmd.exe', '/d', '/c', str(WORK / 'build_develop.bat'), '-DSS_BACKEND=vulkan', '-DSS_BUILD_GUI=OFF'], 3600),
+        ('source-run-arm-check', [str(EXE), 'source-run-arm-check'], 60),
+        ('image-strip-finite-check', [str(EXE), 'image-strip-finite-check'], 60),
+        ('headless', [str(CTEST), '--test-dir', str(WORK / 'build_vulkan'), '-L', 'headless', '--output-on-failure', '--no-tests=error', '-j', '2'], 900),
+    ]
+    results = []
+    for label, command, timeout in commands:
+        started = time.monotonic()
+        row = {'label': label, 'command': command, 'cwd': str(WORK), 'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        with (BASE / ('h0b-' + label + '.log')).open('xb') as log:
+            child = subprocess.Popen(command, cwd=WORK, env=environment, stdout=log, stderr=subprocess.STDOUT)
+            row['pid'] = child.pid
+            try:
+                row['exit_code'] = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                row['timed_out'] = True
+                subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], capture_output=True, timeout=30)
+                row['exit_code'] = child.wait(timeout=30)
+        row['elapsed_seconds'] = time.monotonic() - started
+        results.append(row)
+        result_path.write_text(json.dumps({'commands': results, 'all_passed': all(x['exit_code'] == 0 for x in results)}, indent=2), encoding='utf-8')
+        print(json.dumps(row), flush=True)
+        if row['exit_code'] != 0:
+            raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()

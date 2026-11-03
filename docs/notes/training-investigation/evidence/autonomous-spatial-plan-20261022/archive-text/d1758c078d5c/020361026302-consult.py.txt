@@ -1,0 +1,26 @@
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import time
+
+parser = argparse.ArgumentParser()
+parser.add_argument('expert', choices=['fable', 'astra'])
+parser.add_argument('round', choices=['draft', 'review'])
+args = parser.parse_args()
+root = Path(__file__).resolve().parent
+models = {'fable': 'anthropic/claude-fable-5-1', 'astra': 'openai-codex/gpt-6-astra'}
+label = f'{args.expert}-{args.round}'
+brief = root / ('joint-brief.md' if args.round == 'draft' else 'review-brief.md')
+command = ['<HOST_PATH> Files/OMP/omp.EXE', '-p', '--model', models[args.expert], '--thinking', 'high', '--no-tools', '--no-session', '--no-skills', '--no-rules', '--no-extensions', '--no-lsp', '--no-title', '--max-time', '20m', '--system-prompt', f'You are {args.expert.title()}, an expert systems and numerical ML performance planning critic. Read only the supplied artifact. Do not execute or invent source inspections or experiments.', '@' + str(brief)]
+assert brief.is_file()
+assert not any((root / (label + suffix)).exists() for suffix in ['.md', '.stderr', '-receipt.json'])
+if args.round == 'review':
+    command.extend('@' + str(root / name) for name in ['fable-draft.md', 'astra-draft.md', 'profiling-facts.md', 'proposed-section.md'])
+started = time.monotonic()
+with (root / (label + '.md')).open('wb') as stdout, (root / (label + '.stderr')).open('wb') as stderr:
+    result = subprocess.run(command, cwd=root, stdout=stdout, stderr=stderr, timeout=1250)
+receipt = {'expert': args.expert, 'model': models[args.expert], 'round': args.round, 'exit_code': result.returncode, 'elapsed_s': time.monotonic() - started, 'command': command}
+(root / (label + '-receipt.json')).write_text(json.dumps(receipt, indent=2) + '\n')
+print(json.dumps(receipt, indent=2))
+raise SystemExit(result.returncode)

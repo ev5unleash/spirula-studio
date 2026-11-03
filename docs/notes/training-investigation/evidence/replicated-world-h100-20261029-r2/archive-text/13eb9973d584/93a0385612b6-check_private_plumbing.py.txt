@@ -1,0 +1,74 @@
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+BASE = Path(__file__).resolve().parent
+HISTORY = Path('<HOST_PATH>')
+
+
+def main():
+    output = BASE / 'private-plumbing-smoke.json'
+    if output.exists():
+        raise SystemExit('Smoke label consumed')
+    spec = importlib.util.spec_from_file_location('h100_r2_private', BASE / 'h100_driver.py')
+    d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(d)
+    source = d.load(HISTORY / 'd9-100w-original-mode-fault-capture-source-config-proof.proof.json')
+    endpoint = d.load(HISTORY / 'd9-100w-original-mode-fault-capture-native-a-checkpoint-config-proof.proof.json')
+    checks = []
+    with tempfile.TemporaryDirectory(prefix='h100-offline-', dir=BASE) as temp:
+        d.BASE = Path(temp)
+        d.create(d.BASE / 'h100-r2-h2-cpu-source.proof.json', source)
+        row = {'cpu_proof': True, 'phase': 'H2', 'checkpoint_source': endpoint['checkpoint']}
+        evidence = d.validate(row, [endpoint], {'exit_code': 0, 'errors': []}, '', '')
+        d.create(d.BASE / 'retained-endpoint-evidence.json', evidence)
+        assert d.load(d.BASE / 'retained-endpoint-evidence.json') == evidence
+        d.record('offline_retained_config_receipt_roundtrip', evidence=evidence, native_source_config_proofs=0, gpu_invocations=0)
+        checks.append('retained_real_endpoint_path_normalization_passed')
+        bad = copy.deepcopy(endpoint)
+        bad['resolved_config']['sh_degree'] = 2 if bad['resolved_config']['sh_degree'] != 2 else 3
+        try:
+            d.validate(row, [bad], {'exit_code': 0, 'errors': []}, '', '')
+        except RuntimeError as exc:
+            assert 'Full endpoint resolved config differs' in str(exc), str(exc)
+        else:
+            raise RuntimeError('Changed training objective/config was accepted')
+        checks.append('changed_training_config_rejected')
+        bad = copy.deepcopy(endpoint)
+        bad['checkpoint'] = source['checkpoint']
+        try:
+            d.validate(row, [bad], {'exit_code': 0, 'errors': []}, '', '')
+        except RuntimeError as exc:
+            assert 'does not identify requested source' in str(exc), str(exc)
+        else:
+            raise RuntimeError('Foreign checkpoint identity was accepted')
+        checks.append('foreign_checkpoint_rejected')
+        numeric = {'cpu_proof': False, 'mode': 'replicated-world-source-numerical-proof', 'output': str(d.BASE / 'absent')}
+        partial = d.actuals(numeric, [{'type': 'replicated_world_native_reference_layout', 'replay': 0}], '')
+        assert partial['references'] == 0 and partial['reference_attempts'] == 1 and partial['references_completion_unknown'] == 1, partial
+        checks.append('reference_layout_is_attempt_not_completed_reference')
+    job = d.OwnedJob()
+    p = None
+    try:
+        p = subprocess.Popen(['cmd.exe', '/d', '/c', 'exit', '0'], creationflags=0x00000004, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        job.attach_resume(p)
+        stdout, stderr = p.communicate(timeout=10)
+        assert p.returncode == 0, (p.returncode, stdout, stderr)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill()
+            p.wait(timeout=10)
+        accounting = job.finish()
+    assert accounting['total_processes'] == 1 and accounting['active_processes'] == 0 and not accounting.get('required_owned_cleanup'), accounting
+    checks.append('owned_suspended_launch_resume_accounting_and_cleanup_passed')
+    value = {'passed': True, 'checks': checks, 'owned_harmless_command_pid': p.pid, 'owned_job': accounting, 'gpu_invocations': 0, 'native_source_config_proofs': 0}
+    with output.open('x', encoding='utf-8') as stream:
+        json.dump(value, stream, indent=2)
+    print(json.dumps(value, indent=2))
+
+
+if __name__ == '__main__':
+    main()

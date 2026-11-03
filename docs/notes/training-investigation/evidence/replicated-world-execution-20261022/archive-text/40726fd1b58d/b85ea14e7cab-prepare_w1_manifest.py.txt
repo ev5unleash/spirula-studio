@@ -1,0 +1,67 @@
+import copy
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+parent_path = here / 'substantive5-gpu-manifest.json'
+manifest = json.loads(parent_path.read_text(encoding='utf-8'))
+manifest['schema'] = 'replicated_world_native_seam_manifest_v1'
+manifest['implementation_schema'] = 'native_fpbo_optimizer_free_capture_v1'
+manifest['parent_manifest_sha256'] = hashlib.sha256(parent_path.read_bytes()).hexdigest()
+sequence = []
+for original in manifest['sequence']:
+    if original['stage'] != 'C1':
+        continue
+    row = copy.deepcopy(original)
+    row['label'] = row['label'].replace('substantive5-', 'w1-', 1)
+    row['repair_of'] = [original['label']]
+    sequence.append(row)
+root = '<HOST_PATH>'
+source = '<HOST_PATH>'
+for mode in ('fixture', 'source'):
+    for role, suffix in (('authority', 'a'), ('worker', 'b')):
+        label = 'w1-seam-' + mode + '-' + suffix
+        arguments = ['replicated-world-seam-' + mode]
+        if mode == 'source':
+            arguments += ['--resume', source]
+        arguments += ['--device', manifest[role + '_device'], '--output', root + '/' + label]
+        fixture = mode == 'fixture'
+        sequence.append({
+            'label': label, 'stage': 'W1-' + mode, 'executable': 'g1_native_proof.exe',
+            'arguments': arguments, 'protect_source': True,
+            'native_forwards': 2 if fixture else 1,
+            'native_backwards': 4 if fixture else 1,
+            'successful_capture_calls': 6 if fixture else 3,
+            'internal_world_only_update_calls': 2 if fixture else 1,
+            'external_world_only_update_calls': 2 if fixture else 1,
+            'capture_refusals': 4 if fixture else 2,
+            'external_refusals': 2 if fixture else 1,
+            'full_training_updates': 0, 'worker_children': 0, 'checkpoint_publications': 0,
+            'output_cap_bytes': 8 * 1024 * 1024, 'log_cap_bytes': 8 * 1024 * 1024,
+        })
+manifest['sequence'] = sequence
+manifest['run_policy'] = ('One frozen integrated W1 qualification: six fixed C1 operator rows, '
+                          'then fixture A/B and protected active-source A/B. Stop first failure; '
+                          'no implicit retry or resampling. Captures18, world-only updates12, '
+                          'full trained updates0, children0, checkpoints0 across four W1 proofs. '
+                          'Exact same-captured-gradient Internal/External state, real absent '
+                          'optimizer admission/refusal, byte-zero and override safety; '
+                          'no IPC/transport or performance claim.')
+manifest['authorization'] = 'autonomous-goal-authorization.json'
+with (here / 'w1-native-seam-manifest.json').open('x', encoding='utf-8') as output:
+    json.dump(manifest, output, indent=2)
+resources = json.loads((here / 'substantive5-c3-resources-spec.json').read_text())
+resources['label'] = 'w1-seam-resources'
+resources['state'] = 'W1-resource-admission'
+with (here / 'w1-seam-resources-spec.json').open('x', encoding='utf-8') as output:
+    json.dump(resources, output, indent=2)
+event = {'event': 'W1_manifest_frozen', 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+         'manifest_sha256': hashlib.sha256((here / 'w1-native-seam-manifest.json').read_bytes()).hexdigest(),
+         'preparation_repairs_used': 6, 'substantive_repairs_used': 5,
+         'successful_captures': 18, 'world_only_update_calls': 12,
+         'full_training_updates': 0, 'children': 0, 'checkpoint_publications': 0}
+with (here.parent / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as output:
+    output.write(json.dumps(event) + '\n')
+print(json.dumps(event, indent=2))

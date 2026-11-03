@@ -1,0 +1,64 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+BASE = Path(__file__).resolve().parent
+WORK = Path('<HOST_PATH>')
+HISTORY = Path('<HOST_PATH>')
+
+
+def identity(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    return {'bytes': Path(path).stat().st_size, 'sha256': h.hexdigest()}
+
+
+def main():
+    output = BASE / 'h100-final-binding.json'
+    if output.exists():
+        raise SystemExit('Final binding already frozen')
+    gate = BASE / 'h0b-build-cpu-headless.json'
+    gates = json.loads(gate.read_text())
+    if len(gates['commands']) != 4 or not gates['all_passed']:
+        raise SystemExit('Final H0 build/CPU/headless evidence not passed')
+    tracked = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'src', 'cmake', 'tools/codegen', 'CMakeLists.txt', 'build_develop.bat'], cwd=WORK).decode().split('\0')
+    sources = sorted({str((WORK / name).resolve()) for name in tracked if name and (WORK / name).is_file()})
+    protected = json.loads((HISTORY / 'protected-source.json').read_text())['identities']
+    inputs = [
+        '<HOST_PATH>',
+        '<HOST_PATH>',
+        '<HOST_PATH>',
+        '<HOST_PATH>',
+    ]
+    cmake_dir = Path('<HOST_PATH> Files (x86)/Microsoft Visual Studio/2022/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin')
+    tools = [str(cmake_dir / 'cmake.exe'), str(cmake_dir / 'ctest.exe'), '<HOST_PATH> Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe', str(WORK / 'build_vulkan/slang-2026.12.0.1-windows-x86_64/bin/slangc.exe')]
+    binary = str(WORK / 'build_vulkan/g1_native_proof.exe')
+    other = [str(gate), str(BASE / 'h0-host-preflight.json'), str(BASE / 'h0b-source-run-arm-check.log'), str(BASE / 'h0b-image-strip-finite-check.log'), str(BASE / 'h0b-headless.log'), str(WORK / 'build_vulkan/CMakeCache.txt'), str(WORK / 'build_vulkan/spirula.exe')]
+    other += [str(BASE / 'h0-cli-refusals.json'), str(BASE / 'h0-watchdog-admission.json'), str(WORK / 'docs/testing.md'), str(WORK / 'docs/notes/multi-gpu-replicated-world-execution-plan.md')]
+    identities = {path: identity(path) for path in sorted(set(sources + tools + inputs + list(protected) + other + [binary]))}
+    for path, expected in protected.items():
+        if identities[path] != expected:
+            raise SystemExit('Protected source mismatch: ' + path)
+    if identities[inputs[0]]['sha256'] != '0d90177dab17440869190d1800060c334142c038962ed8cd505fa2b1698f4496':
+        raise SystemExit('Input847 no longer matches protected input')
+    binding = {
+        'binary': binary, 'identities': identities,
+        'source_files': sources, 'toolchain_files': tools, 'protected_files': list(protected), 'input_files': inputs,
+        'toolchain_versions': {'backend': 'vulkan', 'build_type': 'Release', 'msvc': '19.44.35229', 'slang': '2026.12.0.1', 'cmake': '3.31.6-msvc6', 'vulkan_sdk': '<IP_ADDRESS>', 'driver': '617.14', 'SS_BUILD_GUI': False, 'SS_ENABLE_PATENTED': False},
+        'invalidated_dependencies': ['wire16 live worker/route/provenance receipts do not qualify wire17', '1472 native mean-map context cannot qualify1280', 'historical source-run timing cannot qualify new cut/revision/100W solo controls', 'H1 observed1280 route/numeric/finite evidence is required before H2; H2 admission before H3'],
+        'headless_gate_evidence': str(gate), 'cpu_argument_evidence': str(BASE / 'h0b-source-run-arm-check.log'),
+        'required_vram_free_mib': {'A': 10000, 'B': 10000},
+        'worst_case_growth_bytes': {'<HOST_PATH>': 4 * 1024**3, '<HOST_PATH>': 24 * 1024**3},
+        'power_task_visibility': 'Current token cannot query protected task: schtasks Access is denied; no task or power policy was changed. Requested/enforced caps independently observed100W; packet sampler must re-establish continuous coverage.',
+        'source_before_limit': 'Pre-existing dirty delta retained; writer edit evidence records H0 changes. No pre-H0 snapshot created before first edit.'
+    }
+    with output.open('x', encoding='utf-8') as stream:
+        json.dump(binding, stream, indent=2)
+    print(json.dumps({'binding': str(output), 'source_files': len(sources), 'bound_files': len(identities), 'binary': identities[binary]}, indent=2))
+
+
+if __name__ == '__main__':
+    main()

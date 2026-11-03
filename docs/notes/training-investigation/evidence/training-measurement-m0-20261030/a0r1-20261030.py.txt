@@ -1,0 +1,261 @@
+"""Frozen CPU-only A0r1 monitor, guards, parser, fixture and one-shot launcher."""
+import ctypes, datetime, hashlib, json, os, pathlib, stat, subprocess, sys, time
+from ctypes import wintypes as wt
+L=pathlib.Path(__file__).parent
+K=ctypes.WinDLL('kernel32',use_last_error=True); P=ctypes.WinDLL('psapi',use_last_error=True)
+K.OpenProcess.restype=wt.HANDLE; K.CreateToolhelp32Snapshot.restype=wt.HANDLE
+K.GetCurrentProcess.restype=wt.HANDLE
+CAP=67108864; ROW=2048; ROWS=3400; LOGCAP=ROW*ROWS; PERIOD=.2
+ROOT=L/'autonomy-m1-output-20261030-a0r1'
+OLD_SHA='985c169e7d4699453cded43a118635dbab570fbae488eddd5d9d67de340f0d18'
+def now():return time.monotonic_ns()
+def stamp():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+def load(p):return json.loads(pathlib.Path(p).read_text(encoding='utf-8-sig'))
+def put(p,obj,cap=CAP):
+ b=(json.dumps(obj,indent=2)+'\n').encode()
+ if len(b)>cap:raise RuntimeError('bounded-output refusal')
+ with pathlib.Path(p).open('xb') as f:f.write(b)
+def sha(p):return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+def identity(pid):
+ h=K.OpenProcess(0x1000|0x10,False,pid)
+ if not h:raise ctypes.WinError(ctypes.get_last_error())
+ try:
+  buf=ctypes.create_unicode_buffer(32768);n=wt.DWORD(len(buf))
+  if not K.QueryFullProcessImageNameW(wt.HANDLE(h),0,buf,ctypes.byref(n)):raise ctypes.WinError(ctypes.get_last_error())
+  ts=[wt.FILETIME() for _ in range(4)]
+  if not K.GetProcessTimes(wt.HANDLE(h),*[ctypes.byref(x) for x in ts]):raise ctypes.WinError(ctypes.get_last_error())
+  class M(ctypes.Structure):_fields_=[('cb',wt.DWORD),('faults',wt.DWORD)]+[(x,ctypes.c_size_t) for x in ('peakws','ws','peakpaged','paged','peaknonpaged','nonpaged','pagefile','peakpagefile','private')]
+  m=M();m.cb=ctypes.sizeof(m)
+  if not P.GetProcessMemoryInfo(wt.HANDLE(h),ctypes.byref(m),m.cb):raise ctypes.WinError(ctypes.get_last_error())
+  return {'pid':pid,'created':(ts[0].dwHighDateTime<<32)|ts[0].dwLowDateTime,'image':buf.value,'private':m.private}
+ finally:K.CloseHandle(wt.HANDLE(h))
+def children(pid):
+ class E(ctypes.Structure):_fields_=[('dwSize',wt.DWORD),('cntUsage',wt.DWORD),('pid',wt.DWORD),('heap',ctypes.c_size_t),('module',wt.DWORD),('threads',wt.DWORD),('parent',wt.DWORD),('priority',wt.LONG),('flags',wt.DWORD),('exe',wt.WCHAR*260)]
+ h=K.CreateToolhelp32Snapshot(2,0)
+ if h==ctypes.c_void_p(-1).value:raise ctypes.WinError(ctypes.get_last_error())
+ out=[];e=E();e.dwSize=ctypes.sizeof(e)
+ try:
+  ok=K.Process32FirstW(wt.HANDLE(h),ctypes.byref(e))
+  if not ok:raise ctypes.WinError(ctypes.get_last_error())
+  while ok:
+   if e.parent==pid:out.append(e.pid)
+   ok=K.Process32NextW(wt.HANDLE(h),ctypes.byref(e))
+  if ctypes.get_last_error()!=18:raise ctypes.WinError(ctypes.get_last_error())
+ finally:K.CloseHandle(wt.HANDLE(h))
+ return sorted(out)
+def sample(parent):
+ t=now();free=ctypes.c_ulonglong()
+ if not K.GetDiskFreeSpaceExW('<HOST_PATH>',ctypes.byref(free),None,None):raise ctypes.WinError(ctypes.get_last_error())
+ class M(ctypes.Structure):_fields_=[('length',wt.DWORD),('load',wt.DWORD)]+[(x,ctypes.c_ulonglong) for x in ('total','available','page_total','page_available','virtual_total','virtual_available','extended')]
+ m=M();m.length=ctypes.sizeof(m)
+ if not K.GlobalMemoryStatusEx(ctypes.byref(m)):raise ctypes.WinError(ctypes.get_last_error())
+ return {'acquired_ns':t,'finished_ns':now(),'utc':stamp(),'free':free.value,'ram_available':m.available,'ram_total':m.total,'authority':identity(parent),'observer':identity(os.getpid()),'children':children(parent)}
+def guard(r,reference=None):
+ if now()-r['acquired_ns']>1000000000:raise RuntimeError('stale monitoring')
+ if r['finished_ns']-r['acquired_ns']>1000000000:raise RuntimeError('slow monitoring read')
+ if r['free']<38654705664:raise RuntimeError('low-space refusal')
+ if r['ram_available']<8589934592:raise RuntimeError('RAM refusal')
+ if sum(r[x]['private'] for x in ('authority','observer'))>min(48*1024**3,r['ram_total']*4//5):raise RuntimeError('private-memory refusal')
+ if r['children']!=[r['observer']['pid']]:raise RuntimeError('unknown owned child')
+ if reference:
+  for role in ('authority','observer'):
+   for key in ('pid','created','image'):
+    if r[role][key]!=reference[role][key]:raise RuntimeError('process identity drift')
+def parse(path,start=None,end=None,live=False):
+ p=pathlib.Path(path)
+ if not p.exists():raise RuntimeError('missing monitoring')
+ if p.stat().st_size>LOGCAP:raise RuntimeError('oversized monitoring')
+ raw=p.read_bytes();lines=raw.splitlines()
+ if not lines or len(lines)>ROWS:raise RuntimeError('missing/oversized monitoring rows')
+ rows=[]
+ for line in lines:
+  if len(line)+1>ROW:raise RuntimeError('oversized monitoring row')
+  try:r=json.loads(line)
+  except (ValueError,UnicodeError) as e:raise RuntimeError('invalid monitoring row') from e
+  if 'error' in r:raise RuntimeError('read-failed monitoring: '+r['error'])
+  rows.append(r)
+ first=rows[0];previous=None;gap=0
+ for r in rows:
+  # Historical observations are validated at their actual acquisition time, not as fresh now.
+  if previous is not None:
+   d=r['acquired_ns']-previous
+   if d<=0 or d>1000000000:raise RuntimeError('monitoring gap refusal')
+   gap=max(gap,d)
+  previous=r['acquired_ns']
+  for role in ('authority','observer'):
+   if any(r[role][k]!=first[role][k] for k in ('pid','created','image')):raise RuntimeError('process identity drift')
+  if r['free']<38654705664 or r['ram_available']<8589934592:raise RuntimeError('resource monitoring refusal')
+  if r['finished_ns']-r['acquired_ns']>1000000000:raise RuntimeError('read-latency refusal')
+  if r['children']!=[r['observer']['pid']]:raise RuntimeError('unknown child evidence')
+  if sum(r[x]['private'] for x in ('authority','observer'))>min(48*1024**3,r['ram_total']*4//5):raise RuntimeError('private-memory evidence refusal')
+ if live:guard(rows[-1],first)
+ if start is not None and rows[0]['finished_ns']>start:raise RuntimeError('missing initial coverage')
+ if end is not None and rows[-1]['acquired_ns']<end:raise RuntimeError('missing closure coverage')
+ return {'rows':len(rows),'bytes':len(raw),'first_ns':rows[0]['acquired_ns'],'last_ns':rows[-1]['acquired_ns'],'max_gap_ns':gap,'last':rows[-1],'identities':{k:first[k] for k in ('authority','observer')}}
+def observe(prefix,parent,deadline):
+ log=L/(prefix+'.monitor.jsonl');stop=L/(prefix+'.stop');close=L/(prefix+'.observer-close.json');n=0;t=now();error=None
+ try:
+  with log.open('xb',buffering=0) as f:
+   while True:
+    try:r=sample(parent);guard(r)
+    except Exception as e:r={'acquired_ns':now(),'error':repr(e)};error=repr(e)
+    b=(json.dumps(r,separators=(',',':'))+'\n').encode()
+    if len(b)>ROW or n>=ROWS or f.tell()+len(b)>LOGCAP:raise RuntimeError('observer bounded-output refusal')
+    f.write(b);n+=1
+    if error or stop.exists():break
+    if now()>=deadline:raise RuntimeError('observer deadline refusal')
+    t+=200000000;time.sleep(max(0,(t-now())/1e9))
+ except Exception as e:error=repr(e)
+ finally:put(close,{'pid':os.getpid(),'rows':n,'error':error,'closed_ns':now(),'log_closed':True},65536)
+ return 1 if error else 0
+def start_monitor(prefix,seconds):
+ argv=[sys.executable,'-B',str(pathlib.Path(__file__).resolve()),'observer',prefix,str(os.getpid()),str(now()+int(seconds*1e9))]
+ p=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+ started=now()
+ while not (L/(prefix+'.monitor.jsonl')).exists():
+  if p.poll() is not None or now()-started>3000000000:raise RuntimeError('observer failed to arm')
+  time.sleep(.02)
+ while (L/(prefix+'.monitor.jsonl')).stat().st_size==0:
+  if p.poll() is not None or now()-started>3000000000:raise RuntimeError('observer no first sample')
+  time.sleep(.02)
+ parse(L/(prefix+'.monitor.jsonl'),live=True)
+ return p,argv
+def close_monitor(prefix,p,end):
+ put(L/(prefix+'.stop'),{'owned_work_end_ns':end},4096)
+ p.wait(timeout=3)
+ c=load(L/(prefix+'.observer-close.json'))
+ if p.returncode or c['error'] or not c['log_closed']:raise RuntimeError('owned observer closure refusal')
+ result=parse(L/(prefix+'.monitor.jsonl'),end=end)
+ result['observer_exit']=p.returncode;result['closure']=c
+ return result
+def fixture():
+ prefix='a0r1-fixture';out={'schema':'a0r1-fixture/v1','started_ns':now(),'cases':[],'status':'FAILED'};p=None
+ def case(name,fn,negative=False):
+  try:fn()
+  except RuntimeError as e:
+   if not negative:raise
+   out['cases'].append({'name':name,'expected_refusal':str(e),'passed':True});return
+  if negative:raise RuntimeError('unexpected negative acceptance: '+name)
+  out['cases'].append({'name':name,'passed':True})
+ try:
+  p,argv=start_monitor(prefix,45);out['argv']=argv;time.sleep(.65)
+  case('normal_actual_independent_sampling',lambda:parse(L/(prefix+'.monitor.jsonl'),live=True))
+  r=parse(L/(prefix+'.monitor.jsonl'),live=True)['last']
+  case('stale_guard',lambda:guard({**r,'acquired_ns':now()-2000000000}),True)
+  case('missing_parser',lambda:parse(L/'a0r1-fixture-never-created.jsonl'),True)
+  case('low_space_guard',lambda:guard({**r,'free':1,'acquired_ns':now()}),True)
+  case('bounded_output_writer',lambda:put(L/'a0r1-fixture-overflow-never-created.json',{'x':'a'*100},8),True)
+  error=L/'a0r1-fixture-readfailed.jsonl'
+  with error.open('xb') as f:f.write(b'{"error":"controlled acquisition failure"}\n')
+  case('read_failed_parser',lambda:parse(error),True)
+  oversized=L/'a0r1-fixture-oversized.jsonl'
+  with oversized.open('xb') as f:f.write(b'x'*(ROW+1))
+  case('oversized_row_parser',lambda:parse(oversized),True)
+  stale=L/'a0r1-fixture-gap.jsonl'
+  with stale.open('xb') as f:
+   for x in (r,{**r,'acquired_ns':r['acquired_ns']+1000000001}):f.write((json.dumps(x)+'\n').encode())
+  case('coverage_gap_parser',lambda:parse(stale),True)
+  end=now();out['coverage']=close_monitor(prefix,p,end);p=None
+  out['cases'].append({'name':'retained_owned_process_closure','passed':True});out['status']='PASSED'
+ except Exception as e:out['failure']=repr(e)
+ finally:
+  if p is not None:
+   try:out['failure_closure']=close_monitor(prefix,p,now())
+   except Exception as e:
+    out['closure_error']=repr(e)
+    if p.poll() is None:p.terminate();p.wait(timeout=3)
+  out['wall_s']=(now()-out['started_ns'])/1e9
+  files=list(L.glob('a0r1-fixture*'));out['aggregate_output_before_receipt']=sum(x.stat().st_size for x in files if x.is_file())
+  if out['wall_s']>60 or out['aggregate_output_before_receipt']+65536>1048576:out['status']='FAILED';out['bound_failure']=True
+  put(L/'a0r1-fixture-proof.json',out,65536)
+  if out['status']!='PASSED':terminal('FIXTURE_FAILED',out)
+ print(json.dumps({'fixture':out['status'],'cases':len(out['cases']),'wall_s':out['wall_s']}))
+ return 0 if out['status']=='PASSED' else 1
+def control():
+ # Explicit A0 packet-control scope: old A0/new continuation and authority/handoff/plan, not historical M0 campaigns.
+ paths=[p for p in L.iterdir() if p.is_file() and (p.name.startswith(('a0','autonomy-')) or p.name=='PRIVATE-HANDOFF.txt')]
+ paths.append(pathlib.Path('<HOST_PATH>'))
+ rows=[{'path':str(p),'bytes':p.stat().st_size} for p in paths]
+ if sum(x['bytes'] for x in rows)+2*1024**2>CAP:raise RuntimeError('cumulative control cap refusal')
+ return {'files':rows,'total_bytes':sum(x['bytes'] for x in rows),'reserved_close_bytes':2*1024**2,'cap':CAP}
+def terminal(reason,detail):
+ path=L/'a0r1-closure-20261030.json'
+ if path.exists():return
+ put(path,{'schema':'a0r1-closure/v1','status':'STOPPED_'+reason,'ended_utc':stamp(),'detail':detail,'repair_cycles_consumed':1,'fixture_batches_consumed':1,'additional_audits_consumed':int((L/'a0r1-audit-consumed.json').exists()),'historical_audits_consumed':1,'native_invocations':0,'device_queries':0,'builds':0,'registered_tests':0,'training_updates':0,'checkpoints':0,'evaluations':0,'new_root_created':ROOT.exists(),'command_charges_upper_bound_s':{'historical':369.05,'parent':60,'preparation':30,'fixture':60,'audit_if_consumed':650 if (L/'a0r1-audit-consumed.json').exists() else 0,'final_closure_reserved':30.95},'downstream_authority':'STOPPED_NO_CONTINUATION'},262144)
+def freeze():
+ proof=load(L/'a0r1-fixture-proof.json')
+ if proof['status']!='PASSED':raise RuntimeError('fixture not passed')
+ put(L/'a0r1-frozen.json',{'schema':'a0r1-freeze/v1','sources':{str(p):sha(p) for p in (pathlib.Path(__file__),L/'a0-audit-20261030.py')},'fixture_sha256':sha(L/'a0r1-fixture-proof.json'),'budget_sha256':sha(L/'a0r1-budget-20261030.json'),'authority_sha256':sha(L/'a0-remediation-authority-20261030-r1.json'),'audit_argv':[sys.executable,'-B',str(pathlib.Path(__file__).resolve()),'audit'],'environment':dict(os.environ),'roles':{'authority':'this Python process; no subprocess audit commands','observer':'one direct child of authority; identical frozen script observer mode; no descendants'},'root':str(ROOT),'bounds':{'audit_command_wall_s':650,'observer_period_ms':200,'max_gap_ms':1000,'max_row_bytes':ROW,'max_rows':ROWS,'max_log_bytes':LOGCAP,'control_bytes':CAP,'fixture_bytes':1048576},'control':control(),'parser':'parse and guard in source hash above; no interpolation'},262144)
+def audit():
+ t=now();deadline=t+640000000000;p=None;g={};result={'schema':'a0r1-audit/v1','status':'FAILED','started_ns':t,'root_created':False};end=None
+ put(L/'a0r1-audit-consumed.json',{'started_ns':t,'additional_audits_consumed':1},4096)
+ try:
+  frozen=load(L/'a0r1-frozen.json')
+  for path,h in frozen['sources'].items():
+   if sha(path)!=h:raise RuntimeError('frozen source drift')
+  p,argv=start_monitor('a0r1-live',642);result['observer_argv']=argv
+  first_action=now();result['first_live_action_ns']=first_action
+  parse(L/'a0r1-live.monitor.jsonl',start=first_action,live=True)
+  old=L/'a0-audit-20261030.py'
+  if sha(old)!=OLD_SHA:raise RuntimeError('old script changed')
+  code=old.read_text(encoding='utf-8').split('\ntry:\n section(\'host\',host)')[0]
+  exec(compile(code,str(old),'exec'),g)
+  g['DEADLINE']=deadline/1e9
+  basecheck=g['check']
+  def check():
+   if now()>deadline:raise RuntimeError('live deadline')
+   parse(L/'a0r1-live.monitor.jsonl',live=True)
+   return basecheck()
+  g['check']=check
+  def source():
+   oldb=g['load'](L/'config-proofs-p22-r1/provenance.frozen.json');inv=g['inventory'](g['W'],('.git','build_vulkan','build_cuda','node_modules','__pycache__'))
+   a={x['path']:(x['bytes'],x['sha256']) for x in oldb['source']['files']};b={x['path']:(x['bytes'],x['sha256']) for x in inv['files']}
+   delta=[x for x in sorted(set(a)|set(b)) if a.get(x)!=b.get(x)];inv['delta_from_exercised_packet']=delta
+   if any(not pathlib.Path(x).is_relative_to(g['W']/'docs') for x in delta):raise RuntimeError('non-document source drift')
+   pointer=g['W']/'.git';inv['git_pointer']=g['hashfile'](pointer);gitdir=pathlib.Path(pointer.read_text().strip().removeprefix('gitdir: '))
+   inv['git_head']=g['hashfile'](gitdir/'HEAD');inv['git_index']=g['hashfile'](gitdir/'index')
+   return inv
+  g['source']=source
+  for name,fn in [('host',g['host']),('config',g['config']),('source',source),('generated',g['generated']),('assets',g['assets']),('dataset',g['data'])]:
+   check();g['section'](name,fn)
+  h=g['R']['host'];auth=load(L/'a0-remediation-authority-20261030-r1.json')
+  if h['volume_guid']!=auth['root_and_retention']['expected_volume_guid_from_failed_a0'] or h['volume_serial']!=auth['root_and_retention']['expected_volume_serial_from_failed_a0']:raise RuntimeError('volume drift')
+  parent=L.resolve(strict=True)
+  for x in [parent,*parent.parents]:
+   if x.lstat().st_file_attributes&0x400:raise RuntimeError('reparse output ancestor')
+  if parent.drive.lower()!='c:' or K.GetDriveTypeW('<HOST_PATH>')!=3:raise RuntimeError('not local fixed C:')
+  if ROOT.exists() or ROOT.is_symlink():raise RuntimeError('root not absent')
+  s=parent.stat();fresh=g['host']();check();ctl=control()
+  binding={'canonical_path':str(ROOT),'parent_id':s.st_ino,'parent_device':s.st_dev,'volume':fresh,'absence_proved_ns':now(),'control':ctl,'monitor':parse(L/'a0r1-live.monitor.jsonl',live=True)}
+  put(L/'a0r1-precreation.json',binding,131072)
+  check();s2=parent.stat()
+  if (s.st_ino,s.st_dev)!=(s2.st_ino,s2.st_dev):raise RuntimeError('parent identity drift')
+  ROOT.mkdir();result['root_created']=True;a=ROOT.lstat()
+  if a.st_file_attributes&0x400 or a.st_dev!=s.st_dev:raise RuntimeError('root identity refusal')
+  result['root']={'path':str(ROOT),'file_id':a.st_ino,'device':a.st_dev,'attributes':a.st_file_attributes,'created_ns':now()}
+  result['audit']=g['R'];result['final_host']=g['host']();result['control']=control();end=now()
+  result['coverage']=close_monitor('a0r1-live',p,end);p=None
+  result['coverage']['coverage_start_ns']=first_action;result['coverage']['coverage_end_ns']=end
+  parse(L/'a0r1-live.monitor.jsonl',start=first_action,end=end)
+  result['status']='A0_PASSED_READINESS_NOT_M1_ADMISSION'
+ except Exception as e:result['failure']=repr(e);result['partial_audit']=g.get('R')
+ finally:
+  if p is not None:
+   try:result['failure_monitor_closure']=close_monitor('a0r1-live',p,now())
+   except Exception as e:
+    result['closure_error']=repr(e)
+    if p.poll() is None:p.terminate();p.wait(timeout=3)
+  result['wall_s']=(now()-t)/1e9
+  if result['wall_s']>650:result['status']='FAILED';result['failure']='command deadline exceeded'
+  put(L/'a0r1-audit-result.json',result,12*1024**2)
+  if result['status']!='A0_PASSED_READINESS_NOT_M1_ADMISSION':terminal('AUDIT_FAILED',{'failure':result.get('failure'),'result':'a0r1-audit-result.json','wall_s':result['wall_s'],'closure_error':result.get('closure_error')})
+  else:
+   put(L/'a0r1-closure-20261030.json',{'schema':'a0r1-closure/v1','status':result['status'],'result_sha256':sha(L/'a0r1-audit-result.json'),'repair_cycles':1,'fixture_batches':1,'audit_packets_total':2,'additional_audits':1,'native_invocations':0,'device_queries':0,'command_wall_upper_bound_s':1200,'actual_audit_wall_s':result['wall_s'],'coverage':result['coverage'],'control':control(),'root':result['root']},262144)
+ print(json.dumps({'status':result['status'],'failure':result.get('failure'),'wall_s':result['wall_s'],'root_created':result['root_created']}))
+ return 0 if result['status']=='A0_PASSED_READINESS_NOT_M1_ADMISSION' else 1
+if __name__=='__main__':
+ mode=sys.argv[1]
+ if mode=='observer':sys.exit(observe(sys.argv[2],int(sys.argv[3]),int(sys.argv[4])))
+ if mode=='fixture':sys.exit(fixture())
+ if mode=='freeze':freeze()
+ if mode=='audit':sys.exit(audit())

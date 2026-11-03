@@ -1,0 +1,146 @@
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+WORK = Path('<HOST_PATH>')
+LEDGER = ROOT / 'attempt-ledger.jsonl'
+BASE = json.loads((HERE / 'baseline.json').read_text())
+
+
+def utc():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def record(event):
+    event = {'utc': utc(), **event}
+    with LEDGER.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps(event) + '\n')
+    return event
+
+
+def identity(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return {'bytes': path.stat().st_size, 'sha256': digest.hexdigest()}
+
+
+def snapshot(destination):
+    files = {name: identity(WORK / name) if (WORK / name).is_file() else None
+             for name in BASE['files']}
+    result = {'utc': utc(), 'files': files}
+    destination.write_text(json.dumps(result, indent=2), encoding='utf-8')
+    return result
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit('Usage: run_native.py SPEC_JSON')
+    spec_path = Path(sys.argv[1]).resolve()
+    spec = json.loads(spec_path.read_text(encoding='utf-8'))
+    label = spec['label']
+    if not label or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789-_' for c in label):
+        raise SystemExit('Invalid invocation label')
+    result_path = HERE / (label + '.json')
+    started_path = HERE / (label + '.started.json')
+    if result_path.exists() or started_path.exists():
+        raise SystemExit('Invocation label already consumed; do not silently retry')
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(('SS_', 'SSPLAT_')) and key != 'GIT_INDEX_FILE'}
+    env.update(spec.get('environment', {}))
+    command = spec['command']
+    if any('cuda' in str(part).lower() for part in command):
+        raise SystemExit('CUDA commands are forbidden')
+    for entry in spec.get('disk_admission', []):
+        free = shutil.disk_usage(entry['path']).free
+        if free < entry['planned_growth_bytes'] + entry['reserve_bytes']:
+            raise SystemExit('Insufficient after-growth disk reserve: ' + entry['path'])
+    before = snapshot(HERE / (label + '.source-before.json')) if spec.get('source_snapshot') else None
+    protected = json.loads((ROOT / 'protected-source.json').read_text())['identities']
+    if spec.get('protect_source'):
+        for name, expected in protected.items():
+            if identity(Path(name)) != expected:
+                raise SystemExit('Protected source identity changed before launch: ' + name)
+    event = record({'state': spec['state'], 'action': 'invocation_start', 'label': label,
+                    'spec': str(spec_path), 'spec_sha256': identity(spec_path)['sha256'],
+                    'command': command, 'environment': spec.get('environment', {}),
+                    'preparation_repairs_used': spec['preparation_repairs_used'],
+                    'substantive_repairs_used': spec['substantive_repairs_used'],
+                    'budgets_reset': False})
+    started_path.write_text(json.dumps(event, indent=2), encoding='utf-8')
+    started = time.monotonic()
+    timed_out = False
+    cap_exceeded = threading.Event()
+    budget_lock = threading.Lock()
+    log_bytes = 0
+    log_cap = spec.get('log_cap_bytes', 64 * 1024 * 1024)
+    with (HERE / (label + '.stdout.log')).open('wb') as stdout, \
+            (HERE / (label + '.stderr.log')).open('wb') as stderr:
+        process = subprocess.Popen(command, cwd=WORK, env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+        record({'state': spec['state'], 'action': 'owned_process_started', 'label': label, 'pid': process.pid})
+        def drain(pipe, destination):
+            nonlocal log_bytes
+            for block in iter(lambda: pipe.read(65536), b''):
+                with budget_lock:
+                    available = max(0, log_cap - log_bytes)
+                    kept = block[:available]
+                    log_bytes += len(kept)
+                    first_overflow = len(block) > available and not cap_exceeded.is_set()
+                    if len(block) > available:
+                        cap_exceeded.set()
+                destination.write(kept)
+                destination.flush()
+                if first_overflow:
+                    subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                                   capture_output=True, check=False)
+        readers = [threading.Thread(target=drain, args=(pipe, stream), daemon=True)
+                   for pipe, stream in [(process.stdout, stdout), (process.stderr, stderr)]]
+        for reader in readers:
+            reader.start()
+        try:
+            exit_code = process.wait(timeout=spec.get('timeout_seconds', 1800))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                           capture_output=True, check=False)
+            exit_code = process.wait()
+        for reader in readers:
+            reader.join(timeout=30)
+        reader_incomplete = any(reader.is_alive() for reader in readers)
+    after = snapshot(HERE / (label + '.source-after.json')) if before is not None else None
+    protected_unchanged = None
+    if spec.get('protect_source'):
+        protected_unchanged = all(identity(Path(name)) == expected for name, expected in protected.items())
+    result = record({'state': spec['state'], 'action': 'invocation_result', 'label': label,
+                     'pid': process.pid, 'exit_code': exit_code, 'timed_out': timed_out,
+                     'log_cap_bytes': log_cap, 'log_bytes': log_bytes,
+                     'log_cap_exceeded': cap_exceeded.is_set(),
+                     'log_reader_incomplete': reader_incomplete,
+                     'elapsed_seconds': time.monotonic() - started,
+                     'protected_source_unchanged': protected_unchanged,
+                     'source_changes_during_run': [name for name in before['files']
+                         if before['files'][name] != after['files'][name]] if before else [],
+                     'stdout': str(HERE / (label + '.stdout.log')),
+                     'stderr': str(HERE / (label + '.stderr.log'))})
+    result_path.write_text(json.dumps(result, indent=2), encoding='utf-8')
+    print(json.dumps(result, indent=2))
+    if protected_unchanged is False:
+        raise SystemExit(90)
+    if cap_exceeded.is_set() or reader_incomplete:
+        raise SystemExit(91)
+    raise SystemExit(124 if timed_out else exit_code)
+
+
+if __name__ == '__main__':
+    main()

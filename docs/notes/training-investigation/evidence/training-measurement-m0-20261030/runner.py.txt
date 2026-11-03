@@ -1,0 +1,276 @@
+"""Private Windows M0 runner. CPU fixtures/config proof only; no M1 authority.
+The owned-job observer is an explicitly hash-bound existing implementation.
+No subprocess, hardware query or native invocation occurs on import.
+"""
+import argparse
+import ctypes as C
+from ctypes import wintypes as W
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from measurement import admitted_migration, canonical, check_config, config_argv, coverage, digest, load, object_hash, save_new
+
+
+class MEMORY(C.Structure):
+    _fields_ = [('cb', W.DWORD), ('faults', W.DWORD)] + [(k, C.c_size_t) for k in ('peak_working_set', 'working_set', 'peak_paged_pool', 'paged_pool', 'peak_nonpaged_pool', 'nonpaged_pool', 'pagefile', 'peak_pagefile', 'private_bytes')]
+
+
+def host_sample(process):
+    # Only the owned authority's retained handle is queried. No global counters.
+    memory = MEMORY()
+    memory.cb = C.sizeof(memory)
+    psapi = C.WinDLL('psapi', use_last_error=True)
+    fn = psapi.GetProcessMemoryInfo
+    fn.argtypes = [W.HANDLE, C.c_void_p, W.DWORD]
+    fn.restype = W.BOOL
+    if not fn(W.HANDLE(int(process._handle)), C.byref(memory), memory.cb):
+        return {'monotonic_ns': time.monotonic_ns(), 'working_set_bytes': None, 'private_bytes': None, 'error': 'GetProcessMemoryInfo:' + str(C.get_last_error()), 'adapter_telemetry': None}
+    return {'monotonic_ns': time.monotonic_ns(), 'working_set_bytes': memory.working_set, 'private_bytes': memory.private_bytes, 'error': None, 'adapter_telemetry': None}
+
+
+def observer_module(binding):
+    if digest(binding['path']) != binding:
+        raise ValueError('owned-job observer binding mismatch')
+    spec = importlib.util.spec_from_file_location('m0_bound_owned_job', binding['path'])
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def append_ledger(path, record):
+    # Atomic create-only consumption: no replay/reset or concurrent second runner.
+    save_new(path, record)
+
+
+def admission(spec):
+    if spec.get('schema') != 1 or spec.get('mode') not in ('cpu-fixture', 'config-only'):
+        raise ValueError('M0 authorizes only CPU fixture/config-only launches; M1 remains unapproved')
+    if spec['mode'] == 'config-only':
+        migration_binding = spec.get('migration_manifest')
+        if not isinstance(migration_binding, dict):
+            raise ValueError('independently approved migration manifest required before launch')
+        manifest, actual_binding = admitted_migration(
+            migration_binding['path'], spec.get('migration_manifest_sha256'),
+            spec['protected_config']['path'])
+        if actual_binding != migration_binding:
+            raise ValueError('config-only migration manifest binding mismatch')
+        if canonical(spec.get('expected_effective_config')) != canonical(manifest['effective_config']):
+            raise ValueError('runner expected config must be the independent approved contract')
+    argv, environment = spec.get('argv'), spec.get('environment')
+    if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
+        raise ValueError('argv must be a nonempty string array')
+    if not isinstance(environment, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in environment.items()):
+        raise ValueError('environment must be an explicit string allowlist')
+    if spec.get('argv_sha256') != object_hash(argv) or spec.get('environment_sha256') != object_hash(environment):
+        raise ValueError('argv/environment binding mismatch')
+    if digest(argv[0]) != spec.get('executable'):
+        raise ValueError('authority executable binding mismatch')
+    if type(spec.get('deadline_s')) not in (int, float) or not 0 < spec['deadline_s'] <= 60:
+        raise ValueError('invalid CPU authority deadline')
+    if type(spec.get('remaining_authorities')) is not int or spec['remaining_authorities'] <= 0:
+        raise ValueError('exhausted authority budget before launch')
+    if Path(spec['consumption_receipt']).exists():
+        raise ValueError('authority budget already consumed; replay refused')
+    packet_binding = spec.get('frozen_packet')
+    if not isinstance(packet_binding, dict) or digest(packet_binding['path']) != packet_binding:
+        raise ValueError('missing/changed frozen CPU packet')
+    packet = load(packet_binding['path'])
+    core = {k: v for k, v in spec.items() if k != 'frozen_packet'}
+    if core not in packet.get('cases', []):
+        raise ValueError('argument/config vector not in frozen CPU packet')
+    maximum = packet.get('maximum_authorities')
+    if type(maximum) is not int or maximum not in (2, 3) or len(packet['cases']) != maximum:
+        raise ValueError('invalid frozen CPU authority allowance')
+    if sum(Path(case['consumption_receipt']).exists() for case in packet['cases']) >= maximum:
+        raise ValueError('frozen CPU packet authority allowance exhausted')
+    if spec['mode'] == 'cpu-fixture':
+        if spec.get('fixture') != digest(Path(__file__).with_name('cpu_fixture.py')) or argv[:2] != [str(Path(sys.executable).resolve()), str(Path(__file__).with_name('cpu_fixture.py').resolve())] or len(argv) != 3 or argv[2] not in ('normal', 'deadline', 'unexpected-child'):
+            raise ValueError('unbound/non-fixture CPU authority')
+    else:
+        arm = spec.get('arm')
+        if arm not in ('U0', 'D'):
+            raise ValueError('only U0/D have config-only proof authority')
+        changes = spec['allowed_changes']
+        protected = load(spec['protected_config']['path'])
+        expected_argv = config_argv(argv[0], protected['preset'], manifest['effective_config'], changes, arm)
+        expected_argv += ['--measurement-config-only',
+                          str(Path(changes['output_dir_prefix']) / (arm + '.effective-config.json'))]
+        if argv != expected_argv:
+            raise ValueError('config-only argv differs from independent approved manifest')
+        if digest(spec['protected_config']['path']) != spec['protected_config']:
+            raise ValueError('protected config binding mismatch before launch')
+        if environment.get('SS_NO_AUTO_FETCH') != '1' or 'SSPLAT_PROFILE' in environment:
+            raise ValueError('config-only environment differs from explicit M0 controls')
+        if arm == 'D':
+            if environment.get('SS_PROFILE') != '1' or environment.get('SS_TRAIN_PERF') != '1':
+                raise ValueError('diagnostic profiling environment missing')
+        elif any(key in environment for key in ('SS_PROFILE', 'SS_TRAIN_PERF')):
+            raise ValueError('control profiling environment must be absent, not zero')
+    if any(k in environment for k in ('SS_PROFILE', 'SSPLAT_PROFILE')) and spec['mode'] != 'config-only':
+        raise ValueError('CPU fixture profiler variables forbidden')
+    return {'argv_sha256': object_hash(argv), 'environment_sha256': object_hash(environment), 'spec_sha256': object_hash(spec)}
+
+
+def run_owned(spec, out):
+    actual = admission(spec)
+    module = observer_module(spec['observer'])
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=False)
+    append_ledger(spec['consumption_receipt'], {'schema': 1, 'consumed_authorities': 1, 'monotonic_ns': time.monotonic_ns(), **actual})
+    save_new(out / 'launch.json', {'schema': 1, 'spec': spec, 'actual': actual, 'utc_unix_ns': time.time_ns(), 'monotonic_ns': time.monotonic_ns()})
+    process = None
+    job = module.OwnedJob()
+    samples = []
+    reasons = []
+    deadline_hit = False
+    unexpected = False
+    started = time.monotonic()
+    closure = None
+    try:
+        with (out / 'stdout.log').open('xb') as stdout, (out / 'stderr.log').open('xb') as stderr:
+            process = subprocess.Popen(spec['argv'], env=spec['environment'], cwd=spec['cwd'], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, creationflags=0x4)
+            job.attach_resume(process)
+            next_sample = started
+            while process.poll() is None:
+                now = time.monotonic()
+                if now >= next_sample:
+                    samples.append(host_sample(process))
+                    next_sample += 1
+                # Copy the observer map; only its notification thread inserts.
+                members = list(job.processes.values())
+                descendants = [p for p in members if p['pid'] != process.pid]
+                if descendants:
+                    unexpected = True
+                    reasons.append('unexpected descendant; no native worker/helper admitted by M0 fixture launch')
+                    break
+                if now - started >= spec['deadline_s']:
+                    deadline_hit = True
+                    reasons.append('authority deadline reached; completed-work upper bound unknown')
+                    break
+                time.sleep(0.02)
+            if unexpected or deadline_hit:
+                job.api.terminate(job.job, 1460)
+            process.wait(timeout=5)
+            samples.append(host_sample(process))
+    except Exception as exc:
+        reasons.append('launch/observation failure: ' + repr(exc))
+    finally:
+        closure = job.finish()
+        if process is not None and process.poll() is None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                reasons.append('authority did not signal after owned cleanup')
+    completed = None
+    malformed = False
+    for text in (out / 'stdout.log').read_text(encoding='utf-8', errors='replace').splitlines():
+        try:
+            record = json.loads(text)
+            if record.get('kind') == 'completed_work':
+                n = record.get('completed_updates')
+                if type(n) is not int or n < 0 or (completed is not None and n < completed):
+                    malformed = True
+                else:
+                    completed = n
+        except (ValueError, AttributeError):
+            # Native text is not a synthetic completed-work JSON fixture record.
+            continue
+    if malformed:
+        reasons.append('malformed completed-work record')
+    if closure.get('reconciled') is not True:
+        # Identity failures remain refusal evidence, never an inferred helper.
+        reasons.append('owned process closure not fully reconciled')
+    if any(p.get('pid') != (process.pid if process else None)
+           for p in closure.get('processes', [])):
+        unexpected = True
+        reasons.append('unadmitted descendant retained in closure')
+    if process is None or process.returncode != 0:
+        reasons.append('authority exit=' + str(process.returncode if process else None))
+    if spec['mode'] == 'config-only' and not reasons:
+        try:
+            index = spec['argv'].index('--measurement-config-only')
+            check_config(load(spec['argv'][index + 1]), spec['protected_config'],
+                         spec['expected_effective_config'], spec['allowed_changes'])
+        except (ValueError, RuntimeError, OSError) as exc:
+            reasons.append('effective config refusal: ' + str(exc))
+    normal = not reasons and not unexpected and not deadline_hit
+    result = {'schema': 1, 'mode': spec['mode'], 'authority_pid': process.pid if process else None, 'returncode': process.returncode if process else None, 'normal_completion': normal, 'reasons': reasons or ['authority exited normally with fully reconciled owned closure'], 'deadline_hit': deadline_hit, 'unexpected_child': unexpected, 'forced_job_termination': unexpected or deadline_hit, 'closure': closure, 'resources': samples, 'completed_updates_lower_bound': completed, 'completed_updates_upper_bound': completed if normal and spec['mode'] == 'cpu-fixture' else None, 'completed_work_accounting': 'CPU fixture work only, not training updates' if spec['mode'] == 'cpu-fixture' else 'config-only: zero training updates', 'wall_s': time.monotonic() - started, 'outputs': [digest(p) for p in sorted(out.iterdir()) if p.is_file()]}
+    save_new(out / 'result.json', result)
+    return result
+
+
+
+
+def cpu_batch(out, observer):
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=False)
+    # Freeze all helper identities before the first authority. The batch is one-shot.
+    base = {'schema': 1, 'mode': 'cpu-fixture', 'observer': digest(observer), 'fixture': digest(Path(__file__).with_name('cpu_fixture.py')), 'executable': digest(sys.executable), 'cwd': str(out.resolve()), 'environment': {k: v for k, v in os.environ.items() if k in ('SystemRoot', 'WINDIR', 'PATH', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT')}, 'remaining_authorities': 3}
+    cases = []
+    for index, case in enumerate(('normal', 'deadline', 'unexpected-child')):
+        spec = {**base, 'argv': [str(Path(sys.executable).resolve()), str(Path(__file__).with_name('cpu_fixture.py').resolve()), case], 'deadline_s': 0.7 if case == 'deadline' else 15, 'consumption_receipt': str((out / (case + '.consumed.json')).resolve()), 'remaining_authorities': 3 - index}
+        spec['argv_sha256'], spec['environment_sha256'] = object_hash(spec['argv']), object_hash(spec['environment'])
+        cases.append(spec)
+    save_new(out / 'batch.frozen.json', {'schema': 1, 'cases': cases, 'parser': digest(Path(__file__).with_name('measurement.py')), 'runner': digest(__file__), 'maximum_authorities': 3, 'maximum_unexpected_children': 1, 'maximum_wall_s': 600})
+    frozen_packet = digest(out / 'batch.frozen.json')
+    cases = [{**spec, 'frozen_packet': frozen_packet} for spec in cases]
+    results = []
+    began = time.monotonic()
+    for spec in cases:
+        r = run_owned(spec, out / spec['argv'][-1])
+        # Exercise raw-result parsing without another authority or GPU call.
+        raw = load(out / spec['argv'][-1] / 'result.json')
+        if canonical(raw) != canonical(r):
+            raise ValueError('raw runner result did not round-trip')
+        case = spec['argv'][-1]
+        passed = r['normal_completion'] if case == 'normal' else (
+            r['deadline_hit'] and r['completed_updates_lower_bound'] == 1 and
+            r['completed_updates_upper_bound'] is None and
+            r['closure'].get('active_processes') == 0) if case == 'deadline' else (
+            r['unexpected_child'] and r['closure'].get('active_processes') == 0 and
+            len(r['closure'].get('processes', [])) == 2 and
+            all(p.get('image_identity') and p.get('command_line') and
+                p.get('creation_filetime') for p in r['closure']['processes']))
+        results.append({'case': case, 'passed': passed, 'result': str(out / case / 'result.json')})
+        if not passed:
+            save_new(out / 'batch.result.json', {'schema': 1, 'passed': False, 'cases': results, 'stopped': 'first failed prerequisite; no replay'})
+            return
+    def refusal(name, callback):
+        try:
+            callback()
+        except (ValueError, RuntimeError) as exc:
+            results.append({'case': name, 'passed': True, 'reason': str(exc), 'native_launched': False})
+        else:
+            results.append({'case': name, 'passed': False, 'reason': 'required refusal absent', 'native_launched': False})
+    protected = digest(out / 'batch.frozen.json')
+    config_receipt = {'schema': 1, 'kind': 'effective_config', 'gpu_initialized': False, 'dataset_loaded': False, 'config': {'resume': None, 'num_iterations': 1}}
+    refusal('effective-config-binding', lambda: check_config(config_receipt, protected, {'resume': None, 'num_iterations': 30000}, {}))
+    exhausted = {**cases[0], 'remaining_authorities': 0}
+    refusal('exhausted-budget', lambda: admission(exhausted))
+    refusal('malformed-incomplete-coverage', lambda: coverage({'total': {'recorded': 1}, 'entries': []}))
+    save_new(out / 'batch.result.json', {'schema': 1, 'passed': all(x['passed'] for x in results) and len(results) == 6 and time.monotonic() - began <= 600, 'cases': results, 'wall_s': time.monotonic() - began, 'fixture_authorities': 3, 'training_updates': 0, 'checkpoint_publications': 0, 'evaluations': 0, 'retries': 0, 'gpu_executable': False})
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest='command', required=True)
+    batch = sub.add_parser('cpu-batch')
+    batch.add_argument('output')
+    batch.add_argument('--observer', required=True)
+    run = sub.add_parser('run')
+    run.add_argument('spec')
+    run.add_argument('output')
+    args = p.parse_args()
+    if args.command == 'cpu-batch':
+        cpu_batch(args.output, args.observer)
+    else:
+        run_owned(load(args.spec), args.output)
+
+
+if __name__ == '__main__':
+    main()

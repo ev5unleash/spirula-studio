@@ -1,0 +1,28 @@
+$ErrorActionPreference='Stop'
+$base='<HOST_PATH>'
+$before=Get-Content -Raw "$base\d8-power-cap-task-before.json" | ConvertFrom-Json
+$t=Get-ScheduledTask -TaskName 'NVIDIA-BothGPUs-PowerLimit-130W' -TaskPath '\'
+if(@($t.Actions).Count -ne 1 -or $t.Actions[0].Arguments -cne $before.action_arguments){throw 'Task changed since backup; preserving it'}
+$encoded=[regex]::Match($t.Actions[0].Arguments,'(?i)-EncodedCommand\s+([A-Za-z0-9+/=]+)').Groups[1].Value
+$body=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
+if(([regex]::Matches($body,'130')).Count -ne 8){throw 'Unexpected original cap action'}
+$newBody=$body.Replace('130','100')
+$tokens=$null; $parseErrors=$null
+[System.Management.Automation.Language.Parser]::ParseInput($newBody,[ref]$tokens,[ref]$parseErrors) | Out-Null
+if($parseErrors.Count){throw 'Updated cap action has syntax errors'}
+$newEncoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($newBody))
+$t.Actions[0].Arguments=$t.Actions[0].Arguments.Replace($encoded,$newEncoded)
+$t.Description=$t.Description.Replace('130 W','100 W')
+$stoppedOldInstance=([string]$t.State -eq 'Running')
+if($stoppedOldInstance){Stop-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath}
+Set-ScheduledTask -InputObject $t | Out-Null
+$after=Get-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath
+if($after.Actions[0].Arguments -cne $t.Actions[0].Arguments){throw 'Updated action did not persist'}
+[xml]$oldXml=$before.xml
+[xml]$newXml=Export-ScheduledTask -TaskName $after.TaskName -TaskPath $after.TaskPath
+$unchanged=@{}
+foreach($section in @('Principals','Settings','Triggers')){
+ $unchanged[$section]=($oldXml.Task.$section.OuterXml -ceq $newXml.Task.$section.OuterXml)
+ if(-not $unchanged[$section]){throw "Unrelated task section changed: $section"}
+}
+[ordered]@{task_name=$after.TaskName;stable_task_identifier_preserved=$true;description=$after.Description;old_instance_stopped=$stoppedOldInstance;unchanged_sections=$unchanged;old_action=$body;new_action=$newBody;xml=$newXml.OuterXml;state=[string]$after.State} | ConvertTo-Json -Depth 8

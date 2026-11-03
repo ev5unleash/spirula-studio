@@ -1,0 +1,49 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+def create(name, value):
+    with (here / name).open('x', encoding='utf-8') as f:
+        json.dump(value, f, indent=2)
+event = {'event':'substantive_repair', 'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+         'ordinal':6, 'preparation_repairs_used':6, 'substantive_repairs_used':6,
+         'failed_label':'w2-integrated-world-build',
+         'failure':'MSVC C2039: g1 W2 mean observers call numel() on DeviceVector<float3>, at source lines8673/8737.',
+         'repair':'Use size()*sizeof(float3) for both proof byte extents; no engine/transport/math/config/case/gate change.',
+         'native_gpu_tests_started':False, 'full_training_updates':0,
+         'archive':'before-substantive6', 'authorization':'autonomous-goal-authorization.json'}
+create('substantive6-authorization.json', event)
+new_route = here / 'substantive6-w2-world-route-manifest.json'
+for old_name in ['w2-world-route-manifest.json','w3-world-consumer-manifest.json']:
+    old_path = here / old_name
+    m = json.loads(old_path.read_text())
+    m.update(parent_manifest_sha256=digest(old_path),
+             supersedes_unlaunched_manifest=old_name,
+             substantive_repairs_used=6, preparation_repairs_used=6,
+             repair=event)
+    for row in m['sequence']:
+        old_label = row['label']
+        row['label'] = 'substantive6-' + old_label
+        if '--output' in row['arguments']:
+            i = row['arguments'].index('--output') + 1
+            row['arguments'][i] = str(Path(row['arguments'][i]).parent / row['label']).replace('\\','/')
+    if old_name.startswith('w3-'):
+        m['prerequisite_manifest_sha256'] = digest(new_route)
+        m['prerequisite'] = 'All substantive6 W2 arm/fixture/source route rows passed; W3 remains gated.'
+    create('substantive6-' + old_name, m)
+for old_name, label, state in [('w2-integrated-world-build-spec.json','substantive6-world-build','W2-W3-substantive6'),
+                               ('w2-world-route-resources-spec.json','substantive6-world-resources','W2-substantive6-resource-admission')]:
+    spec = json.loads((here / old_name).read_text())
+    spec.update(label=label, state=state, substantive_repairs_used=6, preparation_repairs_used=6)
+    if 'implementation' in spec:
+        spec.update(archive='before-substantive6', repair_authorization='substantive6-authorization.json')
+        spec['implementation'] += ' Repair6: two typed mean observer byte extents only.'
+    create(label+'-spec.json', spec)
+with (here.parent/'attempt-ledger.jsonl').open('a',encoding='utf-8') as f:
+    f.write(json.dumps(event)+'\n')
+print(json.dumps({'repair':event,'route_manifest_sha256':digest(new_route),
+                  'consumer_manifest_sha256':digest(here/'substantive6-w3-world-consumer-manifest.json')},indent=2))

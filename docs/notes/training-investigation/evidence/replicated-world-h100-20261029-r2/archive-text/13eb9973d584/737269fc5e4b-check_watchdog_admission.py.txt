@@ -1,0 +1,61 @@
+"""Parent-invoked, read-only filesystem readiness; no native/GPU commands."""
+import datetime
+import json
+import os
+from pathlib import Path
+import sys
+
+BASE = Path(__file__).resolve().parent
+HISTORY = Path('<HOST_PATH>')
+sys.path.insert(0, str(HISTORY / 'compatibility'))
+from watchdog_capture26 import WatchdogCapture
+
+
+class ObservedWatchdog(WatchdogCapture):
+    def stop(self):
+        if self._process is not None:
+            self._report['owned_worker_pid'] = self._process.pid
+        return super().stop()
+
+
+def main():
+    target = BASE / 'h0-watchdog-admission.json'
+    stem = 'h100-r2-h0-watchdog-admission'
+    if target.exists() or (BASE / (stem + '-watchdog-capture')).exists():
+        raise SystemExit('Fresh watchdog admission label already consumed; no retry')
+    if (BASE / 'manifest.prepared.json').exists() or (BASE / 'close.json').exists():
+        raise SystemExit('Probe must precede prepare and campaign admission')
+    watcher = ObservedWatchdog(BASE, stem)
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    ready = False
+    try:
+        watcher.start()
+        ready = watcher._report.get('status') == 'watching' and bool(watcher._report.get('startup', {}).get('ready'))
+    finally:
+        report = watcher.stop()
+    clean = (report.get('cleanup_complete') is True and report.get('worker_exitcode') == 0
+             and report.get('status') == 'stopped' and not report.get('failures')
+             and report.get('forced_worker_termination') is False
+             and report.get('byte_accounting_complete') is True)
+    result = {'utc': started, 'wrapper_pid': os.getpid(), 'state': 'H0',
+              'action': 'h100-r2-watchdog-admission', 'startup_ready': ready,
+              'clean_shutdown': clean, 'ready': bool(ready and clean), 'watchdog': report,
+              'native_invocations': 0, 'full_updates': 0, 'checkpoints': 0,
+              'native_cpu_config_proofs': 0, 'references': 0,
+              'no_gpu_commands': True, 'policy_or_permissions_changed': False,
+              'preparation_repairs_used': 23, 'substantive_repairs_used': 18,
+              'budgets_reset': False}
+    with target.open('x', encoding='utf-8') as stream:
+        json.dump(result, stream, indent=2, allow_nan=False)
+        stream.write('\n')
+    for ledger in (BASE / 'attempt-ledger.jsonl', HISTORY / 'attempt-ledger.jsonl'):
+        with ledger.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(result, allow_nan=False) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+    print(json.dumps(result, indent=2))
+    raise SystemExit(0 if result['ready'] else 2)
+
+
+if __name__ == '__main__':
+    main()

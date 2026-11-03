@@ -1,0 +1,104 @@
+"""Rehash inherited source bindings and bind the explicit authoritative-exit amendment."""
+import copy
+import hashlib
+import json
+from pathlib import Path
+import zipfile
+
+BASE = Path(__file__).resolve().parent
+PRIOR = BASE.with_name('replicated-world-h100-20261029-r4')
+
+def identity(path):
+    p = Path(path)
+    h = hashlib.sha256()
+    with p.open('rb') as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b''):
+            h.update(block)
+    return {'bytes': p.stat().st_size, 'sha256': h.hexdigest()}
+
+def main():
+    if (BASE / 'manifest.prepared.json').exists() or (BASE / 'binding.candidate.json').exists():
+        raise RuntimeError('Preparation already consumed; no overwrite')
+    prior = json.loads((PRIOR / 'binding.candidate.json').read_text())
+    auth = json.loads((BASE / 'authorization.json').read_text())
+    plan = Path(auth['plan_path'])
+    assert identity(plan) == auth['plan_identity']
+    archived_helper = str(PRIOR / 'check_watchdog_admission.py')
+    old_ready = str(PRIOR / 'h0-watchdog-admission.json')
+    archive = PRIOR / 'r4-exercised-source-provenance.zip'
+    with zipfile.ZipFile(archive) as z:
+        raw = z.read('r4/check_watchdog_admission.py')
+    assert {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()} == prior['identities'][archived_helper]
+    current, deltas = {}, []
+    verified = 0
+    for path, expected in prior['identities'].items():
+        if path == archived_helper:
+            continue
+        actual = identity(path)
+        if actual != expected:
+            assert Path(path) == plan, ('Unexplained inherited identity drift', path, expected, actual)
+            deltas.append({'path': path, 'old': expected, 'new': actual,
+                'authority': 'Owner-approved r4 closure and r5 authoritative-exit plan amendment'})
+        current[path] = actual
+        verified += 1
+    assert len(deltas) == 1
+    current.pop(old_ready)
+    readiness = json.loads((BASE / 'h0-watchdog-admission.json').read_text())
+    assert readiness['ready'] and readiness['clean_shutdown'] and readiness['no_gpu_commands']
+    for path in (BASE / 'check_watchdog_admission.py', BASE / 'h0-watchdog-admission.json'):
+        current[str(path)] = identity(path)
+    provenance = BASE / 'provenance.json'
+    assert identity(provenance) == prior['retained_provenance_identity']
+    supplemental = BASE / 'supplemental_admission.json'
+    receipt = json.loads(supplemental.read_text())
+    assert receipt['accepted'] is True and receipt['raw_consumed'] == receipt['effective_consumed']
+    assert receipt['classification_delta'] == {}
+    binding = copy.deepcopy(prior)
+    binding.update({'identities': current, 'retained_provenance_path': str(provenance),
+        'retained_provenance_identity': identity(provenance),
+        'authorization_path': str(BASE / 'authorization.json'),
+        'authorization_identity': identity(BASE / 'authorization.json'),
+        'supplemental_admission_path': str(supplemental),
+        'supplemental_admission_identity': identity(supplemental),
+        'process_closure_policy': auth['process_closure_policy'],
+        'documented_identity_deltas': deltas,
+        'watchdog_readiness_evidence': {
+            'receipt_path': str(BASE / 'h0-watchdog-admission.json'),
+            'receipt_identity': identity(BASE / 'h0-watchdog-admission.json'),
+            'helper_path': str(BASE / 'check_watchdog_admission.py'),
+            'helper_identity': identity(BASE / 'check_watchdog_admission.py'),
+            'scope': 'Fresh r5 filesystem watchdog readiness only; no GPU proof'}})
+    close = PRIOR / 'close.json'
+    binding['continuation'] = {
+        'attempt': 'h100-r5', 'user_authorization': auth['owner_selection'],
+        'post_run_acceptance_amendment': True,
+        'reason': 'Separate supplemental r4 authoritative-exit decision, then only invalid_extent and conditional unchanged H2/H3; no replay or retry.',
+        'prior_close': str(close), 'prior_manifest': str(PRIOR / 'manifest.frozen.json'),
+        'prior_receipt_identities': {str(p): identity(p) for p in (
+            close, PRIOR / 'manifest.frozen.json', PRIOR / 'manifest.seal.json',
+            PRIOR / 'parent-continuation-close.json', PRIOR / 'attempt-ledger.jsonl',
+            PRIOR / 'h100_driver.py', PRIOR / 'owned_job.py', archive)},
+        'prior_expected_accounting': receipt['raw_consumed'],
+        'effective_prior_accounting': receipt['effective_consumed'],
+        'supplemental_classification_delta': {},
+        'total_caps_not_reset': {'completed_updates': 329, 'checkpoints': 10, 'cpu_proofs': 13, 'references': 2},
+        'remaining_caps': {'completed_updates': 320, 'checkpoints': 10, 'cpu_proofs': 12, 'references': 0},
+        'historical_counters': {'preparation': 23, 'substantive': 18},
+        'historical_excess_identity': 'UNKNOWN',
+        'new_output_root': '<HOST_PATH>',
+        'source_build_input_toolchain_identities': 'All inherited identities rehashed; only known plan amendment and archived readiness-helper relocation/relabeling.',
+        'resource_evidence': 'Requirements inherited, resources/power freshly checked at prepare and each arm.',
+        'private_validator_corrections': prior['continuation']['private_validator_corrections'],
+        'retained_provenance_path': str(provenance), 'authorization_path': str(BASE / 'authorization.json'),
+        'supplemental_admission_path': str(supplemental), 'documented_identity_deltas': deltas,
+        'process_closure_policy': auth['process_closure_policy']}
+    binding['invalidated_dependencies'] += ['r4 failure remains immutable; independently owner-approved authoritative-exit supplement permits retained finite evidence reuse']
+    with (BASE / 'binding.candidate.json').open('x', encoding='utf-8') as stream:
+        json.dump(binding, stream, indent=2, allow_nan=False)
+        stream.write('\n')
+    print(json.dumps({'verified_inherited_identities': verified, 'documented_deltas': deltas,
+        'archived_helper_original_verified': True, 'binding': identity(BASE / 'binding.candidate.json'),
+        'provenance': identity(provenance)}, indent=2))
+
+if __name__ == '__main__':
+    main()

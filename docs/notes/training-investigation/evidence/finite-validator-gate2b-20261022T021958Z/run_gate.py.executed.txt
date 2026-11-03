@@ -1,0 +1,80 @@
+from pathlib import Path
+import subprocess,sys,os,json,hashlib,shutil,time,datetime
+ROOT=Path(__file__).parent
+WORK=Path('<HOST_PATH>')
+SOURCE=Path('<HOST_PATH>')
+AUTH='uuid:6fd345f7412111720f865c1655e51660';WORKER='uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9'
+FILES=['src/app/ImageStripExecutor.cpp','src/app/ImageStripExecutor.h','src/backend/tests/engine/g1_native_proof.cpp']
+def digest(path):
+    h=hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for b in iter(lambda:f.read(8*1024*1024),b''):h.update(b)
+    return h.hexdigest()
+def save(name,obj):(ROOT/name).write_text(json.dumps(obj,indent=2),encoding='utf-8')
+def query(args):
+    p=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=45)
+    return {'command':args,'exit_code':p.returncode,'stdout':p.stdout,'stderr':p.stderr}
+def telemetry():
+    return {'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'gpu':query(['nvidia-smi','--query-gpu=name,uuid,driver_version,memory.used,utilization.gpu,clocks.current.sm,clocks.current.memory,power.draw,temperature.gpu','--format=csv,noheader,nounits']),'apps':query(['nvidia-smi','--query-compute-apps=gpu_uuid,pid,process_name','--format=csv,noheader']),'trainers':query(['powershell.exe','-NoProfile','-Command',"@(Get-Process spirula,g1_native_proof -ErrorAction SilentlyContinue | Select-Object Id,ProcessName) | ConvertTo-Json -Compress"])}
+def invoke(label,args,env,timeout):
+    assert not (ROOT/(label+'.log')).exists(),'No retries/overwrites'
+    save(label+'-launch.json',{'command':args,'cwd':str(WORK),'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'overrides':{k:v for k,v in env.items() if k.upper().startswith(('SS_','SSPLAT_','VK_'))},'timeout_s':timeout})
+    with (ROOT/(label+'.log')).open('wb') as log:
+        p=subprocess.Popen(args,cwd=WORK,env=env,stdout=log,stderr=subprocess.STDOUT)
+        try:code=p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            subprocess.run(['taskkill','/PID',str(p.pid),'/T','/F'],capture_output=True);code=-999
+    (ROOT/(label+'-exit.txt')).write_text(str(code),encoding='utf-8')
+    print(json.dumps({'action':label,'exit_code':code,'log':str(ROOT/(label+'.log'))}),flush=True)
+    return code
+def passed(label):assert (ROOT/(label+'-exit.txt')).read_text().strip()=='0',label
+ACTION=sys.argv[1]
+ENV={k:v for k,v in os.environ.items() if not k.upper().startswith(('SS_','SSPLAT_','CUDA'))}
+ENV['VULKAN_SDK']='<HOST_PATH>'
+if ACTION in ['build-baseline','build-candidate']:
+    if ACTION=='build-candidate':passed('build-baseline')
+    rc=invoke(ACTION,['cmd.exe','/d','/c',str(ROOT/'build.cmd')],ENV,1200)
+    if rc==0:
+        out=ROOT/('matched-baseline' if ACTION=='build-baseline' else 'candidate');out.mkdir()
+        for name in ['g1_native_proof.exe','spirula.exe','vk_runtime_smoke.exe','CMakeCache.txt']:shutil.copy2(WORK/'build_vulkan'/name,out/name)
+        for name in FILES:shutil.copy2(WORK/name,out/Path(name).name)
+        save(ACTION+'-identity.json',{'sources':{name:digest(WORK/name) for name in FILES},'binaries':{name:digest(out/name) for name in ['g1_native_proof.exe','spirula.exe','vk_runtime_smoke.exe']}})
+    sys.exit(rc)
+passed('build-candidate')
+identity=json.loads((ROOT/'build-candidate-identity.json').read_text())
+for name,sha in identity['sources'].items():assert digest(WORK/name)==sha,'Intervening source change'
+VARIANT='matched-baseline' if ACTION in ['cpu-baseline','native32','current-strip32'] else 'candidate'
+exe=ROOT/VARIANT/'g1_native_proof.exe'
+build_identity=json.loads((ROOT/('build-baseline-identity.json' if VARIANT=='matched-baseline' else 'build-candidate-identity.json')).read_text())
+assert digest(exe)==build_identity['binaries']['g1_native_proof.exe']
+if ACTION in ['cpu-baseline','cpu-candidate']:
+    if ACTION=='cpu-candidate':passed('cpu-baseline')
+    ENV['VK_DRIVER_FILES']=str(ROOT/'no-driver.json');ENV['VK_ICD_FILENAMES']=ENV['VK_DRIVER_FILES']
+    sys.exit(invoke(ACTION,[str(exe),'image-strip-finite-check'],ENV,30))
+assert ACTION in ['finite-A','finite-B','source-proof','native32','current-strip32','candidate-strip32']
+prereq={'finite-A':'cpu-candidate','finite-B':'finite-A','source-proof':'finite-B','native32':'source-proof','current-strip32':'native32','candidate-strip32':'current-strip32'}
+passed(prereq[ACTION])
+assert shutil.disk_usage('<HOST_PATH>').free-12*1024**3>=10*1024**3
+prior=json.loads(Path('<HOST_PATH>').read_text())
+assert digest(SOURCE/'state.tar')==prior['source_state_sha256'] and digest(SOURCE/'config.json')==prior['source_config_file_sha256']
+print('Applying declared15second idle gap.',flush=True);time.sleep(15)
+samples=[telemetry()];time.sleep(1);samples.append(telemetry());save(ACTION+'-before.json',samples)
+for sample in samples:
+    assert sample['trainers']['stdout'].strip() in ['','[]','null'],'Competing trainer'
+    assert sample['gpu']['exit_code']==0
+    rows=[r.split(', ') for r in sample['gpu']['stdout'].strip().splitlines()]
+    assert len(rows)==2 and all(r[2]=='617.14' for r in rows)
+    assert {r[1].replace('GPU-','').replace('-','') for r in rows}=={AUTH[5:],WORKER[5:]}
+for i in range(2):assert not all(float(s['gpu']['stdout'].strip().splitlines()[i].split(', ')[4])>10 for s in samples),'Sustained competing GPU activity'
+ENV['SS_PPISP_REDUCTION']='staged'
+if ACTION.startswith('finite-'):
+    ENV['SS_VK_DEVICE']=AUTH if ACTION=='finite-A' else WORKER
+    args=[str(ROOT/'candidate/vk_runtime_smoke.exe'),'--strip-finite']
+elif ACTION=='source-proof':args=[str(exe),'image-strip-source-proof','--resume',str(SOURCE),'--device',AUTH,'--worker-device',WORKER,'--output',str(ROOT/'source-proof'),'--input-index','847']
+else:
+    assert not (ROOT/ACTION).exists()
+    args=[str(exe),'image-strip-source-run','--resume',str(SOURCE),'--device',AUTH,'--output',str(ROOT/ACTION),'--updates','32','--input-index','847','--completion-blocks']
+    if ACTION!='native32':args+=['--worker-device',WORKER]
+rc=invoke(ACTION,args,ENV,300)
+save(ACTION+'-after.json',telemetry())
+sys.exit(rc)

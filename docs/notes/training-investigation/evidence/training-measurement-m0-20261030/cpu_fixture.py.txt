@@ -1,0 +1,21 @@
+"""CPU-only bounded authorities for the single approved six-case M0 batch."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+case = sys.argv[1]
+if case == 'child':
+    time.sleep(2)
+elif case in ('normal', 'deadline', 'unexpected-child'):
+    child = None
+    if case == 'unexpected-child':
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'child'])
+    print(json.dumps({'kind': 'completed_work', 'completed_updates': 1}), flush=True)
+    time.sleep(10 if case == 'deadline' else 1.5)
+    if child:
+        child.wait()
+    print(json.dumps({'kind': 'completed_work', 'completed_updates': 2}), flush=True)
+else:
+    raise SystemExit('unknown CPU fixture case')

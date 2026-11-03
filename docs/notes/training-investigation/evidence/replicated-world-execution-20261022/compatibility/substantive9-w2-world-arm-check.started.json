@@ -1,0 +1,1 @@
+{"utc":"2026-10-23T18:23:56.189748+00:00","state":"W2-arm","action":"invocation_start","label":"substantive9-w2-world-arm-check","spec":"<HOST_PATH>","spec_sha256":"b395ffc750f94f8173b8167de7a061b82a5567d9e3f8adad61aeba3ba6489fca","command":["<HOST_PATH>","source-run-arm-check"],"environment":{},"preparation_repairs_used":6,"substantive_repairs_used":9,"budgets_reset":false}

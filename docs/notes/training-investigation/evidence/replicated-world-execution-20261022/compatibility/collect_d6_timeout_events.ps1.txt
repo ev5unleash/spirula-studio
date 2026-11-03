@@ -1,0 +1,10 @@
+$ErrorActionPreference = 'Stop'
+$start = [DateTimeOffset]::Parse('2026-10-24T14:52:30Z').LocalDateTime
+$end = [DateTimeOffset]::Parse('2026-10-24T14:54:30Z').LocalDateTime
+$events = @(Get-WinEvent -FilterHashtable @{LogName=@('System','Application');StartTime=$start;EndTime=$end} -ErrorAction SilentlyContinue | Where-Object {$_.ProviderName -match 'nvlddmkm|Display|WHEA|Windows Error Reporting|Application Error'})
+[ordered]@{
+    utc = [DateTimeOffset]::UtcNow.ToString('o')
+    read_only = $true
+    interval_utc = @('2026-10-24T14:52:30Z','2026-10-24T14:54:30Z')
+    events = @($events | Select-Object TimeCreated,ProviderName,Id,RecordId,Message,@{Name='xml';Expression={$_.ToXml()}})
+} | ConvertTo-Json -Depth 5

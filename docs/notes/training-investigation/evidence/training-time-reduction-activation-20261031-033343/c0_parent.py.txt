@@ -1,0 +1,106 @@
+"""Imported by the actual activation Eval only. No standalone launch route.
+UNEXERCISED: source delivery is not CPU fixture passage or A0 admission.
+"""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+
+
+def run(manifest_path):
+    if not sys.dont_write_bytecode:
+        raise RuntimeError('set sys.dont_write_bytecode before importing this source')
+    source = ROOT / 'c0_supervisor.py'
+    spec = importlib.util.spec_from_file_location('c0_parent_supervisor_api', source)
+    S = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(S)
+    S.validate(manifest_path)
+    M = S.M
+    if S.ident(os.getpid()) != M['caller'] or S.console() != M['console']:
+        raise RuntimeError('not actual frozen activation Eval')
+    if S.bind(__file__) != M['files'][4]:
+        raise RuntimeError('parent launcher source identity drift')
+    # Create-only consumption: no rerun, no refund, no retry after any failure.
+    S.put(ROOT / 'c0-batch-consumed.json', {
+        'manifest_sha256': S.digest(manifest_path), 'fixture_batches_consumed': 1,
+        'implementation_count': 2, 'retry_authorized': False,
+        'started_ns': time.monotonic_ns(), 'caller': M['caller']})
+    argv = M['argv']
+    ticket = {
+        'role': 'supervisor', 'argv': argv, 'command': subprocess.list2cmdline(argv),
+        'flags': 4, 'parent': S.ident(os.getpid()), 'manifest_sha256': S.digest(manifest_path),
+        'interpreter': M['files'][3],
+        'env_sha256': S.hashlib.sha256(S.encoded(M['environment'])).hexdigest()}
+    S.put(S.artifact('batch', 'supervisor-frozen'), ticket)
+    began = time.monotonic()
+    job = S.H.OwnedJob()
+    proc = None
+    result = {'status': 'STOPPED_NO_RETRY', 'admitted': False}
+    try:
+        # Independent live identity check immediately before the actual launch.
+        S.validate(manifest_path)
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, creationflags=4,
+                                env=M['environment'], close_fds=True)
+        S.publish_identity('batch', 'supervisor', proc, ticket)
+        job.attach_resume(proc)
+        result['exit_code'] = proc.wait(timeout=max(0.01, 90 - (time.monotonic() - began)))
+    except BaseException as exc:
+        result['error'] = type(exc).__name__ + ':' + str(exc)
+    finally:
+        if proc is not None and job.proc is None:
+            # Only an unassigned retained suspended supervisor, never ambient PID.
+            proc.kill()
+            proc.wait(timeout=2)
+        result['owned_job'] = job.finish()
+        if proc is not None:
+            try:
+                result['retained_exit'] = proc.wait(timeout=1)
+            except BaseException as exc:
+                result['wait_error'] = type(exc).__name__
+    evidence = result['owned_job']
+    known = {}
+    supervisor_identity = S.load(S.artifact('batch', 'supervisor-identity'))['identity'] if proc is not None and S.artifact('batch', 'supervisor-identity').exists() else None
+    if supervisor_identity:
+        known[supervisor_identity['pid']] = ('batch', 'supervisor')
+    for case in S.CASES:
+        for role in ('observer', 'worker', 'leaf'):
+            path = S.artifact(case, role + '-identity')
+            if path.exists():
+                row = S.load(path)['identity']
+                if row['pid'] in known:
+                    # PID reuse is not silently merged into a second role.
+                    raise RuntimeError('duplicate role PID in batch')
+                known[row['pid']] = (case, role)
+    unknown = []
+    for row in evidence['processes']:
+        try:
+            case, role = known[row['pid']]
+            if role == 'supervisor':
+                admitted = S.load(S.artifact('batch', 'supervisor-identity'))
+                if (any(row.get(k) != v for k, v in supervisor_identity.items())
+                        or admitted['ticket'] != S.bind(S.artifact('batch', 'supervisor-frozen'))
+                        or ticket['parent'] != M['caller'] or not row['member']
+                        or not row['image_identity'] or row['image_identity']['sha256'] != M['files'][3]['sha256']):
+                    raise RuntimeError('supervisor creation/parent identity mismatch')
+            else:
+                S.check_member(row, case, role)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            unknown.append(row['pid'])
+    missing = sorted(set(known) - {row['pid'] for row in evidence['processes']})
+    result['missing_members'] = missing
+    result['unknown_members'] = unknown
+    elapsed = time.monotonic() - began
+    if (not result.get('error') and result.get('exit_code') == 0 and not unknown and not missing
+            and evidence['reconciled'] and not evidence['observer_errors']
+            and not evidence['required_owned_cleanup'] and evidence['active_processes'] == 0
+            and elapsed <= 120 and S.size() <= S.LIMITS['bytes'] - 65536):
+        result['status'] = 'CPU_FIXTURES_CLOSED_NOT_ADMISSION'
+    result['elapsed_s'] = elapsed
+    result['boundary'] = 'bounded retrospective outer reconciliation; no whole-batch or recursive self-monitoring claim'
+    S.put(S.artifact('batch', 'parent-seal'), result, seal=True)
+    return result

@@ -1,0 +1,66 @@
+import argparse
+import datetime
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+p = argparse.ArgumentParser()
+p.add_argument('name')
+p.add_argument('model', choices=['openai-codex/gpt-6-astra', 'anthropic/claude-opus-5-5'])
+p.add_argument('packet')
+a = p.parse_args()
+root = pathlib.Path(__file__).parent
+packet = pathlib.Path(a.packet).resolve()
+sha = lambda data: hashlib.sha256(data).hexdigest()
+argv = [r'<HOST_PATH>', '--print', '--mode=json',
+        '--model=' + a.model, '--thinking=max', '--no-tools', '--no-lsp',
+        '--no-session', '--no-title', '--no-extensions', '--no-skills',
+        '--no-rules', '--no-context-files', '--no-prewalk', '--max-time=' + ('15m' if a.name.endswith('-retry') else '8m'),
+        '--max-cost=8', '--system-prompt=Read-only launch-boundary decision adviser. No tools or execution. Advice is not authority. Use supplied facts and cited API semantics; identify hypotheses and missing proofs. Return at most 1800 words, one disposition, and blocking objections. No separate master plan.',
+        '@' + str(packet)]
+inv = {'argv': argv, 'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+       'packet_sha256': sha(packet.read_bytes()), 'purpose': a.name}
+(root / (a.name + '-invocation.json')).write_text(json.dumps(inv, indent=2), encoding='utf-8')
+raw = root / (a.name + '-raw.jsonl')
+err = root / (a.name + '-stderr.txt')
+timed_out = False
+with raw.open('wb') as out, err.open('wb') as stderr:
+    try:
+        result = subprocess.run(argv, stdout=out, stderr=stderr, timeout=960 if a.name.endswith('-retry') else 540, check=False)
+        code = result.returncode
+    except subprocess.TimeoutExpired:
+        code = None
+        timed_out = True
+messages = []
+tool_events = []
+parse_errors = 0
+for line in raw.read_text(encoding='utf-8').splitlines():
+    try:
+        event = json.loads(line)
+    except ValueError:
+        parse_errors += 1
+        continue
+    if event.get('type', '').startswith('tool_'):
+        tool_events.append(event.get('type'))
+    message = event.get('message', {})
+    if event.get('type') == 'message_end' and message.get('role') == 'assistant':
+        messages.append(message)
+        tool_events.extend(item.get('type') for item in message.get('content', []) if item.get('type') == 'toolCall')
+last = messages[-1] if messages else {}
+provider, model = a.model.split('/', 1)
+text = '\n\n'.join(item.get('text', '') for m in messages for item in m.get('content', []) if item.get('type') == 'text')
+verified = code == 0 and not timed_out and not parse_errors and not tool_events and last.get('provider') == provider and last.get('model') == model and last.get('stopReason') == 'stop' and bool(text.strip())
+record = {'verified': verified, 'provider': last.get('provider'), 'model': last.get('model'),
+          'requested_thinking': 'max', 'request_controls': last.get('requestControls'),
+          'effort_limit': 'Requested max; only returned controls independently establish effective effort.',
+          'stop_reason': last.get('stopReason'), 'exit_code': code, 'timed_out': timed_out,
+          'parse_errors': parse_errors, 'tool_events': tool_events,
+          'packet_sha256': inv['packet_sha256'], 'raw_sha256': sha(raw.read_bytes()),
+          'text_sha256': sha(text.encode('utf-8')), 'raw_bytes': raw.stat().st_size,
+          'finished_utc': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+(root / (a.name + '-response.md')).write_text(text, encoding='utf-8')
+(root / (a.name + '-verification.json')).write_text(json.dumps(record, indent=2), encoding='utf-8')
+print(json.dumps(record, indent=2))
+sys.exit(0 if verified else 1)

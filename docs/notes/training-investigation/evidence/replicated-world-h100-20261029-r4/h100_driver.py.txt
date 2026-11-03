@@ -1,0 +1,1209 @@
+"""Private finite H100 package. Import does no I/O and launches nothing.
+Parent alone invokes explicit actions. No policy setters, retries, or fallback.
+"""
+from __future__ import annotations
+import argparse
+import csv
+import ctypes
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from owned_job import OwnedJob, capture_helper_binding, admit_members
+
+BASE = Path(__file__).resolve().parent
+WORK = Path('<HOST_PATH>')
+REUSE = Path('<HOST_PATH>')
+OUT = Path('<HOST_PATH>')
+SOURCE = '<HOST_PATH>'
+DEV = {'A': 'uuid:6fd345f7412111720f865c1655e51660', 'B': 'uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9'}
+GPU = {'A': 'GPU-<IDENTITY>', 'B': 'GPU-<IDENTITY>'}
+ENV = {'SS_PPISP_REDUCTION': 'staged', 'SS_BILAGRID_BWD': 'auto'}
+CAPS = {'completed_updates': 329, 'checkpoints': 10, 'cpu_proofs': 13, 'references': 2}
+FIELDS = ['timestamp', 'uuid', 'power.limit', 'enforced.power.limit', 'power.draw', 'clocks.current.sm', 'clocks.current.memory', 'utilization.gpu', 'utilization.memory', 'temperature.gpu', 'memory.total', 'memory.used', 'clocks_event_reasons.active']
+HISTORY = REUSE.parent / 'attempt-ledger.jsonl'
+OBSERVER = BASE / 'owned_job.py'
+PRIOR_CLOSURE = Path('<HOST_PATH>')
+PRIOR_CLOSURE_IDENTITY = {'bytes': 8294, 'sha256': '1f930eb441734b7ccba8ca60f34168307a9a61173e8e7da0d89a1988f1d00889'}
+PRIOR_RAW_CONSUMED = {'completed_updates': 3, 'checkpoints': 0, 'cpu_proofs': 1, 'references': 2, 'native_processes': 4, 'worker_children': 2, 'os_helper_children': 0, 'other_native_children': 1, 'unknown_processes': 1, 'reference_attempts': 2, 'references_completion_unknown': 0}
+PRIOR_CONSUMED = {**PRIOR_RAW_CONSUMED, 'unknown_processes': 0, 'os_helper_children': 1}
+SUPPLEMENTAL = BASE / 'supplemental_admission.json'
+PROCESS_COUNTS = ('native_processes', 'worker_children', 'os_helper_children',
+                  'other_native_children', 'unknown_processes', 'reference_attempts',
+                  'references_completion_unknown')
+AUTHORIZATION = BASE / 'authorization.json'
+PROVENANCE = BASE / 'provenance.json'
+AUTHORIZATION_IDENTITY = {'bytes': 1611, 'sha256': 'e2699c07c6df4381f25650f3264b0c863388aca9202cbc9325bab10d157c93fd'}
+AUTHORIZATION_SCOPE = 'supplemental_r3_admission_then_finite_h1_conditional_h2_h3'
+EXECUTION_POLICY = {
+    'authority': 'h100_r4_authorization_v1',
+    'native_launch_authorized': True,
+    'execution_schedule': '5H1_GPU_4H2_GPU_6H3_GPU_12CPU',
+    'H1_route_admission': 'HASH_BOUND_SUPPLEMENTAL_R3_AND_FIVE_FRESH_FINITE_CASES_REQUIRED',
+    'r2_native_accepted_is_H1_admission': False,
+    'source_config_and_native_map_provenance': 'HASH_BOUND_HISTORICAL_ONLY',
+    'consumed_rows_omitted_are_successes': False,
+    'no_retries': True,
+}
+
+
+def authorization(manifest=None):
+    require(identity(AUTHORIZATION) == AUTHORIZATION_IDENTITY, 'Missing/wrong authorization identity')
+    a = load(AUTHORIZATION)
+    require(a.get('schema') == 'h100_r4_authorization_v1' and a.get('scope') == AUTHORIZATION_SCOPE,
+            'Unknown authorization schema/scope')
+    require(a.get('allow_native_launch') is True and a.get('no_retries') is True and
+            a.get('caps') == {'updates': 329, 'checkpoints': 10, 'cpu_config_proofs': 13, 'references': 2} and
+            a.get('caps_unchanged') is True and a.get('prior_closure_identity') == PRIOR_CLOSURE_IDENTITY,
+            'Authorization caps/prior closure/launch authority changed')
+    require(Path(a['retained_provenance_path']) == PROVENANCE, 'Wrong retained provenance path')
+    require(Path(a['supplemental_admission_path']) == SUPPLEMENTAL and
+            a.get('post_run_acceptance_amendment') is True and
+            a.get('preserve_failed_original_receipts') is True and
+            a.get('no_numerical_route_map_h1_cpu_replay') is True, 'Missing supplemental-only authority')
+    require(a.get('consumed_before_r4') == {'updates': 3, 'checkpoints': 0, 'cpu_config_proofs': 1, 'references': 2} and
+            a.get('remaining') == {'updates': 326, 'checkpoints': 10, 'cpu_config_proofs': 12, 'references': 0}, 'Authorization accounting drift')
+    require(identity(a['plan_path']) == a['plan_identity'], 'Approved plan identity changed')
+    if manifest is not None:
+        require(manifest['authorization_identity'] == AUTHORIZATION_IDENTITY, 'Manifest authorization drift')
+        require(manifest['authorization_path'] == str(AUTHORIZATION), 'Manifest authorization path drift')
+    return a
+
+
+def verify_provenance(manifest=None):
+    p = load(PROVENANCE)
+    require(p.get('schema') == 'historical_h1_provenance_v1', 'Unknown retained provenance schema')
+    required = ('cpu_proof_path', 'cpu_result_path', 'map_spec_path', 'map_result_path',
+                'map_metadata_path', 'map_binary_path', 'source_binding_path')
+    for key in required:
+        require(p[key] in p['files'], 'Unbound retained provenance: ' + key)
+    for path, expected in p['files'].items():
+        require(Path(path).is_absolute() and identity(path) == expected, 'Historical provenance drift: ' + path)
+    require(identity(p['native_binary']) == p['native_binary_identity'], 'Retained native binary drift')
+    cpu, cpu_result = load(p['cpu_proof_path']), load(p['cpu_result_path'])
+    require(p.get('historical_only') is True and p.get('historical_route_gate_admitted') is False and
+            p.get('historical_excess_identity') == 'UNKNOWN', 'Historical route must not be retrospectively admitted')
+    for subset in ('protected_identities', 'input_identities'):
+        require(p.get(subset) and all(p['files'].get(path) == expected for path, expected in p[subset].items()),
+                'Unbound retained protected/input identities')
+    metadata_literal = Path(p['map_metadata_path']).read_text(encoding='utf-8')
+    require(metadata_literal == p['map_metadata_literal'], 'Native map metadata literal changed')
+    metadata = json.loads(metadata_literal)
+    require(metadata['context_json'] == p['map_context_literal'], 'Native map context literal changed')
+    require(metadata['map_bytes'] == p['files'][p['map_binary_path']]['bytes'] and
+            metadata['map_sha256'] == p['files'][p['map_binary_path']]['sha256'], 'Native map binary metadata mismatch')
+    for key, expected in {'version': 1, 'control_mode': 'replicated-world-native-map-source',
+                          'completed_updates': 1, 'accepted_updates': 1, 'internal_world_updates': 1,
+                          'capture_operator_calls': 0, 'external_world_updates': 0, 'child_count': 0,
+                          'checkpoint_publications': 0}.items():
+        require(metadata.get(key) == expected, 'Native map metadata semantic mismatch: ' + key)
+    require(cpu.get('type') == 'native_resume_config_proof' and cpu.get('accepted') is True and
+            cpu.get('config_file_unchanged') is True and cpu['resolved_config']['num_iterations'] == 30000,
+            'Retained CPU source proof rejected')
+    require(Path(cpu['checkpoint']).samefile(SOURCE) and cpu_result.get('passed') is True and
+            cpu_result.get('exit_code') == 0 and not cpu_result.get('errors'), 'Retained CPU result rejected')
+    spec, result = load(p['map_spec_path']), load(p['map_result_path'])
+    require(spec['mode'] == 'replicated-world-native-map-source' and spec['cut'] == 1280 and
+            result.get('passed') is True and result.get('exit_code') == 0 and not result.get('errors'),
+            'Retained native map result rejected')
+    integrity = one(result['native_receipts'], 'replicated_world_source_integrity')
+    require(integrity.get('executor_active') is False and
+            integrity.get('cut_role') == 'comparison_context_only_no_executor' and
+            integrity.get('hashes_unchanged') is True, 'Retained native map context invalid')
+    if manifest is not None:
+        require(identity(PROVENANCE) == manifest['provenance_identity'], 'Frozen provenance identity changed')
+        require(manifest['provenance_path'] == str(PROVENANCE), 'Wrong frozen provenance path')
+        require(Path(p['native_binary']) == Path(manifest['binding']['binary']) and
+                p['native_binary_identity'] == manifest['binding']['identities'][manifest['binding']['binary']],
+                'Native binary differs from retained proof')
+    return p
+
+
+def verify_authority(manifest=None):
+    authorization(manifest)
+    verify_supplemental(manifest)
+    return verify_provenance(manifest)
+
+
+def verify_supplemental(manifest=None):
+    receipt = load(SUPPLEMENTAL)
+    require(receipt.get('schema') == 'h100_r4_supplemental_v1' and receipt.get('accepted') is True,
+            'Accepted owner-approved supplemental receipt required')
+    require(receipt.get('authority') == 'owner-approved post-run evidence reassessment,not original frozen contract',
+            'Supplemental receipt cannot rewrite the original frozen contract')
+    require(receipt.get('files') and isinstance(receipt['files'], dict), 'Supplemental dependencies missing')
+    for path, expected in receipt['files'].items():
+        require(Path(path).is_absolute() and identity(path) == expected, 'Supplemental dependency changed: ' + path)
+    require(Path(receipt['original_r3_close_path']) == PRIOR_CLOSURE and
+            receipt['original_r3_close_identity'] == PRIOR_CLOSURE_IDENTITY and
+            receipt['files'].get(receipt['original_r3_close_path']) == PRIOR_CLOSURE_IDENTITY,
+            'Supplemental raw closure not hash-bound')
+    require(receipt.get('raw_consumed') == PRIOR_RAW_CONSUMED and
+            receipt.get('effective_consumed') == PRIOR_CONSUMED,
+            'Supplemental accounting must preserve raw baseline and only reclassify identified r3 helper')
+    require(receipt.get('classification_delta') == {'unknown_processes': -1, 'os_helper_children': 1},
+            'Unapproved supplemental accounting delta')
+    require(receipt.get('process_admission', {}).get('accepted') is True and
+            receipt.get('native_validation', {}).get('accepted') is True,
+            'Supplemental process/native gates not admitted')
+    prior = receipt['prior_provenance_path']
+    require(prior in receipt['files'] and identity(PROVENANCE) == receipt['files'][prior],
+            'Inherited CPU/map provenance must remain exact')
+    result_path = receipt['original_r3_result_path']
+    require(result_path in receipt['files'] and identity(result_path) == receipt['original_r3_result_identity'],
+            'Original numerical result unbound')
+    require(load(result_path).get('passed') is False, 'Original failed r3 result must remain failed')
+    if manifest is not None:
+        require(manifest['supplemental_admission_path'] == str(SUPPLEMENTAL) and
+                manifest['supplemental_admission_identity'] == identity(SUPPLEMENTAL), 'Frozen supplemental receipt changed')
+    return receipt
+
+
+def closure_baseline():
+    require(identity(PRIOR_CLOSURE) == PRIOR_CLOSURE_IDENTITY, 'Retained r3 closure identity changed')
+    receipt = load(PRIOR_CLOSURE)
+    require(receipt['accounting']['observed'] == PRIOR_RAW_CONSUMED, 'Retained r3 raw consumed totals changed')
+    require(receipt['status'] == 'FAILED_OR_INCONCLUSIVE_STOPPED', 'Original r3 closure must remain failed')
+    supplement = verify_supplemental()
+    return {'path': str(PRIOR_CLOSURE), 'identity': dict(PRIOR_CLOSURE_IDENTITY),
+            'raw_consumed': dict(PRIOR_RAW_CONSUMED), 'consumed': dict(PRIOR_CONSUMED),
+            'classification_delta': supplement['classification_delta'],
+            'supplemental_admission_path': str(SUPPLEMENTAL), 'supplemental_admission_identity': identity(SUPPLEMENTAL),
+            'historical_excess_identity': 'UNKNOWN', 'historical_excess_reclassified': False}
+
+
+def verify_observer_binding(manifest):
+    require(manifest.get('schema') == 'private_h100_r4_v1', 'Old manifest is not reusable')
+    require(manifest.get('observer_path') == str(OBSERVER), 'Observer path mismatch')
+    require(identity(OBSERVER) == manifest['observer_identity'], 'Observer implementation changed')
+    require(capture_helper_binding() == manifest['os_helper_binding'], 'Signed system helper binding changed')
+    require(manifest['closure_baseline'] == closure_baseline(), 'Historical closure binding changed')
+    require(manifest['execution_policy'] == EXECUTION_POLICY, 'Unreviewed execution policy')
+    require(identity(manifest['binding_input_path']) == manifest['binding_input_identity'], 'Candidate binding changed')
+    verify_authority(manifest)
+    safety = BASE / 'h0-watchdog-admission.json'
+    require(identity(safety) == manifest['watchdog_admission_identity'] and load(safety).get('ready') is True,
+            'Fresh ready watchdog admission required')
+
+
+def cpu_validation():
+    # Explicit CPU-only preparation; no native executable, campaign writes or ledger writes.
+    baseline = closure_baseline()
+    rows = arms('UNLAUNCHED_NATIVE_EXECUTABLE')
+    require(all(r['os_helper_children_max'] == r['worker_children_max'] in (0, 1) for r in rows), 'Helper budget drift')
+    require(all(not r['worker_children_max'] and not r['os_helper_children_max'] for r in rows if r['cpu_proof']), 'CPU child budget drift')
+    verify_authority()
+    return {'status': 'CPU_CONTRACT_VALIDATED_NO_NATIVE_LAUNCH',
+            'observer_identity': identity(OBSERVER), 'os_helper_binding': capture_helper_binding(),
+            'closure_baseline': baseline, 'remaining_caps': {k: CAPS[k] - PRIOR_CONSUMED[k] for k in CAPS},
+            'native_launch_authorized': False, 'frozen': False, 'execution_policy': dict(EXECUTION_POLICY)}
+
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def anchor():
+    k = ctypes.windll.kernel32
+    frequency, before, after = ctypes.c_longlong(), ctypes.c_longlong(), ctypes.c_longlong()
+    require(k.QueryPerformanceFrequency(ctypes.byref(frequency)) and k.QueryPerformanceCounter(ctypes.byref(before)), 'QPC unavailable')
+    stamp = utc()
+    require(k.QueryPerformanceCounter(ctypes.byref(after)), 'QPC unavailable')
+    return {'qpc_frequency': frequency.value, 'qpc_before': before.value, 'utc_between': stamp, 'qpc_after': after.value}
+
+
+def identity(path):
+    p = Path(path)
+    digest = hashlib.sha256()
+    with p.open('rb') as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(block)
+    return {'bytes': p.stat().st_size, 'sha256': digest.hexdigest()}
+
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+
+
+def create(path, value):
+    with Path(path).open('x', encoding='utf-8') as stream:
+        # Native resolved config uses Infinity for unbounded thresholds; preserve its JSON convention.
+        json.dump(value, stream, indent=2)
+        stream.write('\n')
+
+
+def record(action, **fields):
+    event = {'utc': utc(), 'campaign': 'H100-R4-20261029', 'action': action,
+             'preparation_repairs_used': 23, 'substantive_repairs_used': 18,
+             'budgets_reset': False, **fields}
+    # Never replace/rewrite either ledger, including historical counters/events.
+    for path in (BASE / 'attempt-ledger.jsonl', HISTORY):
+        with path.open('a', encoding='utf-8') as stream:
+            # Preserve native config Infinity exactly as in the retained proof.
+            stream.write(json.dumps(event) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+    return event
+
+
+def clean_env():
+    return {**{k: v for k, v in os.environ.items() if not k.upper().startswith(('SS_', 'SSPLAT_')) and k != 'GIT_INDEX_FILE'}, **ENV}
+
+
+def verify_binding(binding):
+    for field in ('source_files', 'toolchain_files', 'protected_files', 'input_files'):
+        require(binding.get(field), 'Missing nonempty binding field: ' + field)
+        require(all(p in binding['identities'] for p in binding[field]), 'Unhashed binding subset: ' + field)
+    for path, expected in binding['identities'].items():
+        require(Path(path).is_absolute() and identity(path) == expected, 'Identity changed: ' + path)
+    require(binding['binary'] in binding['identities'], 'Final binary unbound')
+    require(Path(binding['binary']).name.lower() == 'g1_native_proof.exe', 'Wrong native executable')
+    require(binding['toolchain_versions'] and isinstance(binding['invalidated_dependencies'], list), 'Toolchain/dependency inventory missing')
+    for key in ('headless_gate_evidence', 'cpu_argument_evidence'):
+        require(binding[key] in binding['identities'], 'Final H0 evidence unbound: ' + key)
+    state = str(Path(SOURCE) / 'state.tar')
+    candidates = [p for p in binding['protected_files'] if Path(p) == Path(state)]
+    require(len(candidates) == 1 and binding['identities'][candidates[0]] == {'bytes': 367578624, 'sha256': '5fe2f8d190c3cb5ce8a08541ae0262ce79a14ee7deee448aba9ce6dffef2bc54'}, 'Wrong protected step10000 state')
+    require(any(v['sha256'] == '62f4d6d3dd2f6f1033ca38088fb4cc2ccec0a0c0ccbc263e67abd4d6028e787c' for p, v in binding['identities'].items() if p in binding['protected_files']), 'Adapted source config unbound')
+    require(set(binding['required_vram_free_mib']) == {'A', 'B'} and all(float(v) > 0 for v in binding['required_vram_free_mib'].values()), 'Freeze measured per-device VRAM requirements')
+    require(set(binding['worst_case_growth_bytes']) == {'<HOST_PATH>', '<HOST_PATH>'}, 'Both volume growth budgets required')
+    # 10 full endpoints plus the watcher cap per packet and bounded logs/receipts.
+    minimum_y = 10 * (367578624 + (64 << 20)) + (1 << 30)
+    require(binding['worst_case_growth_bytes']['<HOST_PATH>'] >= minimum_y and binding['worst_case_growth_bytes']['<HOST_PATH>'] >= (4 << 30), 'Growth estimate below conservative package lower bound')
+
+
+def arms(binary):
+    rows = []
+    def add(label, phase, mode, updates, worker, cut=None, case=None, solo='A'):
+        label = 'h100-r4-' + label
+        output = str(OUT / label)
+        if mode == 'replicated-world-finite':
+            cmd = [binary, mode, '--device', DEV['A'], '--worker-device', DEV['B'], '--output', output, '--case', case]
+        elif mode.startswith('replicated-world-'):
+            cmd = [binary, mode, '--resume', SOURCE, '--device', DEV['A']]
+            if worker:
+                cmd += ['--worker-device', DEV['B']]
+            cmd += ['--output', output, '--input-index', '847', '--cut', str(cut)]
+            if worker:
+                cmd += ['--native-mean-map', verify_provenance()['map_metadata_path']]
+        else:
+            cmd = [binary, mode, '--resume', SOURCE, '--device', DEV.get(solo, '${H2_FASTER_SOLO}'), '--output', output, '--updates', '32', '--input-index', '847']
+            if worker:
+                cmd += ['--replicated-world-worker-device', DEV['B'], '--cut', str(cut)]
+            cmd += ['--completion-blocks']
+        require('numerical' not in mode, 'References exhausted: numerical replay forbidden')
+        refs = 0
+        row = {'label': label, 'phase': phase, 'mode': mode, 'command': cmd, 'environment': ENV,
+               'output': output, 'updates': updates, 'worker_children_max': int(worker), 'os_helper_children_max': int(worker), 'cut': cut, 'case': case,
+               'cpu_proof': False, 'references': refs, 'checkpoint_cap': int(phase != 'H1'),
+               'timeout_seconds': 1200, 'log_cap_bytes': 8 << 20,
+               'conditional': phase == 'H3', 'solo': solo,
+               'internal_operations': {'full_native_forward_backward_references': refs}}
+        if mode.startswith('replicated-world-') and mode != 'replicated-world-finite':
+            calls = 1 + int(worker) + refs
+            row['internal_operations'].update(native_projection_calls=calls, native_binning_calls=calls,
+                native_pixel_forward_calls=calls, native_loss_backward_calls=calls,
+                capture_operator_calls=(2 + refs if worker else 0),
+                internal_world_updates=(0 if worker else 1), external_world_updates=int(worker),
+                expected_sum_optimizer_oracle_calls=0)
+        if mode == 'replicated-world-finite':
+            row['internal_operations'].update(actual_A_capture_calls=updates, actual_B_capture_results=updates,
+                actual_external_world_updates=updates, actual_native_children=0,
+                worker_startups=1, expected_sum_optimizer_oracle_calls=0)
+        if phase != 'H1':
+            row['checkpoint'] = str(Path(output) / 'session' / 'step-000010032.ckpt')
+            row['internal_operations'].update(native_projection_calls=updates*(1+int(worker)),
+                native_binning_calls=updates*(1+int(worker)), native_pixel_forward_calls=updates*(1+int(worker)),
+                native_loss_backward_calls=updates*(1+int(worker)), capture_operator_calls=updates*2*int(worker),
+                internal_world_updates=updates*int(not worker), external_world_updates=updates*int(worker),
+                expected_sum_optimizer_oracle_calls=0)
+        rows.append(row)
+    for case in ('full_authority', 'full_worker', 'interior_odd', 'invalid_unaligned', 'invalid_extent'):
+        add('h1-finite-' + case, 'H1', 'replicated-world-finite', 0 if case.startswith('invalid') else 2, True, case=case)
+    add('h2-native-a', 'H2', 'image-strip-source-run', 32, False)
+    add('h2-world1472', 'H2', 'image-strip-source-run', 32, True, 1472)
+    add('h2-world1280', 'H2', 'image-strip-source-run', 32, True, 1280)
+    add('h2-native-b', 'H2', 'image-strip-source-run', 32, False, solo='B')
+    for pair, order in enumerate(('NC', 'CN', 'NC'), 1):
+        for kind in order:
+            add('h3-pair%d-%s' % (pair, 'native' if kind == 'N' else 'candidate'), 'H3', 'image-strip-source-run', 32, kind == 'C', 1280 if kind == 'C' else None, solo='A' if kind == 'C' else 'H2_FASTER_SOLO')
+    for phase in ('H2', 'H3'):
+        endpoints = [r for r in rows if r['phase'] == phase and r['checkpoint_cap']]
+        for name, checkpoint in [('source', SOURCE)] + [(r['label'], r['checkpoint']) for r in endpoints]:
+            label = 'h100-r4-' + phase.lower() + '-cpu-' + name
+            output = str(BASE / (label + '.proof.json'))
+            rows.append({'label': label, 'phase': phase, 'mode': 'resume-config-proof',
+                'command': [binary, 'resume-config-proof', '--resume', checkpoint, '--output', output],
+                'environment': ENV, 'output': output, 'checkpoint_source': checkpoint,
+                'cpu_proof': True, 'updates': 0, 'worker_children_max': 0, 'os_helper_children_max': 0, 'references': 0, 'checkpoint_cap': 0,
+                'timeout_seconds': 1200, 'log_cap_bytes': 8 << 20, 'conditional': phase == 'H3'})
+    for row in rows:
+        row['spec_path'] = str(BASE / (row['label'] + '.spec.json'))
+        row['fresh_artifacts'] = [str(BASE / (row['label'] + suffix)) for suffix in ('.started.json', '.result.json', '.stdout.log', '.stderr.log')]
+        row['fresh_artifacts'].append(row['output'])
+    require(len(rows) == 27 and sum(r['updates'] for r in rows) == 326 and
+            sum(r['cpu_proof'] for r in rows) == 12 and sum(r['references'] for r in rows) == 0 and
+            sum(r['checkpoint_cap'] for r in rows) == 10, 'Finite schedule/caps drift')
+    return rows
+
+
+def disk(binding):
+    result = {}
+    for volume, growth in binding['worst_case_growth_bytes'].items():
+        free = shutil.disk_usage(volume).free
+        require(free >= growth + (10 << 30), 'After-growth reserve below10GiB: ' + volume)
+        result[volume] = {'free_bytes': free, 'planned_growth_bytes': growth, 'reserve_bytes': 10 << 30}
+    return result
+
+
+def query_gpus():
+    command = ['nvidia-smi', '--query-gpu=' + ','.join(FIELDS), '--format=csv,noheader,nounits']
+    text = subprocess.check_output(command, text=True, timeout=15)
+    rows = list(csv.reader(text.splitlines()))
+    require(rows and all(len(r) == len(FIELDS) for r in rows), 'GPU observation missing/malformed')
+    values = {r[1].strip(): dict(zip(FIELDS, (x.strip() for x in r))) for r in rows}
+    require(set(GPU.values()).issubset(values), 'Selected physical devices missing')
+    for uuid in GPU.values():
+        require(float(values[uuid]['power.limit']) == float(values[uuid]['enforced.power.limit']) == 100, 'Requested/enforced100W drift: ' + uuid)
+    return {'anchor': anchor(), 'command': command, 'devices': values}
+
+
+def foreign_trainers():
+    script = "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'g1_native_proof|spirula|trainer' } | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine) | ConvertTo-Json -Depth 4 -Compress"
+    text = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], text=True, timeout=20).strip()
+    items = json.loads(text) if text else []
+    if isinstance(items, dict):
+        items = [items]
+    require(not items, 'Foreign trainer present; do not kill foreign work: ' + repr(items))
+    return items
+
+
+def preflight(manifest, all_fresh=False):
+    binding = manifest['binding']
+    verify_binding(binding)
+    checks = {'anchor': anchor(), 'disk': disk(binding), 'power_vram': query_gpus(), 'foreign_trainers': foreign_trainers()}
+    for name, uuid in GPU.items():
+        row = checks['power_vram']['devices'][uuid]
+        free = float(row['memory.total']) - float(row['memory.used'])
+        require(free >= float(binding['required_vram_free_mib'][name]), 'Current VRAM headroom insufficient: ' + name)
+    for row in manifest['arms']:
+        require(Path(row['output']).parent.is_dir(), 'Missing output parent: ' + row['output'])
+        require(Path(row['spec_path']).parent.is_dir(), 'Missing spec parent')
+        if all_fresh:
+            require(all(not Path(p).exists() for p in row['fresh_artifacts']), 'Consumed output/label: ' + row['label'])
+    return checks
+
+
+def prepare(binding_path):
+    verify_authority()
+    safety = BASE / 'h0-watchdog-admission.json'
+    require(load(safety).get('ready') is True, 'Fresh ready watchdog admission required before prepare')
+    require(Path(binding_path).resolve().parent == BASE, 'Fresh binding must be owned by this preparation directory')
+    require(OUT.is_dir() and HISTORY.is_file(), 'Parent output root/historical ledger must already exist')
+    binding = load(binding_path)
+    verify_binding(binding)
+    manifest = {'schema': 'private_h100_r4_v1', 'created_utc': utc(), 'binding': binding,
+        'binding_input_identity': identity(binding_path), 'output_root': str(OUT), 'devices': DEV,
+        'binding_input_path': str(Path(binding_path).resolve()),
+        'authorization_path': str(AUTHORIZATION), 'authorization_identity': identity(AUTHORIZATION),
+        'provenance_path': str(PROVENANCE), 'provenance_identity': identity(PROVENANCE),
+        'supplemental_admission_path': str(SUPPLEMENTAL), 'supplemental_admission_identity': identity(SUPPLEMENTAL),
+        'watchdog_admission_identity': identity(safety),
+        'caps': CAPS, 'closure_baseline': closure_baseline(),
+        'remaining_caps': {k: CAPS[k] - PRIOR_CONSUMED[k] for k in CAPS},
+        'observer_path': str(OBSERVER), 'observer_identity': identity(OBSERVER),
+        'os_helper_binding': capture_helper_binding(), 'native_launch_authorized': True,
+        'execution_policy': dict(EXECUTION_POLICY),
+        'historical_counters': {'preparation': 23, 'substantive': 18},
+        'source': SOURCE, 'source_step': 10000, 'endpoint_step': 10032, 'horizon': 30000, 'input_index': 847,
+        'environment': ENV, 'arms': arms(binding['binary']),
+        'sampler': {'fields': FIELDS, 'interval_ms': 100, 'read_only': True, 'coverage': 'actual QPC/UTC rows retained; no inference of unsampled state'},
+        'watchdog_file': str(REUSE / 'watchdog_capture26.py'), 'watchdog_identity': identity(REUSE / 'watchdog_capture26.py'),
+        'watchdog_post_last_native_outcome_seconds': 60,
+        'endpoint_config_identity_normalization': {'allowed_fields': ['resume', 'output_dir_prefix', 'output_dir_name', 'steps_per_save'],
+            'resume': 'proof.checkpoint after samefile identity with row.checkpoint_source',
+            'output_dir_prefix': 'proof.checkpoint.parent.parent', 'output_dir_name': 'proof.checkpoint.parent.name',
+            'steps_per_save': 0, 'other_resolved_fields': 'exact source-proof equality',
+            'config_path': 'samefile checkpoint-local config.json if present, else checkpoint.parent/config.json'},
+        'h3_binding': {'selector': 'argmin(H2 NativeA continuous24 mean,H2 NativeB continuous24 mean); ties A',
+            'substitution': '${H2_FASTER_SOLO}', 'candidate_cut': 1280, 'authority': DEV['A'], 'worker': DEV['B'], 'no_calibration': True},
+        'h2_gate': 'C1280 mean<C1472 mean AND C1280 late<C1472 late AND C1280 mean<=0.95*fasterSolo mean AND C1280 late<sameSolo late',
+        'h3_gate': 'Every matched pair C mean<=0.95*N mean AND C late<N late; first miss retires candidate',
+        'task_visibility': 'Exact historical enforcer task query access denied; no elevation/policy changes; requested AND enforced observation required',
+        'packet_artifacts': {phase: [str(BASE / ('h100-r4-' + phase.lower() + suffix)) for suffix in ('.started.json', '.packet.json', '.gate.json', '.samples.jsonl', '.samples.jsonl.stderr.log', '-watchdog-capture')] for phase in ('H1', 'H2', 'H3')}}
+    require(sum(r['updates'] for r in manifest['arms']) == CAPS['completed_updates'] - PRIOR_CONSUMED['completed_updates'] and
+            sum(r['cpu_proof'] for r in manifest['arms']) == CAPS['cpu_proofs'] - PRIOR_CONSUMED['cpu_proofs'], 'Remaining manifest cap drift')
+    for row in manifest['arms']:
+        create(row['spec_path'], row)
+    manifest['spec_identities'] = {r['spec_path']: identity(r['spec_path']) for r in manifest['arms']}
+    manifest['driver_identity'] = identity(__file__)
+    create(BASE / 'manifest.prepared.json', manifest)
+    record('prepared', manifest=str(BASE / 'manifest.prepared.json'), prospective_caps=CAPS)
+
+
+def freeze():
+    verify_authority()
+    path = BASE / 'manifest.prepared.json'
+    m = load(path)
+    require(identity(__file__) == m['driver_identity'], 'Driver changed after prepare')
+    verify_observer_binding(m)
+    for p, expected in m['spec_identities'].items():
+        require(identity(p) == expected, 'Spec changed before freeze')
+    receipt = preflight(m, all_fresh=True)
+    for artifacts in m['packet_artifacts'].values():
+        require(all(not Path(p).exists() for p in artifacts), 'Consumed packet artifacts')
+    m['frozen_utc'] = utc()
+    m['all_arm_preflight'] = receipt
+    create(BASE / 'manifest.frozen.json', m)
+    create(BASE / 'manifest.seal.json', {'identity': identity(BASE / 'manifest.frozen.json')})
+    record('frozen', manifest_identity=identity(BASE / 'manifest.frozen.json'), all_arms_preflight=receipt)
+
+
+def frozen():
+    p = BASE / 'manifest.frozen.json'
+    require(identity(p) == load(BASE / 'manifest.seal.json')['identity'], 'Frozen manifest changed')
+    m = load(p)
+    require(identity(__file__) == m['driver_identity'], 'Frozen driver changed')
+    verify_observer_binding(m)
+    require(identity(m['watchdog_file']) == m['watchdog_identity'], 'Watchdog implementation changed')
+    for path, expected in m['spec_identities'].items():
+        require(identity(path) == expected, 'Frozen spec changed: ' + path)
+    verify_binding(m['binding'])
+    return m
+
+
+def fault_events(start):
+    # Finite UTC interval, both channels, bounded result count; full queried evidence retained.
+    script = "$ErrorActionPreference='Stop';$s=[DateTimeOffset]::Parse('" + start + "');$e=[DateTimeOffset]::UtcNow;$out=@();$channels=@();foreach($c in @('System','Application')){$r=@();try{$r=@(Get-WinEvent -FilterHashtable @{LogName=$c;StartTime=$s.LocalDateTime;EndTime=$e.LocalDateTime} -MaxEvents 2048 -ErrorAction Stop)}catch{if(-not $_.FullyQualifiedErrorId.StartsWith('NoMatchingEventsFound,')){throw}};if($r.Count -ge 2048){throw 'event query truncated'};$channels+=@{name=$c;query_completed=$true;records=$r.Count};foreach($v in $r){if($v.ProviderName -match 'nvlddmkm|Display|WHEA|Windows Error Reporting|WER-SystemErrorReporting|Application Error|DxgKrnl'){$out+=@{utc=$v.TimeCreated.ToUniversalTime().ToString('o');provider=$v.ProviderName;id=$v.Id;record_id=$v.RecordId;log=$c;message=$v.Message}}}};@{start=$s.ToString('o');end=$e.ToString('o');channels=$channels;events=$out}|ConvertTo-Json -Depth 6 -Compress"
+    return json.loads(subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], text=True, timeout=30))
+
+
+def kill_owned(p):
+    if p.poll() is None:
+        result = subprocess.run(['taskkill.exe', '/PID', str(p.pid), '/T', '/F'], capture_output=True, timeout=30)
+        record('owned_tree_cleanup', pid=p.pid, exit_code=result.returncode, stderr=result.stderr.decode(errors='replace')[:2048])
+    p.wait(timeout=30)
+
+
+class Sampler:
+    def __init__(self, path):
+        self.path = path
+        self.bad = []
+        self.last = {}
+        self.coverage = {u: [] for u in GPU.values()}
+        self.lock = threading.Lock()
+        self.process = None
+        self.thread = None
+        self.stop_requested = False
+        self.stderr = None
+
+    def start(self):
+        cmd = ['nvidia-smi', '--query-gpu=' + ','.join(FIELDS), '--format=csv,noheader,nounits', '--loop-ms=100']
+        self.stderr = Path(str(self.path) + '.stderr.log').open('xb')
+        self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.stderr, text=True, bufsize=1)
+        record('observer_process_started', pid=self.process.pid, command=cmd, role='read_only_100ms_sampler')
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with self.lock:
+                ready = set(self.last) == set(GPU.values())
+            if ready:
+                self.check()
+                return
+            self.check(stale=False)
+            time.sleep(.05)
+        raise RuntimeError('Sampler readiness missing both physical UUIDs')
+
+    def read(self):
+        try:
+            with self.path.open('x', encoding='utf-8') as stream:
+                for line in self.process.stdout:
+                    require(stream.tell() < 64 << 20, 'Sampler log bound exceeded')
+                    values = next(csv.reader([line]))
+                    require(len(values) == len(FIELDS), 'Sampler malformed row')
+                    row = dict(zip(FIELDS, (v.strip() for v in values)))
+                    stamp = anchor()
+                    stream.write(json.dumps({'anchor': stamp, 'values': row}) + '\n')
+                    stream.flush()
+                    uuid = row['uuid']
+                    if uuid in GPU.values():
+                        require(float(row['power.limit']) == float(row['enforced.power.limit']) == 100, 'Sampled requested/enforced100W drift')
+                        with self.lock:
+                            self.last[uuid] = time.monotonic()
+                            self.coverage[uuid].append(stamp['qpc_after'] / stamp['qpc_frequency'])
+        except BaseException as exc:
+            self.bad.append(repr(exc))
+
+    def check(self, stale=True):
+        require(not self.bad, 'Sampler evidence failure: ' + repr(self.bad))
+        require(self.process.poll() is None, 'Sampler stopped unexpectedly')
+        if stale:
+            with self.lock:
+                require(set(self.last) == set(GPU.values()) and all(time.monotonic() - t < 2 for t in self.last.values()), 'Sampler coverage missing/stale >2s')
+
+    def stop(self):
+        report = {'errors': self.bad, 'actual_coverage': {}}
+        if self.process is not None:
+            report['exit_before_owned_stop'] = self.process.poll()
+            self.stop_requested = True
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                kill_owned(self.process)
+            if self.thread:
+                self.thread.join(timeout=10)
+            report['reader_complete'] = not self.thread or not self.thread.is_alive()
+            if self.stderr:
+                self.stderr.close()
+            record('observer_process_result', pid=self.process.pid, exit_code=self.process.returncode, role='read_only_100ms_sampler')
+        for uuid, values in self.coverage.items():
+            gaps = [b-a for a, b in zip(values, values[1:])]
+            report['actual_coverage'][uuid] = {'samples': len(values), 'first_qpc_seconds': values[0] if values else None,
+                'last_qpc_seconds': values[-1] if values else None, 'max_gap_seconds': max(gaps, default=None),
+                'nominal_interval_seconds': .1, 'sampled_span_seconds': values[-1]-values[0] if len(values)>1 else 0,
+                'gaps_over_200ms': sum(g > .2 for g in gaps)}
+        return report
+
+
+def receipt_rows(row):
+    if row['cpu_proof']:
+        return [load(row['output'])] if Path(row['output']).is_file() else []
+    filename = 'image-strip-source-run.jsonl' if row['mode'] == 'image-strip-source-run' else 'replicated-world-finite.jsonl' if row['mode'] == 'replicated-world-finite' else 'replicated-world-route.jsonl'
+    path = Path(row['output']) / filename
+    require(not path.exists() or path.stat().st_size <= 16 << 20, 'Native receipt bound exceeded')
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()] if path.exists() else []
+
+
+def actuals(row, receipts, stdout):
+    counts = {'completed_updates': 0, 'checkpoints': 0, 'cpu_proofs': int(row['cpu_proof']), 'references': 0,
+              'native_processes': 1, 'worker_children': 0, 'os_helper_children': 0,
+              'other_native_children': 0, 'unknown_processes': 0,
+              'reference_attempts': 0, 'references_completion_unknown': 0}
+    if row['cpu_proof']:
+        return counts
+    if row['mode'] == 'image-strip-source-run':
+        steps = re.findall(r'^IMAGE_STRIP_SOURCE_RUN_STEP .*$', stdout, re.M)
+        counts['completed_updates'] = len(steps)
+    else:
+        # Results/failures both retain completed actuals. Do not assign planned counts.
+        counts['completed_updates'] = max((int(r.get('full_training_updates', r.get('completed_updates', 0))) for r in receipts if r.get('type', '').endswith(('result', 'failure'))), default=0)
+    counts['references'] = max((int(r.get('full_native_forward_backward_references', 0)) for r in receipts), default=0)
+    # Layout precedes replay completion: it proves a consumed attempt, not a completed reference.
+    ref_receipts = [r for r in receipts if r.get('type') == 'replicated_world_native_reference_layout']
+    counts['reference_attempts'] = max(counts['references'], len({r['replay'] for r in ref_receipts}))
+    completed_pair = any(r.get('type') == 'replicated_world_route_result' and
+                         r.get('full_native_forward_backward_references') == 2 for r in receipts)
+    counts['references_completion_unknown'] = int(bool(ref_receipts) and not completed_pair)
+    if row['references'] and not any(r.get('type') in ('replicated_world_route_result', 'replicated_world_route_failure')
+                                   for r in receipts):
+        counts['references_completion_unknown'] = 1
+    counts['checkpoints'] = sum(p.name == 'state.tar' for p in Path(row['output']).rglob('state.tar')) if Path(row['output']).is_dir() else 0
+    return counts
+
+
+def declared_worker_pids(receipts, stderr):
+    receipt_pids = set()
+    for receipt in receipts:
+        if 'worker_pid' in receipt:
+            value = receipt['worker_pid']
+            require(type(value) is int and value > 0, 'Invalid receipt worker PID')
+            receipt_pids.add(value)
+    readiness = re.findall(r'^\[image-strip-worker\] ready pid=(\d+)\b.*$', stderr, re.M)
+    ready_pids = {int(value) for value in readiness}
+    require(all(pid > 0 for pid in ready_pids), 'Invalid readiness worker PID')
+    require(len(receipt_pids) <= 1 and len(ready_pids) <= 1, 'Conflicting worker identities')
+    if receipt_pids and ready_pids:
+        require(receipt_pids == ready_pids, 'Receipt/readiness worker PID mismatch')
+    return sorted(receipt_pids | ready_pids)
+
+
+def process_admission(m, row, result, receipts, stderr):
+    result['actual_accounting_incomplete'] = True
+    require(row['worker_children_max'] in (0, 1) and
+            row['os_helper_children_max'] == row['worker_children_max'], 'Unreviewed helper/worker budget')
+    pids = declared_worker_pids(receipts, stderr)
+    for receipt in receipts:
+        for key in ('child_count', 'worker_children'):
+            if key in receipt:
+                require(type(receipt[key]) is int and receipt[key] >= 0 and
+                        receipt[key] <= len(pids), 'Declared worker count lacks matching captured PID: ' + key)
+        if 'actual_native_children' in receipt:
+            require(receipt['actual_native_children'] == 0, 'Receipt declares unexpected native descendants')
+    admission = admit_members(result['owned_job'], authority_pid=result['pid'],
+        native_executable=m['binding']['binary'], worker_pids=pids,
+        worker_max=row['worker_children_max'], helper_max=row['os_helper_children_max'],
+        helper_binding=m['os_helper_binding'])
+    result['process_admission'] = admission
+    for key in ('worker_children', 'os_helper_children', 'other_native_children', 'unknown_processes'):
+        result['actual'][key] = admission[key]
+    require(admission['accepted'], 'Owned member admission failed: ' + repr(admission['errors']))
+    require(admission['worker_children'] == row['worker_children_max'], 'Worker consumer count mismatch')
+    result['actual_accounting_incomplete'] = False
+    return admission
+
+
+def one(receipts, kind):
+    rows = [r for r in receipts if r.get('type') == kind]
+    require(len(rows) == 1, 'Missing/duplicate native evidence: ' + kind)
+    return rows[0]
+
+
+def ownership(receipts, row, pid):
+    kind = 'replicated_world_source_run_ownership' if row['mode'] == 'image-strip-source-run' else 'replicated_world_route_audit'
+    audits = [r for r in receipts if r.get('type') == kind]
+    require(len(audits) == row['updates'], 'Missing actual ownership per update')
+    generations = []
+    for r in audits:
+        cut = row['cut']
+        for key, value in {'requested_cut': cut, 'requested_full_height': 2880,
+            'requested_authority_domain': [0, cut], 'requested_worker_domain': [cut, 2880],
+            'observed_authority_full_height': 2880, 'observed_worker_full_height': 2880,
+            'observed_authority_domain': [0, cut], 'observed_worker_domain': [cut, 2880],
+            'ownership_observation': 'process_local_backend_vk_image_strip_context_before_reset'}.items():
+            require(r.get(key) == value, 'Ownership evidence mismatch: ' + key)
+        normalize = lambda s: re.sub('[^a-f0-9]', '', str(s).lower().removeprefix('uuid:').removeprefix('gpu-'))
+        require(normalize(r.get('resolved_authority_device')) == normalize(DEV['A']) and normalize(r.get('observed_worker_device')) == normalize(DEV['B']), 'Physical authority/worker receipt mismatch')
+        require(r.get('worker_pid', 0) > 0 and r.get('authority_pid') == pid and r['worker_pid'] != pid, 'Actual worker process provenance missing')
+        if row['mode'] == 'replicated-world-source-numerical-proof':
+            require(r.get('wire') == 17 and r.get('world_schema') == 2 and
+                    r.get('active') == r.get('capacity') == 1000000 and r.get('value_bytes', 0) > 0,
+                    'Numerical full source transport extent/schema missing')
+            stride = (14 + 3 * r['num_sh']) * 4
+            require(r.get('gradient_bytes') == r.get('canonical_gradient_bytes') == r['capacity'] * stride and
+                    0 <= r['gradient_packed_rows'] <= r['capacity'] and
+                    r.get('gradient_wire_bytes') == r['gradient_packed_rows'] * (stride + 4) + 16,
+                    'Numerical canonical/packed gradient extent mismatch')
+            require(r.get('prepared_screen_bytes') == 0 and r.get('diagnostic_screen_bytes', 0) > 0 and
+                    all(r.get(k, 0) > 0 for k in ('authority_projected', 'worker_projected',
+                                                'authority_intersections', 'worker_intersections')),
+                    'Numerical projection/binning/diagnostic capture missing')
+            require(r.get('worker_optimizer_storage_bytes') == 0 and
+                    r.get('worker_optimizer_initialized') is False and r.get('worker_fused_state_active') is False,
+                    'Numerical worker optimizer exclusion failed')
+            require(all(r.get(side + '_shared_host_bytes', 0) > 0 and
+                        r.get(side + '_shared_host_memory_flags', 0) & 0xE == 0xE
+                        for side in ('root', 'worker')), 'Numerical shared-host import evidence missing')
+        if row['mode'] == 'image-strip-source-run':
+            require(r.get('source_step') == 10000 and r.get('input_index') == 847 and r.get('input_identity'), 'Ownership source/input identity missing')
+            require(r.get('source_state_sha256') == '5fe2f8d190c3cb5ce8a08541ae0262ce79a14ee7deee448aba9ce6dffef2bc54' and r.get('source_config_sha256') == '62f4d6d3dd2f6f1033ca38088fb4cc2ccec0a0c0ccbc263e67abd4d6028e787c', 'Ownership protected identity mismatch')
+        generations.append(r.get('generation', 0))
+    require(all(v > 0 for v in generations) and generations == sorted(set(generations)), 'Ownership generation missing/reused')
+
+
+def validate(row, receipts, result, stdout, stderr):
+    require(result.get('process_admission', {}).get('accepted') is True, 'Reconciled process admission required, including CPU rows')
+    require(row['references'] == 0 and result['actual']['references'] == 0 and
+            result['actual']['reference_attempts'] == 0 and
+            result['actual']['references_completion_unknown'] == 0, 'References exhausted before r4')
+    require(result['actual']['worker_children'] == row['worker_children_max'] and
+            result['actual']['os_helper_children'] <= row['os_helper_children_max'] and
+            result['actual']['other_native_children'] == result['actual']['unknown_processes'] == 0, 'Child identity/count mismatch')
+    require(result['exit_code'] == 0 and not result['errors'], 'Native process/safety failure')
+    require('[vk-sync]' not in stderr and 'device lost' not in (stdout+stderr).lower(), 'Device loss/debug-sync evidence')
+    if row['cpu_proof']:
+        proof = one(receipts, 'native_resume_config_proof')
+        require(proof.get('accepted') is True and proof.get('config_file_unchanged') is True and proof['resolved_config']['num_iterations'] == 30000, 'CPU source/continuation config gate failed')
+        checkpoint = Path(proof['checkpoint'])
+        require(checkpoint.samefile(Path(row['checkpoint_source'])), 'CPU proof checkpoint does not identify requested source')
+        config_path = checkpoint / 'config.json'
+        if not config_path.is_file():
+            config_path = checkpoint.parent / 'config.json'
+        require(Path(proof['config_path']).samefile(config_path), 'CPU proof config path does not identify requested checkpoint config')
+        if row['checkpoint_source'] == SOURCE:
+            retained = load(verify_provenance()['cpu_proof_path'])
+            require(proof['resolved_config'] == retained['resolved_config'], 'Fresh phase source config differs from retained protected source')
+        if row['checkpoint_source'] != SOURCE:
+            source_proof = load(BASE / ('h100-r4-' + row['phase'].lower() + '-cpu-source.proof.json'))
+            expected = dict(source_proof['resolved_config'])
+            expected['resume'] = str(checkpoint)
+            expected['output_dir_prefix'] = str(checkpoint.parent.parent)
+            expected['output_dir_name'] = checkpoint.parent.name
+            expected['steps_per_save'] = 0
+            require(proof['resolved_config'] == expected, 'Full endpoint resolved config differs beyond checkpoint-derived path identity and frozen steps_per_save override')
+        return {'config_identity': proof['loaded_config_sha256'], 'resolved_config': proof['resolved_config']}
+    require(result['actual']['completed_updates'] == row['updates'] and result['actual']['checkpoints'] == row['checkpoint_cap'], 'Update/checkpoint count mismatch')
+    require(result['actual']['worker_children'] == row['worker_children_max'] and result['actual']['other_native_children'] == 0, 'Child count mismatch/cap drift')
+    if row['mode'] == 'replicated-world-finite':
+        invalid = row['case'].startswith('invalid')
+        r = one(receipts, 'world_fault_result' if invalid else 'world_finite_result')
+        require(r.get('accepted') is True and r.get('case') == row['case'], 'Finite native gate failed')
+        if invalid:
+            require(r.get('worldAppliedDelta') == 0 and r.get('publications') == 0 and r.get('postteardown_actual_checkpoint_refused') is True, 'Invalid finite did not refuse before apply/checkpoint')
+        else:
+            require(r.get('worker_children') == 1 and r.get('actual_external_world_updates') == 2 and r.get('full_generation_audits') == 2 and r.get('worker_optimizer_absent') is True, 'Finite capture/consumer lifecycle gates missing')
+        return {}
+    require(row['mode'] == 'image-strip-source-run', 'Numerical/route/map replay forbidden in r4')
+    r = one(receipts, 'image_strip_run_result')
+    scope = one(receipts, 'image_strip_run_scope')
+    require(scope.get('source_step') == 10000 and scope.get('horizon') == 30000 and scope.get('input_index') == 847 and scope.get('width') == scope.get('height') == 2880 and scope.get('post_offsets') == [847], 'Fixed input/horizon/sampler scope mismatch')
+    require(scope.get('batch') == 1 and scope.get('only_config_override') == 'steps_per_save' and scope.get('config_overrides') == {'steps_per_save': 0} and scope.get('config_overrides_complete') is True, 'Unexpected training config overrides')
+    require(scope.get('source_state_sha256') == '5fe2f8d190c3cb5ce8a08541ae0262ce79a14ee7deee448aba9ce6dffef2bc54' and scope.get('source_config_sha256') == '62f4d6d3dd2f6f1033ca38088fb4cc2ccec0a0c0ccbc263e67abd4d6028e787c', 'Runtime protected source differs')
+    require(scope.get('decoded_rgb_bytes') == 24883200 and scope.get('decoded_rgb_sha256') == '8a588ea44d007652ca5f92ce8a5f2d0c62f78544e8f903505b06ca488abd92bf', 'Actual decoded input847 changed')
+    require(scope.get('backward_policy') == 'auto' and scope.get('arm') == ('replicated_world' if row['worker_children_max'] else 'native'), 'Wrong native/world activation or bilagrid policy')
+    require(r.get('accepted') is True and r.get('source_step') == 10000 and r.get('target_completed_step') == r.get('native_completed_step') == 10032 and r.get('logical_updates') == 32 and r.get('input_index') == 847 and r.get('completion_blocks_accepted') is True, 'Exact source continuation gate failed')
+    cp = Path(row['checkpoint'])
+    require(Path(r['final_full_checkpoint']) == cp and all((cp / p).is_file() for p in ('state.tar', 'config.json', 'splat.ply')), 'Full endpoint10032 checkpoint missing')
+    steps = [dict(re.findall(r'([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)', line)) for line in stdout.splitlines() if line.startswith('IMAGE_STRIP_SOURCE_RUN_STEP ')]
+    require([int(s['completed_step']) for s in steps] == list(range(10001,10033)) and all(s.get('loss_finite') == '1' and s.get('input_index') == '847' for s in steps), 'Finite/fixed-input actual update receipts missing')
+    one_integrity = one(receipts, 'source_run_protected_integrity')
+    require(one_integrity.get('unchanged') is True, 'Native protected integrity gate missing')
+    if row['worker_children_max']:
+        ownership(receipts, row, result['pid'])
+    t = one(receipts, 'image_strip_completion_blocks')['completion_blocks']
+    require(t.get('schema') == 'completion_blocks_v1' and t.get('completed_updates') == 32 and t.get('warm_updates') == 8 and t.get('continuous_updates') == 24, 'Continuous timing receipt incomplete')
+    require([(v['first_update'],v['last_update'],v['updates']) for v in t['blocks']] == [(9,20,12),(21,32,12)], 'Timing boundaries differ')
+    mean, late = float(t['continuous_seconds']) / 24, float(t['blocks'][1]['seconds'])
+    require(math.isfinite(mean) and math.isfinite(late) and mean > 0 and late > 0, 'Timing missing/nonfinite')
+    return {'continuous24_mean_seconds': mean, 'late12_seconds': late, 'gpu_timing': 'UNMEASURED', 'observer_perturbed_diagnostic_only': True}
+
+
+def run_arm(m, row, sampler=None, packet_start=None):
+    verify_authority(m)
+    require(m == frozen(), 'Launch requires the actual sealed frozen manifest')
+    require(not (BASE / 'close.json').exists(), 'Campaign closed')
+    require(row in m['arms'] and row in arms(m['binding']['binary']), 'Unapproved arm/command')
+    phase_rows = [r for r in m['arms'] if r['phase'] == row['phase'] and r['cpu_proof'] == row['cpu_proof']]
+    index = phase_rows.index(row)
+    require(all((BASE / (r['label'] + '.result.json')).is_file() and
+                load(BASE / (r['label'] + '.result.json')).get('passed') is True
+                for r in phase_rows[:index]), 'Prior finite arm missing/failed; no out-of-order launch')
+    if row['phase'] != 'H1':
+        prior = 'H1' if row['phase'] == 'H2' else 'H2'
+        require(load(BASE / ('h100-r4-' + prior.lower() + '.gate.json')).get('passed') is True,
+                'Prior phase not admitted')
+    if row['cpu_proof']:
+        require(load(BASE / ('h100-r4-' + row['phase'].lower() + '.packet.json')).get('passed') is True,
+                'CPU endpoint/source proofs require successful phase GPU packet')
+    else:
+        require(sampler is not None and packet_start is not None and
+                (BASE / ('h100-r4-' + row['phase'].lower() + '.started.json')).is_file(),
+                'Native GPU arm requires active admitted watchdog/sampler packet')
+    require(identity(__file__) == m['driver_identity'], 'Frozen driver changed')
+    require(identity(m['watchdog_file']) == m['watchdog_identity'], 'Watchdog drift')
+    for path, expected in m['spec_identities'].items():
+        require(identity(path) == expected, 'Frozen spec drift')
+    accounting = totals(m)
+    require(accounting['within_caps'], 'Unknown/incomplete/over-cap actuals forbid launch')
+    for key, planned in (('completed_updates', row['updates']), ('cpu_proofs', int(row['cpu_proof'])),
+                         ('checkpoints', row['checkpoint_cap']), ('references', row['references'])):
+        require(accounting['observed'][key] + planned <= CAPS[key], 'Prospective cumulative cap exceeded: ' + key)
+    require(accounting['observed']['reference_attempts'] + row['references'] <= CAPS['references'],
+            'Prospective reference-attempt cap exceeded')
+    require(all(not Path(p).exists() for p in row['fresh_artifacts']), 'Arm label already consumed: ' + row['label'])
+    verify_binding(m['binding'])
+    verify_observer_binding(m)
+    command = list(row['command'])
+    if '${H2_FASTER_SOLO}' in command:
+        gate = load(BASE / 'h100-r4-h2.gate.json')
+        require(gate['passed'], 'Conditional faster solo not admitted')
+        command = [DEV[gate['faster_solo']] if x == '${H2_FASTER_SOLO}' else x for x in command]
+    if sampler:
+        sampler.check()
+        foreign_trainers()
+    before = query_gpus() if sampler else None
+    started = {'label': row['label'], 'command': command, 'anchor': anchor(), 'power_before': before}
+    create(BASE / (row['label'] + '.started.json'), started)
+    record('invocation_start', **started, native_role='cpu_config_proof' if row['cpu_proof'] else 'gpu_authority', planned_updates=row['updates'], internal_operations=row.get('internal_operations', {}))
+    p = job = None
+    result = {'label': row['label'], 'pid': None, 'errors': [], 'exit_code': None}
+    errors = result['errors']
+    fatal = threading.Event()
+    readers = []
+    log_bytes = [0]
+    lock = threading.Lock()
+    last_event_check = time.monotonic()
+    try:
+        with (BASE / (row['label'] + '.stdout.log')).open('xb') as out, (BASE / (row['label'] + '.stderr.log')).open('xb') as err:
+            job = OwnedJob()
+            p = subprocess.Popen(command, cwd=WORK, env=clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x00000004)
+            result.update(pid=p.pid, launch_anchor=anchor())
+            record('owned_native_process_started', label=row['label'], pid=p.pid, command=command, role='cpu_proof' if row['cpu_proof'] else 'gpu_authority')
+            job.attach_resume(p)
+            def drain(pipe, stream):
+                try:
+                    for block in iter(lambda: pipe.read(65536), b''):
+                        with lock:
+                            require(log_bytes[0] + len(block) <= row['log_cap_bytes'], 'Native log cap exceeded')
+                            log_bytes[0] += len(block)
+                        stream.write(block)
+                        stream.flush()
+                        require(not any(marker in block.lower() for marker in (b'device lost', b'vk_error_device_lost', b'[vk-sync]')), 'Device loss or forbidden debug-sync in native output')
+                except BaseException as exc:
+                    errors.append(repr(exc))
+                    fatal.set()
+            readers = [threading.Thread(target=drain, args=pair, daemon=True) for pair in ((p.stdout,out),(p.stderr,err))]
+            for reader in readers:
+                reader.start()
+            deadline = time.monotonic() + row['timeout_seconds']
+            while p.poll() is None:
+                require(not fatal.is_set(), 'Native log collection failed')
+                require(time.monotonic() < deadline, 'Native timeout; no retry')
+                if sampler:
+                    sampler.check()
+                    if time.monotonic() - last_event_check >= 2:
+                        events = fault_events(packet_start)
+                        record('bounded_fault_observation', label=row['label'], evidence=events)
+                        require(not events['events'], 'New time-correlated driver/application fault event')
+                        last_event_check = time.monotonic()
+                time.sleep(.05)
+            result['exit_code'] = p.returncode
+            result['native_outcome_anchor'] = anchor()
+            for reader in readers:
+                reader.join(timeout=15)
+            require(not any(t.is_alive() for t in readers), 'Native log reader incomplete')
+    except BaseException as exc:
+        errors.append(repr(exc))
+    finally:
+        if p is not None:
+            if p.poll() is None:
+                try:
+                    kill_owned(p)
+                except BaseException as exc:
+                    errors.append('owned cleanup: ' + repr(exc))
+            result['exit_code'] = p.poll()
+            result['native_outcome_anchor'] = anchor()
+        if job is not None:
+            try:
+                result['owned_job'] = job.finish()
+                if result['owned_job'].get('required_owned_cleanup'):
+                    errors.append('Owned children outlived native authority outcome')
+            except BaseException as exc:
+                errors.append('owned accounting/cleanup: ' + repr(exc))
+        for reader in readers:
+            reader.join(timeout=10)
+        try:
+            verify_binding(m['binding'])
+            verify_observer_binding(m)
+            if sampler:
+                sampler.check()
+                result['power_after'] = query_gpus()
+        except BaseException as exc:
+            errors.append('after binding/power: ' + repr(exc))
+        stdout = (BASE / (row['label'] + '.stdout.log')).read_text(encoding='utf-8', errors='replace') if (BASE / (row['label'] + '.stdout.log')).exists() else ''
+        stderr = (BASE / (row['label'] + '.stderr.log')).read_text(encoding='utf-8', errors='replace') if (BASE / (row['label'] + '.stderr.log')).exists() else ''
+        result['actual_accounting_incomplete'] = p is not None
+        result['actual'] = {k: 0 for k in (*CAPS, *PROCESS_COUNTS)}
+        if p is not None:
+            result['actual']['native_processes'] = 1
+            result['actual']['cpu_proofs'] = int(row['cpu_proof'])
+        try:
+            receipts = receipt_rows(row)
+            result['actual'] = actuals(row, receipts, stdout) if p is not None else {k:0 for k in (*CAPS, *PROCESS_COUNTS)}
+            if p is not None and result.get('owned_job'):
+                process_admission(m, row, result, receipts, stderr)
+            elif p is not None:
+                result['actual_accounting_incomplete'] = True
+                errors.append('Exact owned process accounting missing')
+            result['native_receipts'] = receipts
+            result['checkpoint_identity'] = {str(f):identity(f) for f in Path(row.get('checkpoint','nonexistent')).glob('*') if f.is_file()} if row.get('checkpoint') else {}
+            result['evidence'] = validate(row, receipts, result, stdout, stderr)
+        except BaseException as exc:
+            errors.append('native evidence: ' + repr(exc))
+        if p is not None and not row['cpu_proof']:
+            terminal = any(r.get('type', '').endswith(('result', 'failure'))
+                           for r in result.get('native_receipts', []))
+            if not terminal:
+                result['actual_accounting_incomplete'] = True
+        result['passed'] = not errors and result['exit_code'] == 0 and not result['actual_accounting_incomplete']
+        create(BASE / (row['label'] + '.result.json'), result)
+        record('invocation_result', **{k:v for k,v in result.items() if k != 'native_receipts'})
+    return result
+
+
+def packet(m, phase, rows):
+    verify_authority(m)
+    require(m == frozen(), 'Packet requires the actual sealed frozen manifest')
+    stem = 'h100-r4-' + phase.lower()
+    require(not (BASE / (stem + '.started.json')).exists(), 'Packet already consumed; no retry')
+    pre = preflight(m, all_fresh=False)
+    create(BASE / (stem + '.started.json'), {'anchor': anchor(), 'preflight': pre})
+    record('packet_start', phase=phase, preflight=pre)
+    report = {'phase': phase, 'arms': [], 'errors': [], 'start_anchor': anchor()}
+    watchdog = sampler = None
+    last_native_outcome = None
+    next_event_query = time.monotonic()
+    try:
+        # multiprocessing spawn must be able to import the reused worker module.
+        if str(REUSE) not in sys.path:
+            sys.path.insert(0, str(REUSE))
+        spec = importlib.util.spec_from_file_location('watchdog_capture26', m['watchdog_file'])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        watchdog = module.WatchdogCapture(BASE, stem)
+        watchdog.start()
+        report['watchdog_startup'] = watchdog._report.copy()
+        if watchdog._process is not None:
+            record('observer_process_started', role='watchdog_filesystem_worker', pid=watchdog._process.pid, phase=phase)
+        require(watchdog._report.get('status') == 'watching' and watchdog._report.get('startup',{}).get('ready'), 'WATCHDOG readiness unavailable; no native launch permitted')
+        sampler = Sampler(BASE / (stem + '.samples.jsonl'))
+        sampler.start()
+        require(not fault_events(report['start_anchor']['utc_between'])['events'], 'New correlated event before first arm')
+        for row in rows:
+            verify_binding(m['binding'])
+            before_events = fault_events(report['start_anchor']['utc_between'])
+            record('bounded_fault_observation', phase=phase, before_arm=row['label'], evidence=before_events)
+            require(not before_events['events'], 'New correlated fault forbids downstream arm')
+            try:
+                result = run_arm(m, row, sampler, report['start_anchor']['utc_between'])
+            finally:
+                if (BASE / (row['label'] + '.started.json')).exists():
+                    # Conservative even if launch/receipt publication failed: outcome is no later than now.
+                    last_native_outcome = time.monotonic()
+            report['arms'].append(result['label'])
+            require(result['passed'], 'Failed arm: ' + row['label'])
+            # H3 pair gate is checked as soon as both pair outcomes exist.
+            if phase == 'H3':
+                pair = re.search(r'pair(\d)', row['label']).group(1)
+                np = BASE / ('h100-r4-h3-pair' + pair + '-native.result.json')
+                cp = BASE / ('h100-r4-h3-pair' + pair + '-candidate.result.json')
+                if np.exists() and cp.exists():
+                    n, c = load(np)['evidence'], load(cp)['evidence']
+                    passed = c['continuous24_mean_seconds'] <= .95*n['continuous24_mean_seconds'] and c['late12_seconds'] < n['late12_seconds']
+                    record('matched_pair_gate', pair=int(pair), passed=passed, native=n, candidate=c, candidate_retired=not passed)
+                    require(passed, 'Matched pair miss; candidate retired; stop without replacements')
+    except BaseException as exc:
+        report['errors'].append(repr(exc))
+    finally:
+        # Starts AFTER last outcome, including killed/timed-out/failed processes, not after first arm.
+        if last_native_outcome is not None:
+            while time.monotonic() - last_native_outcome < 60:
+                try:
+                    sampler.check()
+                except BaseException as exc:
+                    if repr(exc) not in report['errors']:
+                        report['errors'].append(repr(exc))
+                if time.monotonic() >= next_event_query:
+                    try:
+                        events = fault_events(report['start_anchor']['utc_between'])
+                        record('bounded_fault_observation', phase=phase, evidence=events)
+                        if events['events']:
+                            report['errors'].append('Correlated fault in retained post-outcome window')
+                    except BaseException as exc:
+                        report['errors'].append('post-outcome events: ' + repr(exc))
+                    next_event_query = time.monotonic() + 2
+                time.sleep(.1)
+            report['retained_seconds_after_last_native_outcome'] = time.monotonic() - last_native_outcome
+        try:
+            report['fault_query'] = fault_events(report['start_anchor']['utc_between'])
+            require(not report['fault_query']['events'], 'New correlated System/Application events')
+            verify_binding(m['binding'])
+            report['power_after_packet'] = query_gpus()
+        except BaseException as exc:
+            report['errors'].append('final packet evidence: ' + repr(exc))
+        if sampler:
+            report['sampler'] = sampler.stop()
+            if report['sampler'].get('errors') or report['sampler'].get('exit_before_owned_stop') is not None or not report['sampler'].get('reader_complete'):
+                report['errors'].append('Sampler lifecycle/evidence incomplete')
+        if watchdog:
+            report['watchdog'] = watchdog.stop()
+            record('observer_process_result', role='watchdog_filesystem_worker', phase=phase, evidence=report['watchdog'])
+            if report['watchdog']['status'] != 'stopped' or report['watchdog']['failures'] or report['watchdog']['snapshots'] or not report['watchdog']['cleanup_complete']:
+                report['errors'].append('WATCHDOG unavailable/incomplete/new fault artifact')
+        report['passed'] = not report['errors'] and len(report['arms']) == len(rows)
+        create(BASE / (stem + '.packet.json'), report)
+        record('packet_result', **report)
+    return report
+
+
+def totals(m):
+    baseline = closure_baseline()
+    if 'closure_baseline' in m:
+        require(m['closure_baseline'] == baseline, 'Historical baseline mismatch')
+    total = {k: 0 for k in (*CAPS, *PROCESS_COUNTS)}
+    total.update(baseline['consumed'])  # Exactly one retained closure, never historical ledger replay.
+    unknown = []
+    for row in m['arms']:
+        started = BASE / (row['label'] + '.started.json')
+        path = BASE / (row['label'] + '.result.json')
+        if path.exists():
+            r = load(path)
+            if (set(r.get('actual', {})) != set(total) or r.get('actual_accounting_incomplete') or
+                    r.get('actual', {}).get('references_completion_unknown') or
+                    r.get('process_admission', {}).get('accepted') is not True):
+                unknown.append(row['label'])
+            for k, v in r.get('actual', {}).items():
+                require(k in total and type(v) is int and v >= 0, 'Unknown/invalid actual counter: ' + k)
+                total[k] += v
+        elif started.exists():
+            unknown.append(row['label'])
+    return {'observed': total, 'unknown_actuals': unknown, 'caps': CAPS,
+            'closure_baseline': baseline, 'historical_excess_identity': 'UNKNOWN',
+            'remaining_caps': {k: CAPS[k] - total[k] for k in CAPS},
+            'within_caps': not unknown and all(total[k] <= v for k,v in CAPS.items()) and total['reference_attempts'] <= CAPS['references']}
+
+
+def h1_gate(m):
+    verify_authority(m)
+    rows = [r for r in m['arms'] if r['phase'] == 'H1']
+    expected = {
+        'h100-r4-h1-finite-' + case for case in
+        ('full_authority', 'full_worker', 'interior_odd', 'invalid_unaligned', 'invalid_extent')}
+    require(len(rows) == 5 and {r['label'] for r in rows} == expected and
+            not any(r['cpu_proof'] for r in rows), 'H1 schedule must contain exactly five fresh finite GPU cases')
+    for row in rows:
+        path = BASE / (row['label'] + '.result.json')
+        if not path.is_file():
+            return False
+        result = load(path)
+        if not result.get('passed') or result.get('actual_accounting_incomplete'):
+            return False
+        try:
+            validate(row, result['native_receipts'], result,
+                     (BASE / (row['label'] + '.stdout.log')).read_text(encoding='utf-8', errors='replace'),
+                     (BASE / (row['label'] + '.stderr.log')).read_text(encoding='utf-8', errors='replace'))
+        except (RuntimeError, KeyError, OSError, ValueError):
+            return False
+    return True
+
+
+def cpu_proofs(m, phase):
+    verify_authority(m)
+    results = []
+    for row in [r for r in m['arms'] if r['phase'] == phase and r['cpu_proof']]:
+        if not Path(row['checkpoint_source']).is_dir():
+            record('conditional_bypass', label=row['label'], reason='checkpoint unavailable; no replacement/native retry')
+            results.append({'label': row['label'], 'unavailable': True})
+            break
+        result = run_arm(m, row)
+        results.append({'label': row['label'], 'passed': result['passed']})
+        if not result['passed']:
+            break
+    return results
+
+
+def phase_action(phase):
+    verify_authority()
+    m = frozen()
+    require(not (BASE / 'close.json').exists(), 'Campaign closed')
+    gate_path = BASE / ('h100-r4-' + phase.lower() + '.gate.json')
+    require(not gate_path.exists(), 'Phase already consumed')
+    safety_path = BASE / 'h0-watchdog-admission.json'
+    if safety_path.is_file() and load(safety_path).get('ready') is False:
+        gate = {'phase': phase, 'passed': False, 'status': 'NOT_ADMITTED_H0_WATCHDOG_BLOCKED',
+            'safety_receipt': str(safety_path), 'safety_identity': identity(safety_path), 'accounting': totals(m)}
+        create(gate_path, gate)
+        record('phase_admission', **gate)
+        for row in m['arms']:
+            record('conditional_bypass', label=row['label'], reason='Existing parent watchdog readiness failed; no reattempt or native CPU/GPU launch')
+        print(json.dumps(gate, indent=2))
+        return 1
+    if phase != 'H1':
+        prior = 'H1' if phase == 'H2' else 'H2'
+        require(load(BASE / ('h100-r4-' + prior.lower() + '.gate.json'))['passed'], 'Prior admission failed; downstream bypass only')
+    proofs = []
+    if phase == 'H1':
+        preflight(m, all_fresh=True)
+        verify_provenance(m)
+    rows = [r for r in m['arms'] if r['phase'] == phase and not r['cpu_proof']]
+    report = packet(m, phase, rows)
+    if phase != 'H1' and report['passed']:
+        proofs = cpu_proofs(m, phase)
+    proof_gate = (h1_gate(m) if phase == 'H1' else
+                  len(proofs) == (5 if phase == 'H2' else 7) and all(r.get('passed') for r in proofs))
+    gate = {'phase': phase, 'packet_passed': report['passed'], 'cpu_proofs': proofs,
+            'passed': report['passed'] and proof_gate, 'accounting': totals(m)}
+    if phase == 'H1':
+        gate['historical_provenance'] = {'path': str(PROVENANCE), 'identity': m['provenance_identity'],
+            'classification': 'RETAINED_CPU_SOURCE_AND_MAP_ONLY_NOT_R2_ROUTE_ADMISSION'}
+        gate['supplemental_admission'] = {'path': str(SUPPLEMENTAL), 'identity': identity(SUPPLEMENTAL),
+            'authority': 'owner-approved post-run evidence reassessment,not original frozen contract'}
+        gate['fresh_route_qualification'] = 'FIVE_FRESH_FINITE_CASES_PLUS_HASH_BOUND_SUPPLEMENTAL_R3_NUMERICAL_OWNERSHIP_PROCESS_EVIDENCE'
+    gate['passed'] = gate['passed'] and gate['accounting']['within_caps']
+    if phase == 'H2' and gate['passed']:
+        evidence = {r['label'].removeprefix('h100-r4-h2-'): load(BASE / (r['label'] + '.result.json'))['evidence'] for r in rows}
+        faster = min(('A','B'), key=lambda d: evidence['native-' + d.lower()]['continuous24_mean_seconds'])
+        n, c, old = evidence['native-'+faster.lower()], evidence['world1280'], evidence['world1472']
+        gate.update(faster_solo=faster, conditional_frozen_device=DEV[faster], timing=evidence)
+        gate['passed'] = c['continuous24_mean_seconds'] < old['continuous24_mean_seconds'] and c['late12_seconds'] < old['late12_seconds'] and c['continuous24_mean_seconds'] <= .95*n['continuous24_mean_seconds'] and c['late12_seconds'] < n['late12_seconds']
+    create(gate_path, gate)
+    record('phase_admission', **gate)
+    if not gate['passed']:
+        for row in m['arms']:
+            if row['phase'] > phase and not (BASE / (row['label'] + '.started.json')).exists():
+                record('conditional_bypass', label=row['label'], reason=phase + ' failed/inconclusive; no fallback/retry')
+    print(json.dumps({'gate': str(gate_path), 'passed': gate['passed'], 'accounting': gate['accounting']}, indent=2))
+    return 0 if gate['passed'] else 1
+
+
+def close(offline=False, h0_safety=None):
+    m = load(BASE / 'manifest.frozen.json')
+    report = {'utc': utc(), 'offline_only': True, 'accounting': totals(m), 'phases': {}, 'unexecuted': [],
+              'quality_stability_speedup_or_goal_completion_claimed': False, 'measured_bottleneck': 'UNKNOWN unless attributable existing CPU receipts establish it; overlapping phases not summed'}
+    for phase in ('H1','H2','H3'):
+        p = BASE / ('h100-r4-' + phase.lower() + '.gate.json')
+        report['phases'][phase] = load(p) if p.exists() else {'passed': False, 'status': 'NOT_EXECUTED_OR_INCOMPLETE'}
+    safety_path = Path(h0_safety) if h0_safety else BASE / 'h0-watchdog-admission.json'
+    if safety_path.is_file():
+        safety = load(safety_path)
+        report['h0_safety'] = {'path': str(safety_path), 'identity': identity(safety_path), 'receipt': safety}
+        report['h0_noncampaign_cpu_evidence'] = {
+            'cpu_argument_evidence': m['binding']['cpu_argument_evidence'],
+            'headless_gate_evidence': m['binding']['headless_gate_evidence'],
+            'classification': 'H0 argument/refusal/CTest processes are retained in parent evidence and historical ledger; never counted as H1 GPU invocations or resume-config-proof invocations'}
+        if safety.get('ready') is False:
+            report['phases']['H0'] = {'passed': False, 'status': 'BLOCKED_WATCHDOG_PERMISSION_OR_READINESS', 'receipt': str(safety_path)}
+            for phase in ('H1', 'H2', 'H3'):
+                require(not any((BASE / (r['label'] + '.started.json')).exists() for r in m['arms'] if r['phase'] == phase), 'Native launch exists despite H0 blocked safety receipt')
+                report['phases'][phase] = {'passed': False, 'status': 'NOT_ADMITTED' if phase == 'H1' else 'BYPASSED_H0_SAFETY'}
+    for row in m['arms']:
+        if not (BASE / (row['label'] + '.started.json')).exists():
+            report['unexecuted'].append(row['label'])
+    report['status'] = ('PASS_FIXED_INPUT_DIAGNOSTIC_SCREEN_ONLY'
+                        if report['accounting']['within_caps'] and all(v['passed'] for v in report['phases'].values())
+                        else 'FAILED_OR_INCONCLUSIVE_STOPPED')
+    if report['phases'].get('H0', {}).get('status') == 'BLOCKED_WATCHDOG_PERMISSION_OR_READINESS':
+        report['status'] = 'BLOCKED_H0_WATCHDOG_READINESS_H1_NOT_ADMITTED_H2_H3_BYPASSED'
+    destination = BASE / ('offline-analysis.json' if offline else 'close.json')
+    create(destination, report)
+    record('offline_analysis' if offline else 'campaign_closed', **report)
+    if not offline:
+        for label in report['unexecuted']:
+            record('conditional_bypass', label=label, reason='campaign closed without launch; historical counts preserved')
+    print(json.dumps({'report': str(destination), 'status': report['status'], 'accounting': report['accounting']}, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('cpu-validation', 'prepare', 'freeze', 'H1', 'H2', 'H3', 'close', 'offline'))
+    parser.add_argument('--binding', default=str(BASE / 'binding.candidate.json'))
+    parser.add_argument('--h0-safety', help='Reserved; does not confer execution authority')
+    args = parser.parse_args()
+    if args.action == 'cpu-validation':
+        print(json.dumps(cpu_validation(), indent=2))
+    elif args.action == 'prepare':
+        prepare(args.binding)
+    elif args.action == 'freeze':
+        freeze()
+    elif args.action in ('H1', 'H2', 'H3'):
+        return phase_action(args.action)
+    else:
+        authorization()
+        close(offline=args.action == 'offline', h0_safety=args.h0_safety)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        # Admission refuses before writes; consumed invocations retain their actual accounting.
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1)

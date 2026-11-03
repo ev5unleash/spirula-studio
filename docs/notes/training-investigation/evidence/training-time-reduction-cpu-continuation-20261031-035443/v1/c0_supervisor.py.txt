@@ -1,0 +1,1147 @@
+"""CPU-only continuation v1. STOPPED_SOURCE_PROOF_INCOMPLETE; no launch authority.
+prepare() freezes a single batch; CLI executes only that frozen batch/CPU roles.
+No process or file side effects on import. Historical modules are read-only APIs.
+"""
+import argparse
+import ctypes
+from contextlib import contextmanager
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import threading
+
+ROOT = Path(__file__).resolve().parent
+AUTHORITY = ROOT.parent
+OLD = Path('<HOST_PATH>')
+HELPER = Path('<HOST_PATH>')
+SAMPLER = OLD / 'cpu-observer-r2-20261030.py'
+CASES = ['normal_blocking_ready', 'real_parser_failure', 'early_observer_exit',
+         'stale_gap_read_error', 'missing_sample', 'descendant', 'low_space',
+         'real_writer_overflow', 'publication_worker_shutdown', 'observer_shutdown_seal']
+LIMITS = {'batch_s': 120, 'work_s': 90, 'cleanup_s': 30, 'bytes': 2097152,
+          'sample_s': 0.2, 'fresh_s': 1.0, 'ready_s': 2.0, 'seal_s': 2.0,
+          'min_free': 36 * 1024**3, 'min_ram': 8 * 1024**3}
+MAX_SAMPLES = 30
+CREATE_FLAGS = 0x00080404
+WORK_END = CLOSE_END = None
+SOURCE_ADMISSION = "STOPPED_SOURCE_PROOF_INCOMPLETE"
+ADMISSION_BLOCKERS = (
+    'compact sample maximum ordinary encoding is not yet proven from every sampler field',
+    'five-and-a-half-second per-case coverage is not yet costed against all nested graceful-exit/closure paths',
+    'raw CreateProcessW JOB_LIST/nested-job ABI and actual helper reconciliation remain unexercised',
+    'all ordinary WORK/case/outer evidence encodings lack a complete worst-case slot worksheet',
+    'missing-sample refusal final-WORK coverage and parent phase handoff need source adjudication',
+    'current fresh disk/RAM and exact environment/argv bindings have not been frozen',
+)
+
+
+def require_source_admission():
+    if ADMISSION_BLOCKERS:
+        raise RuntimeError(SOURCE_ADMISSION + ':' + ';'.join(ADMISSION_BLOCKERS))
+H = R = M = J = None
+FROZEN = None
+
+
+def encoded(x):
+    return (json.dumps(x, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+
+
+def digest(p):
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for block in iter(lambda: f.read(1048576), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def load(p):
+    with open(p, 'rb') as f:
+        b = f.read(131073)
+    if len(b) > 131072:
+        raise RuntimeError('bounded record read')
+    return json.loads(b)
+
+
+# Each batch-created pathname owns a disjoint, nonrefundable reservation.
+# Staging and final are mutually exclusive under the shared writer mutex.
+def reservations():
+    result = {'c0-frozen.json': 16384, 'c0-batch-consumed.json': 1024}
+    def reserve(case, suffix, capacity):
+        name = 'c0-run-' + case + '-' + suffix + '.json'
+        if name in result:
+            raise RuntimeError('duplicate reservation')
+        result[name] = capacity
+    no_worker = {'early_observer_exit', 'stale_gap_read_error', 'missing_sample', 'low_space'}
+    for case in CASES:
+        roles = ['observer'] + ([] if case in no_worker else ['worker']) + (['leaf'] if case == 'descendant' else [])
+        for role in roles:
+            reserve(case, role + '-frozen', 2048)
+            reserve(case, role + '-identity', 2048)
+            if role in ('worker', 'leaf'):
+                reserve(case, role + '-exit-ready', 512)
+                reserve(case, role + '-exit-grant', 512)
+        for count in range(1, MAX_SAMPLES + 1):
+            reserve(case, 'sample-' + str(count), 2048)
+        reserve(case, 'seal', 16384)
+        reserve(case, 'stop', 512)
+        reserve(case, 'coverage', 512)
+        if case != 'early_observer_exit':
+            for suffix, cap in [('WORK', 8192), ('final-request', 512), ('final', 1024)]:
+                reserve(case, suffix, cap)
+        if case not in {'early_observer_exit', 'missing_sample'}:
+            reserve(case, 'ready', 512)
+        if case not in no_worker:
+            reserve(case, 'worker-publication', 512)
+    for suffix, cap in [('supervisor-frozen', 2048), ('supervisor-identity', 2048),
+                        ('started', 512), ('seal', 8192), ('parent-seal', 131072)]:
+        reserve('batch', suffix, cap)
+    for case, suffix, cap in [('descendant', 'leaf-closure', 8192),
+                              ('descendant', 'descendant-refused', 8192),
+                              ('low_space', 'capacity-demand', 512),
+                              ('real_writer_overflow', 'writer-refusal', 512),
+                              ('observer_shutdown_seal', 'shutdown-probe', 512),
+                              ('observer_shutdown_seal', 'probe-refused', 512)]:
+        reserve(case, suffix, cap)
+    result['c0-run-real_writer_overflow-payload.bin'] = 4096
+    return result
+
+
+SLOTS = reservations()
+RESERVED_BYTES = sum(SLOTS.values())
+if RESERVED_BYTES > LIMITS['bytes']:
+    raise RuntimeError('static reservation worksheet exceeds batch cap')
+
+
+def size():
+    total = 0
+    for name, capacity in SLOTS.items():
+        final = ROOT / name
+        staging = ROOT / (name + '.pending')
+        present = [p for p in (final, staging) if p.exists()]
+        if len(present) > 1:
+            raise RuntimeError('duplicate reservation occupancy')
+        for p in present:
+            st = p.lstat()
+            if p.is_symlink() or getattr(st, 'st_file_attributes', 0) & 0x400 or st.st_size > capacity:
+                raise RuntimeError('reservation/reparse violation')
+            total += st.st_size
+    return total
+
+
+def audit_files():
+    allowed = {'c0_supervisor.py', 'c0_parent.py', 'source-proof-worksheet.txt'} | set(SLOTS) | {name + '.pending' for name in SLOTS}
+    for p in ROOT.iterdir():
+        if p.name not in allowed or not p.is_file():
+            raise RuntimeError('unregistered batch artifact')
+    return size()
+
+
+def record_bytes(value, capacity):
+    out = bytearray()
+    encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False)
+    for token in encoder.iterencode(value):
+        data = token.encode('utf-8')
+        if len(out) + len(data) + 1 > capacity:
+            raise OverflowError('reserved record capacity')
+        out.extend(data)
+    out.extend(b'\n')
+    return out
+
+
+@contextmanager
+def slot_writer(p):
+    p = Path(p)
+    if p.parent != ROOT or p.name not in SLOTS:
+        raise RuntimeError('unreserved writer')
+    # Static reservation is acquired exclusively, once, across ALL OS writers.
+    with named_lock('writers'):
+        for ancestor in (ROOT,) + tuple(ROOT.parents):
+            if getattr(ancestor.lstat(), 'st_file_attributes', 0) & 0x400:
+                raise RuntimeError('reparse ancestry')
+        staging = ROOT / (p.name + '.pending')
+        if p.exists() or staging.exists():
+            raise RuntimeError('reservation already consumed; no overwrite/retry')
+        with open(staging, 'xb', buffering=0) as stream:
+            yield stream, SLOTS[p.name]
+            os.fsync(stream.fileno())
+        os.rename(staging, p)  # Windows same-directory, no replacement.
+
+
+def json_digest(value):
+    h = hashlib.sha256()
+    for token in json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False).iterencode(value):
+        h.update(token.encode('utf-8'))
+    return h.hexdigest()
+
+
+def put(p, x, seal=False):
+    p = Path(p)
+    capacity = SLOTS.get(p.name)
+    if p.parent != ROOT or capacity is None:
+        raise RuntimeError('unreserved record')
+    complete = True
+    try:
+        b = record_bytes(x, capacity)
+    except OverflowError:
+        if not seal:
+            raise
+        complete = False
+        b = record_bytes({'status': 'TERMINAL_INCOMPLETE_OVERSIZE_EVIDENCE',
+                          'admitted': False, 'evidence_complete': False,
+                          'original_sha256': json_digest(x),
+                          'original_not_retained': True,
+                          'reserved_capacity': capacity}, capacity)
+    with slot_writer(p) as (stream, capacity):
+        bounded_append(stream, b, capacity)
+    return complete
+
+
+def artifact(case, suffix):
+    if case not in CASES + ['batch'] or not suffix.replace('-', '').isalnum():
+        raise RuntimeError('artifact grammar')
+    return ROOT / ('c0-run-' + case + '-' + suffix + '.json')
+
+
+def module(name, p):
+    spec = importlib.util.spec_from_file_location(name, p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def APIs():
+    global H, R, J
+    if H is None:
+        H = module('c0_owned_job', HELPER)
+        R = module('c0_sample_api', SAMPLER)
+        R.H = H
+        class SynchronizedOwnedJob(H.OwnedJob):
+            # No inherited finish(): it introduces fresh deadlines and a reaper.
+            def __init__(self):
+                self.identity_lock = threading.RLock()
+                super().__init__()
+
+            def _capture(self, pid):
+                with self.identity_lock:
+                    if pid not in self.processes and len(self.processes) >= 32:
+                        raise RuntimeError('frozen process bound exceeded')
+                    return super()._capture(pid)
+
+            def _error(self, operation, error):
+                if len(self.errors) < 32:
+                    self.errors.append({'operation': str(operation)[:128], 'error': str(error)[:256]})
+
+            def _packet(self, milliseconds):
+                if len(self.notifications) >= 128:
+                    raise RuntimeError('notification bound exceeded')
+                return super()._packet(milliseconds)
+
+            def _snapshot(self):
+                if len(self.snapshots) >= 128:
+                    raise RuntimeError('snapshot bound exceeded')
+                return super()._snapshot()
+
+            def frozen_records(self):
+                if not self.identity_lock.acquire(timeout=0.05):
+                    raise RuntimeError('live identity capture unavailable')
+                try:
+                    return [(pid, dict(row), self.handles.get(pid))
+                            for pid, row in self.processes.items()]
+                finally:
+                    self.identity_lock.release()
+
+            def attach_resume(self, proc):
+                # CreateProcessW JOB_LIST already assigned the suspended child.
+                # No unowned suspended interval and no AssignProcess fallback.
+                if self.proc is not None:
+                    raise RuntimeError('one authority only')
+                self.proc = proc
+                self._capture(proc.pid)
+                snapshot = self._snapshot()
+                row = self.processes.get(proc.pid, {})
+                if (self.errors or not row.get('member') or not row.get('image_identity')
+                        or not row.get('command_line') or not row.get('creation_filetime')
+                        or proc.pid not in self.handles
+                        or snapshot['active_processes'] != 1 or snapshot['total_processes'] != 1
+                        or self.snapshots[-1]['pids'] != [proc.pid]):
+                    raise RuntimeError('atomic job assignment/identity incomplete; no resume')
+                self.thread = threading.Thread(target=self._observe, name='owned-job-observer', daemon=True)
+                self.thread.start()
+                status = self.api.resume(H.HANDLE(int(proc._handle)))
+                if status < 0:
+                    raise RuntimeError('NtResumeProcess failed')
+
+            def finish(self, deadline=None):
+                if self.result is not None:
+                    return self.result
+                deadline = min(deadline if deadline is not None else CLOSE_END, CLOSE_END)
+                final = self._accounting()
+                while final['active_processes'] and time.monotonic() < deadline:
+                    time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+                    final = self._accounting()
+                forced = bool(final['active_processes'])
+                if forced:
+                    H._check(self.api.terminate(self.job, 0xE001), 'terminal owned cleanup')
+                # Normal observation must reconcile exit packets/ACTIVE_ZERO before stop.
+                while time.monotonic() < deadline:
+                    seen = set(self.processes)
+                    if self.new == seen == self.exits and self.zero:
+                        break
+                    if self.errors or self.thread is None or not self.thread.is_alive():
+                        break
+                    time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+                self.stop.set()
+                if self.thread:
+                    self.thread.join(max(0, deadline - time.monotonic()))
+                alive = bool(self.thread and self.thread.is_alive())
+                waits = []
+                if not alive:
+                    final = self._accounting()
+                    for pid, handle in self.handles.items():
+                        status = int(self.api.wait_one(handle, max(0, int((deadline - time.monotonic()) * 1000))))
+                        code = H.DWORD()
+                        okay = bool(self.api.exit_code(handle, ctypes.byref(code)))
+                        waits.append({'pid': pid, 'wait_result': status, 'exit_code': int(code.value) if okay else None})
+                        if status != 0 or not okay:
+                            self._error('retained member closure', pid)
+                else:
+                    self._error('capture thread unresolved', 'handles retained; NO deferred reaper; terminal incomplete closure')
+                seen = set(self.processes)
+                if (not self.proc or final['active_processes'] != 0 or final['total_processes'] != len(seen)
+                        or self.new != seen or self.exits != seen or not self.zero or alive or forced):
+                    self._error('reconciliation', 'incomplete or forced closure')
+                self.result = {**final, 'required_owned_cleanup': forced,
+                               'processes': list(self.processes.values()), 'notifications': self.notifications,
+                               'observer_errors': self.errors, 'snapshots': self.snapshots,
+                               'reconciled': not self.errors, 'retained_member_waits': waits,
+                               'capture_thread_joined': not alive, 'deferred_reaper': False,
+                               'port_associated_before_assignment': True}
+                if not alive:
+                    for handle in list(self.handles.values()) + [self.port, self.job]:
+                        if handle:
+                            H._check(self.api.close(handle), 'CloseHandle owned helper')
+                    self.job = self.port = None
+                return self.result
+        J = SynchronizedOwnedJob
+
+
+def bind(p):
+    return {'path': str(Path(p).resolve(strict=True)), 'sha256': digest(p)}
+
+
+def verify_binding(b):
+    p = Path(b['path'])
+    if p.is_symlink() or digest(p) != b['sha256']:
+        raise RuntimeError('source/asset identity drift')
+    return p
+
+
+def ident(pid):
+    row = R.identity(pid)
+    if row['query_failures']:
+        raise RuntimeError('identity UNKNOWN')
+    return {k: row[k] for k in ('pid', 'parent_pid', 'creation_filetime', 'image', 'command_line')}
+
+
+def console():
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetConsoleWindow.restype = ctypes.c_void_p
+    return int(k.GetConsoleWindow() or 0)
+
+
+def allocation_unit():
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    query = k.GetDiskFreeSpaceW
+    query.argtypes = [ctypes.c_wchar_p] + [ctypes.POINTER(ctypes.c_ulong)] * 4
+    query.restype = ctypes.c_int
+    values = [ctypes.c_ulong() for _ in range(4)]
+    if not query(ROOT.anchor, *(ctypes.byref(v) for v in values)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    unit = values[0].value * values[1].value
+    if not 0 < unit <= 4096:
+        raise RuntimeError('allocation worksheet unit unsupported')
+    return unit
+
+
+def process_session(pid):
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.ProcessIdToSessionId.argtypes = [ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+    k.ProcessIdToSessionId.restype = ctypes.c_int
+    value = ctypes.c_ulong()
+    if not k.ProcessIdToSessionId(pid, ctypes.byref(value)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return value.value
+
+
+@contextmanager
+def named_lock(purpose):
+    # Prevent census from seeing a newly created suspended child before its
+    # complete creation identity is durably published. No extra process/helper.
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    k.WaitForSingleObject.restype = ctypes.c_ulong
+    k.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    k.ReleaseMutex.restype = ctypes.c_int
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    name = 'Local<UNC_PATH>' + hashlib.sha256(str(ROOT).encode()).hexdigest() + '-' + purpose
+    handle = k.CreateMutexW(None, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    acquired = False
+    try:
+        status = k.WaitForSingleObject(handle, 100 if purpose == 'topology' else 2000)
+        acquired = status in (0, 0x80)
+        if status != 0:  # Abandoned ownership is a fault, never recovery authority.
+            raise RuntimeError('topology mutex unavailable/abandoned')
+        yield
+    finally:
+        if acquired:
+            k.ReleaseMutex(handle)
+        k.CloseHandle(handle)
+
+
+def publish_identity(case, role, proc, ticket):
+    row = ident(proc.pid)
+    if (ident(ticket['parent']['pid']) != ticket['parent']
+            or row['parent_pid'] != ticket['parent']['pid']
+            or row['command_line'] != ticket['command']
+            or os.path.normcase(row['image']) != os.path.normcase(M['files'][3]['path'])
+            or digest(row['image']) != M['files'][3]['sha256']
+            or process_session(row['pid']) != M['windows_session']
+            or row['creation_filetime'] < ticket['parent']['creation_filetime']):
+        raise RuntimeError('suspended frozen role/parent identity mismatch')
+    put(artifact(case, role + '-identity'), {'identity': row, 'ticket': bind(artifact(case, role + '-frozen'))})
+    return row
+
+
+def check_member(row, case, role, live=False):
+    ticket_path = artifact(case, role + '-frozen')
+    ticket = load(ticket_path)
+    admitted = load(artifact(case, role + '-identity'))
+    if (admitted['ticket'] != bind(ticket_path)
+            or ticket['manifest_sha256'] != digest(FROZEN)
+            or ticket['role'] != role or ticket['interpreter'] != M['files'][3]
+            or ticket['flags'] != CREATE_FLAGS
+            or ticket['env_sha256'] != hashlib.sha256(encoded(M['environment'])).hexdigest()
+            or any(row.get(k) != v for k, v in admitted['identity'].items())
+            or row['parent_pid'] != ticket['parent']['pid']):
+        raise RuntimeError('unfrozen role creation/parent identity')
+    parent_role = 'worker' if role == 'leaf' else 'supervisor'
+    parent_case = case if role == 'leaf' else 'batch'
+    parent_identity = load(artifact(parent_case, parent_role + '-identity'))['identity']
+    if ticket['parent'] != parent_identity:
+        raise RuntimeError('parent creation identity drift')
+    if live and (ident(ticket['parent']['pid']) != ticket['parent']
+                 or row.get('query_failures') or process_session(row['pid']) != M['windows_session']):
+        raise RuntimeError('live role/parent identity drift')
+    if not live and (not row.get('member') or not row.get('image_identity')
+                     or row['image_identity']['sha256'] != M['files'][3]['sha256']):
+        raise RuntimeError('unbound job member image')
+
+
+def prepare(session_id, session_provenance):
+    """Called in the ACTUAL activation Eval, without launching anything.
+
+    session_provenance: existing session-binding.json with current session_file,
+    live Eval/OMP identities and executable hashes. No historical session reuse.
+    Caller records batch consumption BEFORE invoking the returned command.
+    """
+    if os.name != 'nt' or not sys.dont_write_bytecode:
+        raise RuntimeError('Windows and -B required')
+    require_source_admission()
+    APIs()
+    a = load(AUTHORITY / 'activation.json')
+    if a['state'] != 'ACTIVATED_BOUNDED_CPU_REPAIR' or not a['capacity_pass']:
+        raise RuntimeError('activation gate absent')
+    me = ident(os.getpid())
+    omp = ident(me['parent_pid'])
+    provenance = load(session_provenance)
+    session_file = Path(provenance['session_file'])
+    for key, row in (('eval', me), ('omp', omp)):
+        ms = (row['creation_filetime'] - 116444736000000000) // 10000
+        if (row['pid'] != a[key + '_pid'] or row['pid'] != provenance[key + '_pid']
+                or ms != int(provenance[key + '_creation_date'][6:-2])):
+            raise RuntimeError('actual activation creation identity mismatch')
+    if (not isinstance(session_id, str) or not session_id
+            or not session_file.stem.endswith('_' + session_id) or not session_file.is_file()
+            or me['parent_pid'] != omp['pid']
+                        or omp['parent_pid'] != provenance['omp_parent_pid']
+            or provenance['activation_sha256'] != digest(AUTHORITY / 'activation.json')
+            or digest(omp['image']) != provenance['omp_sha256']
+            or provenance['omp_sha256'] != provenance['omp_sha256']
+            or digest(me['image']) != provenance['eval_python_sha256']
+            or provenance['eval_python_sha256'] != provenance['eval_python_sha256']
+            or os.path.normcase(me['image']) != os.path.normcase(sys.executable)
+            or process_session(me['pid']) != a['session_id']
+            or process_session(omp['pid']) != a['session_id']
+            or provenance['session_id'] != a['session_id']
+            or console() != provenance['console_window'] or console() != provenance['console_window']):
+        raise RuntimeError('actual activation/session provenance mismatch')
+    version = load(AUTHORITY / 'version-1-consumed.json')
+    if version['continuation_version'] != 1 or version['historical_versions_consumed'] != 3 or version['fixture_batches_consumed'] != 0:
+        raise RuntimeError('source version consumption absent')
+    disk = ctypes.c_ulonglong()
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetDiskFreeSpaceExW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_void_p, ctypes.c_void_p]
+    k.GetDiskFreeSpaceExW.restype = ctypes.c_int
+    if not k.GetDiskFreeSpaceExW(str(ROOT), ctypes.byref(disk), None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if disk.value < 71 * 1024**3:
+        raise RuntimeError('fresh initial capacity gate')
+    unit = allocation_unit()
+    allocation_bound = sum(((n + unit - 1) // unit) * unit for n in SLOTS.values())
+    if allocation_bound > LIMITS['bytes']:
+        raise RuntimeError('allocation-unit-rounded reservation exceeds cap')
+    path = ROOT / 'c0-frozen.json'
+    command = [sys.executable, '-B', str(Path(__file__).resolve()), 'batch', str(path)]
+    frozen = {'schema': 'c0-continuation/v1', 'session': session_id,
+              'session_provenance': bind(session_provenance), 'activation': bind(AUTHORITY / 'activation.json'),
+              'version_receipt': bind(AUTHORITY / 'version-1-consumed.json'),
+              'caller': me, 'omp': omp, 'console': console(), 'windows_session': a['session_id'], 'environment': dict(os.environ),
+              'files': [bind(__file__), bind(HELPER), bind(SAMPLER), bind(sys.executable),
+                        bind(ROOT / 'c0_parent.py'), bind(ROOT / 'source-proof-worksheet.txt')],
+              'cases': CASES, 'limits': LIMITS, 'slots_sha256': hashlib.sha256(encoded(SLOTS)).hexdigest(), 'reserved_bytes': RESERVED_BYTES,
+              'allocation_unit': unit, 'allocation_bound': allocation_bound, 'fresh_free_bytes': disk.value, 'argv': command,
+              'roles': ['supervisor', 'observer', 'worker', 'leaf'],
+              'creationflags': CREATE_FLAGS, 'stdio': 'explicit inherited NUL only', 'helper_roles': [],
+              'workload': 'bounded CPU hashing and filesystem/parser failures only',
+              'start_ns': time.monotonic_ns(), 'implementation_count': 4, 'continuation_version': 1}
+    put(path, frozen)
+    return command
+
+
+def validate(path):
+    global M, FROZEN
+    if os.name != 'nt' or not sys.dont_write_bytecode:
+        raise RuntimeError('platform/-B')
+    FROZEN = Path(path).resolve(strict=True)
+    if FROZEN != ROOT / 'c0-frozen.json':
+        raise RuntimeError('manifest location')
+    M = load(FROZEN)
+    for b in M['files'] + [M['activation'], M['session_provenance'], M['version_receipt']]:
+        verify_binding(b)
+    if (M['schema'] != 'c0-continuation/v1' or M['implementation_count'] != 4 or M.get('continuation_version') != 1 or M['cases'] != CASES or M['limits'] != LIMITS or M['slots_sha256'] != hashlib.sha256(encoded(SLOTS)).hexdigest() or M['reserved_bytes'] != RESERVED_BYTES
+            or M['environment'] != dict(os.environ) or M['creationflags'] != CREATE_FLAGS
+            or M['helper_roles'] != [] or M['roles'] != ['supervisor', 'observer', 'worker', 'leaf']
+            or str(Path(__file__).resolve()) != M['files'][0]['path']
+            or str(Path(sys.executable).resolve()) != M['files'][3]['path']):
+        raise RuntimeError('frozen scope drift')
+    if allocation_unit() != M['allocation_unit']:
+        raise RuntimeError('allocation-unit binding drift')
+    APIs()
+    if (ROOT / 'c0-batch-consumed.json').exists():
+        set_deadlines()
+    if ident(M['caller']['pid']) != M['caller'] or ident(M['omp']['pid']) != M['omp']:
+        raise RuntimeError('calling context drift')
+    provenance = load(verify_binding(M['session_provenance']))
+    if (not Path(provenance['session_file']).is_file()
+            or not Path(provenance['session_file']).stem.endswith('_' + M['session'])
+            or provenance['activation_sha256'] != digest(verify_binding(M['activation']))
+            or digest(M['omp']['image']) != provenance['omp_sha256']
+            or digest(M['caller']['image']) != provenance['eval_python_sha256']
+            or process_session(M['caller']['pid']) != M['windows_session']
+            or process_session(M['omp']['pid']) != M['windows_session']):
+        raise RuntimeError('session drift')
+
+
+def spin(seconds):
+    end = time.monotonic() + seconds
+    value = b'C0 CPU fixture'
+    while time.monotonic() < end:
+        value = hashlib.sha256(value).digest()
+
+
+
+class CreatedProcess:
+    """Retained CreateProcessW handles; no implicit cleanup or reaper."""
+    def __init__(self, process, thread, pid):
+        self._handle, self.thread_handle, self.pid = process, thread, pid
+        self.returncode = None
+
+    def poll(self):
+        status = int(H._API().wait_one(self._handle, 0))
+        if status == 258:
+            return None
+        if status != 0:
+            raise RuntimeError('retained process wait failed')
+        code = H.DWORD()
+        H._check(H._API().exit_code(self._handle, ctypes.byref(code)), 'retained exit code')
+        self.returncode = int(code.value)
+        return self.returncode
+
+    def wait(self, timeout=None):
+        deadline = min(time.monotonic() + timeout if timeout is not None else CLOSE_END, CLOSE_END)
+        while self.poll() is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('absolute retained process wait')
+            time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+        return self.returncode
+
+    def close(self):
+        if self.poll() is None:
+            raise RuntimeError('cannot close retained live process')
+        for handle in (self.thread_handle, self._handle):
+            H._check(H._API().close(handle), 'CloseHandle created process')
+        self.thread_handle = self._handle = None
+
+
+def create_owned(argv, job):
+    # Windows 10+ JOB_LIST is documented, not proved on this host by source.
+    # Failed attribute setup/creation is a refusal; never Popen+late assignment.
+    from ctypes import wintypes as W
+    C = ctypes
+    P = C.c_void_p
+    class SA(C.Structure):
+        _fields_ = [('length', W.DWORD), ('descriptor', P), ('inherit', W.BOOL)]
+    class SI(C.Structure):
+        _fields_ = [('cb', W.DWORD), ('reserved', W.LPWSTR), ('desktop', W.LPWSTR),
+                    ('title', W.LPWSTR), ('x', W.DWORD), ('y', W.DWORD),
+                    ('xsize', W.DWORD), ('ysize', W.DWORD), ('xchars', W.DWORD),
+                    ('ychars', W.DWORD), ('fill', W.DWORD), ('flags', W.DWORD),
+                    ('show', W.WORD), ('reserved2size', W.WORD), ('reserved2', P),
+                    ('stdin', W.HANDLE), ('stdout', W.HANDLE), ('stderr', W.HANDLE)]
+    class SIX(C.Structure):
+        _fields_ = [('startup', SI), ('attributes', P)]
+    class PI(C.Structure):
+        _fields_ = [('process', W.HANDLE), ('thread', W.HANDLE), ('pid', W.DWORD), ('tid', W.DWORD)]
+    k = C.WinDLL('kernel32', use_last_error=True)
+    initialize = k.InitializeProcThreadAttributeList
+    initialize.argtypes = [P, W.DWORD, W.DWORD, C.POINTER(C.c_size_t)]
+    initialize.restype = W.BOOL
+    update = k.UpdateProcThreadAttribute
+    update.argtypes = [P, W.DWORD, C.c_size_t, P, C.c_size_t, P, P]
+    update.restype = W.BOOL
+    delete = k.DeleteProcThreadAttributeList
+    delete.argtypes, delete.restype = [P], None
+    create = k.CreateProcessW
+    create.argtypes = [W.LPCWSTR, W.LPWSTR, P, P, W.BOOL, W.DWORD, P, W.LPCWSTR, C.POINTER(SIX), C.POINTER(PI)]
+    create.restype = W.BOOL
+    create_file = k.CreateFileW
+    create_file.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.POINTER(SA), W.DWORD, W.DWORD, W.HANDLE]
+    create_file.restype = W.HANDLE
+    needed = C.c_size_t()
+    initialize(None, 2, 0, C.byref(needed))
+    if C.get_last_error() != 122 or not 0 < needed.value <= 65536:
+        raise RuntimeError('attribute-list sizing unavailable')
+    storage = C.create_string_buffer(needed.value)
+    H._check(initialize(storage, 2, 0, C.byref(needed)), 'InitializeProcThreadAttributeList')
+    nul = None
+    try:
+        security = SA(C.sizeof(SA), None, True)
+        nul = create_file('NUL', 0xC0000000, 3, C.byref(security), 3, 0, None)
+        if nul in (None, C.c_void_p(-1).value):
+            raise C.WinError(C.get_last_error())
+        inherited = (W.HANDLE * 1)(nul)
+        jobs = (W.HANDLE * 1)(job.job)
+        H._check(update(storage, 0, 0x20002, inherited, C.sizeof(inherited), None, None), 'explicit NUL handle list')
+        H._check(update(storage, 0, 0x2000D, jobs, C.sizeof(jobs), None, None), 'creation-time JOB_LIST')
+        startup = SIX()
+        startup.startup.cb = C.sizeof(SIX)
+        startup.startup.flags = 0x100
+        startup.startup.stdin = startup.startup.stdout = startup.startup.stderr = nul
+        startup.attributes = C.addressof(storage)
+        info = PI()
+        environment = C.create_unicode_buffer('\0'.join(k + '=' + v for k, v in sorted(M['environment'].items(), key=lambda kv: kv[0].upper())) + '\0\0')
+        command = C.create_unicode_buffer(subprocess.list2cmdline(argv))
+        # CREATE_UNICODE_ENVIRONMENT is part of the frozen actual flag word.
+        H._check(create(argv[0], command, None, None, True, CREATE_FLAGS, environment, None,
+                        C.byref(startup), C.byref(info)), 'CreateProcessW atomic owned suspended child')
+        return CreatedProcess(info.process, info.thread, int(info.pid))
+    finally:
+        delete(storage)
+        if nul not in (None, C.c_void_p(-1).value):
+            H._check(job.api.close(nul), 'CloseHandle parent NUL')
+
+
+def set_deadlines():
+    global WORK_END, CLOSE_END
+    consumed = load(ROOT / 'c0-batch-consumed.json')
+    WORK_END = consumed['work_end_monotonic']
+    CLOSE_END = consumed['close_end_monotonic']
+    if CLOSE_END - WORK_END != 30 or CLOSE_END - consumed['began_monotonic'] != 120:
+        raise RuntimeError('absolute deadline binding')
+
+
+def remaining(seconds, closure=False):
+    end = CLOSE_END if closure else WORK_END
+    value = min(seconds, end - time.monotonic())
+    if value <= 0:
+        raise TimeoutError('absolute closure/work deadline')
+    return value
+
+
+def coordinated_exit(case, role):
+    put(artifact(case, role + '-exit-ready'), {'pid': os.getpid(), 'ns': time.monotonic_ns()})
+    end = time.monotonic() + remaining(2)
+    while time.monotonic() < end:
+        if artifact(case, role + '-exit-grant').exists():
+            return
+        time.sleep(0.01)
+    raise TimeoutError('graceful exit grant absent')
+
+
+def release_exit(owner, expected=0):
+    # Observer sampling and every graceful worker/leaf exit are serialized.
+    # No exited PID is queried as though it were live; unexpected crash is fatal.
+    wait_file(artifact(owner.case, owner.role + '-exit-ready'), owner, remaining(2))
+    with named_lock('topology'):
+        put(artifact(owner.case, owner.role + '-exit-grant'), {'ns': time.monotonic_ns()})
+        code = owner.proc.wait(timeout=remaining(1))
+    if code != expected:
+        raise RuntimeError('graceful exit code mismatch')
+
+
+class Owned:
+    def __init__(self, case, role):
+        self.case, self.role = case, role
+        self.proc = None
+        self.argv = [sys.executable, '-B', str(Path(__file__).resolve()), role,
+                     str(FROZEN), case, str(os.getpid())]
+        # Exact command and role are durable BEFORE CreateProcess; no wildcard helper.
+        self.ticket = {'role': role, 'argv': self.argv, 'command': subprocess.list2cmdline(self.argv),
+                       'parent': ident(os.getpid()), 'flags': CREATE_FLAGS, 'env_sha256': hashlib.sha256(encoded(M['environment'])).hexdigest(),
+                       'manifest_sha256': digest(FROZEN), 'interpreter': M['files'][3]}
+        put(artifact(case, role + '-frozen'), self.ticket)
+
+    def launch(self):
+        validate(FROZEN)
+        remaining(1)
+        self.job = J()
+        # Creation-time assignment precedes ALL identity/hash/filesystem work.
+        with named_lock('topology'):
+            self.proc = create_owned(self.argv, self.job)
+            publish_identity(self.case, self.role, self.proc, self.ticket)
+            self.job.attach_resume(self.proc)
+        return self
+
+    def finish(self, expected=0):
+        evidence = self.job.finish(deadline=CLOSE_END)
+        self.evidence = evidence
+        if self.proc is None:
+            raise RuntimeError('launch incomplete')
+        code = self.proc.wait(timeout=remaining(1, closure=True))
+        if (not evidence['reconciled'] or evidence['observer_errors'] or evidence['required_owned_cleanup']
+                or evidence['active_processes'] != 0 or code != expected
+                or not evidence['capture_thread_joined'] or evidence['deferred_reaper']):
+            raise RuntimeError('unsafe closure: authority ends')
+        for row in evidence['processes']:
+            expected_role = self.role if row['pid'] == self.proc.pid else 'leaf'
+            if expected_role == 'leaf' and not (self.case == 'descendant' and self.role == 'worker'):
+                raise RuntimeError('unknown ownership: authority ends')
+            check_member(row, self.case, expected_role)
+        self.proc.close()
+        return evidence
+
+
+def sample(parent):
+    raw = R.census(parent, os.getpid())
+    # Include all monitored descendants' actual memory, not just observer/parent.
+    raw['host'] = R.host_sample([parent] + raw['descendant_pids'])
+    return raw
+
+
+def observer(case, parent):
+    began = time.monotonic()
+    previous = None
+    count = 0
+    observed_failures = set()
+    deadline_ns = min(int(WORK_END * 1e9), time.monotonic_ns() + 5500000000)
+    while time.monotonic_ns() < deadline_ns:
+        if case == 'early_observer_exit':
+            return 23
+        if (case == 'missing_sample' and not artifact(case, 'stop').exists()
+                and not artifact(case, 'final-request').exists()):
+            time.sleep(0.05)
+            continue
+        if count >= MAX_SAMPLES:
+            raise RuntimeError('case sample reservation exhausted')
+        with named_lock('topology'):
+            raw = sample(parent)
+            count += 1
+            record = {'raw': raw, 'count': count, 'gap_ns': None if previous is None else raw['acquired_ns'] - previous}
+            failures = guards(record, raw['descendant_pids'])
+            known = {}
+            for role in ('observer', 'worker', 'leaf'):
+                ticket_path = artifact(case, role + '-frozen')
+                if ticket_path.exists():
+                    ticket = load(ticket_path)
+                    known[ticket['command']] = role
+            parent_identity = load(artifact('batch', 'supervisor-identity'))['identity']
+            for row in raw['identities']:
+                if row['pid'] == parent:
+                    if any(row.get(k) != v for k, v in parent_identity.items()) or row['query_failures']:
+                        failures.append('unknown_ownership')
+                    continue
+                role = known.get(row['command_line'])
+                if role is None:
+                    failures.append('unknown_ownership')
+                else:
+                    try:
+                        check_member(row, case, role, live=True)
+                    except (OSError, ValueError, KeyError, RuntimeError):
+                        failures.append('unknown_ownership')
+        if raw['observer_descendants']:
+            failures.append('unknown_ownership')
+        allowed = set()
+        if (case == 'stale_gap_read_error' and count == 2
+                and record['gap_ns'] is not None and 1000000000 < record['gap_ns'] <= 1600000000
+                and set(failures) == {'gap'}):
+            allowed = {'gap'}  # ONLY the frozen first-to-second delay, once.
+        unexpected = set(failures) - allowed
+        observed_failures.update(unexpected)
+        record['failures'] = sorted(set(failures))
+        record['expected_failures'] = sorted(allowed)
+        record['unexpected_failures'] = sorted(unexpected)
+        previous = raw['acquired_ns']
+        # Full creation/command identities are separately frozen and validated
+        # above; samples retain creation-time references, never digest-only errors.
+        raw['identities'] = [{k: row[k] for k in ('pid', 'creation_filetime', 'image')}
+                             for row in raw['identities']]
+        raw.pop('process_table', None)
+        put(artifact(case, 'sample-' + str(count)), record)
+        if case == 'descendant' and len(raw['descendant_pids']) > 2 and not artifact(case, 'descendant-refused').exists():
+            worker_identity = load(artifact(case, 'worker-identity'))['identity']
+            predicate = guards(record, [os.getpid(), worker_identity['pid']])
+            if failures or predicate != ['descendant_topology']:
+                raise RuntimeError('unexpected descendant observation fault')
+            put(artifact(case, 'descendant-refused'), {
+                'sample': bind(artifact(case, 'sample-' + str(count))),
+                'predicate_failures': predicate, 'additional_work_admitted': False,
+                'reason': 'real sampled descendant rejected by ordinary topology admission'})
+
+        if (case == 'observer_shutdown_seal' and artifact(case, 'shutdown-probe').exists()
+                and not artifact(case, 'probe-refused').exists()):
+            if len(raw['descendant_pids']) > 1:
+                put(artifact(case, 'probe-refused'), {'ns': time.monotonic_ns(), 'reason': 'worker still live'})
+        if count == 1 and case != 'missing_sample' and not failures:
+            put(artifact(case, 'ready'), {'sample': str(artifact(case, 'sample-1')), 'ns': time.monotonic_ns()})
+        if artifact(case, 'final-request').exists():
+            # A NEW sample acquired after request/publication/worker closure, not cached.
+            request = load(artifact(case, 'final-request'))
+            if (raw['acquired_ns'] >= request['ns'] and request['worker_closed']
+                    and raw['descendant_pids'] == [os.getpid()]
+                    and digest(artifact(case, 'WORK')) == request['work_sha256']):
+                put(artifact(case, 'final'), {'sample': str(artifact(case, 'sample-' + str(count))),
+                                             'request': request, 'unexpected_failures': sorted(observed_failures)})
+                return 0
+        if artifact(case, 'stop').exists():
+            return 0
+        if unexpected:
+            return 24
+        if case == 'stale_gap_read_error' and count == 1:
+            time.sleep(1.25)  # genuine delayed sampling, not a fabricated timestamp
+        else:
+            time.sleep(0.2)
+    return 24
+
+
+def worker(case, parent):
+    if case == 'real_parser_failure':
+        parser = argparse.ArgumentParser()
+        parser.parse_args(['--unrecognized-c0-option'])  # actual parser SystemExit(2)
+    if case == 'descendant':
+        leaf = Owned(case, 'leaf')
+        try:
+            leaf.launch()
+            release_exit(leaf)
+        finally:
+            put(artifact(case, 'leaf-closure'), leaf.finish())
+    elif case == 'real_writer_overflow':
+        target = ROOT / 'c0-run-real_writer_overflow-payload.bin'
+        refused = False
+        with slot_writer(target) as (f, capacity):
+            bounded_append(f, b'x' * capacity, capacity)
+            try:
+                bounded_append(f, b'x', capacity)
+            except OverflowError:
+                refused = True
+            else:
+                raise RuntimeError('overflow accepted')
+        if not refused:
+            raise RuntimeError('overflow refusal absent')
+        put(artifact(case, 'writer-refusal'), {'bytes': target.stat().st_size, 'cap': 4096, 'refused_bytes': 1})
+    else:
+        spin(0.55)
+    put(artifact(case, 'worker-publication'), {'ns': time.monotonic_ns(), 'case': case})
+    return 0
+
+
+def bounded_append(stream, data, capacity):
+    if os.fstat(stream.fileno()).st_size + len(data) > capacity:
+        raise OverflowError('actual bounded writer capacity')
+    if stream.write(data) != len(data):
+        raise RuntimeError('short bounded append')
+    os.fsync(stream.fileno())
+
+
+def wait_file(path, observer_owner, seconds=2):
+    deadline = time.monotonic() + remaining(seconds)
+    while time.monotonic() < deadline:
+        if path.exists():
+            return load(path)
+        if observer_owner.proc.poll() is not None:
+            raise RuntimeError('observer exited before required sample')
+        time.sleep(0.02)
+    raise TimeoutError('missing required sample')
+
+
+def admission(path, expected, minimum_free=LIMITS['min_free']):
+    # The same boundary rejects ordinary and intentionally unreadable evidence.
+    try:
+        record = load(path)
+    except (OSError, ValueError, TypeError) as exc:
+        return {'accepted': False, 'failures': ['read_error'], 'error_type': type(exc).__name__, 'work_admitted': False}
+    failures = guards(record, expected, minimum_free) + record.get('unexpected_failures', record.get('failures', []))
+    return {'accepted': not failures, 'failures': sorted(set(failures)), 'work_admitted': False}
+
+
+def guards(record, expected, minimum_free=LIMITS['min_free']):
+    raw = record['raw']
+    failures = []
+    if raw['query_failures'] or raw['host']['query_failures']:
+        return ['read_error']  # UNKNOWN numeric fields must never enter arithmetic.
+    if time.monotonic_ns() - raw['acquired_ns'] > 1000000000:
+        failures.append('stale')
+    if record['gap_ns'] is not None and record['gap_ns'] > 1000000000:
+        failures.append('gap')
+    if raw['host']['free_bytes'] < minimum_free:
+        failures.append('low_space')
+    if raw['host']['ram_available'] < LIMITS['min_ram']:
+        failures.append('low_ram')
+    if sum(raw['host']['private_bytes'].values()) > min(48 * 1024**3, raw['host']['ram_total'] * 4 // 5):
+        failures.append('private_memory')
+    if set(raw['descendant_pids']) != set(expected) or raw['observer_descendants']:
+        failures.append('descendant_topology')
+    for row in raw['identities']:
+        if row['pid'] in expected and digest(row['image']) != M['files'][3]['sha256']:
+            failures.append('interpreter_hash')
+    return failures
+
+
+def run_case(case):
+    ob = None
+    wk = None
+    result = {'case': case, 'expected': False, 'events': {}, 'admitted': False}
+    covered = False
+    closing = time.monotonic()
+    seal_start = None
+    try:
+        ob = Owned(case, 'observer')
+        ob.launch()
+        if case == 'early_observer_exit':
+            ob.proc.wait(timeout=remaining(2, closure=True))
+            try:
+                wait_file(artifact(case, 'ready'), ob)
+            except RuntimeError:
+                result['events']['early_exit_refused'] = ob.proc.returncode == 23
+        elif case == 'missing_sample':
+            try:
+                wait_file(artifact(case, 'ready'), ob)
+            except TimeoutError:
+                result['events']['missing_refused'] = True
+        else:
+            ready = wait_file(artifact(case, 'ready'), ob)
+            first = load(ready['sample'])
+            initial_admission = admission(ready['sample'], [ob.proc.pid])
+            initial = initial_admission['failures']
+            if ready['sample'] != str(artifact(case, 'sample-1')) or ob.proc.poll() is not None:
+                raise RuntimeError('ready sample/observer identity mismatch')
+            if initial:
+                raise RuntimeError('initial ready sample refused: ' + ','.join(initial))
+            put(artifact(case, 'coverage'), {'began_ns': first['raw']['acquired_ns'],
+                                          'sample': ready['sample'], 'required_until': 'fresh final after worker closure and WORK'})
+            # No monitored work is started before the validated real ready sample.
+            if case == 'stale_gap_read_error':
+                time.sleep(1.1)
+                stale = guards(first, [ob.proc.pid])
+                second = wait_file(artifact(case, 'sample-2'), ob)
+                gap = guards(second, [ob.proc.pid])
+                rejected = admission(ROOT, [ob.proc.pid])
+                result['events']['read_error'] = (not rejected['accepted']
+                    and rejected['failures'] == ['read_error'] and not rejected['work_admitted'])
+                result['events']['read_error_rejection'] = rejected
+                result['events']['stale_gap_refused'] = 'stale' in stale and 'gap' in gap
+            elif case == 'low_space':
+                # An impossible prospective demand exercises the actual fresh disk
+                # guard without filling the disk or falsifying a free-byte sample.
+                threshold = first['raw']['host']['free_bytes'] + 1
+                result['events']['low_space_refused'] = 'low_space' in guards(first, [ob.proc.pid], threshold)
+                put(artifact(case, 'capacity-demand'), {'minimum_free': threshold, 'actual_sample': ready['sample']})
+            else:
+                wk = Owned(case, 'worker')
+                wk.launch()
+                if case == 'observer_shutdown_seal':
+                    put(artifact(case, 'shutdown-probe'), {'ns': time.monotonic_ns(), 'requested_early': True})
+                    wait_file(artifact(case, 'probe-refused'), ob)
+                    result['events']['early_shutdown_refused'] = True
+                if case == 'descendant':
+                    refusal = wait_file(artifact(case, 'descendant-refused'), ob)
+                    result['events']['descendant_refused'] = (
+                        refusal['predicate_failures'] == ['descendant_topology']
+                        and refusal['additional_work_admitted'] is False)
+                deadline = time.monotonic() + remaining(2)
+                while not artifact(case, 'worker-exit-ready').exists():
+                    if ob.proc.poll() is not None:
+                        raise RuntimeError('observer lost while worker running')
+                    samples = sorted(ROOT.glob('c0-run-' + case + '-sample-*.json'),
+                                     key=lambda path: int(path.stem.rsplit('-', 1)[1]))
+                    latest = load(samples[-1]) if samples else first
+                    if latest['failures'] or guards(latest, latest['raw']['descendant_pids']):
+                        raise RuntimeError('live observer sample rejected')
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('worker deadline')
+                    time.sleep(0.02)
+                release_exit(wk, 2 if case == 'real_parser_failure' else 0)
+                if ob.proc.poll() is not None:
+                    raise RuntimeError('observer lost at worker exit')
+                result['worker_closure'] = wk.finish(2 if case == 'real_parser_failure' else 0)
+                wk = None
+                if case == 'real_parser_failure':
+                    result['events']['parser_exit_2'] = True
+                if case == 'real_writer_overflow':
+                    result['events']['writer_overflow_refused'] = load(artifact(case, 'writer-refusal'))['bytes'] == 4096
+            if ob.proc.poll() is not None:
+                raise RuntimeError('observer lost during worker closure')
+            result['events']['ready_before_work'] = True
+        # Every success/refusal ends with observer still covering final WORK
+        # publication and graceful worker closure, except the intentional early exit.
+        if case != 'early_observer_exit':
+            put(artifact(case, 'WORK'), {'ns': time.monotonic_ns(), 'result': result,
+                                       'scope': 'final work output; no further work writes after this'})
+            request = {'ns': time.monotonic_ns(), 'worker_closed': wk is None, 'work_sha256': digest(artifact(case, 'WORK'))}
+            put(artifact(case, 'final-request'), request)
+            final = wait_file(artifact(case, 'final'), ob)
+            record = load(final['sample'])
+            if guards(record, [ob.proc.pid]) or final['unexpected_failures']:
+                raise RuntimeError('final fresh sample refused')
+            covered = (record['raw']['acquired_ns'] >= request['ns'] and request['worker_closed'])
+            result['coverage'] = {'covered_end_ns': record['raw']['finished_ns'], 'final_sample': bind(final['sample']),
+                                  'work': bind(artifact(case, 'WORK')), 'worker_closed_before_sample': True}
+        seal_start = time.monotonic()
+        result['observer_closure'] = ob.finish(23 if case == 'early_observer_exit' else 0)
+        result['events']['observer_reconciled'] = True
+        ordinary = (case in ['normal_blocking_ready', 'publication_worker_shutdown']
+                    or (case == 'observer_shutdown_seal' and result['events'].get('early_shutdown_refused')))
+        events = result['events']
+        specific = (ordinary or (case == 'real_parser_failure' and events.get('parser_exit_2'))
+                    or (case == 'early_observer_exit' and events.get('early_exit_refused'))
+                    or (case == 'missing_sample' and events.get('missing_refused'))
+                    or (case == 'stale_gap_read_error' and events.get('stale_gap_refused') and events.get('read_error'))
+                    or (case == 'descendant' and events.get('descendant_refused'))
+                    or (case == 'low_space' and events.get('low_space_refused'))
+                    or (case == 'real_writer_overflow' and events.get('writer_overflow_refused')))
+        result['expected'] = bool(specific and (covered or case == 'early_observer_exit'))
+    except BaseException as exc:
+        result['error'] = type(exc).__name__ + ':' + str(exc)
+        # Failure cleanup remains owned; any forced cleanup is terminal, never pass.
+        if wk is not None:
+            try:
+                result['worker_failure_closure'] = wk.finish()
+            except BaseException as cleanup:
+                result['worker_cleanup_error'] = str(cleanup)
+                result['worker_failure_evidence'] = getattr(wk, 'evidence', None)
+        if ob is not None and ob.proc is not None:
+            try:
+                if ob.proc.poll() is None:
+                    try:
+                        put(artifact(case, 'stop'), {'ns': time.monotonic_ns(), 'failure_only': True})
+                    finally:
+                        ob.proc.wait(timeout=remaining(2, closure=True))
+            except BaseException as cleanup:
+                result['observer_stop_error'] = str(cleanup)
+            finally:
+                try:
+                    result['observer_failure_closure'] = ob.finish()
+                except BaseException as cleanup:
+                    result['observer_cleanup_error'] = str(cleanup)
+                    result['observer_failure_evidence'] = getattr(ob, 'evidence', None)
+        result['expected'] = False
+    # ONLY a bounded retrospective seal after observer shutdown. No child,
+    # workload, sample or WORK publication follows inside this case's scope.
+    seal_start = seal_start if seal_start is not None else time.monotonic()
+    result['seal_boundary'] = 'retrospective only; excludes observer reconciliation and this seal from continuous coverage'
+    result['case_wall_s'] = seal_start - closing
+    result['seal_started_ns'] = time.monotonic_ns()
+    if not put(artifact(case, 'seal'), result, seal=True):
+        raise RuntimeError('terminal incomplete case evidence; never a pass')
+    if time.monotonic() - seal_start > LIMITS['seal_s']:
+        raise RuntimeError('retrospective seal exceeded bound')
+    return result
+
+
+def batch():
+    if [sys.executable, '-B'] + sys.argv != M['argv']:
+        raise RuntimeError('batch argv mismatch')
+    ticket = load(artifact('batch', 'supervisor-frozen'))
+    admitted = load(artifact('batch', 'supervisor-identity'))
+    if (ident(os.getpid()) != admitted['identity'] or admitted['ticket'] != bind(artifact('batch', 'supervisor-frozen'))
+            or ticket['parent'] != M['caller'] or ticket['command'] != subprocess.list2cmdline(M['argv'])
+            or console() != M['console']):
+        raise RuntimeError('actual supervisor creation/parent/console mismatch')
+    consumed = load(ROOT / 'c0-batch-consumed.json')
+    if (consumed.get('manifest_sha256') != digest(FROZEN) or consumed.get('fixture_batches_consumed') != 1
+            or consumed.get('implementation_count') != 4 or consumed.get('continuation_version') != 1 or consumed.get('retry_authorized') is not False):
+        raise RuntimeError('single batch consumption absent')
+    put(artifact('batch', 'started'), {'ns': time.monotonic_ns(), 'manifest_sha256': digest(FROZEN),
+                                        'work_end_monotonic': consumed['work_end_monotonic'],
+                                        'close_end_monotonic': consumed['close_end_monotonic']})
+    began = time.monotonic()
+    results = []
+    for case in CASES:
+        if time.monotonic() >= load(ROOT / 'c0-batch-consumed.json')['work_end_monotonic'] - 12:
+            break  # leave 12s work and 30s cleanup; no new case beyond admission
+        result = run_case(case)
+        results.append({'case': case, 'expected': result['expected'], 'seal': bind(artifact(case, 'seal'))})
+        if not result['expected']:
+            break
+    okay = len(results) == 10 and all(x['expected'] for x in results) and time.monotonic() < WORK_END
+    complete_seal = put(artifact('batch', 'seal'), {'status': 'CPU_FIXTURES_PASS_NOT_ADMISSION' if okay else 'STOPPED_NO_RETRY',
+                                  'cases': results, 'wall_s': time.monotonic() - consumed['began_monotonic'],
+                                  'bytes_before_seal': size(), 'admitted': False,
+                                  'boundary': 'retrospective seals only; ten distinct covered intervals, not whole-batch coverage'}, seal=True)
+    return 0 if okay and complete_seal else 1
+
+
+def main():
+    require_source_admission()
+    if len(sys.argv) == 3 and sys.argv[1] == 'batch':
+        validate(sys.argv[2])
+        return batch()
+    if len(sys.argv) == 5 and sys.argv[1] in ('observer', 'worker', 'leaf') and sys.argv[3] in CASES:
+        validate(sys.argv[2])
+        parent = int(sys.argv[4])
+        if ident(os.getpid())['parent_pid'] != parent:
+            raise RuntimeError('role parent mismatch')
+        role, case = sys.argv[1], sys.argv[3]
+        check_member(R.identity(os.getpid()), case, role, live=True)
+        if role == 'leaf':
+            if case != 'descendant':
+                raise RuntimeError('leaf scope')
+            spin(0.8)
+            coordinated_exit(case, role)
+            return 0
+        if role == 'observer':
+            return observer(case, parent)
+        code = 0
+        try:
+            code = worker(case, parent)
+        except SystemExit as exc:
+            code = int(exc.code)
+        coordinated_exit(case, role)
+        return code
+    raise RuntimeError('CPU-only fixed CLI refused')
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        sys.stderr.write('C0_STOP:' + type(exc).__name__ + '\n')
+        sys.exit(25)

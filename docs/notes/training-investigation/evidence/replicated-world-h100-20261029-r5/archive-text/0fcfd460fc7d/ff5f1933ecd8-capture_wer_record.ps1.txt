@@ -1,0 +1,8 @@
+$ErrorActionPreference = 'Stop'
+$base = Split-Path -Parent $MyInvocation.MyCommand.Path
+$event = Get-WinEvent -LogName Application -FilterXPath '*[System[EventRecordID=5349]]'
+if ($event.Id -ne 1001 -or $event.ProviderName -ne 'Windows Error Reporting') { throw 'Unexpected retained event identity' }
+$path = Join-Path $base 'wer-record-5349.xml'
+if (Test-Path -LiteralPath $path) { throw 'Evidence already exists' }
+[IO.File]::WriteAllText($path, $event.ToXml(), [Text.UTF8Encoding]::new($false))
+[pscustomobject]@{ RecordId = $event.RecordId; Id = $event.Id; Provider = $event.ProviderName; TimeCreated = $event.TimeCreated.ToUniversalTime().ToString('o'); XMLPath = $path } | ConvertTo-Json

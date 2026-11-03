@@ -1,0 +1,1 @@
+{"utc":"2026-10-23T21:00:07.919430+00:00","state":"W4","action":"invocation_start","label":"w4-world-readiness-cpu-arm","spec":"<HOST_PATH>","spec_sha256":"b727cc67aa1aad031ee4080c3c4f17f79148a9f80cdea886fab5469bbcb5c20c","command":["<HOST_PATH>","source-run-arm-check"],"environment":{},"preparation_repairs_used":8,"substantive_repairs_used":15,"budgets_reset":false}

@@ -1,0 +1,35 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+
+def store(name, value):
+    with (here / name).open('x', encoding='utf-8') as output:
+        json.dump(value, output, indent=2)
+
+spec = json.loads((here / 'preparation5-sampler-spec.json').read_text())
+spec['label'] = 'preparation6-sampler'
+spec['command'][4] = '<HOST_PATH> Files (x86)/Microsoft Visual Studio/2022/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/ctest.exe'
+spec['preparation_repairs_used'] = 6
+spec['repair_of'] = 'preparation5-sampler'
+store('preparation6-sampler-spec.json', spec)
+event = {
+    'event': 'preparation_repair', 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    'ordinal': 6, 'preparation_repairs_used': 6, 'substantive_repairs_used': 4,
+    'failure': 'Configured cmake launched, but cmake -E chdir could not resolve ctest on parent PATH.',
+    'failed_label': 'preparation5-sampler', 'native_test_started': False,
+    'remedy': 'Bind CMAKE_CTEST_COMMAND absolute path from successful CMakeCache as well.',
+    'source_or_gate_changes': False,
+    'authorization': 'compatibility/autonomous-goal-authorization.json',
+}
+store('preparation6-resolution.json', event)
+manifest = json.loads((here / 'preparation5-gpu-manifest.json').read_text())
+manifest['preparation_repairs_used'] = 6
+manifest['preparation_repair'] = event
+manifest['parent_manifest_sha256'] = hashlib.sha256((here / 'preparation5-gpu-manifest.json').read_bytes()).hexdigest()
+store('preparation6-gpu-manifest.json', manifest)
+with (here.parent / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as output:
+    output.write(json.dumps(event) + '\n')
+print(json.dumps(event, indent=2))

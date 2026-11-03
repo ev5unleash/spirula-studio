@@ -1,0 +1,76 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+ROOT = Path('<HOST_PATH>')
+EVIDENCE = Path('<HOST_PATH>')
+PATHS = ['docs/codegen.md', 'docs/testing.md', 'src/app/Subprocess.cpp',
+         'src/app/WorkerRequest.cpp', 'src/backend/tests/msloss_parity.cpp',
+         'src/core/tests/checkpoint_resolution_test.cpp', 'src/core/tests/worker_request_test.cpp',
+         'src/shaders/per_pixel_losses.slang']
+
+
+def git(*args, env=None):
+    return subprocess.check_output(['git', *args], cwd=ROOT, env=env).decode('utf-8').strip()
+
+
+def main():
+    before = json.loads((EVIDENCE / 'before.json').read_text(encoding='utf-8'))
+    result_path = EVIDENCE / 'merge-commit-result.json'
+    merged = json.loads(result_path.read_text(encoding='utf-8'))
+    old_head = git('rev-parse', 'HEAD')
+    if old_head != merged['merge_commit'] or 'initial_merge_commit' in merged:
+        raise RuntimeError('Unexpected HEAD or amendment already performed')
+    if git('diff', '--cached', '--name-only') or git('ls-files', '-u'):
+        raise RuntimeError('Real index is not empty/resolved')
+    policy = (ROOT / 'AGENTS.md').read_bytes()
+    if hashlib.sha256(policy).hexdigest() != before['inventory']['AGENTS.md']['sha256']:
+        raise RuntimeError('Working protected policy differs')
+    inventory = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in PATHS}
+    private = EVIDENCE / 'merge-regression-amend.index'
+    if private.exists():
+        raise RuntimeError('Private amendment index already exists')
+    env = os.environ.copy()
+    env['GIT_INDEX_FILE'] = str(private)
+    try:
+        subprocess.run(['git', 'read-tree', 'HEAD'], cwd=ROOT, env=env, check=True)
+        subprocess.run(['git', 'apply', '--cached', str(EVIDENCE / 'merge-owned-regression-fixes.patch')], cwd=ROOT, env=env, check=True)
+        staged = git('diff', '--cached', '--name-only', env=env).splitlines()
+        if set(staged) != set(PATHS):
+            raise RuntimeError('Unexpected private amendment paths: ' + repr(staged))
+        if git('rev-parse', ':AGENTS.md', env=env) != before['policy_blob']:
+            raise RuntimeError('Private staged policy differs')
+        command = ['git', '-c', 'user.name=<USER>', '-c', 'user.email=ev5unleash@gmail.com',
+                   'commit', '--amend', '--no-edit']
+        with (EVIDENCE / 'merge-regression-amend.log').open('wb') as log:
+            subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    finally:
+        private.unlink(missing_ok=True)
+        private.with_name(private.name + '.lock').unlink(missing_ok=True)
+    subprocess.run(['git', 'restore', '--staged', '--', *PATHS], cwd=ROOT, check=True)
+    new_head = git('rev-parse', 'HEAD')
+    if git('show', '-s', '--format=%P', 'HEAD').split() != merged['parents']:
+        raise RuntimeError('Merge parents changed')
+    for spec in ('HEAD:AGENTS.md', ':AGENTS.md'):
+        if git('rev-parse', spec) != before['policy_blob']:
+            raise RuntimeError('Protected policy differs after amendment')
+    if (ROOT / 'AGENTS.md').read_bytes() != policy:
+        raise RuntimeError('Working policy bytes changed')
+    if inventory != {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in PATHS}:
+        raise RuntimeError('Amendment unexpectedly changed working files')
+    if git('diff', '--cached', '--name-only'):
+        raise RuntimeError('Real index did not return to original empty state')
+    (EVIDENCE / 'initial-merge-commit-result.json').write_text(json.dumps(merged, indent=2) + '\n', encoding='utf-8')
+    merged.update(initial_merge_commit=old_head, merge_commit=new_head,
+                  committed_regression_fix_paths=PATHS,
+                  regression_fix_patch='merge-owned-regression-fixes.patch')
+    result_path.write_text(json.dumps(merged, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps({'initial_merge_commit': old_head, 'merge_commit': new_head,
+                      'parents': merged['parents'], 'policy_blob': before['policy_blob'],
+                      'working_files_unchanged': True, 'user_work_remains_unstaged': True}, indent=2))
+
+
+if __name__ == '__main__':
+    main()

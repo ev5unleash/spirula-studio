@@ -1,0 +1,77 @@
+"""Parent-only file setup. No subprocesses, native launches, GPU queries, or policy changes."""
+import hashlib
+import json
+from pathlib import Path
+
+STAGE = Path(__file__).resolve().parent
+BASE = Path('<HOST_PATH>')
+OUT = Path('<HOST_PATH>')
+OLD = Path('<HOST_PATH>')
+HISTORY = Path('<HOST_PATH>')
+CAPS = {'completed_updates': 329, 'checkpoints': 10, 'cpu_proofs': 13, 'references': 2}
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def load(path):
+    return json.loads(path.read_text(encoding='utf-8-sig'))
+
+
+def identity(path):
+    data = path.read_bytes()
+    return {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+
+def create(path, data):
+    with path.open('xb') as stream:
+        stream.write(data)
+
+
+def main():
+    require(not BASE.exists() and not OUT.exists(), 'Fresh r2 namespace/output parent already exists; refuse reuse')
+    require(BASE.parent.is_dir() and OUT.parent.is_dir() and HISTORY.is_file(), 'Existing private/output parents and historical ledger required')
+    seed = load(STAGE / 'h100-r2-final-binding.seed.json')
+    assets = load(STAGE / 'helper-assets.json')
+    for name, expected in assets.items():
+        require(identity(STAGE / name) == expected, 'Staged helper identity changed: ' + name)
+    prior = seed['continuation']
+    for path, expected in prior['prior_receipt_identities'].items():
+        require(identity(Path(path)) == expected, 'Prior immutable receipt changed: ' + path)
+    closed = load(Path(prior['prior_close']))
+    manifest = load(Path(prior['prior_manifest']))
+    require(load(OLD / 'manifest.seal.json')['identity'] == identity(OLD / 'manifest.frozen.json'), 'Prior manifest seal mismatch')
+    expected_zero = prior['prior_expected_accounting']
+    accounting = closed['accounting']
+    require(accounting['observed'] == expected_zero and accounting['unknown_actuals'] == [] and accounting['within_caps'] is True and accounting['caps'] == CAPS, 'Prior accounting not proven all zero; stop, do not reset caps')
+    require(manifest['caps'] == CAPS and manifest['historical_counters'] == {'preparation': 23, 'substantive': 18}, 'Prior cap/history mismatch')
+    require(manifest['binding'] == load(OLD / 'h100-final-binding.json'), 'Prior final binding differs from frozen binding')
+    for row in manifest['arms']:
+        require(all(not Path(p).exists() for p in row['fresh_artifacts']), 'Prior arm artifacts exist despite zero close accounting: ' + row['label'])
+    for phase, paths in manifest['packet_artifacts'].items():
+        require(all(not Path(p).exists() for p in paths), 'Prior packet consumed: ' + phase)
+    old_binding = manifest['binding']
+    for key, value in old_binding.items():
+        if key != 'identities':
+            require(seed[key] == value, 'Inherited binding field drift: ' + key)
+    require(all(seed['identities'].get(p) == expected for p, expected in old_binding['identities'].items()), 'Inherited expected identity drift')
+    # Exclusive directory creation is deliberately not rolled back on failure: no retries or reuse.
+    OUT.mkdir(exist_ok=False)
+    BASE.mkdir(exist_ok=False)
+    for name in ('h100_driver.py', 'check_watchdog_admission.py'):
+        create(BASE / name, (STAGE / name).read_bytes())
+    create(BASE / 'h100-r2-final-binding.json', (STAGE / 'h100-r2-final-binding.seed.json').read_bytes())
+    # Preserve every old campaign ledger event verbatim; future events append only.
+    create(BASE / 'attempt-ledger.jsonl', (OLD / 'attempt-ledger.jsonl').read_bytes())
+    receipt = {'action': 'h100-r2-bootstrap', 'prior_accounting': accounting, 'prior_receipt_identities': prior['prior_receipt_identities'], 'continuation': prior,
+               'helper_identities': assets, 'output_root_created_empty': str(OUT), 'native_invocations': 0,
+               'full_updates': 0, 'checkpoints': 0, 'native_cpu_config_proofs': 0, 'references': 0,
+               'budgets_reset': False, 'preparation_repairs_used': 23, 'substantive_repairs_used': 18}
+    create(BASE / 'bootstrap.json', (json.dumps(receipt, indent=2, allow_nan=False) + '\n').encode('utf-8'))
+    print(json.dumps({'base': str(BASE), 'output_parent': str(OUT), 'prior_accounting': accounting}, indent=2))
+
+
+if __name__ == '__main__':
+    main()

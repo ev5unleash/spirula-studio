@@ -1,0 +1,1 @@
+{"utc":"2026-10-23T13:14:41.361103+00:00","state":"C0","action":"invocation_start","label":"initial-resources","spec":"<HOST_PATH>","spec_sha256":"2e482e10d40520a5579ab4d9cf6c27f80f485e580cb605045c50a53cc75b27e2","command":["<HOST_PATH>","-NoProfile","-File","<HOST_PATH>"],"environment":{},"preparation_repairs_used":1,"substantive_repairs_used":0,"budgets_reset":false}

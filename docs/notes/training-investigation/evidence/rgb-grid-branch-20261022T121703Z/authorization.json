@@ -1,0 +1,1 @@
+{"utc":"2026-10-22T12:31:21.335095+00:00","user_selected":"Implement and prove the candidate","approved_packet":"approval-packet.json","contract":"implementation-contract.md","preflight":"preflight.json","scope":"code/build/correctness+fault only; no timedtrainingcampaign; CUDAforbidden"}

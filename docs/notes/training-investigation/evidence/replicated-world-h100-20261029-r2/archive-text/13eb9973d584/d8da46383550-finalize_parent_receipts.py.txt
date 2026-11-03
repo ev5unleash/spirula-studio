@@ -1,0 +1,84 @@
+import hashlib
+import json
+import re
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+STAGE = BASE.with_name(BASE.name + '-helpers')
+ROOT = Path('<HOST_PATH>')
+
+def load(name):
+    return json.loads((BASE / name).read_text(encoding='utf-8-sig'))
+
+def identity(path):
+    data = path.read_bytes()
+    return {'path': str(path), 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+close = load('close.json')
+packet = load('h100-r2-h1.packet.json')
+route = load('h100-r2-h1-route1280.result.json')
+assert close['status'] == 'FAILED_OR_INCONCLUSIVE_STOPPED'
+assert close['accounting']['observed']['completed_updates'] == 2
+assert close['accounting']['observed']['cpu_proofs'] == 1
+assert close['accounting']['observed']['references'] == 0
+assert close['accounting']['observed']['checkpoints'] == 0
+assert load('h100-r2-h1-native-map1280.result.json')['passed']
+assert load('h100-r2-h1-cpu-source.result.json')['passed']
+assert not route['passed'] and route['exit_code'] == 0
+assert route['owned_job'] == {'total_processes': 3, 'active_processes': 0, 'terminated_processes': 0}
+assert any(r.get('type') == 'replicated_world_route_result' and r.get('accepted') is True for r in route['native_receipts'])
+assert packet['watchdog']['cleanup_complete'] and packet['watchdog']['worker_exitcode'] == 0
+assert packet['retained_seconds_after_last_native_outcome'] >= 60
+assert not packet['watchdog']['snapshots'] and not packet['fault_query']['events']
+assert load('private-plumbing-smoke.json')['passed']
+
+docs = [ROOT / 'docs/notes/multi-gpu-replicated-world-execution-plan.md', ROOT / 'docs/testing.md', ROOT / 'src/backend/vulkan/README.md']
+for path in docs:
+    text = path.read_text(encoding='utf-8')
+    assert 'r2 H1 STOPPED' in text or 'H100 continuation — 2026-10-29, r2' in text
+    for target in re.findall(r'\]\(([^)]+multi-gpu-replicated-world-execution-plan\.md)(?:#[^)]*)?\)', text):
+        assert (path.parent / target).resolve().is_file(), (path, target)
+
+stage_files = [STAGE / name for name in ('bootstrap_r2.py', 'h100_driver.py', 'h100-r2-final-binding.seed.json', 'check_watchdog_admission.py', 'helper-assets.json')]
+throwaways = [BASE / 'check_watchdog_admission.py', BASE / 'check_private_plumbing.py', Path(__file__).resolve()]
+assets = stage_files + throwaways
+asset_ids = [identity(path) for path in assets]
+archive = BASE / 'r2-exercised-helper-provenance.zip'
+with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED) as out:
+    for path in assets:
+        out.write(path, ('staging/' if path.parent == STAGE else 'exercised/') + path.name)
+with zipfile.ZipFile(archive) as checked:
+    assert checked.testzip() is None
+    for path, expected in zip(assets, asset_ids):
+        name = ('staging/' if path.parent == STAGE else 'exercised/') + path.name
+        assert hashlib.sha256(checked.read(name)).hexdigest() == expected['sha256']
+for path in assets:
+    path.unlink()
+import importlib.util
+cache = Path(importlib.util.cache_from_source(str(BASE / 'h100_driver.py')))
+if cache.is_file():
+    cache.unlink()
+    cache.parent.rmdir()
+STAGE.rmdir()
+report = {
+    'utc': datetime.now(timezone.utc).isoformat(),
+    'status': close['status'],
+    'accounting': close['accounting'],
+    'extra_job_member_identity': 'UNKNOWN: job supplies aggregate process count, not historical PID/image/parent/command line; direct worker launcher has no explicit shell/helper',
+    'native_route_accepted_but_campaign_admission_failed': True,
+    'no_retry_or_gate_relaxation': True,
+    'h2_h3_bypassed': True,
+    'docs_local_links_checked': True,
+    'post_campaign_documentation_identities': [identity(path) for path in docs],
+    'archived_helper_identities': asset_ids,
+    'archive': identity(archive),
+    'own_throwaway_helpers_removed': True,
+    'original_receipts_native_driver_and_actual_outputs_preserved': True,
+    'worktree_created_or_removed': False,
+    'quality_stability_speedup_or_goal_completion_claimed': False,
+}
+with (BASE / 'parent-continuation-close.json').open('x', encoding='utf-8') as out:
+    json.dump(report, out, indent=2, allow_nan=False)
+print(json.dumps({'status': report['status'], 'receipt_assertions_passed': True, 'docs_local_links_checked': True, 'helper_archive_verified': True, 'own_throwaway_helpers_removed': True, 'report': str(BASE / 'parent-continuation-close.json')}, indent=2))

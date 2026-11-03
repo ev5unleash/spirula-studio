@@ -1,0 +1,93 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+here=Path(__file__).resolve().parent
+ordinal=int(sys.argv[1])
+repair_path=here/f'substantive{ordinal}-authorization.json'
+event=json.loads(repair_path.read_text())
+previous=event['base_ordinal']
+assert ordinal>previous and event['ordinal']==ordinal
+old_prefix=f'substantive{previous}-'
+new_prefix=f'substantive{ordinal}-'
+def digest(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+def create(name,obj):
+    with (here/name).open('x',encoding='utf-8') as f:
+        json.dump(obj,f,indent=2)
+reuse_qualified_w2=bool(event.get('reuse_qualified_w2'))
+qualified_prefix=f"substantive{int(event.get('qualified_gate_ordinal',previous))}-"
+new_route=here/((qualified_prefix if reuse_qualified_w2 else new_prefix)+'w2-world-route-manifest.json')
+native_map_control_path=None
+for tail in ['w2-world-route-manifest.json','w3-world-consumer-manifest.json']:
+    if reuse_qualified_w2 and tail.startswith('w2-'):
+        continue
+    old=here/(old_prefix+tail)
+    m=json.loads(old.read_text())
+    m.update(parent_manifest_sha256=digest(old),substantive_repairs_used=ordinal,
+             preparation_repairs_used=event['preparation_repairs_used'],repair=event,
+             requalification_of_manifest=old.name)
+    if reuse_qualified_w2:
+        native_map_control_path=m['native_mean_map_control_artifact']
+        m['sequence']=[row for row in m['sequence'] if row['arguments'][0]=='replicated-world-source-numerical-proof']
+        m['prerequisite_known_answer_manifest_sha256']=digest(here/(qualified_prefix+'w3-world-consumer-manifest.json'))
+        m['reused_known_answer_label']=qualified_prefix+'w3-world-known-answer-fixture'
+        m['run_policy']='Source-reference diagnostic only: retain passed unchanged W2 and known-answer consumers. Two native full FWD/BWD references/Captures then at most one dualGPU full update; maxima4 projection/binning/FWD/BWD/Capture,1External,1child,0checkpoints,8MiBoutput. Stop first failure, no resampling. Native production code/math and all acceptance thresholds unchanged; only failure/context/layout diagnostics changed.'
+    for row in m['sequence']:
+        row['label']=row['label'].replace(old_prefix,new_prefix,1)
+        if '--output' in row['arguments']:
+            i=row['arguments'].index('--output')+1
+            row['arguments'][i]=str(Path(row['arguments'][i]).parent/row['label']).replace('\\','/')
+    if event.get('native_mean_map_control'):
+        if tail.startswith('w2-'):
+            source=next(row for row in m['sequence'] if row['arguments'][0]=='replicated-world-source-route')
+            control=next((row for row in m['sequence'] if row['arguments'][0]=='replicated-world-native-map-source'),None)
+            if control is None:
+                control=json.loads(json.dumps(source))
+                control['arguments'][0]='replicated-world-native-map-source'
+                i=control['arguments'].index('--worker-device')
+                del control['arguments'][i:i+2]
+                m['sequence'].insert(m['sequence'].index(source),control)
+            control['label']=new_prefix+'w2-world-native-map-source'
+            control['stage']='W2-native-map-control'
+            i=control['arguments'].index('--output')+1
+            control_dir=str(Path(control['arguments'][i]).parent/control['label']).replace('\\','/')
+            control['arguments'][i]=control_dir
+            control.update(event['incremental_control_counts'])
+            native_map_control_path=control_dir+'/native-mean-map.json'
+            if '--native-mean-map' in source['arguments']:
+                source['arguments'][source['arguments'].index('--native-mean-map')+1]=native_map_control_path
+            else:
+                source['arguments']+=['--native-mean-map',native_map_control_path]
+            source['native_mean_map_control']=control['label']
+            m['run_policy']='Frozen W2 sequence: CPUarm, fixture2 real dualGPU updates, one matched native full Internal control update, source1 real dualGPU update compared with actual native final mean NaN map. Planned total4 fullupdates,7 projection/binning/forward/backward calls,6Capture,3External,1Internal,2persistentchildren,0world-onlyseamupdates/checkpoints. Stop first failure/no resampling; native control has no worker/partition. Preserve exact source/objective/precision and record actual versus gate-accepted updates separately. No numerical/timing claim.'
+            m['native_mean_map_control_artifact']=native_map_control_path
+        else:
+            assert native_map_control_path
+            source=next(row for row in m['sequence'] if row['arguments'][0]=='replicated-world-source-numerical-proof')
+            if '--native-mean-map' in source['arguments']:
+                source['arguments'][source['arguments'].index('--native-mean-map')+1]=native_map_control_path
+            else:
+                source['arguments']+=['--native-mean-map',native_map_control_path]
+            m['native_mean_map_control_artifact']=native_map_control_path
+    if tail.startswith('w3-'):
+        m['prerequisite_manifest_sha256']=digest(new_route)
+        m['prerequisite']=f'All {qualified_prefix if reuse_qualified_w2 else new_prefix}W2 arm/fixture/native-control/source route rows passed before W3 launch.'
+    create(new_prefix+tail,m)
+for tail,state in [('world-build-spec.json',f'W2-W3-substantive{ordinal}'),
+                   ('world-resources-spec.json',f'W2-substantive{ordinal}-resource-admission')]:
+    spec=json.loads((here/(old_prefix+tail)).read_text())
+    label=new_prefix+tail.removesuffix('-spec.json')
+    spec.update(label=label,state=state,substantive_repairs_used=ordinal,
+                preparation_repairs_used=event['preparation_repairs_used'])
+    if 'implementation' in spec:
+        spec.update(archive=event['archive'],repair_authorization=repair_path.name,
+                    implementation=event['repair'])
+    create(new_prefix+tail,spec)
+event=dict(event,utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+with (here.parent/'attempt-ledger.jsonl').open('a',encoding='utf-8') as f:
+    f.write(json.dumps(event)+'\n')
+print(json.dumps({'repair':event,'route_manifest_sha256':digest(new_route),
+                  'consumer_manifest_sha256':digest(here/(new_prefix+'w3-world-consumer-manifest.json'))},indent=2))

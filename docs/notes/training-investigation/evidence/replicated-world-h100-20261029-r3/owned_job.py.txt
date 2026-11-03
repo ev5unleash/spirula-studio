@@ -1,0 +1,550 @@
+"""Windows owned-job identity observer and fail-closed helper admission.
+No processes, signatures or files are inspected at import time.
+"""
+import ctypes as C
+from ctypes import wintypes as W
+import hashlib
+import json
+import ntpath
+import os
+from pathlib import Path
+import subprocess
+import threading
+import time
+
+P = C.c_void_p
+SIZE = C.c_size_t
+DWORD = W.DWORD
+HANDLE = W.HANDLE
+
+class ACCOUNTING(C.Structure):
+    _fields_ = [('user', C.c_int64), ('kernel', C.c_int64), ('period_user', C.c_int64),
+                ('period_kernel', C.c_int64), ('faults', DWORD), ('total', DWORD),
+                ('active', DWORD), ('terminated', DWORD)]
+class LIMIT(C.Structure):
+    _fields_ = [('process_time', C.c_int64), ('job_time', C.c_int64), ('flags', DWORD),
+                ('min_ws', SIZE), ('max_ws', SIZE), ('active_limit', DWORD),
+                ('affinity', SIZE), ('priority', DWORD), ('scheduling', DWORD)]
+class IO(C.Structure):
+    _fields_ = [(x, C.c_uint64) for x in ('read_ops', 'write_ops', 'other_ops', 'read_bytes', 'write_bytes', 'other_bytes')]
+class EXT_LIMIT(C.Structure):
+    _fields_ = [('basic', LIMIT), ('io', IO), ('process_memory', SIZE), ('job_memory', SIZE),
+                ('peak_process_memory', SIZE), ('peak_job_memory', SIZE)]
+class PORT(C.Structure):
+    _fields_ = [('key', P), ('port', HANDLE)]
+class BASIC(C.Structure):
+    _fields_ = [('exit', P), ('peb', P), ('affinity', P), ('priority', P), ('pid', P), ('parent', P)]
+class UNICODE(C.Structure):
+    _fields_ = [('length', W.USHORT), ('maximum', W.USHORT), ('buffer', P)]
+class FILETIME(C.Structure):
+    _fields_ = [('low', DWORD), ('high', DWORD)]
+
+class _API:
+    def __init__(self):
+        if os.name != 'nt':
+            raise RuntimeError('Windows only')
+        k = C.WinDLL('kernel32', use_last_error=True)
+        n = C.WinDLL('ntdll')
+        def bind(dll, name, result, *args):
+            f = getattr(dll, name)
+            f.restype, f.argtypes = result, args
+            return f
+        self.close = bind(k, 'CloseHandle', W.BOOL, HANDLE)
+        self.create_job = bind(k, 'CreateJobObjectW', HANDLE, P, W.LPCWSTR)
+        self.set_job = bind(k, 'SetInformationJobObject', W.BOOL, HANDLE, C.c_int, P, DWORD)
+        self.query_job = bind(k, 'QueryInformationJobObject', W.BOOL, HANDLE, C.c_int, P, DWORD, P)
+        self.assign = bind(k, 'AssignProcessToJobObject', W.BOOL, HANDLE, HANDLE)
+        self.terminate = bind(k, 'TerminateJobObject', W.BOOL, HANDLE, W.UINT)
+        self.create_port = bind(k, 'CreateIoCompletionPort', HANDLE, HANDLE, HANDLE, SIZE, DWORD)
+        self.get_packet = bind(k, 'GetQueuedCompletionStatus', W.BOOL, HANDLE, C.POINTER(DWORD), C.POINTER(SIZE), C.POINTER(P), DWORD)
+        self.open_process = bind(k, 'OpenProcess', HANDLE, DWORD, W.BOOL, DWORD)
+        self.image_name = bind(k, 'QueryFullProcessImageNameW', W.BOOL, HANDLE, DWORD, W.LPWSTR, C.POINTER(DWORD))
+        self.times = bind(k, 'GetProcessTimes', W.BOOL, HANDLE, P, P, P, P)
+        self.in_job = bind(k, 'IsProcessInJob', W.BOOL, HANDLE, HANDLE, C.POINTER(W.BOOL))
+        self.nt_query = bind(n, 'NtQueryInformationProcess', C.c_long, HANDLE, DWORD, P, DWORD, P)
+        self.resume = bind(n, 'NtResumeProcess', C.c_long, HANDLE)
+        self.system_directory = bind(k, 'GetSystemDirectoryW', W.UINT, W.LPWSTR, W.UINT)
+        self.wait_one = bind(k, 'WaitForSingleObject', DWORD, HANDLE, DWORD)
+        self.exit_code = bind(k, 'GetExitCodeProcess', W.BOOL, HANDLE, C.POINTER(DWORD))
+
+def _check(ok, operation):
+    if not ok:
+        raise C.WinError(C.get_last_error(), operation)
+
+def _path(path):
+    if not isinstance(path, str) or not path:
+        return None
+    if path.startswith('<UNC_PATH>'):
+        path = path[4:]
+    elif path.startswith('<UNC_PATH>'):
+        path = path[4:]
+    if not ntpath.isabs(path):
+        return None
+    return ntpath.normcase(ntpath.normpath(path))
+
+def _file_identity(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        size = 0
+        while True:
+            block = f.read(1024 * 1024)
+            if not block:
+                break
+            h.update(block)
+            size += len(block)
+    return {'path': str(path), 'bytes': size, 'sha256': h.hexdigest()}
+
+def capture_helper_binding():
+    api = _API()
+    buf = C.create_unicode_buffer(32768)
+    length = api.system_directory(buf, len(buf))
+    if not 0 < length < len(buf):
+        raise RuntimeError('GetSystemDirectoryW failed or truncated')
+    path = ntpath.join(buf.value, 'conhost.exe')
+    before = _file_identity(path)
+    powershell = ntpath.join(buf.value, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    literal = path.replace("'", "''")
+    script = "$s=Get-AuthenticodeSignature -LiteralPath '" + literal + "'; [pscustomobject]@{status=$s.Status.ToString();subject=$s.SignerCertificate.Subject;thumbprint=$s.SignerCertificate.Thumbprint}|ConvertTo-Json -Compress"
+    result = subprocess.run([powershell, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+                            capture_output=True, text=True, timeout=30, check=True,
+                            creationflags=0x08000000)
+    signature = json.loads(result.stdout)
+    if not _valid_signature(signature):
+        raise RuntimeError('Canonical conhost does not have a valid Microsoft Windows signature: ' + repr(signature))
+    if before != _file_identity(path):
+        raise RuntimeError('Canonical conhost changed during signature capture')
+    return {**before, 'signature': signature}
+
+def _valid_signature(signature):
+    if not isinstance(signature, dict):
+        return False
+    subject = signature.get('subject')
+    return (signature.get('status') == 'Valid' and isinstance(subject, str)
+            and 'CN=Microsoft Windows' in [part.strip() for part in subject.split(',')]
+            and 'O=Microsoft Corporation' in [part.strip() for part in subject.split(',')]
+            and isinstance(signature.get('thumbprint'), str) and bool(signature['thumbprint']))
+
+class OwnedJob:
+    """One authority, inherited descendants, completion-port observation, bounded finish.
+
+    Caller creates the authority suspended (CREATE_SUSPENDED) and owns its streams.
+    finish closes its own handles only, never the caller's Popen process handle.
+    """
+    def __init__(self):
+        self.api = _API()
+        self.job = self.port = None
+        self.proc = None
+        self.handles = {}
+        self.processes = {}
+        self.notifications = []
+        self.errors = []
+        self.snapshots = []
+        self.new = set()
+        self.exits = set()
+        self.zero = False
+        self.stop = threading.Event()
+        self.thread = None
+        self.result = None
+        self.started = time.monotonic()
+        try:
+            self.job = self.api.create_job(None, None)
+            _check(self.job, 'CreateJobObjectW')
+            limits = EXT_LIMIT()
+            limits.basic.flags = 0x2000
+            _check(self.api.set_job(self.job, 9, C.byref(limits), C.sizeof(limits)), 'job kill-on-close')
+            self.port = self.api.create_port(HANDLE(-1), None, 0, 1)
+            _check(self.port, 'CreateIoCompletionPort')
+            association = PORT(1, self.port)
+            _check(self.api.set_job(self.job, 7, C.byref(association), C.sizeof(association)), 'associate completion port')
+        except BaseException:
+            for handle in (self.port, self.job):
+                if handle:
+                    self.api.close(handle)
+            raise
+
+    def _error(self, operation, error):
+        self.errors.append({'operation': operation, 'error': str(error)})
+
+    def _capture(self, pid):
+        if pid in self.processes:
+            return
+        record = dict.fromkeys(('image', 'parent_pid', 'command_line', 'creation_filetime', 'member', 'image_identity'))
+        record['pid'] = pid
+        self.processes[pid] = record
+        h = self.api.open_process(0x1000 | 0x0400 | 0x100000, False, pid)
+        if not h:
+            h = self.api.open_process(0x1000 | 0x100000, False, pid)
+        if not h:
+            self._error('OpenProcess pid=' + str(pid), C.get_last_error())
+            return
+        self.handles[pid] = h
+        def get(field, fn):
+            try:
+                record[field] = fn()
+            except Exception as exc:
+                self._error(field + ' pid=' + str(pid), exc)
+        def image():
+            buf = C.create_unicode_buffer(32768)
+            size = DWORD(len(buf))
+            _check(self.api.image_name(h, 0, buf, C.byref(size)), 'QueryFullProcessImageNameW')
+            return buf.value
+        def parent():
+            basic = BASIC()
+            status = self.api.nt_query(h, 0, C.byref(basic), C.sizeof(basic), None)
+            if status < 0:
+                raise RuntimeError('NtQueryInformationProcess(0): ' + hex(status & 0xffffffff))
+            return int(basic.parent or 0)
+        def command():
+            needed = DWORD()
+            self.api.nt_query(h, 60, None, 0, C.byref(needed))
+            if not 0 < needed.value <= 1024 * 1024:
+                raise RuntimeError('invalid command buffer size')
+            buf = C.create_string_buffer(needed.value)
+            status = self.api.nt_query(h, 60, buf, len(buf), C.byref(needed))
+            if status < 0:
+                raise RuntimeError('NtQueryInformationProcess(60): ' + hex(status & 0xffffffff))
+            value = UNICODE.from_buffer(buf)
+            if value.length == 0:
+                return ''
+            start = C.addressof(buf)
+            if not value.buffer or value.length % 2 or not start <= value.buffer <= start + len(buf) - value.length:
+                raise RuntimeError('invalid command buffer bounds')
+            return C.wstring_at(value.buffer, value.length // 2)
+        def creation():
+            times = [FILETIME() for _ in range(4)]
+            _check(self.api.times(h, *(C.byref(t) for t in times)), 'GetProcessTimes')
+            return (times[0].high << 32) | times[0].low
+        def member():
+            value = W.BOOL()
+            _check(self.api.in_job(h, self.job, C.byref(value)), 'IsProcessInJob')
+            return bool(value.value)
+        get('image', image)
+        get('parent_pid', parent)
+        get('command_line', command)
+        get('creation_filetime', creation)
+        get('member', member)
+        if record['image']:
+            get('image_identity', lambda: _file_identity(record['image']))
+
+    def _accounting(self):
+        a = ACCOUNTING()
+        _check(self.api.query_job(self.job, 1, C.byref(a), C.sizeof(a), None), 'job accounting')
+        return {'total_processes': int(a.total), 'active_processes': int(a.active), 'terminated_processes': int(a.terminated)}
+
+    def _snapshot(self):
+        a = self._accounting()
+        capacity = 64
+        while capacity <= 65536:
+            buf = C.create_string_buffer(8 + C.sizeof(SIZE) * capacity)
+            if self.api.query_job(self.job, 3, buf, len(buf), None):
+                assigned, count = (DWORD * 2).from_buffer(buf)
+                if count > capacity or assigned < count:
+                    raise RuntimeError('invalid membership count')
+                pids = list((SIZE * int(count)).from_buffer(buf, 8))
+                for pid in pids:
+                    self._capture(int(pid))
+                snapshot = {**a, 'pids': pids}
+                if not self.snapshots or self.snapshots[-1] != snapshot:
+                    self.snapshots.append(snapshot)
+                return a
+            if C.get_last_error() != 234:
+                raise C.WinError(C.get_last_error(), 'job membership')
+            capacity *= 2
+        raise RuntimeError('job membership buffer bound exceeded')
+
+    def _packet(self, milliseconds):
+        code, key, payload = DWORD(), SIZE(), P()
+        ok = self.api.get_packet(self.port, C.byref(code), C.byref(key), C.byref(payload), milliseconds)
+        if not ok:
+            error = C.get_last_error()
+            if error == 258:
+                return False
+            raise C.WinError(error, 'GetQueuedCompletionStatus')
+        pid = int(payload.value or 0)
+        names = {4: 'ACTIVE_PROCESS_ZERO', 6: 'NEW_PROCESS', 7: 'EXIT_PROCESS', 8: 'ABNORMAL_EXIT_PROCESS'}
+        self.notifications.append({'message': names.get(code.value, 'OTHER'), 'message_code': int(code.value),
+                                   'completion_key': int(key.value), 'pid': pid})
+        if key.value != 1:
+            self._error('completion key', key.value)
+        if code.value == 6:
+            if pid in self.new:
+                self._error('duplicate NEW_PROCESS', pid)
+            self.new.add(pid)
+            self._capture(pid)
+        elif code.value in (7, 8):
+            if pid in self.exits:
+                self._error('duplicate EXIT_PROCESS', pid)
+            self.exits.add(pid)
+            self._capture(pid)
+        elif code.value == 4:
+            self.zero = True
+        else:
+            self._error('unexpected job notification', code.value)
+        return True
+
+    def _observe(self):
+        try:
+            while not self.stop.is_set():
+                self._packet(20)
+                self._snapshot()
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                self._packet(20)
+            self._snapshot()
+        except BaseException as exc:
+            self._error('observer thread', repr(exc))
+
+    def attach_resume(self, proc):
+        if self.proc is not None or self.result is not None:
+            raise RuntimeError('OwnedJob attaches exactly one authority')
+        self.proc = proc
+        assigned = False
+        try:
+            _check(self.api.assign(self.job, HANDLE(int(proc._handle))), 'AssignProcessToJobObject(authority)')
+            assigned = True
+            self._capture(proc.pid)
+            snapshot = self._snapshot()
+            authority = self.processes.get(proc.pid, {})
+            identity = authority.get('image_identity')
+            complete = (authority.get('pid') == proc.pid and proc.pid in self.handles
+                        and _path(authority.get('image')) is not None
+                        and type(authority.get('parent_pid')) is int and authority['parent_pid'] >= 0
+                        and isinstance(authority.get('command_line'), str) and bool(authority['command_line'])
+                        and type(authority.get('creation_filetime')) is int and authority['creation_filetime'] > 0
+                        and authority.get('member') is True and isinstance(identity, dict)
+                        and _path(identity.get('path')) == _path(authority.get('image'))
+                        and type(identity.get('bytes')) is int and identity['bytes'] > 0
+                        and isinstance(identity.get('sha256'), str) and len(identity['sha256']) == 64)
+            snapshot_complete = (snapshot['total_processes'] == 1 and snapshot['active_processes'] == 1
+                                 and snapshot['terminated_processes'] == 0
+                                 and self.snapshots[-1]['pids'] == [proc.pid])
+            if self.errors or not complete or not snapshot_complete:
+                raise RuntimeError('authority live identity/membership/snapshot incomplete; resume refused')
+            self.thread = threading.Thread(target=self._observe, name='owned-job-observer', daemon=True)
+            self.thread.start()
+            status = self.api.resume(HANDLE(int(proc._handle)))
+            if status < 0:
+                raise RuntimeError('NtResumeProcess: ' + hex(status & 0xffffffff))
+        except BaseException as exc:
+            self._error('attach_resume', repr(exc))
+            # An assigned authority stays suspended until finish terminates our job.
+            # Failed assignment permits termination of this exact authority only.
+            if not assigned:
+                try:
+                    proc.kill()
+                except OSError as cleanup:
+                    self._error('authority cleanup', cleanup)
+            self.finish()
+            raise
+
+    def finish(self):
+        if self.result is not None:
+            return self.result
+        cleanup = False
+        retained_waits = []
+        final = dict.fromkeys(('total_processes', 'active_processes', 'terminated_processes'))
+        try:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                final = self._accounting()
+                if final['active_processes'] == 0:
+                    break
+                time.sleep(0.02)
+            if final['active_processes']:
+                cleanup = True
+                _check(self.api.terminate(self.job, 0xE001), 'TerminateJobObject(owned only)')
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    final = self._accounting()
+                    if final['active_processes'] == 0:
+                        break
+                    time.sleep(0.02)
+            self.stop.set()
+            if self.thread:
+                self.thread.join(2)
+                if self.thread.is_alive():
+                    self._error('observer join', 'deadline exceeded')
+            else:
+                self._snapshot()
+            final = self._accounting()
+        except BaseException as exc:
+            self._error('finish', repr(exc))
+        finally:
+            self.stop.set()
+            if self.thread and self.thread.is_alive():
+                # All observer kernel waits are finite; do not race close with a live thread.
+                self.thread.join(2)
+            if self.thread and self.thread.is_alive():
+                self._error('observer shutdown', 'thread still alive; handle closure deferred to reaper')
+                job_handle, port_handle = self.job, self.port
+                def reap():
+                    self.thread.join()
+                    for h in list(self.handles.values()) + [port_handle, job_handle]:
+                        if h:
+                            self.api.close(h)
+                    self.job = self.port = None
+                threading.Thread(target=reap, name='owned-job-handle-reaper', daemon=True).start()
+            else:
+                wait_deadline = time.monotonic() + 3
+                for pid, handle in self.handles.items():
+                    milliseconds = max(0, int((wait_deadline - time.monotonic()) * 1000))
+                    wait_result = int(self.api.wait_one(handle, milliseconds))
+                    item = {'pid': pid, 'wait_result': wait_result, 'exit_code': None}
+                    if wait_result != 0:
+                        self._error('retained member wait pid=' + str(pid), wait_result)
+                    code = DWORD()
+                    if self.api.exit_code(handle, C.byref(code)):
+                        item['exit_code'] = int(code.value)
+                    else:
+                        self._error('retained member exit code pid=' + str(pid), C.get_last_error())
+                    retained_waits.append(item)
+                for h in list(self.handles.values()) + [self.port, self.job]:
+                    if h:
+                        self.api.close(h)
+                self.job = self.port = None
+        seen = set(self.processes)
+        if not self.proc:
+            self._error('reconciliation', 'no authority attached')
+        if final['active_processes'] != 0:
+            self._error('reconciliation', 'active processes remain or unknown')
+        if final['total_processes'] != len(seen) or self.new != seen or self.exits != seen or not self.zero:
+            self._error('reconciliation', {'total': final['total_processes'], 'seen': sorted(seen),
+                                         'new': sorted(self.new), 'exits': sorted(self.exits), 'active_zero': self.zero})
+        self.result = {**final, 'required_owned_cleanup': cleanup, 'processes': list(self.processes.values()),
+                       'notifications': self.notifications, 'observer_errors': self.errors,
+                       'snapshots': self.snapshots, 'reconciled': not self.errors,
+                       'retained_member_waits': retained_waits,
+                       'port_associated_before_assignment': True}
+        return self.result
+
+def _helper_command(command, canonical):
+    if not isinstance(command, str) or not command:
+        return False
+    # The frozen conhost invocation has no escaped arguments. Reject ambiguity,
+    # extra whitespace tokens, switches, quotes around arguments, or suffixes.
+    import re
+    match = re.fullmatch(r'\s*(?:"([^"\r\n]+)"|([^\s"]+))\s+(0xffffffff)\s+(-ForceV1)\s*', command, re.IGNORECASE)
+    if not match:
+        return False
+    exe = match.group(1) or match.group(2)
+    return exe.lower() == 'conhost.exe' or _path(exe) == canonical
+
+def admit_members(evidence, *, authority_pid, native_executable, worker_pids,
+                  worker_max, helper_max, helper_binding):
+    errors = []
+    workers, helpers, extras, unknown = [], [], [], []
+    def error(message):
+        errors.append(message)
+    if evidence.get('required_owned_cleanup') is not False:
+        error('owned cleanup was required or cleanup status is unknown')
+    if type(authority_pid) is not int or authority_pid <= 0:
+        error('invalid authority PID')
+    if type(worker_max) is not int or not 0 <= worker_max <= 1:
+        error('worker_max must be integer 0..1')
+    if type(helper_max) is not int or not 0 <= helper_max <= 1 or (worker_max == 0 and helper_max != 0):
+        error('helper_max must be integer 0..1 and zero without workers')
+    declared = list(worker_pids)
+    if any(type(pid) is not int or pid <= 0 for pid in declared) or len(set(declared)) != len(declared) or authority_pid in declared:
+        error('invalid declared worker PIDs')
+    if type(worker_max) is int and len(declared) > worker_max:
+        error('declared worker budget exceeded')
+    canonical_native = _path(str(native_executable))
+    if canonical_native is None:
+        error('native executable must be absolute')
+    binding_path = _path(helper_binding.get('path')) if isinstance(helper_binding, dict) else None
+    try:
+        api = _API()
+        system = C.create_unicode_buffer(32768)
+        length = api.system_directory(system, len(system))
+        if not 0 < length < len(system) or binding_path != _path(ntpath.join(system.value, 'conhost.exe')):
+            error('helper binding is not canonical system conhost')
+    except Exception as exc:
+        error('cannot establish canonical helper path: ' + str(exc))
+    if not isinstance(helper_binding, dict) or not _valid_signature(helper_binding.get('signature')) or not binding_path or ntpath.basename(binding_path) != 'conhost.exe' or type(helper_binding.get('bytes')) is not int or helper_binding['bytes'] <= 0 or not isinstance(helper_binding.get('sha256'), str) or len(helper_binding['sha256']) != 64:
+        error('missing or invalid signed helper binding')
+    if evidence.get('reconciled') is not True or evidence.get('observer_errors'):
+        error('observer capture is not fully reconciled')
+    processes = evidence.get('processes', [])
+    if not isinstance(processes, list):
+        processes = []
+        error('processes must be a list')
+    seen = set()
+    for p in processes:
+        if not isinstance(p, dict):
+            unknown.append(p)
+            error('invalid process record')
+            continue
+        pid = p.get('pid')
+        complete = (type(pid) is int and pid > 0 and type(p.get('parent_pid')) is int
+                    and p['parent_pid'] >= 0 and type(p.get('creation_filetime')) is int
+                    and p['creation_filetime'] > 0 and p.get('member') is True
+                    and isinstance(p.get('command_line'), str) and bool(p['command_line'])
+                    and _path(p.get('image')) is not None)
+        identity = p.get('image_identity')
+        complete = complete and isinstance(identity, dict) and _path(identity.get('path')) == _path(p.get('image')) and type(identity.get('bytes')) is int and identity['bytes'] > 0 and isinstance(identity.get('sha256'), str) and len(identity['sha256']) == 64
+        if not complete or pid in seen:
+            unknown.append(p)
+            error('missing/duplicate/unknown live identity: ' + str(pid))
+            continue
+        seen.add(pid)
+        image = _path(p['image'])
+        if pid == authority_pid:
+            if image != canonical_native:
+                error('authority native image mismatch')
+                extras.append(p)
+        elif pid in declared:
+            if image != canonical_native or p['parent_pid'] != authority_pid:
+                error('declared worker image/parent mismatch: ' + str(pid))
+                extras.append(p)
+            else:
+                workers.append(p)
+        elif image == canonical_native:
+            extras.append(p)
+            error('undeclared native descendant: ' + str(pid))
+        elif (binding_path and image == binding_path and p['parent_pid'] in declared
+              and identity.get('bytes') == helper_binding.get('bytes')
+              and identity.get('sha256') == helper_binding.get('sha256')
+              and _helper_command(p['command_line'], binding_path)):
+            helpers.append(p)
+        else:
+            unknown.append(p)
+            error('unrecognized descendant identity: ' + str(pid))
+    if authority_pid not in seen:
+        error('authority missing')
+    if not set(declared).issubset(seen):
+        error('declared worker identity missing')
+    if type(worker_max) is int and len(workers) > worker_max:
+        error('native worker budget exceeded')
+    if type(helper_max) is int and len(helpers) > helper_max:
+        error('OS helper budget exceeded')
+    if helpers and not workers:
+        error('helper without admitted worker')
+    if evidence.get('total_processes') != len(processes) or evidence.get('active_processes') != 0:
+        error('cumulative process accounting mismatch')
+    total, terminated = evidence.get('total_processes'), evidence.get('terminated_processes')
+    if type(total) is not int or type(evidence.get('active_processes')) is not int or type(terminated) is not int or not 0 <= terminated <= total:
+        error('missing or invalid accounting fields')
+    if evidence.get('port_associated_before_assignment') is not True:
+        error('completion port ordering not established')
+    new, exited = [], []
+    zero = False
+    for event in evidence.get('notifications', []):
+        if not isinstance(event, dict) or event.get('completion_key') != 1:
+            error('invalid completion notification')
+            continue
+        code = event.get('message_code')
+        if code == 6:
+            new.append(event.get('pid'))
+        elif code in (7, 8):
+            exited.append(event.get('pid'))
+        elif code == 4:
+            zero = True
+        else:
+            error('unexpected completion notification')
+    if set(new) != seen or set(exited) != seen or len(new) != len(seen) or len(exited) != len(seen) or not zero:
+        error('missing/duplicate completion notification')
+    return {'accepted': not errors, 'errors': errors, 'worker_children': len(workers),
+            'os_helper_children': len(helpers), 'other_native_children': len(extras),
+            'unknown_processes': len(unknown), 'worker_processes': workers,
+            'os_helper_processes': helpers, 'other_native_processes': extras,
+            'unknown_process_records': unknown, 'authority_pid': authority_pid}

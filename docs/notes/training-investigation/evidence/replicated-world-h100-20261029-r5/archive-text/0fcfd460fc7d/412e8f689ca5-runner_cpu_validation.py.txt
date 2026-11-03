@@ -1,0 +1,109 @@
+"""Explicit CPU-only r5 runner contract checks; no native/GPU launches."""
+from pathlib import Path
+import copy
+import importlib.util
+import json
+import tempfile
+from unittest.mock import patch
+
+BASE = Path(__file__).resolve().parent
+
+def validate():
+    spec = importlib.util.spec_from_file_location('r5_cpu_contract_driver', BASE / 'h100_driver.py')
+    d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(d)
+    checks = []
+    def check(name, value):
+        if not value:
+            raise RuntimeError('CPU contract failed: ' + name)
+        checks.append(name)
+    def refused(name, fn):
+        try:
+            fn()
+        except (RuntimeError, KeyError, OSError, ValueError):
+            checks.append(name)
+        else:
+            raise RuntimeError('CPU contract unexpectedly admitted: ' + name)
+    authority = d.authorization()
+    receipt = d.verify_supplemental()
+    d.verify_provenance()
+    checks.append('real authorization, complete supplemental validators/dependencies and retained provenance')
+    check('pinned owner authorization', d.identity(d.AUTHORIZATION) == d.AUTHORIZATION_IDENTITY)
+    rows = d.arms('UNLAUNCHED_NATIVE_EXECUTABLE')
+    check('exact 23 rows', len(rows) == 23)
+    check('phase shape 1GPU/4GPU5CPU/6GPU7CPU',
+          [(p, sum(r['phase'] == p and not r['cpu_proof'] for r in rows),
+            sum(r['phase'] == p and r['cpu_proof'] for r in rows)) for p in ('H1','H2','H3')]
+          == [('H1',1,0),('H2',4,5),('H3',6,7)])
+    check('320 updates 12 proofs 10 checkpoints zero references',
+          [sum(r[k] for r in rows) for k in ('updates','cpu_proof','checkpoint_cap','references')]
+          == [320,12,10,0])
+    check('no numerical or retained finite replay',
+          all('numerical' not in r['mode'] for r in rows) and
+          [r['case'] for r in rows if r['phase'] == 'H1'] == ['invalid_extent'])
+    check('fixed worker/helper budgets', all(r['worker_children_max'] == r['os_helper_children_max'] in (0,1) for r in rows))
+    check('raw effective seed equality', d.PRIOR_RAW_CONSUMED == d.PRIOR_CONSUMED == receipt['raw_consumed'] == receipt['effective_consumed'] and receipt['classification_delta'] == {})
+    check('known cumulative process counts', {k:d.PRIOR_CONSUMED[k] for k in d.PROCESS_COUNTS} ==
+          {'native_processes':8,'worker_children':6,'os_helper_children':5,'other_native_children':1,
+           'unknown_processes':0,'reference_attempts':2,'references_completion_unknown':0})
+    original_load, original_identity = d.load, d.identity
+    def supplemental_mutation(name, mutate):
+        changed = copy.deepcopy(receipt)
+        mutate(changed)
+        def load(path):
+            return changed if Path(path) == d.SUPPLEMENTAL else original_load(path)
+        with patch.object(d, 'load', side_effect=load):
+            refused(name, d.verify_supplemental)
+    supplemental_mutation('supplement accepted false rejected', lambda r:r.update(accepted=False))
+    supplemental_mutation('supplement accepted missing rejected', lambda r:r.pop('accepted'))
+    supplemental_mutation('empty retained finite set rejected', lambda r:r.update(finite_validation={}))
+    supplemental_mutation('partial retained finite set rejected', lambda r:r['finite_validation'].pop('interior_odd'))
+    supplemental_mutation('failed retained finite case rejected', lambda r:r['finite_validation']['invalid_unaligned'].update(accepted=False))
+    supplemental_mutation('missing retained finite accepted rejected', lambda r:r['finite_validation']['full_worker'].pop('accepted'))
+    supplemental_mutation('unexpected retained finite case rejected', lambda r:r['finite_validation'].update(invalid_extent={'accepted':True}))
+    supplemental_mutation('classification count change rejected', lambda r:r.update(classification_delta={'unknown_processes':-1}))
+    supplemental_mutation('effective count drift rejected', lambda r:r['effective_consumed'].update(completed_updates=8))
+    stale = next(iter(receipt['files']))
+    with patch.object(d, 'identity', side_effect=lambda p: {'bytes':0,'sha256':'stale'} if Path(p) == Path(stale) else original_identity(p)):
+        refused('stale supplemental dependency rejected', d.verify_supplemental)
+    with patch.object(d, 'load', side_effect=lambda p: (_ for _ in ()).throw(FileNotFoundError('missing supplemental')) if Path(p) == d.SUPPLEMENTAL else original_load(p)):
+        refused('missing supplemental refused before H1', lambda:d.h1_gate({'arms':rows}))
+    with tempfile.TemporaryDirectory(prefix='r5-runner-cpu-') as temporary:
+        temp = Path(temporary)
+        with patch.object(d, 'BASE', temp):
+            baseline = d.closure_baseline()
+            first = d.totals({'arms':rows,'closure_baseline':baseline})
+            second = d.totals({'arms':rows,'closure_baseline':baseline})
+            check('known baseline seeded exactly once on repeated totals', first['observed'] == second['observed'] == d.PRIOR_CONSUMED)
+            check('old missing notification unknown_actuals not inherited', first['unknown_actuals'] == [] and first['within_caps'] is True)
+            with patch.object(d, 'verify_authority', return_value=None):
+                refused('empty H1 schedule cannot vacuously pass', lambda:d.h1_gate({'arms':[]}))
+                refused('retained finite replay row rejected by H1', lambda:d.h1_gate({'arms':rows+[dict(rows[0],case='full_worker')]}))
+                check('missing fresh invalid_extent result refuses H1', d.h1_gate({'arms':rows}) is False)
+                result_path = temp / (rows[0]['label'] + '.result.json')
+                result_path.write_text(json.dumps({'passed':False,'actual_accounting_incomplete':False}),encoding='utf-8')
+                check('failed fresh invalid_extent refuses H1', d.h1_gate({'arms':rows}) is False)
+                result_path.write_text(json.dumps({'passed':True,'actual_accounting_incomplete':True}),encoding='utf-8')
+                check('incomplete fresh process accounting refuses H1', d.h1_gate({'arms':rows}) is False)
+                result_path.write_text(json.dumps({'passed':True,'actual_accounting_incomplete':False,'native_receipts':[]}),encoding='utf-8')
+                for suffix in ('.stdout.log','.stderr.log'):
+                    (temp / (rows[0]['label']+suffix)).write_text('',encoding='utf-8')
+                with patch.object(d, 'process_admission', side_effect=RuntimeError('raw process evidence rejected')):
+                    check('fresh raw process admission recomputed', d.h1_gate({'arms':rows}) is False)
+                with patch.object(d, 'process_admission', return_value=None), patch.object(d, 'validate', side_effect=RuntimeError('native finite evidence rejected')):
+                    check('fresh native finite validator required', d.h1_gate({'arms':rows}) is False)
+        def forbidden(*args, **kwargs):
+            raise AssertionError('launch guard reached marker/write/spawn')
+        with patch.object(d,'verify_authority',return_value=None), patch.object(d,'frozen',return_value={'arms':rows}), patch.object(d,'create',side_effect=forbidden), patch.object(d,'record',side_effect=forbidden), patch.object(d,'preflight',side_effect=forbidden):
+            refused('direct arm rejects unfrozen manifest before markers', lambda:d.run_arm({'arms':[]},rows[0]))
+            refused('direct packet rejects unfrozen manifest before markers', lambda:d.packet({'arms':[]},'H1',[rows[0]]))
+            refused('empty direct packet rejected before markers', lambda:d.packet({'arms':rows},'H1',[]))
+            refused('partial direct packet rejected before markers', lambda:d.packet({'arms':rows},'H2',[next(r for r in rows if r['phase']=='H2')]))
+    return {'status':'CPU_CONTRACT_VALIDATED_NO_NATIVE_LAUNCH','checks':checks,'check_count':len(checks),
+            'new_native_launches':0,'new_gpu_launches':0,'new_references':0,
+            'authorization_identity':d.AUTHORIZATION_IDENTITY,'supplemental_identity':d.identity(d.SUPPLEMENTAL),
+            'remaining_caps':{k:d.CAPS[k]-d.PRIOR_CONSUMED[k] for k in d.CAPS},
+            'raw_consumed':d.PRIOR_RAW_CONSUMED,'effective_consumed':d.PRIOR_CONSUMED,'classification_delta':{}}
+
+if __name__ == '__main__':
+    print(json.dumps(validate(),indent=2))

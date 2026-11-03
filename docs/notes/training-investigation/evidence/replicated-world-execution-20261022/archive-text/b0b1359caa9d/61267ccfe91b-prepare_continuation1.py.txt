@@ -1,0 +1,80 @@
+import copy
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+from run_native import HERE, ROOT, WORK, identity, record, utc
+
+receipt_path = HERE / 'continuation1-preparation.json'
+assert not receipt_path.exists(), 'Preparation extension already consumed'
+old = json.loads((HERE / 'closeout.json').read_text())
+bound_path = HERE / 'substantive2-build.bound.json'
+bound = json.loads(bound_path.read_text())
+doc_name = 'src/backend/vulkan/README.md'
+compiled_mismatches = []
+for name, expected in bound['native_source_files'].items():
+    actual = identity(WORK / name)
+    if actual != expected:
+        if name != doc_name or actual != old['final_document_identities'][doc_name]:
+            compiled_mismatches.append(name)
+assert not compiled_mismatches, compiled_mismatches
+assert all(identity(WORK / 'build_vulkan' / name) == expected for name, expected in bound['binaries'].items())
+protected = json.loads((ROOT / 'protected-source.json').read_text())['identities']
+assert all(identity(Path(name)) == expected for name, expected in protected.items())
+head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=WORK, text=True).strip()
+assert head == old['head']
+index = Path(subprocess.check_output(['git', 'rev-parse', '--git-path', 'index'], cwd=WORK, text=True).strip())
+if not index.is_absolute():
+    index = WORK / index
+assert identity(index) == json.loads((HERE / 'initial-static-checks.json').read_text())['real_index_before']
+for drive, growth in [('<HOST_PATH>', 8589934592), ('<HOST_PATH>', 154618822656)]:
+    assert shutil.disk_usage(drive).free >= growth + 10737418240, drive
+root = Path('<HOST_PATH>')
+assert root.parent.is_dir() and not root.exists(), 'Unexpected output-parent state; preserve it'
+manifest_path = HERE / 'substantive2-gpu-manifest.json'
+original = json.loads(manifest_path.read_text())
+manifest = copy.deepcopy(original)
+row = next(row for row in manifest['sequence'] if row['label'] == 'initial-c2-ingestion')
+row['label'] = 'preparation4-c2-ingestion'
+row['replacement_of'] = 'initial-c2-ingestion'
+assert row['arguments'] == next(row for row in original['sequence'] if row['label'] == 'initial-c2-ingestion')['arguments']
+manifest['preparation_repairs_used'] = 4
+manifest['parent_manifest_sha256'] = identity(manifest_path)['sha256']
+manifest['continuation_authorization'] = 'continuation-authorization.json'
+manifest['run_policy'] = 'One authorized C2A preparation replacement only. Original fixture arguments/counts/gates unchanged; unlaunched C2B/C3 retain initial allowances. No substantive repair refill.'
+new_manifest = HERE / 'continuation1-gpu-manifest.json'
+assert not new_manifest.exists()
+new_manifest.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+bound['native_source_files'][doc_name] = identity(WORK / doc_name)
+bound['continuation_binding_utc'] = utc()
+bound['parent_binding'] = {'path': str(bound_path), **identity(bound_path)}
+bound['dependency_closure'] = 'Same compiled/codegen/test sources and five binaries; only backend README closeout prose updated. Retain original build/C1 receipts; no rebuild or rerun.'
+new_bound = HERE / 'continuation1-build.bound.json'
+assert not new_bound.exists()
+new_bound.write_text(json.dumps(bound, indent=2), encoding='utf-8')
+start = record({'state': 'C0-extension', 'action': 'preparation_repair_start', 'ordinal': 4,
+                'authorized_extension_ordinal': 1, 'substantive_repairs_used': 2,
+                'scope': 'Create missing parent only; one replacement C2A', 'budgets_reset': False})
+root.mkdir()
+assert root.is_dir() and not any(root.iterdir())
+resources = {
+    'label': 'continuation1-resources', 'state': 'C0-extension',
+    'command': ['<HOST_PATH>', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(HERE / 'resources.ps1')],
+    'timeout_seconds': 120, 'log_cap_bytes': 8388608,
+    'preparation_repairs_used': 4, 'substantive_repairs_used': 2,
+}
+(HERE / 'continuation1-resources-spec.json').write_text(json.dumps(resources, indent=2), encoding='utf-8')
+result = {'utc': utc(), 'preparation_repairs_used': 4, 'original_preparation_allowance_used': 3,
+          'authorized_extension_used': 1, 'authorized_extension_remaining': 0,
+          'substantive_repairs_used': 2, 'substantive_repairs_remaining': 0,
+          'output_parent_created': str(root), 'parent_initially_empty': True,
+          'compiled_code_and_binaries_unchanged': True, 'protected_source_unchanged': True,
+          'index_unchanged': True, 'head': head,
+          'manifest': {'path': str(new_manifest), **identity(new_manifest)},
+          'binding': {'path': str(new_bound), **identity(new_bound)},
+          'replacement_C2A_consumed': False, 'budgets_reset': False}
+receipt_path.write_text(json.dumps(result, indent=2), encoding='utf-8')
+record({'state': 'C0-extension', 'action': 'preparation_repair_complete', 'ordinal': 4,
+        'receipt': str(receipt_path), 'budgets_reset': False})
+print(json.dumps(result, indent=2))

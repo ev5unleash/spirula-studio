@@ -1,0 +1,402 @@
+"""Private M0 schema/CPU binding tools. No device enumeration or runtime imports."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import time
+
+SCHEMA = 1
+COUNTS = ('recorded', 'submitted', 'timed', 'missing', 'invalid', 'pending', 'unsubmitted')
+
+
+def digest(path, deadline=None):
+    path = Path(path).resolve(strict=True)
+    before = path.stat()
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(4 * 1024 * 1024), b''):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeError('binding deadline exhausted')
+            h.update(block)
+    after = path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise RuntimeError('input changed while hashing: ' + str(path))
+    return {'path': str(path), 'bytes': after.st_size, 'sha256': h.hexdigest()}
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=True).encode('utf-8')
+
+
+def object_hash(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def load(path):
+    def unique(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError('duplicate JSON field: ' + k)
+            out[k] = v
+        return out
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'), object_pairs_hook=unique)
+
+
+def save_new(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('x', encoding='utf-8') as f:
+        json.dump(value, f, indent=2, allow_nan=True)
+        f.write('\n')
+
+
+def check_config(receipt, protected, expected, allowed_changes):
+    if receipt.get('schema') != SCHEMA or receipt.get('kind') != 'effective_config':
+        raise ValueError('invalid effective-config receipt schema')
+    if receipt.get('gpu_initialized') is not False or receipt.get('dataset_loaded') is not False:
+        raise ValueError('config proof initialized GPU or loaded data')
+    actual = receipt.get('config')
+    if not isinstance(actual, dict) or set(actual) != set(expected):
+        raise ValueError('unknown/missing effective config field')
+    if actual.get('resume') not in ('', None):
+        raise ValueError('fresh initialization required')
+    if not set(allowed_changes).issubset({'resume', 'output_dir_prefix', 'output_dir_name'}):
+        raise ValueError('undeclared diagnostic configuration change')
+    errors = []
+    for key, value in expected.items():
+        want = allowed_changes.get(key, value)
+        if canonical(actual[key]) != canonical(want):
+            errors.append(key)
+    if errors:
+        raise ValueError('effective configuration mismatch: ' + ','.join(errors))
+    if not protected or digest(protected['path']) != protected:
+        raise ValueError('protected config binding mismatch')
+    return object_hash(actual)
+
+
+def coverage(record):
+    if set(record.get('total', {})) != set(COUNTS) | {'gpu_ms'}:
+        raise ValueError('missing/unknown coverage total fields')
+    entries = record.get('entries')
+    if not isinstance(entries, list) or not entries:
+        raise ValueError('coverage entries absent')
+    total = dict.fromkeys(COUNTS, 0)
+    gpu_ms = 0.0
+    names = set()
+    for entry in entries:
+        if set(entry) != {'entry', 'gpu_ms', *COUNTS} or not isinstance(entry['entry'], str) or not entry['entry'] or entry['entry'] in names:
+            raise ValueError('invalid/duplicate coverage entry')
+        names.add(entry['entry'])
+        for key in COUNTS:
+            if type(entry[key]) is not int or entry[key] < 0:
+                raise ValueError('invalid coverage counter')
+            total[key] += entry[key]
+        if type(entry['gpu_ms']) not in (int, float) or not math.isfinite(entry['gpu_ms']) or entry['gpu_ms'] < 0:
+            raise ValueError('invalid GPU timing')
+        gpu_ms += entry['gpu_ms']
+        if entry['recorded'] != entry['submitted'] + entry['unsubmitted']:
+            raise ValueError('dispatch submission accounting mismatch')
+        if entry['submitted'] != entry['timed'] + entry['invalid'] + entry['pending'] + entry['missing']:
+            raise ValueError('dispatch timing accounting mismatch')
+    for key in COUNTS:
+        if type(record['total'][key]) is not int or total[key] != record['total'][key]:
+            raise ValueError('coverage aggregate mismatch')
+    if not math.isclose(gpu_ms, record['total']['gpu_ms'], rel_tol=1e-6, abs_tol=2e-6 * len(entries)):
+        raise ValueError('GPU time aggregate mismatch')
+    complete = all(record.get(key) is True for key in ('enabled', 'initialized', 'timestamps_supported')) and total['recorded'] > 0 and total['recorded'] == total['submitted'] == total['timed'] and not any(total[k] for k in ('missing', 'invalid', 'pending', 'unsubmitted'))
+    if record.get('complete') is not complete:
+        raise ValueError('coverage completeness claim mismatch')
+    if not complete:
+        raise ValueError('incomplete kernel coverage')
+    return total
+
+
+def parse_readout(path, expected_steps=30000, arm='D'):
+    records = []
+    for text in Path(path).read_text(encoding='utf-8').splitlines():
+        if not text:
+            raise ValueError('empty raw record')
+        records.append(json.loads(text))
+    if not records:
+        raise ValueError('empty readout')
+    previous_ns, previous_step = -1, 0
+    open_phase = None
+    intervals, windows, steps = [], [], []
+    identities = 0
+    completed = False
+    previous_counts = None
+    for r in records:
+        if r.get('schema') != SCHEMA or r.get('arm') != arm:
+            raise ValueError('schema/arm mismatch')
+        ns, step = r.get('monotonic_ns'), r.get('completed_step')
+        if type(ns) is not int or ns < previous_ns or type(step) is not int or not previous_step <= step <= expected_steps:
+            raise ValueError('nonmonotonic timestamp/completed work')
+        if completed:
+            raise ValueError('records after completion')
+        previous_ns, previous_step = ns, step
+        kind = r.get('kind')
+        if kind == 'identity':
+            identities += 1
+            if len(steps) or identities != 1 or r.get('seed_provenance') != 'clock-derived':
+                raise ValueError('invalid sampling provenance')
+        elif kind == 'phase':
+            if r.get('edge') == 'begin':
+                if open_phase:
+                    raise ValueError('overlapping host phases')
+                open_phase = (r.get('phase'), ns)
+            elif r.get('edge') == 'end':
+                if not open_phase or r.get('phase') != open_phase[0]:
+                    raise ValueError('unmatched host phase boundary')
+                intervals.append({'phase': open_phase[0], 'begin_ns': open_phase[1], 'end_ns': ns})
+                open_phase = None
+            else:
+                raise ValueError('unknown phase edge')
+        elif kind == 'step':
+            if not open_phase or open_phase[0] != 'training' or step != len(steps) + 1:
+                raise ValueError('step outside training or noncontiguous completion')
+            if r.get('selected_metadata_known') is not True or not r.get('batches'):
+                raise ValueError('missing selected-view/shape metadata')
+            for batch in r['batches']:
+                if any(type(batch.get(k)) is not int or batch[k] <= 0 for k in ('width', 'height', 'post_batch', 'divisor', 'faces_per_input')) or not batch.get('views'):
+                    raise ValueError('invalid selected shape/view metadata')
+                if len(batch.get('post_offsets', [])) != len(batch['views']):
+                    raise ValueError('missing post-split identities')
+                if any(type(v.get('dataset_index')) is not int or v['dataset_index'] < 0 or not isinstance(v.get('image'), str) or not v['image'] for v in batch['views']):
+                    raise ValueError('invalid selected view identity')
+            if any(type(r.get(k)) is not int or r[k] < 0 for k in ('splats_before', 'splats_after')):
+                raise ValueError('invalid splat identity')
+            if r.get('visibility', 'absent') is not None:
+                raise ValueError('unsupported visibility claim')
+            steps.append(step)
+        elif kind == 'coverage':
+            counts = coverage(r)
+            if previous_counts and any(counts[k] < previous_counts[k] for k in COUNTS):
+                raise ValueError('coverage counters regressed')
+            previous_counts = counts
+            windows.append((r.get('window'), step))
+        elif kind == 'completion':
+            if r.get('status') != 'completed' or step != expected_steps or open_phase:
+                raise ValueError('incomplete completion boundary')
+            completed = True
+        else:
+            raise ValueError('unknown record kind')
+    required = [('training_checkpoint', 2000), ('training_checkpoint', 10000), ('training_checkpoint', 20000), ('training_final', expected_steps), ('evaluation_final', expected_steps)]
+    if identities != 1 or not completed or steps != list(range(1, expected_steps + 1)) or windows != required:
+        raise ValueError('missing completed steps or required coverage window')
+    if [x['phase'] for x in intervals] != ['loading', 'setup', 'training', 'final_save', 'evaluation']:
+        raise ValueError('missing/reordered host phase')
+    return {'schema': SCHEMA, 'readout': digest(path), 'completed_steps': expected_steps, 'host_phases': intervals, 'disjoint_phase_ns': sum(x['end_ns'] - x['begin_ns'] for x in intervals), 'unattributed_host_gaps_ns': sum(b['begin_ns'] - a['end_ns'] for a, b in zip(intervals, intervals[1:])), 'coverage_windows': windows, 'family_C_over_T': None, 'offload_savings': None, 'lpips_gpu_coverage': None, 'sampling_seed': 'clock-derived', 'reasons': ['complete engine coverage at all required boundaries; not chronological exposure evidence']}
+
+
+def inventory(root, deadline, exclusions=()):
+    root = Path(root).resolve(strict=True)
+    rows = []
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in exclusions)
+        for name in dirs:
+            directory_path = Path(directory) / name
+            if directory_path.is_symlink() or (hasattr(directory_path, 'is_junction') and directory_path.is_junction()):
+                raise ValueError('unbound directory link: ' + str(directory_path))
+        for name in sorted(files):
+            path = Path(directory) / name
+            if path.is_symlink():
+                raise ValueError('unbound symlink: ' + str(path))
+            rows.append(digest(path, deadline))
+    return {'root': str(root), 'files': rows, 'bytes': sum(r['bytes'] for r in rows), 'order': 'lexicographic inventory only; resolved training/eval order requires native data binding', 'sha256': object_hash(rows)}
+
+
+def prepare(args):
+    started = time.monotonic()
+    deadline = started + args.seconds
+    root = Path(args.source).resolve(strict=True)
+    protected = digest(args.config, deadline)
+    config = load(args.config)
+    source = inventory(root, deadline, ('.git', 'build_vulkan', 'build_cuda', 'node_modules', '__pycache__'))
+    data = inventory(config['data'], deadline)
+    packet = {'schema': SCHEMA, 'status': 'M0_PREPARED_NOT_FROZEN', 'source': source, 'protected_config': protected, 'retained_config': config, 'dataset': data, 'existing_binary': digest(root / 'build_vulkan' / 'spirula.exe', deadline), 'cmake_cache': digest(root / 'build_vulkan' / 'CMakeCache.txt', deadline), 'private_tools': inventory(Path(__file__).parent, deadline, ('__pycache__',)), 'job_observer': digest(args.observer, deadline), 'resolved_training_order': None, 'resolved_heldout_views': None, 'expected_postsplit_eval_views': 108, 'selected_vulkan_uuid': None, 'adapter_telemetry_identity': None, 'hardware_inventory': None, 'runtime_asset_bindings': None, 'toolchain_loaded_bindings': None, 'output_estimate_bytes': None, 'freeze_blockers': ['final build and CPU gates pending', 'native dataset/post-split views not CPU-proven by config-only mode', 'toolchain/runtime/model dependency binding pending', 'output-size worksheet pending', 'device enumeration and telemetry exception absent', 'M1 authority absent'], 'preparation_wall_s': time.monotonic() - started, 'training_updates': 0, 'checkpoint_publications': 0, 'evaluations': 0}
+    save_new(args.output, packet)
+
+
+def admitted_migration(manifest_path, manifest_sha256, protected_path):
+    """Validate an independently approved contract; never learn defaults from a run."""
+    binding = digest(manifest_path)
+    if not isinstance(manifest_sha256, str) or not re.fullmatch('[0-9a-f]{64}', manifest_sha256) or binding['sha256'] != manifest_sha256:
+        raise ValueError('independently approved migration manifest digest required')
+    manifest = load(manifest_path)
+    if manifest.get('schema') != 1 or manifest.get('kind') != 'm0_effective_config_migration':
+        raise ValueError('unknown migration manifest schema')
+    authority = manifest.get('authority', {})
+    if authority.get('approved') is not True or authority.get('scope') != 'M0_CONFIG_ONLY' or authority.get('unresolved') != []:
+        raise ValueError('migration unresolved or unapproved; no argv generation or launch admitted')
+    if manifest.get('migration_admitted', True) is not True or manifest.get('status', 'ADMITTED') != 'ADMITTED':
+        raise ValueError('migration manifest explicitly blocked')
+    if digest(protected_path) != manifest.get('protected_config'):
+        raise ValueError('migration protected-config identity mismatch')
+    protected = load(protected_path)
+    schema = manifest.get('source_schema', {})
+    for key in ('field_table', 'codec'):
+        if not isinstance(schema.get(key), dict) or digest(schema[key]['path']) != schema[key]:
+            raise ValueError('migration source schema binding mismatch: ' + key)
+    table = Path(schema['field_table']['path'])
+    codec = Path(schema['codec']['path'])
+    if table.name != 'TrainConfig.h' or codec != table.with_name('TrainConfigJson.h'):
+        raise ValueError('unexpected migration field table/codec')
+    names = re.findall(r'^\s*X\([^,\n]+,\s*([A-Za-z_]\w*)\s*,', table.read_text(encoding='utf-8'), re.M)
+    if not names or len(names) != len(set(names)) or schema.get('field_names') != names:
+        raise ValueError('migration field universe differs from source schema')
+    expected, fields = manifest.get('effective_config'), manifest.get('fields')
+    if not isinstance(expected, dict) or not isinstance(fields, dict) or set(expected) != set(names) or set(fields) != set(names):
+        raise ValueError('complete independently approved effective config required')
+    retired = 'convert_initial_point_cloud_color'
+    targets = ('point_color_is_linear', 'point_color_transfer', 'point_color_gamut')
+    conditions = ('image_color_is_linear', 'image_color_transfer', 'image_color_gamut',
+                  'splat_color_is_linear', 'splat_color_transfer', 'splat_color_gamut')
+    if retired not in protected or protected[retired] is not None or set(protected) - {'preset'} - set(names) != {retired}:
+        raise ValueError('unknown retained field or non-null retired color conversion')
+    retired_fields = manifest.get('retired_fields')
+    if not isinstance(retired_fields, dict) or set(retired_fields) != {retired}:
+        raise ValueError('unknown or missing retired-field disposition')
+    row = retired_fields[retired]
+    if not isinstance(row, dict) or 'value' not in row or row['value'] is not None or row.get('disposition') != 'approved_null_to_inherit' or row.get('targets') != list(targets) or not isinstance(row.get('evidence'), str) or not row['evidence'].strip():
+        raise ValueError('retired-field mapping not explicitly approved')
+    if any(key not in protected or protected[key] is not None or expected.get(key, 'missing') is not None for key in conditions):
+        raise ValueError('retired color mapping requires retained null image/splat settings')
+    if any(expected[key] is not None for key in targets):
+        raise ValueError('retired null color mapping must preserve point inheritance')
+    for key in names:
+        row = fields[key]
+        disposition = ('retained' if key in protected else
+                       'approved_retired_mapping' if key in targets else 'approved_new_default')
+        if not isinstance(row, dict) or row.get('disposition') != disposition or 'value' not in row or canonical(row['value']) != canonical(expected[key]) or not isinstance(row.get('evidence'), str) or not row['evidence'].strip():
+            raise ValueError('unresolved or mismatched effective-field disposition: ' + key)
+        if key in protected and canonical(expected[key]) != canonical(protected[key]):
+            raise ValueError('migration changes retained effective field: ' + key)
+    if expected.get('scene_center') != 'none' or expected.get('resume') is not None:
+        raise ValueError('literal scene center/fresh initialization contract changed')
+    return manifest, binding
+
+
+def config_argv(executable, preset, effective, changes, arm):
+    if arm not in ('U0', 'D', 'U1') or set(changes) != {'resume', 'output_dir_prefix', 'output_dir_name'} or changes['resume'] is not None or changes['output_dir_name'] != arm or not isinstance(changes['output_dir_prefix'], str) or not changes['output_dir_prefix']:
+        raise ValueError('unknown config-only output/initialization substitution')
+    def token(value):
+        if value is None:
+            return 'none'
+        if isinstance(value, bool):
+            return '1' if value else '0'
+        if isinstance(value, float) and math.isinf(value):
+            return 'inf' if value > 0 else '-inf'
+        if isinstance(value, float) and math.isnan(value):
+            raise ValueError('NaN effective configuration value')
+        if type(value) in (int, float, str):
+            return str(value)
+        raise ValueError('unsupported effective config token')
+    argv = [str(Path(executable).resolve(strict=True)), 'train', preset]
+    for key, value in effective.items():
+        value = changes.get(key, value)
+        argv.append('--' + key.replace('_', '-'))
+        argv.extend(token(x) for x in (value if isinstance(value, list) else [value]))
+    if arm == 'D':
+        argv.extend(['--measurement-output', str(Path(changes['output_dir_prefix']) / arm / 'measurement.jsonl'), '--measurement-arm', arm])
+    return argv
+
+
+def prepare_argv(config_path, executable, packet_dir, manifest_path, manifest_sha256):
+    manifest, manifest_binding = admitted_migration(manifest_path, manifest_sha256, config_path)
+    protected = load(config_path)
+    config = manifest['effective_config']
+    if not isinstance(protected.get('preset'), str):
+        raise ValueError('protected config has no named preset')
+    packet_dir = Path(packet_dir).resolve()
+    executable = str(Path(executable).resolve(strict=True))
+    arms = {}
+    for arm in ('U0', 'D', 'U1'):
+        changes = {'resume': None, 'output_dir_prefix': str(packet_dir), 'output_dir_name': arm}
+        argv = config_argv(executable, protected['preset'], config, changes, arm)
+        env = {k: v for k, v in os.environ.items() if k in ('SystemRoot', 'WINDIR', 'PATH', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA')}
+        env['SS_NO_AUTO_FETCH'] = '1'
+        if arm == 'D':
+            # config_argv already carries the diagnostic-only tool flags.
+            env.update({'SS_PROFILE': '1', 'SS_TRAIN_PERF': '1'})
+        proof_argv = argv + ['--measurement-config-only', str(packet_dir / (arm + '.effective-config.json'))]
+        arms[arm] = {'argv': argv, 'argv_sha256': object_hash(argv), 'environment': env, 'environment_sha256': object_hash(env), 'config_proof_argv': proof_argv if arm != 'U1' else None, 'allowed_changes': changes}
+    return {'schema': 1, 'status': 'ARGUMENT_DRAFT_NOT_LAUNCH_AUTHORITY', 'protected_config': digest(config_path), 'migration_manifest': manifest_binding, 'migration_manifest_sha256': manifest_sha256, 'executable': digest(executable), 'arms': arms, 'device_selector': None, 'device_binding': None, 'seed_provenance': 'clock-derived', 'effective_defaults': config, 'note': 'Complete effective config is independently approved and hash-pinned, not learned from U0. This draft grants no invocation budget or M1 authority.'}
+
+
+def bind_config_proofs(draft_path, u0_path, d_path, manifest_path, manifest_sha256):
+    draft = load(draft_path)
+    protected_binding = draft['protected_config']
+    manifest, manifest_binding = admitted_migration(manifest_path, manifest_sha256, protected_binding['path'])
+    if draft.get('migration_manifest') != manifest_binding or draft.get('migration_manifest_sha256') != manifest_sha256:
+        raise ValueError('proof draft migration approval binding mismatch')
+    protected = load(protected_binding['path'])
+    if digest(protected_binding['path']) != protected_binding:
+        raise ValueError('protected config changed before proof binding')
+    receipts = {'U0': load(u0_path), 'D': load(d_path)}
+    expected = manifest['effective_config']
+    for arm, receipt in receipts.items():
+        arm_draft = draft['arms'][arm]
+        if receipt.get('preset') != protected['preset'] or receipt.get('train_argv') != arm_draft['config_proof_argv'][2:]:
+            raise ValueError('actual config-proof argv/preset mismatch: ' + arm)
+        if receipt.get('config', {}).get('scene_center') != 'none':
+            raise ValueError('literal scene_center=none repair not represented faithfully')
+        changes = arm_draft['allowed_changes']
+        ordinary_argv = config_argv(draft['executable']['path'], protected['preset'], expected, changes, arm)
+        proof_argv = ordinary_argv + ['--measurement-config-only', str(Path(changes['output_dir_prefix']) / (arm + '.effective-config.json'))]
+        if arm_draft.get('argv') != ordinary_argv or arm_draft.get('config_proof_argv') != proof_argv:
+            raise ValueError('proof vector differs from independent manifest: ' + arm)
+        check_config(receipt, protected_binding, expected, changes)
+    return {'schema': 1, 'status': 'CPU_EFFECTIVE_CONFIG_PAIR_BOUND_NOT_M1_ADMISSION',
+            'draft': digest(draft_path), 'proofs': {'U0': digest(u0_path), 'D': digest(d_path)},
+            'protected_config': protected_binding, 'migration_manifest': manifest_binding,
+            'effective_U0': receipts['U0']['config'], 'effective_D': receipts['D']['config'],
+            'newly_exposed_defaults': {k: expected[k] for k in expected if k not in protected},
+            'focused_assertions': ['literal scene_center none preserved exactly in both receipts',
+                'all protected unset/path fields unchanged', 'all protected effective fields matched',
+                'all effective values compared to independent approval, never U0 baseline', 'actual ordinary-parser argv matched'],
+            'device_binding': None, 'm1_authority': None}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest='command', required=True)
+    prep = sub.add_parser('prepare')
+    for flag in ('source', 'config', 'observer', 'output'):
+        prep.add_argument('--' + flag, required=True)
+    prep.add_argument('--seconds', type=int, default=600)
+    parse = sub.add_parser('parse')
+    parse.add_argument('readout')
+    parse.add_argument('output')
+    argv_parser = sub.add_parser('argv')
+    argv_parser.add_argument('config')
+    argv_parser.add_argument('executable')
+    argv_parser.add_argument('packet_directory')
+    argv_parser.add_argument('output')
+    proofs = sub.add_parser('bind-config-proofs')
+    proofs.add_argument('draft')
+    proofs.add_argument('u0')
+    proofs.add_argument('diagnostic')
+    proofs.add_argument('output')
+    for command in (argv_parser, proofs):
+        command.add_argument('--manifest', required=True)
+        command.add_argument('--manifest-sha256', required=True,
+                             help='Exact manifest digest approved independently before native execution')
+    args = p.parse_args()
+    if args.command == 'prepare':
+        if not 1 <= args.seconds <= 600:
+            raise ValueError('preparation capped at 600 seconds')
+        prepare(args)
+    elif args.command == 'argv':
+        save_new(args.output, prepare_argv(args.config, args.executable, args.packet_directory, args.manifest, args.manifest_sha256))
+    elif args.command == 'bind-config-proofs':
+        save_new(args.output, bind_config_proofs(args.draft, args.u0, args.diagnostic, args.manifest, args.manifest_sha256))
+    else:
+        save_new(args.output, parse_readout(args.readout))
+
+
+if __name__ == '__main__':
+    main()

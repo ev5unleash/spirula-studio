@@ -1,0 +1,66 @@
+import hashlib, json, subprocess, zipfile
+from pathlib import Path
+
+repo = Path('<HOST_PATH>')
+root = Path(__file__).resolve().parent
+expected_head = '9c56cfb9cf7f69cce5c84699149b707e0340b645'
+expected_policy = '27dff3c8f27db4b8b26e713553873053efd216c6'
+target = '9a24f09927944a795e7ba1bd8243a625bf419479'
+
+def git(*args, check=True):
+    return subprocess.run(['git', *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
+
+def text(*args):
+    return git(*args).stdout.decode('utf-8').strip()
+
+assert not (root / 'before.json').exists(), 'Do not overwrite prior preservation evidence'
+assert text('rev-parse', 'HEAD') == expected_head
+assert text('rev-parse', 'HEAD:AGENTS.md') == expected_policy
+assert text('hash-object', 'AGENTS.md') == expected_policy
+assert not git('diff', '--cached', '--name-only', '--', 'AGENTS.md').stdout
+assert not git('diff', '--name-only', '--', 'AGENTS.md').stdout
+tracked = git('diff', '--name-only', '-z', 'HEAD').stdout.decode('utf-8').split('\0')
+untracked = git('ls-files', '--others', '--exclude-standard', '-z').stdout.decode('utf-8').split('\0')
+paths = sorted(set(filter(None, tracked + untracked)) | {'AGENTS.md'})
+(root / 'before.patch').write_bytes(git('diff', '--binary', 'HEAD').stdout)
+(root / 'before-index.patch').write_bytes(git('diff', '--binary', '--cached').stdout)
+(root / 'before-status.z').write_bytes(git('status', '--porcelain=v1', '-z').stdout)
+inventory = {}
+with zipfile.ZipFile(root / 'before-worktree.zip', 'w', zipfile.ZIP_DEFLATED) as bundle:
+    for name in paths:
+        path = repo / name
+        if path.is_file():
+            data = path.read_bytes()
+            inventory[name] = {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+            bundle.writestr(name, data)
+        else:
+            inventory[name] = {'missing_before_merge': True}
+with zipfile.ZipFile(root / 'before-worktree.zip') as bundle:
+    assert bundle.testzip() is None
+    for name, entry in inventory.items():
+        if 'sha256' in entry:
+            assert hashlib.sha256(bundle.read(name)).hexdigest() == entry['sha256']
+metadata = {'head': expected_head, 'policy_blob': expected_policy, 'target': target,
+            'branch': text('branch', '--show-current'), 'inventory': inventory,
+            'tracked_modified': list(filter(None, tracked)), 'untracked': list(filter(None, untracked))}
+(root / 'before.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
+stash = git('stash', 'push', '--include-untracked', '-m', 'preserved investigation before upstream 9a24f099')
+(root / 'stash.log').write_bytes(stash.stdout + stash.stderr)
+stash_id = text('rev-parse', 'refs/stash')
+metadata['stash'] = stash_id
+(root / 'before.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
+assert not git('status', '--porcelain=v1', '-z').stdout, 'Unexpected remaining changes; stop before merge'
+merge = git('merge', '--no-ff', '--no-commit', target, check=False)
+(root / 'merge.log').write_bytes(merge.stdout + merge.stderr)
+restore = git('restore', '--source=' + expected_head, '--staged', '--worktree', '--', 'AGENTS.md', check=False)
+(root / 'policy-restore.log').write_bytes(restore.stdout + restore.stderr)
+assert restore.returncode == 0, 'STOP: protected policy restore failed'
+assert text('hash-object', 'AGENTS.md') == expected_policy
+assert text('rev-parse', ':AGENTS.md') == expected_policy
+conflicts = list(filter(None, git('diff', '--name-only', '--diff-filter=U', '-z').stdout.decode('utf-8').split('\0')))
+result = {'merge_exit': merge.returncode, 'stash': stash_id, 'policy_blob_restored': expected_policy,
+          'target': target, 'conflicts': conflicts, 'protected_files': len(inventory)}
+(root / 'merge-result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+print(json.dumps(result, indent=2))
+if merge.returncode not in (0, 1):
+    raise SystemExit(merge.returncode)

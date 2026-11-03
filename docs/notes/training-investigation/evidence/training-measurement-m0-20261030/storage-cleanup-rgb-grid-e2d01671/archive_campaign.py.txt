@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""Private Windows-only, one-shot archive operation. No native/model/GPU execution.
+
+copy-verify never removes source. delete-verified is a separately authorized CLI.
+JSON artifacts are exclusive-create, flushed and hash-bound (not admin-proof WORM).
+Requires Python 3.11+ on Windows 10+ and filesystems supporting stable Windows IDs.
+"""
+import argparse
+import contextlib
+import ctypes
+from ctypes import wintypes as W
+import hashlib
+import json
+import ntpath
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+import time
+import uuid
+
+OP = Path('<HOST_PATH>')
+SOURCE = Path('<HOST_PATH>')
+DEST = Path('<HOST_PATH>')
+APPROVAL_SHA = 'f9792c3e9610dbe399be19d1b1fc3741d8eb1c164c82c937aba0158fd39103b3'
+EXPECTED_BYTES = 51307342955
+CHUNK = 4 * 1024 * 1024
+MAX_JSON = 512 * 1024 * 1024
+REPARSE = 0x400
+# Reject metadata that this byte copier cannot faithfully preserve.
+UNSUPPORTED_ATTRIBUTES = 0x200 | 0x800 | 0x1000 | 0x4000 | 0x40000 | 0x80000 | 0x400000
+COPY_ATTRIBUTES = 0x1 | 0x2 | 0x4 | 0x20 | 0x80 | 0x100 | 0x2000
+LIMITATIONS = [
+    'Main-stream bytes, exact file/directory structure, creation/access/write timestamps and ordinary Windows attributes are copied and checked.',
+    'Alternate data streams, reparse points, sparse/compressed/encrypted/offline/recall files and hard-linked files are rejected.',
+    'ACL/owner/SACL, short names, object IDs and filesystem-specific metadata are not copied or asserted equal.',
+    'Access time may subsequently change due to Windows readback; verified content catalog binds size, last-write time, creation time and attributes, not access time.',
+    'Exclusive-create JSON plus SHA256 pins provide tamper evidence, not protection against an administrator changing code or all evidence.',
+    'Retained share guards block data writes and rename/deletion, not directory additions or all attribute writes; repeated catalogs/stats detect observed drift. Unexpected children stop removal and can leave an honestly reported partial deletion. Not an admin/kernel defense.',
+]
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def norm(p):
+    return ntpath.normcase(ntpath.abspath(str(p)))
+
+
+def samepath(a, b):
+    return norm(a) == norm(b)
+
+
+def digest_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def valid_sha(s):
+    require(re.fullmatch('[0-9a-f]{64}', s or '') is not None, 'Expected lowercase SHA256')
+    return s
+
+
+def encoded(obj):
+    return (json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=True) + '\n').encode('utf-8')
+
+
+def safe_rel(s):
+    require(isinstance(s, str) and s and '\\' not in s and ':' not in s and '\x00' not in s,
+            'Unsafe relative name')
+    require(not ntpath.isabs(s) and not ntpath.splitdrive(s)[0], 'Absolute relative name')
+    parts = s.split('/')
+    for part in parts:
+        require(part not in ('', '.', '..') and part[-1:] not in (' ', '.'), 'Unrepresentable path component')
+        require(not any(ord(c) < 32 or c in '<>"|?*' for c in part), 'Invalid Windows path character')
+        require(not re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', part, re.I), 'Reserved Windows name')
+        part.encode('utf-8', 'strict')
+    return s
+
+
+def join(root, rel):
+    return root.joinpath(*safe_rel(rel).split('/'))
+
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [('low', W.DWORD), ('high', W.DWORD)]
+
+
+class FILEINFO(ctypes.Structure):
+    _fields_ = [('attributes', W.DWORD), ('creation', FILETIME), ('access', FILETIME),
+                ('write', FILETIME), ('volume', W.DWORD), ('size_high', W.DWORD),
+                ('size_low', W.DWORD), ('links', W.DWORD), ('index_high', W.DWORD), ('index_low', W.DWORD)]
+
+
+class STANDARDINFO(ctypes.Structure):
+    _fields_ = [('allocation', ctypes.c_longlong), ('end', ctypes.c_longlong),
+                ('links', W.DWORD), ('delete_pending', ctypes.c_ubyte), ('directory', ctypes.c_ubyte)]
+
+
+class STREAMDATA(ctypes.Structure):
+    _fields_ = [('size', ctypes.c_longlong), ('name', W.WCHAR * 296)]
+
+
+def ticks(ft):
+    return (ft.high << 32) | ft.low
+
+
+def filetime(value):
+    return FILETIME(value & 0xffffffff, value >> 32)
+
+
+class Windows:
+    def __init__(self):
+        require(os.name == 'nt', 'Windows only')
+        self.k = ctypes.WinDLL('kernel32', use_last_error=True)
+        signatures = {
+            'CreateFileW': ([W.LPCWSTR, W.DWORD, W.DWORD, W.LPVOID, W.DWORD, W.DWORD, W.HANDLE], W.HANDLE),
+            'CloseHandle': ([W.HANDLE], W.BOOL),
+            'GetFileInformationByHandle': ([W.HANDLE, ctypes.POINTER(FILEINFO)], W.BOOL),
+            'GetFileInformationByHandleEx': ([W.HANDLE, ctypes.c_int, W.LPVOID, W.DWORD], W.BOOL),
+            'GetFinalPathNameByHandleW': ([W.HANDLE, W.LPWSTR, W.DWORD, W.DWORD], W.DWORD),
+            'ReadFile': ([W.HANDLE, W.LPVOID, W.DWORD, ctypes.POINTER(W.DWORD), W.LPVOID], W.BOOL),
+            'SetFilePointerEx': ([W.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), W.DWORD], W.BOOL),
+            'SetFileTime': ([W.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME)], W.BOOL),
+            'SetFileAttributesW': ([W.LPCWSTR, W.DWORD], W.BOOL),
+            'SetFileInformationByHandle': ([W.HANDLE, ctypes.c_int, W.LPVOID, W.DWORD], W.BOOL),
+            'FindFirstStreamW': ([W.LPCWSTR, ctypes.c_int, ctypes.POINTER(STREAMDATA), W.DWORD], W.HANDLE),
+            'FindNextStreamW': ([W.HANDLE, ctypes.POINTER(STREAMDATA)], W.BOOL),
+            'FindClose': ([W.HANDLE], W.BOOL),
+            'GetDiskFreeSpaceExW': ([W.LPCWSTR, ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_ulonglong)], W.BOOL),
+            'GetDiskFreeSpaceW': ([W.LPCWSTR, ctypes.POINTER(W.DWORD), ctypes.POINTER(W.DWORD), ctypes.POINTER(W.DWORD), ctypes.POINTER(W.DWORD)], W.BOOL),
+        }
+        for name, (args, result) in signatures.items():
+            fn = getattr(self.k, name)
+            fn.argtypes, fn.restype = args, result
+        self.invalid = ctypes.c_void_p(-1).value
+
+    def check(self, ok):
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def open(self, path, *, directory=False, deleting=False, metadata_write=False):
+        access = 0x80 if directory else 0x80000000  # FILE_READ_ATTRIBUTES / GENERIC_READ
+        if deleting:
+            access |= 0x10000
+        if metadata_write:
+            access |= 0x100
+        # Deny data writes and rename/deletion; independently recheck metadata.
+        h = self.k.CreateFileW(str(path), access, 1, None, 3, 0x200000 | (0x2000000 if directory else 0), None)
+        require(h != self.invalid, 'Cannot open guarded path: %s (%s)' % (path, ctypes.WinError(ctypes.get_last_error())))
+        return h
+
+    def info(self, h):
+        fi = FILEINFO()
+        self.check(self.k.GetFileInformationByHandle(h, ctypes.byref(fi)))
+        standard = STANDARDINFO()
+        self.check(self.k.GetFileInformationByHandleEx(h, 1, ctypes.byref(standard), ctypes.sizeof(standard)))
+        require(not fi.attributes & REPARSE, 'Reparse point rejected')
+        require(not fi.attributes & UNSUPPORTED_ATTRIBUTES, 'Unsupported file metadata attributes')
+        buf = ctypes.create_unicode_buffer(32768)
+        n = self.k.GetFinalPathNameByHandleW(h, buf, len(buf), 0)
+        require(0 < n < len(buf), 'Final mapping unavailable')
+        return {'id': [fi.volume, fi.index_high, fi.index_low], 'final_path': buf.value,
+                'size': (fi.size_high << 32) | fi.size_low, 'creation_ticks': ticks(fi.creation),
+                'access_ticks': ticks(fi.access), 'write_ticks': ticks(fi.write),
+                'mtime_ns': (ticks(fi.write) - 116444736000000000) * 100,
+                'attributes': fi.attributes, 'links': fi.links, 'allocation_bytes': standard.allocation}
+
+    def no_streams(self, path, directory):
+        data = STREAMDATA()
+        h = self.k.FindFirstStreamW(str(path), 0, ctypes.byref(data), 0)
+        if h == self.invalid:
+            err = ctypes.get_last_error()
+            require(directory and err == 38, 'Cannot establish absence of alternate streams: %s (error %s)' % (path, err))
+            return
+        try:
+            names = [data.name]
+            while self.k.FindNextStreamW(h, ctypes.byref(data)):
+                names.append(data.name)
+            require(ctypes.get_last_error() == 38, 'Stream enumeration failed')
+            require(names == ['::$DATA'] or (directory and names == []), 'Alternate streams rejected: %s' % path)
+        finally:
+            self.k.FindClose(h)
+
+    def read_chunks(self, h):
+        self.check(self.k.SetFilePointerEx(h, 0, None, 0))
+        buf = ctypes.create_string_buffer(CHUNK)
+        got = W.DWORD()
+        while True:
+            self.check(self.k.ReadFile(h, buf, CHUNK, ctypes.byref(got), None))
+            if not got.value:
+                break
+            yield buf.raw[:got.value]
+
+    def hash(self, h):
+        result = hashlib.sha256()
+        count = 0
+        for chunk in self.read_chunks(h):
+            result.update(chunk)
+            count += len(chunk)
+        require(count == self.info(h)['size'], 'Read size changed')
+        return result.hexdigest()
+
+    def capacity(self, path):
+        avail, total, free = ctypes.c_ulonglong(), ctypes.c_ulonglong(), ctypes.c_ulonglong()
+        self.check(self.k.GetDiskFreeSpaceExW(str(path), ctypes.byref(avail), ctypes.byref(total), ctypes.byref(free)))
+        sectors, sector_bytes, clusters_free, clusters_total = W.DWORD(), W.DWORD(), W.DWORD(), W.DWORD()
+        self.check(self.k.GetDiskFreeSpaceW(str(Path(path).anchor), ctypes.byref(sectors), ctypes.byref(sector_bytes),
+                                           ctypes.byref(clusters_free), ctypes.byref(clusters_total)))
+        allocation_unit = sectors.value * sector_bytes.value
+        require(allocation_unit > 0, 'Unknown filesystem allocation unit')
+        return {'path': str(path), 'available_to_caller': avail.value, 'volume_total': total.value,
+                'volume_free': free.value, 'allocation_unit_bytes': allocation_unit, 'observed_ns': time.time_ns()}
+
+    def mark_delete(self, h):
+        # FILE_DISPOSITION_INFO_EX: delete + POSIX semantics + ignore read-only.
+        # Fail closed if the filesystem does not implement these Windows 10 flags.
+        flags = W.DWORD(0x1 | 0x2 | 0x10)
+        self.check(self.k.SetFileInformationByHandle(h, 21, ctypes.byref(flags), ctypes.sizeof(flags)))
+
+
+WIN = None
+
+
+def stable(info):
+    return {k: v for k, v in info.items() if k != 'access_ticks'}
+
+
+class Guards:
+    def __init__(self):
+        self.handles = {}
+        self.baselines = {}
+
+    def open(self, p, directory=False, deleting=False):
+        key = norm(p)
+        if key not in self.handles:
+            # Every component is checked without resolution before opening.
+            st = os.lstat(p)
+            require(not stat.S_ISLNK(st.st_mode) and not getattr(st, 'st_file_attributes', 0) & REPARSE, 'Unsafe link: %s' % p)
+            require(stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode), 'Unexpected path kind: %s' % p)
+            h = WIN.open(p, directory=directory, deleting=deleting)
+            self.handles[key] = h
+            self.baselines[key] = WIN.info(h)
+            require(bool(self.baselines[key]['attributes'] & 0x10) == directory, 'Path kind changed')
+        return self.handles[key]
+
+    def ancestors(self, p):
+        for ancestor in reversed(p.parents):
+            self.open(ancestor, directory=True)
+
+    def check(self, p, expected=None):
+        h = self.handles[norm(p)]
+        require(stable(WIN.info(h)) == stable(expected or self.baselines[norm(p)]), 'Guarded identity/stat changed: %s' % p)
+        # Path must still point at the open, non-reparse identity.
+        st = os.lstat(p)
+        require(not getattr(st, 'st_file_attributes', 0) & REPARSE, 'Reparse replacement')
+        require(st.st_ino == (WIN.info(h)['id'][1] << 32 | WIN.info(h)['id'][2]), 'Path identity changed')
+
+    def close_one(self, p):
+        h = self.handles.pop(norm(p))
+        WIN.check(WIN.k.CloseHandle(h))
+
+    def close(self):
+        for h in reversed(list(self.handles.values())):
+            WIN.k.CloseHandle(h)
+        self.handles.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def inventory(root, guards, deleting=False, hashes=True):
+    guards.ancestors(root)
+    dirs, files, seen = {}, {}, set()
+
+    def walk(path, rel):
+        guards.open(path, directory=True, deleting=deleting)
+        WIN.no_streams(path, True)
+        info = WIN.info(guards.handles[norm(path)])
+        dirs[rel] = info
+        entries = sorted(os.scandir(path), key=lambda e: e.name.casefold())
+        for entry in entries:
+            name = safe_rel((rel + '/' if rel else '') + entry.name)
+            key = name.casefold()
+            require(key not in seen, 'Duplicate/case-colliding relative name')
+            seen.add(key)
+            st = entry.stat(follow_symlinks=False)
+            require(not entry.is_symlink() and not getattr(st, 'st_file_attributes', 0) & REPARSE, 'Links/junctions rejected')
+            p = join(root, name)
+            if stat.S_ISDIR(st.st_mode):
+                walk(p, name)
+            else:
+                require(stat.S_ISREG(st.st_mode), 'Nonregular entry rejected')
+                h = guards.open(p, deleting=deleting)
+                WIN.no_streams(p, False)
+                before = WIN.info(h)
+                require(before['links'] == 1, 'Hard-linked source/archive file rejected')
+                item = {'stat': before}
+                if hashes:
+                    item['sha256'] = WIN.hash(h)
+                guards.check(p, before)
+                files[name] = item
+        guards.check(path, info)
+    walk(root, '')
+    return {'root': str(root), 'directories': dirs, 'files': files,
+            'file_count': len(files), 'directory_count_including_root': len(dirs),
+            'logical_bytes': sum(f['stat']['size'] for f in files.values())}
+
+
+def identity_catalog(cat):
+    return {'root': norm(cat['root']), 'directories': {r: stable(s) for r, s in cat['directories'].items()},
+            'files': {r: {'stat': stable(v['stat']), 'sha256': v['sha256']} for r, v in cat['files'].items()},
+            'file_count': cat['file_count'], 'directory_count_including_root': cat['directory_count_including_root'],
+            'logical_bytes': cat['logical_bytes']}
+
+
+def equal_exact(a, b):
+    require(identity_catalog(a) == identity_catalog(b), 'Exact identity/content catalog changed')
+
+
+def equal_payload(src, dst):
+    require(set(src['files']) == set(dst['files']) and set(src['directories']) == set(dst['directories']), 'File/directory set mismatch')
+    require(src['logical_bytes'] == dst['logical_bytes'], 'Logical byte mismatch')
+    for rel in src['files']:
+        a, b = src['files'][rel], dst['files'][rel]
+        require(a['sha256'] == b['sha256'], 'Content hash mismatch: ' + rel)
+        for field in ('size', 'creation_ticks', 'write_ticks', 'attributes'):
+            require(a['stat'][field] == b['stat'][field], 'File metadata mismatch: %s %s' % (rel, field))
+    for rel in src['directories']:
+        for field in ('creation_ticks', 'write_ticks', 'attributes'):
+            require(src['directories'][rel][field] == dst['directories'][rel][field], 'Directory metadata mismatch: %s %s' % (rel, field))
+
+
+def read_bound(path, expected, retained_guard=None):
+    valid_sha(expected)
+    with (contextlib.nullcontext(retained_guard) if retained_guard is not None else Guards()) as guard:
+        guard.ancestors(path)
+        h = guard.open(path)
+        WIN.no_streams(path, False)
+        require(WIN.info(h)['size'] <= MAX_JSON, 'Oversized JSON')
+        data = b''.join(WIN.read_chunks(h))
+        guard.check(path)
+    require(digest_bytes(data) == expected, 'Pinned artifact SHA256 mismatch: %s' % path)
+    # Reject duplicate JSON keys instead of accepting ambiguous receipts.
+    def pairs(items):
+        result = {}
+        for k, v in items:
+            require(k not in result, 'Duplicate JSON key')
+            result[k] = v
+        return result
+    return json.loads(data, object_pairs_hook=pairs), data
+
+
+def exclusive_json(path, value):
+    data = encoded(value)
+    require(len(data) <= MAX_JSON, 'Manifest exceeds bounded JSON size')
+    with open(path, 'xb') as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+    WIN.check(WIN.k.SetFileAttributesW(str(path), 0x1))
+    return digest_bytes(data)
+
+
+def write_bytes_exclusive(path, data):
+    with open(path, 'xb') as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+    WIN.check(WIN.k.SetFileAttributesW(str(path), 0x1))
+
+
+def artifact_identity(h):
+    info = WIN.info(h)
+    return {k: info[k] for k in ('id', 'final_path', 'creation_ticks')}
+
+
+def verified_pair(private_path, archive_path, verified, budget):
+    import msvcrt
+    # Create both empty files exclusively FIRST, so their stable identities can
+    # be embedded in their own hash-bound bytes without a self-hash cycle.
+    with open(private_path, 'x+b') as local, open(archive_path, 'x+b') as remote:
+        verified['receipt_artifact_identities'] = {
+            'private': artifact_identity(msvcrt.get_osfhandle(local.fileno())),
+            'archive': artifact_identity(msvcrt.get_osfhandle(remote.fileno()))}
+        data = encoded(verified)
+        require(len(data) <= MAX_JSON and len(data) < budget, 'Bounded verification receipt budget exceeded')
+        for stream in (remote, local):
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    for path in (private_path, archive_path):
+        WIN.check(WIN.k.SetFileAttributesW(str(path), 0x1))
+    return digest_bytes(data)
+
+
+def bindings(args):
+    if args.fixture_root is None:
+        require(args.fixture_token is None, 'Fixture token without fixture root')
+        require(args.approval_sha256 == APPROVAL_SHA, 'Production approval pin does not match embedded authority')
+        approval, _ = read_bound(OP / 'approval.json', APPROVAL_SHA)
+        require(samepath(approval['approved_source'], SOURCE) and samepath(approval['approved_archive_destination'], DEST), 'Approval paths differ')
+        require(approval['source_observed_logical_bytes'] == EXPECTED_BYTES, 'Approval size differs')
+        return {'mode': 'production', 'source': SOURCE, 'dest': DEST, 'op': OP,
+                'approval_path': OP / 'approval.json', 'approval_sha': APPROVAL_SHA,
+                'expected_bytes': EXPECTED_BYTES, 'excluded': approval['excluded']}
+    root = Path(os.path.abspath(args.fixture_root))
+    require(re.fullmatch(r'archive-campaign-fixture-[0-9a-f]{32}', root.name) is not None, 'Fixture root name rejected')
+    require(samepath(root.parent, tempfile.gettempdir()), 'Fixture must be direct child of current OS temporary directory')
+    require(root.drive.upper() != 'Y:', 'Fixture cannot use archive drive')
+    for protected in (SOURCE, DEST, OP):
+        require(not norm(root).startswith(norm(protected) + '\\') and not norm(protected).startswith(norm(root) + '\\') and not samepath(root, protected), 'Fixture overlaps production')
+    marker = root / 'fixture-authority.json'
+    authority, _ = read_bound(marker, args.approval_sha256)
+    require(authority == {'schema': 1, 'fixture_root': str(root), 'token': args.fixture_token}, 'Fixture authority mismatch')
+    require(re.fullmatch('[0-9a-f]{64}', args.fixture_token or '') is not None, 'Invalid fixture token')
+    return {'mode': 'fixture', 'source': root / 'source', 'dest': root / 'archive-parent' / 'payload',
+            'op': root / 'operation', 'approval_path': marker, 'approval_sha': args.approval_sha256,
+            'expected_bytes': None, 'excluded': ['Everything outside this isolated disposable fixture root']}
+
+
+def plain_binding(b):
+    return {k: str(v) if isinstance(v, Path) else v for k, v in b.items()}
+
+
+def checked_parent(b, guard):
+    op, parent, source = b['op'], b['dest'].parent, b['source']
+    guard.ancestors(op)
+    guard.open(op, directory=True)
+    guard.ancestors(parent)
+    guard.open(parent.parent, directory=True)
+    require(not os.path.lexists(parent), 'Archive parent must not already exist')
+    require(not os.path.lexists(b['dest']), 'Archive payload must not already exist')
+    guard.ancestors(source)
+
+
+def copy_metadata(path, info, directory):
+    # Called only on exclusively created destination objects, before read guards.
+    h = WIN.open(path, directory=directory, metadata_write=True)
+    try:
+        c, a, w = (filetime(info[k]) for k in ('creation_ticks', 'access_ticks', 'write_ticks'))
+        WIN.check(WIN.k.SetFileTime(h, ctypes.byref(c), ctypes.byref(a), ctypes.byref(w)))
+    finally:
+        WIN.k.CloseHandle(h)
+    attrs = info['attributes'] & COPY_ATTRIBUTES
+    WIN.check(WIN.k.SetFileAttributesW(str(path), attrs or 0x80))
+
+
+def copy_verify(b):
+    src, dst, op = b['source'], b['dest'], b['op']
+    with Guards() as source_guard, Guards() as parent_guard:
+        checked_parent(b, parent_guard)
+        require(not (op / 'copy-started.json').exists(), 'Copy is one-shot; prior attempt retained')
+        exclusive_json(op / 'copy-started.json', {'binding': plain_binding(b), 'started_ns': time.time_ns()})
+        source = inventory(src, source_guard)
+        if b['expected_bytes'] is not None:
+            require(source['logical_bytes'] == b['expected_bytes'], 'Production logical-byte admission failed')
+        # Fully hash and re-inventory locally BEFORE network payload creation.
+        equal_exact(source, inventory(src, source_guard))
+        for rel in source['directories']:
+            require(len(str(dst if not rel else join(dst, rel))) < 248, 'Destination directory exceeds conservative Windows path bound')
+        for rel in source['files']:
+            require(len(str(join(dst, rel))) < 260, 'Destination file exceeds conservative Windows path bound')
+        manifest = {'schema': 1, 'binding': plain_binding(b), 'source_catalog': source, 'limitations': LIMITATIONS}
+        manifest_data = encoded(manifest)
+        require(len(manifest_data) <= MAX_JSON, 'Source manifest exceeds bound')
+        # Allocation-unit slack per entry plus bounded JSON/log headroom.
+        capacity = WIN.capacity(dst.parent.parent)
+        buffer = max(1024 * 1024, max(65536, capacity['allocation_unit_bytes']) *
+                     (source['file_count'] + source['directory_count_including_root']) + 16 * len(manifest_data))
+        require(capacity['available_to_caller'] >= source['logical_bytes'] + buffer, 'Insufficient current archive capacity')
+        exclusive_json(op / 'capacity-admission.json', {'raw_capacity': capacity, 'payload_bytes': source['logical_bytes'],
+                       'buffer_bytes': buffer, 'required_bytes': source['logical_bytes'] + buffer})
+        source_sha = exclusive_json(op / 'source-manifest.json', manifest)
+        os.mkdir(dst.parent)  # exclusive, never merged; failures retain evidence
+        parent_guard.open(dst.parent, directory=True)
+        os.mkdir(dst)
+        parent_guard.open(dst, directory=True)
+        for rel in sorted((r for r in source['directories'] if r), key=lambda r: (r.count('/'), r)):
+            os.mkdir(join(dst, rel))
+            parent_guard.open(join(dst, rel), directory=True)
+        for rel, item in source['files'].items():
+            target = join(dst, rel)
+            # No copy utility subprocess or retry behavior. Every target uses xb.
+            h = source_guard.handles[norm(join(src, rel))]
+            source_guard.check(join(src, rel), item['stat'])
+            copied = hashlib.sha256()
+            count = 0
+            with open(target, 'xb') as out:
+                for chunk in WIN.read_chunks(h):
+                    out.write(chunk)
+                    copied.update(chunk)
+                    count += len(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+                copied_inode = os.fstat(out.fileno()).st_ino
+            target_handle = parent_guard.open(target)
+            target_info = WIN.info(target_handle)
+            require(copied_inode == (target_info['id'][1] << 32 | target_info['id'][2]), 'New destination file replaced')
+            require(count == item['stat']['size'] and copied.hexdigest() == item['sha256'], 'Copy read differed from source catalog')
+            source_guard.check(join(src, rel), item['stat'])
+            copy_metadata(target, item['stat'], False)
+        for rel in sorted(source['directories'], key=lambda r: (r.count('/') + bool(r), r), reverse=True):
+            copy_metadata(dst if not rel else join(dst, rel), source['directories'][rel], True)
+        with Guards() as archive_guard:
+            archive = inventory(dst, archive_guard)
+            equal_payload(source, archive)
+            equal_exact(source, inventory(src, source_guard))
+            equal_exact(archive, inventory(dst, archive_guard))
+            # Both artifact copies are outside payload, exact hashes bind names.
+            write_bytes_exclusive(dst.parent / 'source-manifest.json', manifest_data)
+            verified = {'schema': 1, 'binding': plain_binding(b), 'verified_ns': time.time_ns(),
+                        'source_manifest_name': 'source-manifest.json', 'source_manifest_sha256': source_sha,
+                        'source_catalog': source, 'archive_catalog': archive,
+                        'archive_parent_identity': WIN.info(parent_guard.handles[norm(dst.parent)]),
+                        'capacity_admission': {'raw_capacity': capacity, 'buffer_bytes': buffer},
+                        'outcomes': {'full_source_sha256': True, 'independent_archive_sha256': True,
+                                     'exact_sets_bytes_metadata': True, 'source_recheck': True, 'archive_recheck': True},
+                        'limitations': LIMITATIONS, 'scope_exclusions': b['excluded']}
+            with Guards() as artifacts:
+                for path in (op / 'source-manifest.json', dst.parent / 'source-manifest.json'):
+                    artifacts.ancestors(path)
+                    artifacts.open(path)
+                verified['manifest_artifact_identities'] = {
+                    'private': artifact_identity(artifacts.handles[norm(op / 'source-manifest.json')]),
+                    'archive': artifact_identity(artifacts.handles[norm(dst.parent / 'source-manifest.json')])}
+                receipt_sha = verified_pair(op / 'verified.json', dst.parent / 'verified.json', verified,
+                                            buffer - len(manifest_data))
+        return {'verified_receipt': str(op / 'verified.json'), 'verified_receipt_sha256': receipt_sha,
+                'source_manifest_sha256': source_sha, 'logical_bytes': source['logical_bytes'],
+                'file_count': source['file_count'], 'source_removed': False}
+
+
+def validate_receipt(b, sha, guards):
+    op, dst = b['op'], b['dest']
+    receipt, receipt_data = read_bound(op / 'verified.json', sha, guards)
+    require(receipt['schema'] == 1 and receipt['binding'] == plain_binding(b), 'Receipt binding mismatch')
+    require(receipt['source_manifest_name'] == 'source-manifest.json', 'Manifest traversal/name rejected')
+    manifest_sha = valid_sha(receipt['source_manifest_sha256'])
+    manifest, _ = read_bound(op / 'source-manifest.json', manifest_sha, guards)
+    require(manifest['binding'] == plain_binding(b) and manifest['source_catalog'] == receipt['source_catalog'], 'Manifest disagrees')
+    guards.ancestors(dst)
+    h = guards.open(dst.parent, directory=True)
+    current = WIN.info(h)
+    for key in ('id', 'final_path', 'creation_ticks', 'attributes'):
+        require(current[key] == receipt['archive_parent_identity'][key], 'Archive parent identity or mapping changed')
+    # Parent write time necessarily changes when its bound artifacts are added.
+    _, other = read_bound(dst.parent / 'verified.json', sha, guards)
+    require(other == receipt_data, 'Archive receipt differs')
+    read_bound(dst.parent / 'source-manifest.json', manifest_sha, guards)
+    for role, parent in (('private', op), ('archive', dst.parent)):
+        for name, field in (('verified.json', 'receipt_artifact_identities'),
+                            ('source-manifest.json', 'manifest_artifact_identities')):
+            require(artifact_identity(guards.handles[norm(parent / name)]) == receipt[field][role],
+                    'Bound receipt/manifest artifact replaced or renamed')
+    require(set(os.listdir(dst.parent)) == {dst.name, 'source-manifest.json', 'verified.json'}, 'Unlisted archive-parent artifact')
+    return receipt
+
+
+def delete_verified(b, sha):
+    valid_sha(sha)
+    op, src, dst = b['op'], b['source'], b['dest']
+    require(not (op / 'delete-started.json').exists(), 'Deletion is one-shot; prior attempt retained')
+    journal = None
+    deleted = []
+    deleted_dirs = []
+    before = WIN.capacity(src.parent)
+    closure = {'schema': 1, 'binding': plain_binding(b), 'verified_receipt_sha256': sha,
+               'started_ns': time.time_ns(), 'source_free_before': before, 'scope_exclusions': b['excluded'],
+               'limitations': LIMITATIONS, 'status': 'REFUSED_OR_PARTIAL', 'source_root_removed': False}
+    error = None
+    try:
+        with Guards() as source_guard, Guards() as archive_guard:
+            receipt = validate_receipt(b, sha, archive_guard)
+            expected_source, expected_archive = receipt['source_catalog'], receipt['archive_catalog']
+            current_source = inventory(src, source_guard, deleting=True)
+            current_archive = inventory(dst, archive_guard)
+            equal_exact(expected_source, current_source)
+            equal_exact(expected_archive, current_archive)
+            equal_payload(current_source, current_archive)
+            if b['expected_bytes'] is not None:
+                require(current_source['logical_bytes'] == b['expected_bytes'], 'Production byte total changed')
+            # No reliance on receipt outcome booleans. Repeat exact catalogs and
+            # full hashes under retained no-write/no-delete handles immediately
+            # before committing to the first destructive operation.
+            equal_exact(current_source, inventory(src, source_guard, deleting=True))
+            equal_exact(current_archive, inventory(dst, archive_guard))
+            require(set(os.listdir(dst.parent)) == {dst.name, 'source-manifest.json', 'verified.json'},
+                    'Archive-parent set changed before deletion')
+            exclusive_json(op / 'delete-started.json', {'verified_receipt_sha256': sha, 'started_ns': time.time_ns()})
+            journal = open(op / 'deletion-journal.jsonl', 'xb', buffering=0)
+            closure.update({'source_manifest_sha256': receipt['source_manifest_sha256'],
+                            'logical_bytes': current_source['logical_bytes'], 'file_count': current_source['file_count'],
+                            'directory_count_including_root': current_source['directory_count_including_root'],
+                            'source_observed_file_allocation_bytes': sum(v['stat']['allocation_bytes'] for v in current_source['files'].values()),
+                            'archive_observed_file_allocation_bytes': sum(v['stat']['allocation_bytes'] for v in current_archive['files'].values()),
+                            'full_source_and_archive_hashes_revalidated': True})
+            def record(value):
+                journal.write((json.dumps(value, sort_keys=True) + '\n').encode())
+                os.fsync(journal.fileno())
+            for rel, item in current_source['files'].items():
+                p = join(src, rel)
+                for ancestor in p.parents:
+                    if norm(ancestor) in source_guard.handles:
+                        h = source_guard.handles[norm(ancestor)]
+                        require(WIN.info(h)['id'] == source_guard.baselines[norm(ancestor)]['id'], 'Ancestor identity changed')
+                        st = os.lstat(ancestor)
+                        require(not getattr(st, 'st_file_attributes', 0) & REPARSE, 'Unsafe ancestor before deletion')
+                source_guard.check(p, item['stat'])
+                WIN.no_streams(p, False)
+                record({'event': 'intent', 'relative': rel, 'sha256': item['sha256'], 'stat': item['stat']})
+                WIN.mark_delete(source_guard.handles[norm(p)])
+                source_guard.close_one(p)
+                require(not os.path.lexists(p), 'File deletion not observed: ' + rel)
+                deleted.append(rel)
+                record({'event': 'removed', 'relative': rel, 'observed_ns': time.time_ns()})
+            for rel in sorted(current_source['directories'], key=lambda r: (r.count('/') + bool(r), r), reverse=True):
+                p = src if not rel else join(src, rel)
+                h = source_guard.handles[norm(p)]
+                now = WIN.info(h)
+                require(now['id'] == current_source['directories'][rel]['id'] and now['final_path'] == current_source['directories'][rel]['final_path'], 'Directory identity changed')
+                require(not os.listdir(p), 'Directory contains unexpected content; stopping partial deletion')
+                WIN.no_streams(p, True)
+                record({'event': 'directory-intent', 'relative': rel})
+                WIN.mark_delete(h)  # handle-based rmdir; exact manifest directory only
+                source_guard.close_one(p)
+                require(not os.path.lexists(p), 'Directory removal not observed')
+                deleted_dirs.append(rel)
+                record({'event': 'directory-removed', 'relative': rel})
+            closure['source_root_removed'] = True
+            # Hash archive again for closure; never modify archive payload/receipts.
+            equal_exact(expected_archive, inventory(dst, archive_guard))
+            closure['archive_post_delete_revalidated'] = True
+            closure['status'] = 'REMOVED_VERIFIED_SOURCE_ARCHIVE_RETAINED'
+    except Exception as exc:
+        error = repr(exc)
+        closure['error'] = error
+    finally:
+        if journal is not None:
+            journal.close()
+        closure['deleted_file_count'] = len(deleted)
+        closure['deleted_directory_count'] = len(deleted_dirs)
+        closure['deleted_logical_bytes'] = sum(receipt['source_catalog']['files'][r]['stat']['size'] for r in deleted) if deleted else 0
+        closure['finished_ns'] = time.time_ns()
+        try:
+            after = WIN.capacity(src.parent)
+            closure['source_free_after'] = after
+            closure['observed_volume_free_delta'] = after['volume_free'] - before['volume_free']
+            closure['observed_available_delta'] = after['available_to_caller'] - before['available_to_caller']
+            closure['allocation_note'] = 'Observed volume delta, not exclusive attribution; concurrent volume activity and filesystem allocation may differ from logical bytes.'
+        except Exception as exc:
+            closure['free_after_error'] = repr(exc)
+        if (op / 'deletion-journal.jsonl').exists():
+            with open(op / 'deletion-journal.jsonl', 'rb') as jf:
+                closure['deletion_journal_sha256'] = hashlib.file_digest(jf, 'sha256').hexdigest()
+        path = op / ('relocation-closure.json' if not error else 'deletion-refusal-or-partial-%s.json' % uuid.uuid4().hex)
+        closure_sha = exclusive_json(path, closure)
+    require(error is None, 'Deletion refused or partial: %s; closure=%s sha256=%s' % (error, path, closure_sha))
+    return {'closure': str(path), 'closure_sha256': closure_sha, 'status': closure['status'],
+            'deleted_file_count': len(deleted), 'deleted_logical_bytes': closure['deleted_logical_bytes']}
+
+
+def main():
+    global WIN
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['copy-verify', 'delete-verified'])
+    parser.add_argument('--approval-sha256', required=True)
+    parser.add_argument('--verified-receipt-sha256')
+    parser.add_argument('--fixture-root')
+    parser.add_argument('--fixture-token')
+    args = parser.parse_args()
+    WIN = Windows()
+    b = None
+    try:
+        valid_sha(args.approval_sha256)
+        b = bindings(args)
+        with Guards() as authority_guard:
+            read_bound(b['approval_path'], b['approval_sha'], authority_guard)
+            if args.command == 'copy-verify':
+                require(args.verified_receipt_sha256 is None, 'Receipt pin is only valid for deletion')
+                result = copy_verify(b)
+            else:
+                result = delete_verified(b, args.verified_receipt_sha256)
+        print(json.dumps({'ok': True, **result}, sort_keys=True))
+        return 0
+    except Exception as exc:
+        result = {'ok': False, 'command': args.command, 'error': repr(exc), 'observed_ns': time.time_ns(),
+                  'source_deletion_attempted_only_by_delete_verified': args.command == 'delete-verified'}
+        if b is not None:
+            try:
+                path = b['op'] / ('operation-failure-%s.json' % uuid.uuid4().hex)
+                result['failure_receipt'] = str(path)
+                exclusive_json(path, result)
+            except Exception as artifact_error:
+                result['failure_record_error'] = repr(artifact_error)
+        print(json.dumps(result, sort_keys=True))
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

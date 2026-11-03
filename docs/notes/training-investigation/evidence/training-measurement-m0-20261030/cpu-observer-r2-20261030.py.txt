@@ -1,0 +1,644 @@
+"""One-shot Windows CPU diagnostics. No A0 admission or native/device entrypoint.
+All files are create-only; the frozen manifest and consumption receipt are external.
+"""
+import ctypes as C
+from ctypes import wintypes as W
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path('<HOST_PATH>')
+PREFIX = 'cpu-observer-r2-20261030'
+CREATE_SUSPENDED = 0x00000004
+CASES = ['normal_retained_lifecycle', 'arm_parser_failure', 'early_observer_exit',
+         'rejected_real_sample_preserved', 'missing_extra_classification',
+         'observer_descendant_detection', 'bounded_record_failure',
+         'production_flags_census']
+LIMITS = {'batch_wall_s': 60, 'work_deadline_s': 36, 'fixture_bytes': 1048576,
+          'record_bytes': 65536, 'case_count': 8, 'production_captures': 1,
+          'child_lifetime_s': 1.5, 'max_tree_processes': 64,
+          'production_creationflags': 134217732, 'ordinary_creationflags': 4,
+          'stdio': 'DEVNULL', 'minimum_free_bytes': 38654705664,
+          'minimum_ram_available': 8589934592, 'maximum_private_bytes': 51539607552,
+          'maximum_private_ram_fraction': [4, 5]}
+H = None
+M = None
+MANIFEST = None
+START = None
+
+
+def encoded(value):
+    return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1048576), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def same(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def load(path, cap=262144):
+    with open(path, 'rb') as f:
+        b = f.read(cap + 1)
+    if len(b) > cap:
+        raise RuntimeError('bounded JSON read exceeded')
+    return json.loads(b)
+
+
+def artifact(case, suffix):
+    if case not in CASES and case != 'batch':
+        raise RuntimeError('unknown artifact case')
+    return ROOT / (PREFIX + '-fixture-' + case + '.' + suffix)
+
+
+def aggregate():
+    return sum(p.stat().st_size for p in ROOT.glob(PREFIX + '-fixture-*') if p.is_file())
+
+
+def put(path, value, cap=65536, reserve=196608):
+    b = encoded(value)
+    if len(b) > cap:
+        raise RuntimeError('bounded record refusal: bytes=' + str(len(b)) + ', cap=' + str(cap))
+    if aggregate() + len(b) + reserve > LIMITS['fixture_bytes']:
+        raise RuntimeError('fixture aggregate bound refusal')
+    with open(path, 'xb', buffering=0) as f:
+        count = f.write(b)
+        if count != len(b):
+            raise RuntimeError('short evidence write')
+        os.fsync(f.fileno())
+
+
+def binding(value):
+    if set(value) != {'path', 'sha256'} or not isinstance(value['sha256'], str) or len(value['sha256']) != 64:
+        raise RuntimeError('invalid binding')
+    p = Path(value['path'])
+    if not p.is_absolute() or p.is_symlink() or digest(p) != value['sha256']:
+        raise RuntimeError('binding drift: ' + str(p))
+    return p
+
+
+def validate(manifest_path):
+    global M, H, MANIFEST
+    MANIFEST = Path(manifest_path).resolve(strict=True)
+    if not same(MANIFEST.parent, ROOT) or not MANIFEST.name.startswith(PREFIX):
+        raise RuntimeError('manifest outside authorized flat ledger')
+    M = load(MANIFEST)
+    required = {'schema', 'root', 'prefix', 'script', 'dependencies', 'executable',
+                'authority', 'consumption', 'cases', 'limits', 'environment',
+                'environment_allowlist', 'argv'}
+    if set(M) != required or M['schema'] != 'cpu-observer-r2-fixture/v1':
+        raise RuntimeError('manifest schema mismatch')
+    if os.name != 'nt' or not same(M['root'], ROOT) or M['prefix'] != PREFIX:
+        raise RuntimeError('platform/root/prefix mismatch')
+    if M['cases'] != CASES or M['limits'] != LIMITS or M['environment'] != dict(os.environ):
+        raise RuntimeError('cases/limits/environment drift')
+    if M['environment_allowlist'] != sorted(M['environment']):
+        raise RuntimeError('environment allowlist mismatch')
+    fixed = [sys.executable, '-B', str(Path(__file__).resolve())]
+    expected_argv = {'fixture': fixed + ['fixture', '--manifest', str(MANIFEST)],
+                     'child_template': fixed + ['_child', '--manifest', str(MANIFEST),
+                                                '{case}', '{role}', '{parent_pid}']}
+    if M['argv'] != expected_argv:
+        raise RuntimeError('frozen argv mismatch')
+    if sys.argv[1] == 'fixture' and [sys.executable, '-B'] + sys.argv != M['argv']['fixture']:
+        raise RuntimeError('actual fixture argv mismatch')
+    if not sys.dont_write_bytecode or not same(binding(M['script']), __file__) or not same(binding(M['executable']), sys.executable):
+        raise RuntimeError('frozen executable/script/-B mismatch')
+    authority = load(binding(M['authority']))
+    if authority.get('schema') != 'cpu-observer-r2-authority/v1':
+        raise RuntimeError('authority schema mismatch')
+    if authority['owner_authority']['new_fixture_batches'] != 1 or authority['owner_authority']['production_flags_process_census_captures'] != 1:
+        raise RuntimeError('authority scope mismatch')
+    consumed = load(binding(M['consumption']))
+    consumption_required = {'schema': 'cpu-observer-r2-consumption/v1', 'repair_attempts_consumed': 1,
+                            'fixture_batches_consumed': 1, 'retry_authorized': False}
+    if any(consumed.get(k) != v for k, v in consumption_required.items()):
+        raise RuntimeError('consumption receipt mismatch')
+    if len(M['dependencies']) != 1:
+        raise RuntimeError('exactly one helper dependency required')
+    helper = binding(M['dependencies'][0])
+    expected = Path('<HOST_PATH>')
+    if not same(helper, expected):
+        raise RuntimeError('unexpected dependency')
+    spec = importlib.util.spec_from_file_location('cpu_observer_frozen_owned_job', helper)
+    H = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(H)
+
+
+class Entry(C.Structure):
+    _fields_ = [('size', W.DWORD), ('usage', W.DWORD), ('pid', W.DWORD),
+                ('heap', C.c_size_t), ('module', W.DWORD), ('threads', W.DWORD),
+                ('parent', W.DWORD), ('priority', W.LONG), ('flags', W.DWORD),
+                ('exe', W.WCHAR * 260)]
+
+
+def process_table():
+    k = C.WinDLL('kernel32', use_last_error=True)
+    snap = k.CreateToolhelp32Snapshot
+    snap.argtypes, snap.restype = [W.DWORD, W.DWORD], W.HANDLE
+    first, nxt = k.Process32FirstW, k.Process32NextW
+    for fn in (first, nxt):
+        fn.argtypes, fn.restype = [W.HANDLE, C.POINTER(Entry)], W.BOOL
+    close = k.CloseHandle
+    close.argtypes, close.restype = [W.HANDLE], W.BOOL
+    handle = snap(2, 0)
+    if handle == C.c_void_p(-1).value:
+        raise C.WinError(C.get_last_error())
+    table = {}
+    try:
+        e = Entry()
+        e.size = C.sizeof(e)
+        ok = first(handle, C.byref(e))
+        if not ok:
+            raise C.WinError(C.get_last_error())
+        while ok:
+            table[int(e.pid)] = {'pid': int(e.pid), 'snapshot_parent_pid': int(e.parent), 'snapshot_image': e.exe}
+            ok = nxt(handle, C.byref(e))
+        if C.get_last_error() != 18:
+            raise C.WinError(C.get_last_error())
+    finally:
+        close(handle)
+    return table
+
+
+def identity(pid, table_record=None):
+    api = H._API()
+    row = {'pid': pid, 'creation_filetime': 'UNKNOWN', 'image': 'UNKNOWN',
+           'parent_pid': 'UNKNOWN', 'command_line': 'UNKNOWN', 'query_failures': []}
+    if table_record:
+        row.update(table_record)
+    handle = api.open_process(0x1000 | 0x0400 | 0x100000, False, pid)
+    if not handle:
+        handle = api.open_process(0x1000 | 0x100000, False, pid)
+    if not handle:
+        row['query_failures'].append({'operation': 'OpenProcess', 'winerror': C.get_last_error()})
+        return row
+    def field(name, fn):
+        try:
+            row[name] = fn()
+        except Exception as exc:
+            row['query_failures'].append({'operation': name, 'error': repr(exc)})
+    def image():
+        buf = C.create_unicode_buffer(32768)
+        n = W.DWORD(len(buf))
+        H._check(api.image_name(handle, 0, buf, C.byref(n)), 'image')
+        return buf.value
+    def created():
+        ts = [H.FILETIME() for _ in range(4)]
+        H._check(api.times(handle, *(C.byref(t) for t in ts)), 'times')
+        return (ts[0].high << 32) | ts[0].low
+    def parent():
+        basic = H.BASIC()
+        status = api.nt_query(handle, 0, C.byref(basic), C.sizeof(basic), None)
+        if status < 0:
+            raise RuntimeError('NtQuery parent ' + hex(status & 0xffffffff))
+        return int(basic.parent or 0)
+    def command():
+        n = W.DWORD()
+        api.nt_query(handle, 60, None, 0, C.byref(n))
+        if not 0 < n.value <= 65536:
+            raise RuntimeError('command buffer bounded query refusal')
+        buf = C.create_string_buffer(n.value)
+        status = api.nt_query(handle, 60, buf, len(buf), C.byref(n))
+        if status < 0:
+            raise RuntimeError('NtQuery command ' + hex(status & 0xffffffff))
+        u = H.UNICODE.from_buffer(buf)
+        base = C.addressof(buf)
+        if u.length % 2 or not u.buffer or not base <= u.buffer <= base + len(buf) - u.length:
+            raise RuntimeError('command buffer bounds')
+        return C.wstring_at(u.buffer, u.length // 2)
+    try:
+        field('image', image)
+        field('creation_filetime', created)
+        field('parent_pid', parent)
+        field('command_line', command)
+        if table_record and row['parent_pid'] != 'UNKNOWN' and row['parent_pid'] != table_record['snapshot_parent_pid']:
+            row['query_failures'].append({'operation': 'snapshot_parent_identity_race', 'error': 'parent differs'})
+    finally:
+        api.close(handle)
+    return row
+
+
+def host_sample(pids):
+    result = {'free_bytes': 'UNKNOWN', 'ram_available': 'UNKNOWN',
+              'ram_total': 'UNKNOWN', 'private_bytes': {}, 'query_failures': []}
+    api = H._API()
+    k = C.WinDLL('kernel32', use_last_error=True)
+    class Memory(C.Structure):
+        _fields_ = [('length', W.DWORD), ('load', W.DWORD)] + [
+            (x, C.c_ulonglong) for x in ('total', 'available', 'page_total',
+            'page_available', 'virtual_total', 'virtual_available', 'extended')]
+    class Counters(C.Structure):
+        _fields_ = [('cb', W.DWORD), ('faults', W.DWORD)] + [
+            (x, C.c_size_t) for x in ('peakws', 'ws', 'peakpaged', 'paged',
+            'peaknonpaged', 'nonpaged', 'pagefile', 'peakpagefile', 'private')]
+    try:
+        disk = k.GetDiskFreeSpaceExW
+        disk.argtypes, disk.restype = [W.LPCWSTR, C.POINTER(C.c_ulonglong),
+                                      C.c_void_p, C.c_void_p], W.BOOL
+        free = C.c_ulonglong()
+        H._check(disk('<HOST_PATH>', C.byref(free), None, None), 'disk free')
+        result['free_bytes'] = free.value
+        memory = k.GlobalMemoryStatusEx
+        memory.argtypes, memory.restype = [C.POINTER(Memory)], W.BOOL
+        m = Memory()
+        m.length = C.sizeof(m)
+        H._check(memory(C.byref(m)), 'GlobalMemoryStatusEx')
+        result.update(ram_available=int(m.available), ram_total=int(m.total))
+    except Exception as exc:
+        result['query_failures'].append({'operation': 'host_capacity', 'error': repr(exc)})
+    ps = C.WinDLL('psapi', use_last_error=True).GetProcessMemoryInfo
+    ps.argtypes, ps.restype = [W.HANDLE, C.POINTER(Counters), W.DWORD], W.BOOL
+    for pid in sorted(set(pids)):
+        handle = api.open_process(0x1000 | 0x10, False, pid)
+        try:
+            H._check(handle, 'private memory OpenProcess')
+            counters = Counters()
+            counters.cb = C.sizeof(counters)
+            H._check(ps(handle, C.byref(counters), counters.cb), 'GetProcessMemoryInfo')
+            result['private_bytes'][str(pid)] = int(counters.private)
+        except Exception as exc:
+            result['private_bytes'][str(pid)] = 'UNKNOWN'
+            result['query_failures'].append({'operation': 'private_memory', 'pid': pid, 'error': repr(exc)})
+        finally:
+            if handle:
+                api.close(handle)
+    return result
+
+
+def host_violations(host):
+    out = []
+    if host['query_failures']:
+        return ['host_query_incomplete_UNKNOWN']
+    if host['free_bytes'] < 38654705664:
+        out.append('low_space_refusal')
+    if host['ram_available'] < 8589934592:
+        out.append('RAM_refusal')
+    if sum(host['private_bytes'].values()) > min(48 * 1024**3, host['ram_total'] * 4 // 5):
+        out.append('private_memory_refusal')
+    return out
+
+
+def census(parent, observer):
+    acquired = time.monotonic_ns()
+    table = process_table()
+    tree = {parent}
+    while True:
+        expanded = tree | {pid for pid, r in table.items() if r['snapshot_parent_pid'] in tree}
+        if expanded == tree:
+            break
+        tree = expanded
+    if len(tree) > LIMITS['max_tree_processes']:
+        raise RuntimeError('tree bound exceeded; census incomplete, no admission')
+    rows = [identity(pid, table.get(pid)) for pid in sorted(tree)]
+    direct = sorted(pid for pid, r in table.items() if r['snapshot_parent_pid'] == parent)
+    observer_tree = {observer}
+    while True:
+        expanded = observer_tree | {pid for pid, r in table.items() if r['snapshot_parent_pid'] in observer_tree}
+        if expanded == observer_tree:
+            break
+        observer_tree = expanded
+    return {'acquired_ns': acquired, 'finished_ns': time.monotonic_ns(),
+            'parent_pid': parent, 'observer_pid': observer, 'direct_children': direct,
+            'observer_descendants': sorted(observer_tree - {observer}),
+            'descendant_pids': sorted(tree - {parent}), 'identities': rows,
+            'host': host_sample([parent] + ([observer] if observer in table else [])),
+            'query_failures': [r for r in rows if r['query_failures']]}
+
+
+def classify(raw, expected):
+    observed = raw['direct_children']
+    missing, extra = sorted(set(expected) - set(observed)), sorted(set(observed) - set(expected))
+    violations = host_violations(raw['host'])
+    if missing:
+        violations.append('missing_expected_observer')
+    if extra:
+        violations.append('extra_direct_child')
+    if raw['observer_descendants']:
+        violations.append('observer_has_descendants')
+    if raw['query_failures']:
+        violations.append('identity_query_incomplete_UNKNOWN')
+    if time.monotonic_ns() - raw['acquired_ns'] > 1000000000:
+        violations.append('stale_monitoring')
+    if raw['finished_ns'] - raw['acquired_ns'] > 1000000000:
+        violations.append('slow_monitoring_read')
+    return {'expected_direct_children': sorted(expected), 'observed_direct_children': observed,
+            'missing': missing, 'extra': extra, 'violations': violations,
+            'admitted': False, 'scope': 'CPU diagnostic only; original child predicate not widened'}
+
+
+class Owned:
+    """Store Popen before attach/parse. Every caller closes in finally."""
+    def __init__(self):
+        self.proc = None
+        self.job = H.OwnedJob()
+        self.argv = None
+
+    def launch(self, case, role, parent, production=False):
+        if case not in CASES or role not in ('observer', 'leaf'):
+            raise RuntimeError('launch role refused')
+        if role == 'leaf' and case != 'observer_descendant_detection':
+            raise RuntimeError('leaf launch refused')
+        host = host_sample([os.getpid(), parent])
+        failures = host_violations(host)
+        if failures:
+            put(artifact(case, role + '-host-refusal.json'), {'sample': host, 'violations': failures})
+            raise RuntimeError('live host guard refusal: ' + repr(failures))
+        self.argv = [str(parent) if x == '{parent_pid}' else
+                     case if x == '{case}' else role if x == '{role}' else x
+                     for x in M['argv']['child_template']]
+        flags = CREATE_SUSPENDED | (subprocess.CREATE_NO_WINDOW if production else 0)
+        # Preserve original production console/stdio flags, adding only the
+        # suspended ownership handshake. This is NOT the historical exact mask.
+        self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, creationflags=flags,
+                                     env=M['environment'], close_fds=True)
+        # Popen is retained before this fallible ticket write or arm step.
+        put(artifact(case, role + '-launch.json'),
+            {'pid': self.proc.pid, 'parent': identity(parent),
+             'argv': self.argv, 'manifest_sha256': digest(MANIFEST)})
+        self.job.attach_resume(self.proc)
+        return self.proc
+
+    def close(self):
+        out = {'argv': self.argv, 'original_failure': None, 'cleanup_failures': [], 'actual_exit': 'UNKNOWN'}
+        try:
+            out['owned_job'] = self.job.finish()
+        except BaseException as exc:
+            out['cleanup_failures'].append({'operation': 'job.finish', 'error': repr(exc)})
+        if self.proc is not None:
+            try:
+                out['actual_exit'] = self.proc.wait(timeout=3)
+            except BaseException as exc:
+                out['cleanup_failures'].append({'operation': 'retained_wait', 'error': repr(exc)})
+                try:
+                    # Popen.kill uses this retained process HANDLE, never PID lookup.
+                    self.proc.kill()
+                    out['actual_exit'] = self.proc.wait(timeout=2)
+                except BaseException as cleanup:
+                    out['cleanup_failures'].append({'operation': 'retained_emergency_cleanup', 'error': repr(cleanup)})
+        return out
+
+
+def require_closure(closure):
+    job = closure.get('owned_job', {})
+    if closure['cleanup_failures'] or closure['actual_exit'] == 'UNKNOWN' or not job.get('reconciled'):
+        raise RuntimeError('incomplete owned closure; terminal diagnostic failure')
+    if job.get('active_processes') != 0 or any(r['wait_result'] != 0 or r['exit_code'] is None for r in job['retained_member_waits']):
+        raise RuntimeError('retained member exit not proven')
+
+
+def child(case, role, parent):
+    # No general process launch route. Only the descendant fixture observer may
+    # create one leaf using the identical frozen executable/script/manifest.
+    if case not in CASES or role not in ('observer', 'leaf'):
+        raise RuntimeError('invalid child role')
+    if role == 'leaf' and case != 'observer_descendant_detection':
+        raise RuntimeError('leaf outside descendant fixture')
+    actual_argv = [sys.executable, '-B'] + sys.argv
+    ticket = load(artifact(case, role + '-launch.json'))
+    expected = [str(parent) if x == '{parent_pid}' else
+                case if x == '{case}' else role if x == '{role}' else x
+                for x in M['argv']['child_template']]
+    parent_identity = identity(parent)
+    if (actual_argv != expected or ticket['argv'] != actual_argv or
+            ticket['pid'] != os.getpid() or ticket['manifest_sha256'] != digest(MANIFEST) or
+            parent_identity['query_failures'] or
+            any(ticket['parent'][key] != parent_identity[key]
+                for key in ('pid', 'creation_filetime', 'image', 'command_line'))):
+        raise RuntimeError('child launch ticket/parent/frozen argv mismatch')
+    me = identity(os.getpid())
+    if me['parent_pid'] != parent or me['query_failures']:
+        raise RuntimeError('child parent identity refusal')
+    api = H._API()
+    current = api.open_process(0x1000, False, os.getpid())
+    if not current:
+        raise C.WinError(C.get_last_error())
+    try:
+        member = W.BOOL()
+        H._check(api.in_job(current, None, C.byref(member)), 'child job membership')
+        if not member.value:
+            raise RuntimeError('child not contained in job')
+    finally:
+        api.close(current)
+    if role == 'leaf':
+        time.sleep(.55)
+        return 0
+    if case == 'early_observer_exit':
+        return 23
+    nested = None
+    result = {'pid': os.getpid(), 'error': None, 'raw_failed_sample': None, 'nested_cleanup': None}
+    began = time.monotonic()
+    try:
+        if case == 'observer_descendant_detection':
+            nested = Owned()
+            nested.launch(case, 'leaf', os.getpid())
+            time.sleep(.06)
+        raw = census(parent, os.getpid())
+        if case == 'arm_parser_failure':
+            # Real malformed first record, not a simulated parser exception.
+            p = artifact(case, 'sample.json')
+            with open(p, 'xb', buffering=0) as f:
+                f.write(b'{"intentional_incomplete_first_record":')
+                os.fsync(f.fileno())
+        else:
+            try:
+                put(artifact(case, 'sample.json'), raw, cap=8 if case == 'bounded_record_failure' else 65536)
+            except Exception as exc:
+                result['error'] = repr(exc)
+                result['raw_failed_sample'] = raw
+                if case != 'bounded_record_failure':
+                    raise
+        time.sleep(max(0, .85 - (time.monotonic() - began)))
+    except BaseException as exc:
+        result['error'] = repr(exc)
+    finally:
+        if nested is not None:
+            result['nested_cleanup'] = nested.close()
+        result['closed_ns'] = time.monotonic_ns()
+        result['wall_s'] = time.monotonic() - began
+        put(artifact(case, 'observer-close.json'), result)
+    return 0 if result['error'] is None else 24
+
+
+def wait_record(owner, case):
+    deadline = time.monotonic() + 2
+    p = artifact(case, 'sample.json')
+    while time.monotonic() < deadline:
+        if p.exists() and p.stat().st_size:
+            return load(p, 65536)
+        if owner.proc.poll() is not None:
+            raise RuntimeError('observer exited before first record')
+        time.sleep(.01)
+    raise RuntimeError('observer arm deadline exceeded')
+
+
+def run_case(case):
+    owner = Owned()
+    result = {'name': case, 'expected': None, 'passed': False, 'original_failure': None,
+              'raw_sample': None, 'classification': None, 'cleanup': None}
+    try:
+        proc = owner.launch(case, 'observer', os.getpid(), case == 'production_flags_census')
+        if case == 'early_observer_exit':
+            result['expected'] = 'REFUSED_EARLY_EXIT_23_WITH_MISSING_OBSERVER'
+            try:
+                wait_record(owner, case)
+            except RuntimeError as exc:
+                result['original_failure'] = repr(exc)
+            else:
+                raise RuntimeError('early-exit observer unexpectedly supplied record')
+            if proc.wait(timeout=2) != 23:
+                raise RuntimeError('unexpected early observer exit code')
+            raw = census(os.getpid(), proc.pid)
+            result['raw_sample'] = raw
+            result['classification'] = classify(raw, [proc.pid])
+            if result['classification']['missing'] != [proc.pid]:
+                raise RuntimeError('missing observer classification not established')
+        elif case == 'arm_parser_failure':
+            result['expected'] = 'REFUSED_REAL_FIRST_RECORD_JSON_PARSE_WITH_ACTUAL_EXIT'
+            try:
+                wait_record(owner, case)
+            except json.JSONDecodeError as exc:
+                result['original_failure'] = repr(exc)
+                result['failed_record_hex'] = artifact(case, 'sample.json').read_bytes().hex()
+            else:
+                raise RuntimeError('malformed first record unexpectedly parsed')
+        elif case == 'bounded_record_failure':
+            result['expected'] = 'REFUSED_RECORD_CAP_WITH_RAW_SAMPLE_AND_ACTUAL_EXIT_24'
+            if proc.wait(timeout=3) != 24:
+                raise RuntimeError('record failure observer did not refuse')
+            close = load(artifact(case, 'observer-close.json'))
+            if not close['error'] or not close['raw_failed_sample']:
+                raise RuntimeError('record rejection lost raw sample')
+            result['original_failure'] = close['error']
+            result['raw_sample'] = close['raw_failed_sample']
+        else:
+            raw = wait_record(owner, case)
+            result['raw_sample'] = raw
+            if case == 'rejected_real_sample_preserved':
+                result['expected'] = 'REFUSED_STALE_REAL_SAMPLE_WITHOUT_OVERWRITING'
+                time.sleep(1.05)
+                decision = classify(raw, [proc.pid])
+                if 'stale_monitoring' not in decision['violations']:
+                    raise RuntimeError('real stale sample not rejected')
+            elif case == 'missing_extra_classification':
+                result['expected'] = 'REFUSED_INTENTIONAL_WRONG_ROLE_EXPECTATION_MISSING_AND_EXTRA'
+                decision = classify(raw, [os.getpid()])
+                if os.getpid() not in decision['missing'] or proc.pid not in decision['extra']:
+                    raise RuntimeError('real missing/extra classification not established')
+            elif case == 'observer_descendant_detection':
+                result['expected'] = 'REFUSED_REAL_OBSERVER_DESCENDANT_WITH_FULL_CLEANUP'
+                decision = classify(raw, [proc.pid])
+                if not raw['observer_descendants'] or 'observer_has_descendants' not in decision['violations']:
+                    raise RuntimeError('real observer descendant not captured')
+            elif case == 'production_flags_census':
+                result['expected'] = 'CAPTURED_OR_CAPTURED_REFUSED_NEVER_A0_ADMITTED'
+                decision = classify(raw, [proc.pid])
+                result['diagnostic_outcome'] = 'CAPTURED_REFUSED' if decision['violations'] else 'CAPTURED_STRICT_CHILD_PREDICATE_ONLY'
+                result['production_flags'] = {'actual_creationflags': subprocess.CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                    'original_creationflags': subprocess.CREATE_NO_WINDOW,
+                    'ownership_handshake_additional_flag': CREATE_SUSPENDED,
+                    'exact_historical_mask_reproduction': False,
+                    'stdin': 'DEVNULL', 'stdout': 'DEVNULL', 'stderr': 'DEVNULL'}
+            else:
+                result['expected'] = 'NORMAL_ACTUAL_RETAINED_EXIT_0_NO_ADMISSION_CLAIM'
+                decision = classify(raw, [proc.pid])
+                if decision['violations']:
+                    raise RuntimeError('normal lifecycle unexpected child/sample refusal')
+            result['classification'] = decision
+    except BaseException as exc:
+        result['unexpected_failure'] = repr(exc)
+    finally:
+        result['cleanup'] = owner.close()
+        result['cleanup']['original_failure'] = result['original_failure'] or result.get('unexpected_failure')
+        try:
+            require_closure(result['cleanup'])
+            result['final_live_host'] = host_sample([os.getpid()])
+            live_failures = host_violations(result['final_live_host'])
+            if result['raw_sample'] is not None:
+                live_failures += host_violations(result['raw_sample']['host'])
+            if live_failures:
+                raise RuntimeError('real host resource refusal is terminal even in negative case: ' + repr(live_failures))
+            if case != 'early_observer_exit':
+                close = load(artifact(case, 'observer-close.json'))
+                result['observer_close'] = close
+                if close.get('nested_cleanup') is not None:
+                    require_closure(close['nested_cleanup'])
+                expected_exit = 24 if case == 'bounded_record_failure' else 0
+                if result['cleanup']['actual_exit'] != expected_exit:
+                    raise RuntimeError('unexpected retained observer exit')
+                if close['error'] and case != 'bounded_record_failure':
+                    raise RuntimeError('observer reported unexpected failure')
+                if close['wall_s'] > LIMITS['child_lifetime_s']:
+                    raise RuntimeError('observer lifetime bound exceeded')
+        except BaseException as exc:
+            result['closure_failure'] = repr(exc)
+        result['passed'] = 'unexpected_failure' not in result and 'closure_failure' not in result
+    put(artifact(case, 'result.json'), result)
+    return result
+
+
+def fixture():
+    global START
+    START = time.monotonic()
+    receipt = {'schema': 'cpu-observer-r2-result/v1', 'status': 'FAILED', 'cases': [],
+               'scope': 'CPU diagnostics only; A0 NOT ADMITTED; M1 NOT READY',
+               'historical_identity_and_exit': 'UNKNOWN_UNCHANGED', 'failure': None}
+    try:
+        if list(ROOT.glob(PREFIX + '-fixture-*')):
+            raise RuntimeError('one-shot artifact collision; no replay permitted')
+        put(artifact('batch', 'started.json'), {'started_ns': time.monotonic_ns(),
+             'manifest_sha256': digest(MANIFEST), 'pid': os.getpid(), 'cases': CASES})
+        for case in CASES:
+            if time.monotonic() - START >= LIMITS['work_deadline_s']:
+                raise RuntimeError('internal deadline; cleanup reserve retained')
+            result = run_case(case)
+            receipt['cases'].append({'name': case, 'passed': result['passed'],
+                                     'result_sha256': digest(artifact(case, 'result.json'))})
+            if not result['passed']:
+                raise RuntimeError('unexpected fixture/closure failure; terminal, no retry: ' + case)
+        receipt['status'] = 'CPU_DIAGNOSTICS_COMPLETE_NOT_ADMISSION'
+    except BaseException as exc:
+        receipt['failure'] = repr(exc)
+    finally:
+        receipt['wall_s_before_receipt'] = time.monotonic() - START
+        receipt['fixture_bytes_before_receipt'] = aggregate()
+        if receipt['wall_s_before_receipt'] >= 60:
+            receipt['status'] = 'FAILED'
+            receipt['deadline_failure'] = True
+        put(artifact('batch', 'result.json'), receipt, cap=65536, reserve=0)
+    print(json.dumps({'status': receipt['status'], 'cases_completed': len(receipt['cases']),
+                      'a0_admitted': False, 'm1_ready': False}))
+    return 0 if receipt['status'] == 'CPU_DIAGNOSTICS_COMPLETE_NOT_ADMISSION' else 1
+
+
+def main():
+    # Exact argv grammar. No audit/run/native/device modes or arbitrary arguments.
+    if len(sys.argv) == 4 and sys.argv[1:3] == ['fixture', '--manifest']:
+        validate(sys.argv[3])
+        return fixture()
+    if len(sys.argv) == 7 and sys.argv[1:3] == ['_child', '--manifest']:
+        validate(sys.argv[3])
+        return child(sys.argv[4], sys.argv[5], int(sys.argv[6]))
+    raise RuntimeError('only frozen fixture CLI and contained fixed-role children permitted')
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        # Before launch validation failures never create or alter evidence; parent
+        # retains command stderr/exit. After launch all owners close in finally.
+        print('CPU_DIAGNOSTIC_TERMINAL: ' + repr(exc), file=sys.stderr)
+        sys.exit(1)

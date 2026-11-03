@@ -1,0 +1,71 @@
+import csv
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+base = Path(__file__).resolve().parent
+root = Path('<HOST_PATH>')
+expected = json.loads((base / 'd1-world-launch-contract.json').read_text(encoding='utf-8'))['extraDiagnosticSources']
+
+def check_sources(phase):
+    actual = {}
+    for name in expected:
+        data = (root / name).read_bytes()
+        actual[name] = {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+    path = base / f'd2-world-hardware-{phase}-source-check.json'
+    if path.exists():
+        raise RuntimeError(f'refusing to overwrite {path}')
+    path.write_text(json.dumps({'diagnostic_only': True, 'ineligible_for_acceptance': True,
+                               'phase': phase, 'matched': actual == expected,
+                               'actual': actual, 'expected': expected}, indent=2) + '\n', encoding='utf-8')
+    if actual != expected:
+        raise RuntimeError('diagnostic source mismatch')
+
+check_sources('before')
+fields = ['timestamp', 'uuid', 'pstate', 'clocks.current.sm', 'clocks.current.memory',
+          'power.draw', 'power.limit', 'temperature.gpu', 'utilization.gpu',
+          'utilization.memory', 'clocks_event_reasons.active',
+          'pcie.link.gen.current', 'pcie.link.width.current']
+command = ['nvidia-smi', '--query-gpu=' + ','.join(fields),
+           '--format=csv,noheader,nounits', '--loop-ms=100']
+csv_path = base / 'd2-world-hardware-samples.csv'
+err_path = base / 'd2-world-hardware-sampler.stderr.log'
+meta_path = base / 'd2-world-hardware-sampler.json'
+meta = {'diagnostic_only': True, 'ineligible_for_acceptance': True,
+        'fields': fields, 'command': command, 'read_only': True,
+        'utc_start': datetime.now(timezone.utc).isoformat(),
+        'local_utc_offset_seconds': datetime.now().astimezone().utcoffset().total_seconds()}
+with csv_path.open('xb') as out, err_path.open('xb') as err:
+    sampler = subprocess.Popen(command, stdout=out, stderr=err)
+    meta['pid'] = sampler.pid
+    try:
+        result = subprocess.run([sys.executable, str(base / 'execute_world_campaign.py'),
+                                 str(base / 'd2-world-hardware-manifest.json'),
+                                 'd1-world-launch-build'], cwd=base)
+        meta['campaign_exit_code'] = result.returncode
+    finally:
+        meta['exit_before_stop'] = sampler.poll()
+        if meta['exit_before_stop'] is None:
+            sampler.terminate()
+            meta['owned_sampler_stop_requested'] = True
+        try:
+            meta['sampler_exit_code'] = sampler.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            sampler.kill()
+            meta['owned_sampler_kill_requested'] = True
+            meta['sampler_exit_code'] = sampler.wait(timeout=10)
+        meta['utc_end'] = datetime.now(timezone.utc).isoformat()
+        with meta_path.open('x', encoding='utf-8') as handle:
+            json.dump(meta, handle, indent=2)
+            handle.write('\n')
+check_sources('after')
+with csv_path.open(encoding='utf-8') as handle:
+    records = sum(1 for row in csv.reader(handle) if len(row) == len(fields))
+print(json.dumps({'diagnostic_only': True, 'records': records, 'metadata': str(meta_path),
+                  'samples': str(csv_path), 'campaign_exit_code': meta.get('campaign_exit_code'),
+                  'sampler_stopped': True}, indent=2))
+if meta.get('campaign_exit_code') != 0 or records == 0 or meta['exit_before_stop'] is not None:
+    raise SystemExit('hardware diagnostic incomplete; no acceptance or performance claim')

@@ -1,0 +1,37 @@
+from pathlib import Path
+import hashlib
+import json
+import subprocess
+import sys
+
+base = Path(__file__).resolve().parent
+stem = 'd9-100w-original-mode-fault-capture'
+
+def identity(path):
+    with path.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return {'bytes': path.stat().st_size, 'sha256': digest}
+
+manifest_path = base / (stem + '-manifest.json')
+assert identity(manifest_path) == {'bytes': 12424, 'sha256': '2dee84dee006dd32a35d0e4d1ba60d9e735b2bd85103cec641e0d6848d0dbef4'}
+manifest = json.loads(manifest_path.read_text())
+assert identity(base / manifest['contract_path']) == manifest['contract_identity']
+for name, expected in manifest['spec_identities'].items():
+    assert identity(base / name) == expected, name
+for arm in manifest['concurrent_arms']:
+    output = Path(arm['output_directory'])
+    assert output.parent.is_dir() and not output.exists(), str(output)
+    spec = json.loads((base / arm['spec']).read_text())
+    assert spec['environment'] == {'SS_PPISP_REDUCTION': 'staged', 'SS_BILAGRID_BWD': 'auto'}
+    args = spec['command']
+    assert args[args.index('--updates') + 1] == '32' and '--completion-blocks' in args
+    assert args[args.index('--input-index') + 1] == '847'
+for name in ['run_100w_original_mode_fault_capture29.py', 'analyze_100w_original_mode_fault_capture29.py']:
+    compile((base / name).read_text(), str(base / name), 'exec')
+command = [sys.executable, '-c', "import runpy; runpy.run_path('run_100w_original_mode_fault_capture29.py',run_name='__mp_main__'); print('D9_IMPORT_ONLY_OK')"]
+result = subprocess.run(command, cwd=base, capture_output=True, text=True, timeout=30)
+receipt = {'cpu_only': True, 'gpu_invocations': 0, 'manifest_identity': identity(manifest_path), 'five_specs_and_contract_bound': True, 'both_output_parents_admitted': True, 'compile_driver_analyzer': True, 'import_command': command, 'exit_code': result.returncode, 'stdout': result.stdout, 'stderr': result.stderr}
+with (base / 'd9-parent-admission-and-import-smoke.json').open('x', encoding='utf-8') as stream:
+    json.dump(receipt, stream, indent=2)
+print(json.dumps(receipt, indent=2))
+assert result.returncode == 0 and result.stdout.strip() == 'D9_IMPORT_ONLY_OK'

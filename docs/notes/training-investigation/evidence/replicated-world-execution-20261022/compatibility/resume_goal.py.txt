@@ -1,0 +1,30 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import zipfile
+
+here = Path(__file__).resolve().parent
+previous = json.loads((here / 'substantive3-closeout.json').read_text())
+archive_path = here / 'substantive3-helper-evidence.zip'
+assert hashlib.sha256(archive_path.read_bytes()).hexdigest() == previous['helper_archive']['sha256']
+with zipfile.ZipFile(archive_path) as archive:
+    for name in ['run_native.py', 'resources.ps1', 'execute_manifest.py', 'archive_repair.py', 'bind_build.py']:
+        target = here / name
+        assert not target.exists(), str(target)
+        target.write_bytes(archive.read(name))
+event = {
+    'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    'state': 'autonomous-goal', 'action': 'user_authorized_continue_until_meaningful_dual_gpu_training',
+    'user_instruction': '/goal Continue until we have a meaningful dual gpu training solution.',
+    'historical_preparation_repairs_used': 4, 'historical_substantive_repairs_used': 3,
+    'repair_authority': 'Continue diagnosis and necessary correctness/preparation repairs without per-repair approval stops; preserve append-only counts and failed evidence.',
+    'unchanged_contract': 'Preserved checkpoint/objective/precision, fixed numerical and consumer gates, native default, source protection, resource/safety gates and bounded profile/timing methodology.',
+    'acceptance': 'Actual two-device training, correct transport/merge/authority-only updates, checkpoint continuation and measured benefit; distinguish limited diagnostic evidence from broader quality qualification.',
+    'budgets_reset': False,
+}
+assert not (here / 'autonomous-goal-authorization.json').exists()
+(here / 'autonomous-goal-authorization.json').write_text(json.dumps(event, indent=2), encoding='utf-8')
+with (here.parent / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as stream:
+    stream.write(json.dumps(event) + '\n')
+print(json.dumps(event, indent=2))

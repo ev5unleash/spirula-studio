@@ -1,0 +1,9 @@
+$ErrorActionPreference = 'Stop'
+$result = [ordered]@{
+    utc = [DateTime]::UtcNow.ToString('o')
+    processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'spirula|g1_native_proof|raster_bench|fpbo_bench' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine)
+    devices = @(Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,PNPDeviceID)
+}
+$json = $result | ConvertTo-Json -Depth 4
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'resources.json'), $json)
+Write-Output $json

@@ -1,0 +1,98 @@
+{
+  "schema": 1,
+  "scope": "offline report packet only",
+  "native_build_tests_gpu_campaign_execution": "NOT_RUN",
+  "original_seal_revalidation": "NOT_CLAIMED_DERIVED_EXPORTS",
+  "python": "3.14.8",
+  "checks": {
+    "refuse_directory_case_alias": "PASS_PRODUCTION_NAMESPACE_VALIDATOR",
+    "refuse_file_directory_collision": "PASS_PRODUCTION_NAMESPACE_VALIDATOR",
+    "refuse_whole_file_case_alias": "PASS_PRODUCTION_NAMESPACE_VALIDATOR",
+    "replacement_ref_ignored": "PASS_ACTUAL_REPLACED_BLOB_READ",
+    "missing_promisor_blob_no_fetch_child": {
+      "result": "PASS",
+      "trace_events": 10,
+      "child_start_events": 0,
+      "limits": "Actual Git trace for one missing-object fixture; no packet capture or general network proof."
+    },
+    "restore_investigation": {
+      "result": "PASS",
+      "output": "restored investigation 1986 files; source only, no execution",
+      "selected_files_rehashed": 1804,
+      "deletions_absent": 75,
+      "archive_sha256": "c0281b074f5bd281ac0a150b8c7e0165b40bcf6f9a0c57f1063ac6a553d25e35"
+    },
+    "restore_report": {
+      "result": "PASS",
+      "output": "restored report 1492 files; source only, no execution",
+      "selected_files_rehashed": 3,
+      "deletions_absent": 0,
+      "archive_sha256": "b09fff9bbd1983a1de7f38acfca0886fbbe1f2ac1580756cadcd08794a7bcd53"
+    },
+    "existing_destination_preserved": "PASS",
+    "refuse_traversal": "PASS_BEFORE_DESTINATION_CREATION",
+    "refuse_case_collision": "PASS_BEFORE_DESTINATION_CREATION",
+    "refuse_symlink": "PASS_BEFORE_DESTINATION_CREATION",
+    "refuse_wrong_base": "PASS_BEFORE_DESTINATION_CREATION",
+    "refuse_payload_corruption": "PASS_BEFORE_DESTINATION_CREATION",
+    "owned_temporary_directories_removed": "PASS",
+    "source_manifest_sha256": "fbfdbea5fb5348a29bf6459f13d5148ed14da822e2f22422b6fa422daad8c719",
+    "source_tool_sha256": "7333308032ded771bc71ef196aa07fb6557e700b118de93d7e3a2ca7d92dd53b",
+    "history_verification_cli": "{\n  \"verification\": \"PASS_DERIVED_HISTORY_INTEGRITY_ONLY\",\n  \"counts\": {\n    \"files\": 3536,\n    \"derived_bytes\": 62310515,\n    \"scanned_files_and_members\": 8497,\n    \"excluded_entries\": 4831,\n    \"archives\": 73,\n    \"source_records\": 3633\n  },\n  \"manifest_sha256\": \"5302fac8123ebc0dc005a735d2229ef48e8fe3ab01c535a7bfd4d3563e1b0362\",\n  \"authority\": \"No original seals, scientific qualification, historical replay or asset availability verified\"\n}",
+    "history_manifest_sha256": "5302fac8123ebc0dc005a735d2229ef48e8fe3ab01c535a7bfd4d3563e1b0362",
+    "derived_evidence_integrity": {
+      "result": "PASS",
+      "unique_payload_files": 3536,
+      "source_bindings": 3633,
+      "derived_bytes": 62310515,
+      "known_original_identifiers_present": 8,
+      "campaigns": 36,
+      "exclusions": 4831,
+      "original_bytes_revalidated": false
+    },
+    "privacy_path_and_encoded_identity_scan": {
+      "result": "PASS",
+      "derived_files_scanned": 3536,
+      "zip_members_decoded_scanned": 1796,
+      "limits": "Known personal-root/host-drive/UNC path patterns and JSON encoded identity fields; not a proof against arbitrary secrets. Native synthetic literals are separately documented."
+    },
+    "authored_markdown_links": {
+      "result": "PASS",
+      "count": 51
+    },
+    "export_tool_sha256": "9d3a3e228a88ffe2a8d7301a4270b09db612302d59f0755beb33f9802aff52d7"
+  },
+  "temporary_resource_names": [
+    "git-object-fixture.git",
+    "git-offline-trace.jsonl",
+    "investigation",
+    "negative-packet",
+    "promisor-fixture.git",
+    "report"
+  ],
+  "source_completed_utc": "2026-11-01T20:53:56Z",
+  "status": "PASS_OFFLINE_REPORT_PACKET_ONLY",
+  "history_manifest_schema": "spirula-portable-history-1",
+  "git": "git version 2.56.0.windows.2",
+  "security_review": {
+    "source_restore": {
+      "initial_findings": 3,
+      "remaining_after_static_repair_review": 0,
+      "scope": "Git offline/replacement controls, merged path namespace, representative source/privacy content"
+    },
+    "history_export": {
+      "initial_findings": 3,
+      "remaining_after_static_repair_review": 0,
+      "scope": "Session UUID adjacency, nested XML host identity, hash preservation, verification-mode boundaries"
+    },
+    "limits": "Static and targeted content review, not a certification against arbitrary secrets or native correctness."
+  },
+  "preliminary_smoke": {
+    "first_attempt": "FAILED_IN_THROWAWAY_REPLACEMENT_REF_FIXTURE_GIT_OBJECT_READ_EXIT_128_BEFORE_ANY_RESTORE",
+    "fixture_change": "Alternates file switched from platform-translated text to explicit LF bytes; no production source/archives changed.",
+    "packet_first_attempt": "Raw JSON backslash escapes falsely matched the UNC scanner; scanning decoded JSON/nested values resolved the demonstrated false positive before the final pass.",
+    "cleanup": "TemporaryDirectory context exited during exception propagation; no historical campaign rerun."
+  },
+  "report_disposable_helpers_removed": true,
+  "completed_utc": "2026-11-01T20:58:34Z"
+}

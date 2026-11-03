@@ -1,0 +1,1 @@
+{"command":["<HOST_PATH>","--strip-finite"],"cwd":"<HOST_PATH>","utc":"2026-10-22T02:27:28.463452+00:00","overrides":{"VK_SDK_PATH":"<HOST_PATH>","SS_PPISP_REDUCTION":"staged","SS_VK_DEVICE":"uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9"},"timeout_s":300}

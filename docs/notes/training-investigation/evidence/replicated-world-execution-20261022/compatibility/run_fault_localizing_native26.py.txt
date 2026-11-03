@@ -1,0 +1,147 @@
+from watchdog_capture26 import WatchdogCapture
+import csv
+import ctypes
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+if __name__ == '__main__':
+    base = Path(__file__).resolve().parent
+    root = Path('<HOST_PATH>')
+    stem = 'd6-fault-localizing-native'
+    manifest_path = base / f'{stem}-manifest.json'
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    restoration_path = base / 'd4-restored-accepted-source-binaries.json'
+    restoration = json.loads(restoration_path.read_text(encoding='utf-8'))
+    devices = {'GPU-<IDENTITY>', 'GPU-<IDENTITY>'}
+
+    def identity(path):
+        data = Path(path).read_bytes()
+        return {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+    def anchor():
+        kernel = ctypes.windll.kernel32
+        f, before, after = (ctypes.c_longlong(), ctypes.c_longlong(), ctypes.c_longlong())
+        if not kernel.QueryPerformanceFrequency(ctypes.byref(f)) or not kernel.QueryPerformanceCounter(ctypes.byref(before)):
+            raise RuntimeError('CPU QPC unavailable')
+        utc = datetime.now(timezone.utc).isoformat()
+        if not kernel.QueryPerformanceCounter(ctypes.byref(after)):
+            raise RuntimeError('CPU QPC unavailable')
+        return {'qpc_frequency': f.value, 'qpc_before': before.value, 'utc_between': utc, 'qpc_after': after.value}
+
+    def check_restoration():
+        assert restoration['all_exact'] and restoration['source_diagnostic_removed']
+        for name, expected in restoration['source_files'].items():
+            assert identity(root / name) == expected, name
+        for name, expected in restoration['binaries'].items():
+            assert identity(root / 'build_vulkan' / name) == expected, name
+
+    def caps():
+        command = ['nvidia-smi', '--query-gpu=uuid,power.limit', '--format=csv,noheader,nounits']
+        rows = csv.reader(subprocess.check_output(command, text=True, timeout=30).splitlines())
+        values = {r[0].strip(): float(r[1]) for r in rows}
+        assert set(values) == devices and all((v == 130 for v in values.values())), values
+        return {'anchor': anchor(), 'values_w': values, 'read_only': True, 'command': command}
+
+    def write_new(path, value):
+        with Path(path).open('x', encoding='utf-8') as h:
+            json.dump(value, h, indent=2)
+            h.write('\n')
+    check_restoration()
+    assert manifest['diagnostic_only'] and manifest['ineligible_for_acceptance']
+    assert len(manifest['concurrent_arms']) == 2 and len(manifest['after_both_arms_cpu_config_proofs']) == 3
+    spec_identities = {}
+    for row in manifest['concurrent_arms'] + manifest['after_both_arms_cpu_config_proofs']:
+        spec_path = base / row['spec']
+        spec = json.loads(spec_path.read_text(encoding='utf-8'))
+        assert spec['label'] == row['label'] and spec['protect_source'] and spec['source_snapshot']
+        assert not (base / f"{row['label']}.json").exists(), 'consumed invocation label'
+        assert not (base / f"{row['label']}-native-launch.json").exists(), 'consumed launch label'
+        assert identity(base / spec['contract_path']) == spec['contract_identity']
+        assert identity(spec['command'][0]) == manifest['expected_accepted_executable']['identity']
+        assert spec['environment'] == ({'SS_PPISP_REDUCTION': 'staged', 'SS_BILAGRID_BWD': 'auto', 'SS_VK_DEBUG_SYNC': '1'} if 'output_directory' in row else {})
+        if 'output_directory' in row:
+            assert not Path(row['output_directory']).exists(), 'consumed output path'
+            assert spec['command'][1] == 'image-strip-source-run'
+            assert spec['command'][spec['command'].index('--updates') + 1] == '1'
+            assert spec['command'][spec['command'].index('--input-index') + 1] == '847'
+            assert spec['command'][spec['command'].index('--device') + 1] == row['physical_device']
+            assert not any((v.startswith('--world') for v in spec['command']))
+    fields = ['timestamp', 'uuid', 'pstate', 'clocks.current.sm', 'clocks.current.memory', 'power.draw', 'power.limit', 'temperature.gpu', 'fan.speed', 'utilization.gpu', 'utilization.memory', 'memory.total', 'memory.used', 'clocks_event_reasons.active', 'pcie.link.gen.current', 'pcie.link.width.current']
+    command = ['nvidia-smi', '--query-gpu=' + ','.join(fields), '--format=csv,noheader,nounits', '--loop-ms=100']
+    metadata_path = base / f'{stem}-sampler.json'
+    assert not metadata_path.exists()
+    meta = {'diagnostic_only': True, 'ineligible_for_acceptance': True, 'fields': fields, 'command': command, 'read_only': True, 'local_utc_offset_seconds': datetime.now().astimezone().utcoffset().total_seconds(), 'caps_before': caps(), 'qpc_utc_before': anchor(), 'arm_launches': [], 'cpu_proofs': [], 'manifest_identity': identity(manifest_path), 'spec_identities': spec_identities, 'restoration_identity': identity(restoration_path), 'restoration': restoration, 'wrapper_identity': identity(__file__), 'native_launch_observer_identity': identity(base / 'run_native_observed25.py'), 'run_native_identity': identity(base / 'run_native.py'), 'authorization': 'User explicitly allowed exactly one concurrent one-update fault-localizing packet; both130W/settingsunchanged; no retry', 'watchdog_helper_identity': identity(base / 'watchdog_capture26.py')}
+    write_new(base / f'{stem}-actual-restoration-binding.json', meta)
+    children = []
+    watchdog = WatchdogCapture(base, stem).start()
+    with (base / f'{stem}-samples.csv').open('xb') as out, (base / f'{stem}-sampler.stderr.log').open('xb') as err:
+        sampler = subprocess.Popen(command, stdout=out, stderr=err)
+        meta['sampler_pid'] = sampler.pid
+        try:
+            for arm in manifest['concurrent_arms']:
+                launch = {'label': arm['label'], 'before_popen': anchor()}
+                child = subprocess.Popen([sys.executable, str(base / 'run_native_observed25.py'), str(base / arm['spec'])], cwd=base)
+                children.append((arm, child))
+                launch.update({'wrapper_pid': child.pid, 'after_popen': anchor()})
+                meta['arm_launches'].append(launch)
+            codes = []
+            for index, (arm, child) in enumerate(children):
+                code = child.wait(timeout=1260)
+                codes.append(code)
+                meta['arm_launches'][index].update({'exit_code': code, 'exit_observed': anchor()})
+            meta['both_arms_completed'] = anchor()
+            if any((c != 0 for c in codes)):
+                raise RuntimeError('native arm failed; retain both outcomes, no retries')
+            for proof in manifest['after_both_arms_cpu_config_proofs']:
+                checkpoint = Path(proof['checkpoint'])
+                owner = next(((arm, child) for arm, child in children if str(checkpoint).replace('\\', '/').startswith(arm['output_directory'] + '/')), None)
+                if not checkpoint.is_dir() or (owner and owner[1].returncode != 0):
+                    meta['cpu_proofs'].append({'label': proof['label'], 'unavailable': True, 'reason': 'No successfully published target checkpoint; no native rerun'})
+                    continue
+                components = {name: identity(checkpoint / name) for name in ['config.json', 'state.tar', 'splat.ply']}
+                write_new(base / f"{proof['label']}-checkpoint-binding.json", {'label': proof['label'], 'before_proof': anchor(), 'checkpoint_directory': str(checkpoint), 'components': components, 'restoration_identity': identity(restoration_path)})
+                result = subprocess.run([sys.executable, str(base / 'run_native_observed25.py'), str(base / proof['spec'])], cwd=base, timeout=180)
+                meta['cpu_proofs'].append({'label': proof['label'], 'exit_code': result.returncode, 'completed': anchor()})
+            meta['packet_completed'] = True
+        except BaseException as exc:
+            meta['error'] = repr(exc)
+            raise
+        finally:
+            for arm, child in children:
+                if child.poll() is None:
+                    subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], timeout=30, capture_output=True)
+                    child.wait(timeout=30)
+            meta['sampler_exit_before_owned_stop'] = sampler.poll()
+            if meta['sampler_exit_before_owned_stop'] is None:
+                sampler.terminate()
+            try:
+                meta['sampler_exit_code'] = sampler.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                sampler.kill()
+                meta['sampler_exit_code'] = sampler.wait(timeout=10)
+            meta['qpc_utc_after'] = anchor()
+            try:
+                meta['caps_after'] = caps()
+            except Exception as exc:
+                meta['caps_after_error'] = repr(exc)
+            try:
+                meta['watchdog_capture'] = watchdog.stop()
+            except BaseException as exc:
+                meta['watchdog_capture_error'] = repr(exc)
+            write_new(metadata_path, meta)
+    check_restoration()
+    records, seen = (0, set())
+    with (base / f'{stem}-samples.csv').open(encoding='utf-8') as h:
+        for row in csv.reader(h):
+            assert len(row) == len(fields), row
+            values = dict(zip(fields, (v.strip() for v in row)))
+            assert float(values['power.limit']) == 130, values
+            seen.add(values['uuid'])
+            records += 1
+    assert records and seen == devices and (meta['sampler_exit_before_owned_stop'] is None)
+    assert 'caps_after_error' not in meta and meta.get('packet_completed')
+    print(json.dumps({'diagnostic_only': True, 'updates_planned': 2, 'records': records, 'both_sampled_caps_w': 130, 'sampler_stopped': True, 'metadata': str(metadata_path)}, indent=2))
+    assert all((code == 0 for code in meta['native_arm_exit_codes'])) and all((x.get('exit_code') == 0 for x in meta['cpu_proofs'])), 'fault-localizing packet incomplete; retained outcomes, no retries'

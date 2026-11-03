@@ -1,0 +1,56 @@
+"""Current-session CPU batch ownership; no standalone execution route."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def run(manifest_path):
+    started = time.monotonic()
+    path = Path(manifest_path)
+    spec = json.loads(path.read_text(encoding='utf-8'))
+    def checked(binding):
+        p = Path(binding['path'])
+        if hashlib.sha256(p.read_bytes()).hexdigest() != binding['sha256']:
+            raise RuntimeError('frozen binding mismatch')
+        return p
+    for key in ('script', 'helper', 'r2', 'interpreter', 'authority'):
+        checked(spec[key])
+    module_spec = importlib.util.spec_from_file_location('r4_parent_owned_job', checked(spec['helper']))
+    helper = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(helper)
+    if spec['parent_identity']['pid'] != os.getpid():
+        raise RuntimeError('wrong actual parent context')
+    argv = [str(checked(spec['interpreter'])), '-B', str(checked(spec['script'])), 'batch', '--manifest', str(path)]
+    result = {'status': 'FAILED', 'argv': argv, 'creationflags': 4, 'failure': None, 'actual_exit': 'UNKNOWN'}
+    job = helper.OwnedJob()
+    proc = None
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, creationflags=4,
+                                env=spec['environment'], close_fds=True,
+                                cwd='<HOST_PATH>')
+        result['batch_pid'] = proc.pid
+        job.attach_resume(proc)
+        result['actual_exit'] = proc.wait(timeout=max(.01, 45 - (time.monotonic() - started)))
+    except BaseException as exc:
+        result['failure'] = repr(exc)
+    finally:
+        result['outer_job'] = job.finish()
+        if proc is not None:
+            try:
+                result['actual_exit'] = proc.wait(timeout=3)
+            except BaseException as exc:
+                result['retained_wait_failure'] = repr(exc)
+        result['wall_s'] = time.monotonic() - started
+    outer = result['outer_job']
+    if (not result['failure'] and result['actual_exit'] == 0 and outer['reconciled']
+            and outer['active_processes'] == 0 and not outer['required_owned_cleanup']
+            and result['wall_s'] <= 60
+            and all(r['wait_result'] == 0 and r['exit_code'] is not None for r in outer['retained_member_waits'])):
+        result['status'] = 'OUTER_CLOSED'
+    return result

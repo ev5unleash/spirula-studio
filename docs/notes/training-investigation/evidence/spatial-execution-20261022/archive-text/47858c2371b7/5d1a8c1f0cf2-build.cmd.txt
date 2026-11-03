@@ -1,0 +1,3 @@
+@echo off
+call "<HOST_PATH>" -DSS_BACKEND=vulkan -DSS_BUILD_GUI=OFF -DSS_ENABLE_PATENTED=OFF
+exit /b %ERRORLEVEL%

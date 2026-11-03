@@ -1,0 +1,168 @@
+C0 supervisor v3 source-level worksheet — INCOMPLETE / NOT READY
+
+Packet: <HOST_PATH>
+Authority files (read-only, parent directory): activation.json,
+session-binding.json, supervisor-version-3-consumed.json.
+Version 3 of 3 is already consumed; zero further implementation versions remain.
+Frozen v2 and all original authority/ledger/helper files are untouched.
+No import, syntax check, test, fixture, launch, build, GPU/native call or delegation
+was performed for v3. This worksheet is source reasoning, NOT runtime evidence.
+
+DECISION
+Do not run prepare(), parent.run(), or the batch CLI on this handoff alone.
+Logical writer reservation is source-bounded as described below. Complete
+independent end-to-end timing/monitor/closure proof is NOT established. The final
+version cannot be described as runnable admission merely because its counters
+and deadline checks exist. No later source version or safety retry is implied.
+
+AUTHORITY / ROLE CONTRACT
+ROOT is the new v3 directory; AUTHORITY is its original activation parent.
+prepare(session UUID, original session-binding.json) freezes original activation,
+version-3 receipt and session hashes, full actual Eval/OMP creation identities,
+Windows session and console, inherited environment and all source/helper hashes.
+Actual required Eval is PID 7456; OMP PID 8428, OMP parent PID 11592; Windows
+session 2, console 0; UUID <IDENTITY>. Current creation
+identities and hashes must still agree; these PID values alone never admit reuse.
+
+Exact fixed grammar stays batch <manifest> or observer|worker|leaf <manifest>
+<one existing case> <actual parent PID>. Windows CREATE_SUSPENDED 0x4, inherited
+console, DEVNULL stdio, no shell, no allowed OS helper. Supervisor is directly
+owned by actual Eval; each observer/worker is directly owned by supervisor;
+only descendant-case worker may create its declared CPU leaf. Ten names unchanged.
+The fixed graph permits 1 supervisor + 10 observers + 6 workers + 1 leaf = 18
+processes lifetime, at most 4 concurrent monitored graph members including
+supervisor. This is a source graph bound, not a kernel-enforced process-count cap.
+Any unlisted image/role/command, missing creation identity, helper observer error,
+forced cleanup, resource/monitor fault or incomplete closure is terminal.
+
+WRITER WORKSHEET
+All files created by prepare()/run()/roles must be exact SLOTS entries in v3/;
+all other destinations are rejected. Pre-existing two source files and this
+worksheet are preparation inputs, not batch-generated outputs; original authority
+files are read-only outside v3. Bytecode is disabled. No fixture stdout/stderr
+file is produced. Windows/external cache, filesystem metadata and OMP session
+logging are not privately controlled writers and remain disclosed external risk.
+
+Cap       Slots    Reserved bytes
+512          38          19,456
+1024         10          10,240
+2048         36          73,728
+4096          1           4,096
+6144        150         921,600
+8192         12          98,304
+16384        11         180,224
+131072        1         131,072
+TOTAL       259       1,438,720
+Ceiling               2,097,152
+Logical headroom        658,432
+
+This includes manifest, consumption receipt, all tickets and identity records,
+15 actual samples/case, all worker/control/work publications, actual 4096-byte
+payload, descendant refusal, all case/batch/outer and failure-control receipts.
+Unused/failed reservations never transfer to another writer. Slots are a fixed
+finite domain, not a size()-then-write estimate or a refunded lifetime counter.
+Each exact pathname can be claimed once under a named shared writer mutex.
+Claim refuses an existing final OR fixed .pending pathname. One exclusive staging
+file receives at most its slot capacity through bounded_append, fsyncs, closes,
+then same-directory Windows os.rename publishes without replacement. The mutex
+covers the entire claim/write/publication, not only the occupancy observation.
+Consequently staging and final cannot both consume a reservation through this
+writer protocol. Failed staging remains and consumes that slot permanently.
+Raw overflow payload uses this same slot writer and bounded_append; its next byte
+is refused against real occupancy before write. It cannot bypass aggregate caps.
+Separate immutable closure slots cannot be consumed by normal samples/work.
+
+At allocation unit <=4096 bytes, summing individually rounded slot capacities is
+1,986,560 bytes, leaving 110,592 bytes below 2MiB for CONTENT allocation. prepare
+queries/admits the actual allocation unit and freezes it; every validate rechecks
+it. This is conditional source arithmetic, not an exercised volume binding.
+No hard claim covers NTFS metadata/journal/cache/compression/other writers or
+physical fsync latency. Root ancestry reparse attributes are rejected at claims.
+External path mutation between checks is not contained by retained directory
+handles; the packet must remain exclusively owned and unchanged.
+
+All records use capacity-checked incremental JSON construction before file writes.
+Oversized ordinary evidence refuses the write. Mandatory seals have a small
+reserved terminal overflow receipt (digest, explicit original-not-retained and
+INCOMPLETE); a fallback seal can NEVER produce a fixture pass. This preserves a
+bounded failure indication, NOT complete original evidence or qualification.
+Input Windows identity APIs still allocate their own bounded command buffers;
+this disk worksheet does not purport to bound whole-host RAM allocations.
+
+IDENTITY AND MONITOR PROTOCOL
+Durable exact role ticket precedes CreateProcess. While holding topology mutex,
+parent captures/validates complete suspended-child creation/image/command/parent
+identity, atomically publishes it and only then attaches/resumes its owned job.
+Observer census shares topology mutex. All live roles, including supervisor, are
+checked against full frozen creation identities and their actual parent creation
+identity; original interpreter hash and no-helper policy remain in force.
+
+Helper subclass wraps capture in a retained-identity lock and exposes complete
+record snapshots; authoritative-parent acquisition has 100ms timeout. Topology
+mutex wait is 100ms; writer mutex wait is 2s. A missed lock/read/identity/freshness
+budget is terminal, not an allowlist relaxation or a passing negative fixture.
+
+Observer publishes ready only on no failures. Supervisor checks both recorded
+and fresh guards before work. Authoritative Eval independently polls the outer
+owned job, current role identities, observer existence and latest accepted sample
+while supervisor may be blocked in a launch, publication, or inner closure.
+There is no grace admission for incomplete helper identity/publication. Any such
+fault invokes exact owned outer-job termination, explicitly recorded as forced
+cleanup even if helper.finish subsequently sees zero; it can never pass.
+
+Descendant fixture now applies the ordinary topology guard to an actual fully
+identity-checked sample containing known leaf, against observer+worker-only policy.
+It publishes exact descendant_topology refusal and additional_work_admitted=false.
+Supervisor consumes this actual guard refusal; merely counting extra PIDs is no
+longer sufficient. The declared leaf is still safely reconciled; no new role or
+helper permission is granted. Deliberate stale/gap, absence, parser and overflow
+negative cases remain isolated from unexpected safety faults.
+
+WORK/SEAL BOUNDARY
+Observer remains live through worker publication and inner owned closure and final
+WORK publication. Final request requires a NEW sample acquired after WORK and
+worker closure, sole remaining observer descendant and matching WORK digest.
+Then observer exits/reconciles. Only bounded retrospective seals follow in that
+case. No whole-batch or recursive self-monitoring claim is made.
+
+TIME WORKSHEET — WHY NOT READY
+Authoritative batch timer starts BEFORE consumption/ticket writes, not after
+supervisor launch. Its consumed receipt freezes work_end=start+90s and
+close_end=start+120s; children use this same work deadline. No new case after
+work_end-12s. At most 15 samples/case; exhaustion stops instead of widening limits.
+Parent polls every 20ms, checks live evidence/deadline, and on fault/work deadline
+terminates its exact owned job immediately; no new work is admitted afterward.
+Helper cleanup has explicit finite waits, but finite waits are NOT a proof of
+finite COMPLETE routine duration: synchronous OpenProcess/identity/hash, snapshot,
+filesystem reads/writes/fsync/rename and other Windows calls can block. capture
+thread may remain in such a call; helper then has a deferred handle-reaper path.
+Its multiple cleanup waits and serialization/receipt operations have not been
+independently shown to fit remaining 30s in the actual context.
+Parent includes final-seal wall time in its return check. Durable parent-seal status
+is deliberately BEFORE_SEAL, not a claim that its own publication completed within
+cap; a successful return is additional non-durable timing evidence, not a new
+post-coverage work publication. A post-seal overrun is terminal even if earlier
+recorded status was positive. No source-level counter can make late evidence timely.
+
+MISSING PROOFS / REMAINING UNKNOWNS
+1. Independent enforceable end-to-end 120s bound including all mandatory durable
+   closure, versus unbounded synchronous OS/storage calls. Not established here.
+2. Complete safe retained-handle/thread shutdown within cleanup, including forced
+   termination EXIT notifications. Imported helper may fail reconciliation after
+   termination; that is terminal, never a successful expected-negative fixture.
+3. Adequacy of 15 sample slots, record slots and lock budgets for all ten unchanged
+   actual behaviors. Exhaustion is safely bounded but does not prove all ten pass.
+4. Ordinary worker/leaf exit-vs-census/memory-query race. Exits do not take topology
+   mutex; a transient failed query remains a terminal missing-live-evidence fault.
+5. Actual current session continuity, suspended command spelling, helper-free
+   topology, job membership, sample cost, allocation unit and storage latency.
+6. Full failure evidence can exceed a record reservation. Terminal digest fallback
+   deliberately reports original evidence not retained; it is NOT evidence passage.
+7. API/hardware faults can prevent even a reserved failure receipt from publishing.
+   Reservation bounds bytes; it cannot guarantee filesystem availability/durability.
+
+These unknowns are not permission to run merely to discover whether the mandatory
+independent bounded-proof prerequisite holds. A0/native/device admission remains
+unpassed. No implementation versions remain; do not silently add a fourth version,
+relax helper grammar, reset counters, or reinterpret a terminal safety fault as a
+controlled assertion repair. Main must report this final delivery as INCOMPLETE.

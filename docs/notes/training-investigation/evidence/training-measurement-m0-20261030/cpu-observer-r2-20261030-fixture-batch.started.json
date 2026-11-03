@@ -1,0 +1,1 @@
+{"cases":["normal_retained_lifecycle","arm_parser_failure","early_observer_exit","rejected_real_sample_preserved","missing_extra_classification","observer_descendant_detection","bounded_record_failure","production_flags_census"],"manifest_sha256":"c02164264b93518a64254ce1f2212d07713625a46365077664019855fffc61cc","pid":11956,"started_ns":285157949614400}

@@ -1,0 +1,51 @@
+import copy
+import json
+from pathlib import Path
+
+from run_native import HERE, identity, record
+
+old_path = HERE / 'substantive2-gpu-manifest.json'
+original = json.loads(old_path.read_text())
+manifest = copy.deepcopy(original)
+for row in manifest['sequence']:
+    if row['stage'] in ['C1', 'C2A']:
+        old_label = row['label']
+        suffix = old_label.split('-c1-', 1)[1] if row['stage'] == 'C1' else 'ingestion'
+        row['label'] = 'substantive3-c1-' + suffix if row['stage'] == 'C1' else 'substantive3-c2-ingestion'
+        row['repair_of'] = [old_label]
+        if row['stage'] == 'C2A':
+            row['repair_of'].append('preparation4-c2-ingestion')
+        if '--output' in row['arguments']:
+            index = row['arguments'].index('--output') + 1
+            row['arguments'][index] = str(Path(row['arguments'][index]).parent / row['label']).replace('\\', '/')
+manifest['preparation_repairs_used'] = 4
+manifest['substantive_repairs_used'] = 3
+manifest['parent_manifest_sha256'] = identity(old_path)['sha256']
+manifest['run_policy'] = 'Single authorized correctness cycle3. Same frozen cases/operators/counts/gates; changed labels/fresh rerun paths only. C1 affected binary/dependency reruns only; C2A full rerun. Initial C2B/C3 retain original allowance. No further repair allowance.'
+manifest_path = HERE / 'substantive3-gpu-manifest.json'
+assert not manifest_path.exists()
+manifest_path.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+build = json.loads((HERE / 'substantive2-build-spec.json').read_text())
+build['label'] = 'substantive3-build'
+build['preparation_repairs_used'] = 4
+build['substantive_repairs_used'] = 3
+build['repair'] = {
+    'classification': 'substantive', 'ordinal': 3,
+    'reason': 'Prepared worker and C2B reference re-arming open fresh native TileIsect arena epochs; keep other native phases/fences unchanged.',
+    'invalidated_closure': ['worker prepared-pixel orchestration', 'manual C2B native replay orchestration', 'affected linked binaries', 'preparation4-c2-ingestion'],
+    'archive': 'before-substantive3',
+    'authorization': 'correctness3-authorization.json',
+}
+build_path = HERE / 'substantive3-build-spec.json'
+assert not build_path.exists()
+build_path.write_text(json.dumps(build, indent=2), encoding='utf-8')
+resource = json.loads((HERE / 'continuation1-terminal-resources-spec.json').read_text())
+resource['label'] = 'substantive3-c1-resources'
+resource['state'] = 'C1'
+resource['substantive_repairs_used'] = 3
+(HERE / 'substantive3-c1-resources-spec.json').write_text(json.dumps(resource, indent=2), encoding='utf-8')
+record({'state': 'C1', 'action': 'substantive_repair_ready', 'ordinal': 3,
+        'preparation_repairs_used': 4, 'substantive_repairs_used': 3,
+        'manifest_sha256': identity(manifest_path)['sha256'], 'build_spec_sha256': identity(build_path)['sha256'],
+        'budgets_reset': False})
+print(json.dumps({'manifest': str(manifest_path), 'build_spec': str(build_path), 'repair_ordinal': 3}, indent=2))

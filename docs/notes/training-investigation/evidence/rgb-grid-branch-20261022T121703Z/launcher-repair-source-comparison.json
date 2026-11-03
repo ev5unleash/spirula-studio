@@ -1,0 +1,1 @@
+{"first_candidate":"<HOST_PATH>","repaired_candidate":"<HOST_PATH>","changed_source":["src/app/RgbGridVjpExecutor.cpp"],"native_grid_math_readout_runtime_and_proof_fixture_sources_identical":true,"GPUfixtures":"passedonfirstcandidate; notduplicatedafterlauncher-onlyrepair"}

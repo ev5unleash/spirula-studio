@@ -1,0 +1,48 @@
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import zipfile
+
+W = Path('<HOST_PATH>')
+O = Path(__file__).parent
+P = O.parent
+
+def identity(p):
+    h = hashlib.sha256()
+    with p.open('rb') as f:
+        for b in iter(lambda: f.read(8 * 1024 * 1024), b''):
+            h.update(b)
+    return {'bytes': p.stat().st_size, 'sha256': h.hexdigest()}
+
+def git(*args):
+    return subprocess.check_output(['git', '-C', str(W), *args])
+
+if (O / 'baseline.json').exists():
+    raise SystemExit('Compatibility baseline already exists')
+base = json.loads((P / 'source-snapshot.json').read_text())
+prior_close = json.loads((P / 'closeout.json').read_text())
+tracked = git('ls-files', '-z').decode().split('\0')
+untracked = git('ls-files', '--others', '--exclude-standard', '-z').decode().split('\0')
+dirty = git('diff', '--name-only', '-z', 'HEAD').decode().split('\0')
+files = {p: identity(W / p) for p in sorted(set(tracked + untracked)) if p and (W / p).is_file()}
+expected = dict(base['files'])
+expected.update(prior_close['documents'])
+changes = [p for p, info in expected.items() if files.get(p) != info]
+assert not changes, changes
+(O / 'before.patch').write_bytes(git('diff', '--binary', 'HEAD'))
+with zipfile.ZipFile(O / 'before-dirty.zip', 'x', zipfile.ZIP_DEFLATED) as z:
+    for p in sorted(set(dirty + untracked)):
+        if p and (W / p).is_file():
+            z.write(W / p, p)
+with zipfile.ZipFile(O / 'before-binaries.zip', 'x', zipfile.ZIP_DEFLATED) as z:
+    for name in ['spirula.exe', 'g1_native_proof.exe']:
+        z.write(W / 'build_vulkan' / name, name)
+report = {'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'head': git('rev-parse', 'HEAD').decode().strip(), 'files': files, 'binaries': {n: identity(W / 'build_vulkan' / n) for n in ['spirula.exe', 'g1_native_proof.exe']}, 'preparation_repairs_used': 1, 'substantive_repairs_used': 0, 'qualification_invocations_used': 0, 'profile_arms_used': 0, 'timing_arms_used': 0, 'inherited_environment': {k: v for k, v in os.environ.items() if k.startswith(('SS_', 'SSPLAT_'))}, 'disk': {d: shutil.disk_usage(d)._asdict() for d in ['<HOST_PATH>', '<HOST_PATH>']}}
+(O / 'baseline.json').write_text(json.dumps(report, indent=2) + '\n')
+with (P / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as f:
+    f.write(json.dumps({'utc': report['utc'], 'state': 'compatibility-prerequisite', 'action': 'user_authorized_faithful_support', 'scope': 'Native blur-tolerant SSIM and compact prepared-image support; preserve source/config; compatibility checks then resume existing replicated-world graph if admitted.', 'baseline': 'compatibility/baseline.json', 'preparation_repairs_used': 1, 'substantive_repairs_used': 0, 'qualification_invocations_used': 0, 'budgets_reset': False}) + '\n')
+print(json.dumps({'head': report['head'], 'matched_prior_closeout': True, 'source_files': len(files), 'preparation_repairs_used': 1, 'substantive_repairs_used': 0, 'disk': report['disk']}, indent=2))

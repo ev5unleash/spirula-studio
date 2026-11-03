@@ -1,0 +1,1 @@
+{"kind":"PYTHON_EVAL_CALL","expression":"runner.cpu_batch(batch_root, observer_binding[\"path\"])","resolved_arguments":{"batch_root":"<HOST_PATH>","observer":"<HOST_PATH>"},"outer_cli_invoked":false,"note":"Actual three fixture authority argv/environment arrays are frozen in batch.frozen.json and retained in individual launch.json files."}

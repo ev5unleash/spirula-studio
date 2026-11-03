@@ -1,0 +1,1 @@
+{"head":"2b3c5cfe88a296b31cabb9ed00ed199d214b3fb8","command":["cmd.exe","/d","/c","<HOST_PATH>","-DSS_BACKEND=vulkan","-DSS_BUILD_GUI=ON","-DSS_ENABLE_PATENTED=OFF"],"cwd":"<HOST_PATH>","log":"<HOST_PATH>","free_before":37941280768,"inherited_spirula_overrides":[],"exit_code":0,"elapsed_seconds":108.35678560000088,"free_after":37939798016}

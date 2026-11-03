@@ -1,0 +1,1 @@
+{"label":"preparation6-sampler","state":"C1-host-sampler","command":["<HOST_PATH>","-E","chdir","<HOST_PATH>","<HOST_PATH>","-R","^data_sampler_test$","--output-on-failure","--no-tests=error"],"timeout_seconds":120,"log_cap_bytes":2097152,"preparation_repairs_used":6,"substantive_repairs_used":4,"source_snapshot":true,"protect_source":true,"repair_of":"preparation5-sampler"}

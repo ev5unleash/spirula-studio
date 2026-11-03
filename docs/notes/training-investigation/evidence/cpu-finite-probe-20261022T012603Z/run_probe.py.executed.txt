@@ -1,0 +1,25 @@
+from pathlib import Path
+import subprocess,sys,os,json,hashlib,shutil
+ROOT=Path(__file__).parent
+WORK=Path('<HOST_PATH>')
+EXE=WORK/'build_vulkan/g1_native_proof.exe'
+action=sys.argv[1]
+assert action in ('build-probe','probe','build-restored')
+env={k:v for k,v in os.environ.items() if not k.startswith(('SS_','SSPLAT_','CUDA'))}
+env['VULKAN_SDK']='<HOST_PATH>'
+if action=='probe':
+    env['VK_DRIVER_FILES']=str(ROOT/'no-gpu-driver.json')
+    env['VK_ICD_FILENAMES']=env['VK_DRIVER_FILES']
+args=['cmd.exe','/d','/c',str(ROOT/'build.cmd')] if action.startswith('build-') else [str(EXE),'image-strip-finite-probe']
+assert not (ROOT/(action+'.log')).exists(), 'Preserve prior attempt; choose new label before retry'
+with (ROOT/(action+'.log')).open('wb') as log:
+    p=subprocess.run(args,cwd=WORK,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=1200 if action.startswith('build-') else 180)
+identity={'action':action,'exit_code':p.returncode,'command':args,'cuda':'forbidden','gpu_execution':'none'}
+for key,path in [('executor',WORK/'src/app/ImageStripExecutor.cpp'),('runner',WORK/'src/backend/tests/engine/g1_native_proof.cpp'),('binary',EXE)]:
+    identity[key+'_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
+(ROOT/(action+'-identity.json')).write_text(json.dumps(identity,indent=2),encoding='utf-8')
+if action=='build-probe' and p.returncode==0:
+    retained=ROOT/'instrumented';retained.mkdir()
+    for path in [EXE,WORK/'src/app/ImageStripExecutor.cpp',WORK/'src/backend/tests/engine/g1_native_proof.cpp']:shutil.copy2(path,retained/path.name)
+print(json.dumps(identity),flush=True)
+sys.exit(p.returncode)

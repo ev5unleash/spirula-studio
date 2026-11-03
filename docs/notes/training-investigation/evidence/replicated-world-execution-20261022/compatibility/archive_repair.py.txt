@@ -1,0 +1,28 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+from run_native import BASE, HERE, WORK, identity, snapshot, utc
+
+label = sys.argv[1]
+folder = HERE / label
+folder.mkdir(exist_ok=False)
+state = snapshot(folder / 'source.json')
+changed = [name for name, expected in BASE['files'].items() if state['files'][name] != expected]
+with zipfile.ZipFile(folder / 'changed-source.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+    for name in changed:
+        if (WORK / name).is_file():
+            archive.write(WORK / name, name)
+with (folder / 'worktree.patch').open('wb') as stream:
+    subprocess.run(['git', 'diff', '--binary', 'HEAD'], cwd=WORK, stdout=stream, check=True)
+result = {'utc': utc(), 'changed_paths': changed,
+          'binaries': {name: identity(WORK / 'build_vulkan' / name) for name in [
+              'spirula.exe', 'g1_native_proof.exe', 'msloss_parity.exe',
+              'pixel_format_parity.exe', 'raster_bwd_parity.exe']}}
+with zipfile.ZipFile(folder / 'binaries.zip', 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+    for name in result['binaries']:
+        archive.write(WORK / 'build_vulkan' / name, name)
+(folder / 'archive.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+print(json.dumps({'archive': str(folder), 'changed_paths': len(changed), 'binaries': result['binaries']}, indent=2))

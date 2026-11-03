@@ -1,0 +1,90 @@
+## Decision
+
+**Yes—in principle, independently bounded CPU fixtures can be admitted under the monitored-risk contract. No—the supplied v3 is not yet sufficient for that admission.**
+
+The contract explicitly separates independently safe CPU fixtures from prior full GPU-suite fit and rejects an impossible external cache/metadata containment gate. It still requires enforceable attributable bounds, known ownership, required monitoring and complete safe closure. Accepted external risk does **not** excuse an actual deadline, resource, monitoring or closure failure.
+
+Your new allowance is **two additional supervisor versions and two batches**, not a reset of historical consumption. Each batch retains the same ten cases, **120 seconds total with 30 seconds reserved for cleanup**, and **2 MiB**. No A0, GPU or native-launch authority follows.
+
+References below: **W** = `v3/source-proof-worksheet.txt`; **P** = `v3/c0_parent.py`; **S** = `v3/c0_supervisor.py`; **Plan** = `docs/notes/training-time-reduction-execution-plan.md`.  
+Contract basis: **Plan:754–755,761–784,794–798**.
+
+## What “bounded” can honestly mean
+
+- **Source-enforced bounds:** finite work/process graph, exact role grammar, nonrefundable writer reservations, finite records and samples, absolute deadlines, bounded application-controlled waits and an independent stop path.
+- **Observed acceptance:** the actual attempt preserves required monitoring, completes all ten cases and mandatory closure/seals within the allowance, and leaves no unresolved owned process/thread/handle state.
+- **Disclosed external risk:** Windows scheduling, synchronous kernel/storage calls, filesystem metadata/cache, durability and termination delivery cannot be given unconditional completion guarantees by Python counters, timeout arguments or another thread.
+
+The worksheet correctly identifies those limitations, but its demand for an unconditional “enforceable end-to-end 120s bound” against arbitrarily blocked Windows calls must not become an invented real-time-OS prerequisite. Conversely, checking elapsed time after a blocking operation returns is **not** an independently responsive supervisor. **W:128–162; Plan:782,794–798.**
+
+## Minimal corrections and required proofs
+
+### 1. Record the new authority without recycling v3
+
+Create new version/batch consumption records tied to this additional allowance; preserve the old packet and receipts. The implementation currently hard-codes version 3, its receipt and implementation count in preparation, validation and batch consumption. Those bindings need a coherent new version—not merely a changed worksheet sentence. **W:6–16,164–168; P:86–90; S:378–399,403–418,811–814.**
+
+Before implementation/admission, establish the required fresh capacity and actual-owner/session bindings. Historical PIDs, activation success or renewed version counts do not establish current continuity. Preserve exact interpreter/helper/source/environment/argv/creation identities and the frozen process graph. **Plan:761–768,1190–1197; W:20–36; S:350–380.**
+
+### 2. Make deadline enforcement independent of the operations it supervises
+
+The current parent calls synchronous filesystem/identity validation inside `monitor()`, under the topology mutex, on the same path that checks the deadline. Its `finally` then calls `job.finish()` without passing the remaining deadline. A 20 ms sleep and finite lock-acquisition timeout do not bound those bodies. **P:12–62,98–137.**
+
+Required correction:
+
+- Keep potentially blocking sampling, hashing, publication and closure work from blocking the authoritative deadline/freshness decision path.
+- Use bounded handoffs and retained, validated identities within the existing frozen roles; do not add an unregistered watchdog/helper.
+- Propagate the same absolute work/closure deadlines through nested waits and cleanup. Account for the complete sequence, not each timeout separately.
+- Explicitly classify preflight outside the batch clock; do not hide batch-attributable work before the timer or use the supervisor’s later local timer as the final acceptance clock. **P:65–90; S:817–832.**
+
+Also fix the coverage predicate: the parent checks sample freshness only while a worker or leaf is active. Required coverage continues through worker closure and final `WORK` publication. Track that phase explicitly rather than treating “worker exited” as “coverage no longer required.” **P:51–62; S:727–749; Plan:754.**
+
+This improves application-level supervision; it still does not guarantee that Windows will execute termination or return from a stuck syscall.
+
+### 3. Close the exit/census race and prove actual helper shutdown
+
+The worksheet identifies a concrete race: worker/leaf exits do not participate in the topology lock, while sampling separately performs census and memory queries. **W:150–156; S:491–537.**
+
+Coordinate graceful exits with observation, or classify exits using retained creation identities, signaled handles and reconciled exit evidence. **Do not** blanket-ignore failed process queries, substitute zero metrics or introduce a grace period for unknown live ownership.
+
+Provide a source-level cleanup accounting for the actual imported helper: nested waits, capture thread, retained handles, exit notifications and any deferred reaper. A timeout followed by an unresolved thread/reaper is not complete safe closure. Observe complete closure in the counted fixtures; forced termination remains terminal even if the job later becomes empty. **W:135–152; S:474–487; P:115–137,173–177.**
+
+### 4. Make sample, evidence and cleanup budgets mutually consistent
+
+`MAX_SAMPLES = 15` provides roughly three seconds of samples at the required 200 ms cadence; the worker loop alone permits four seconds, before additional publication/closure time. **[INFERENCE] The current reservations therefore do not establish that every permitted case path can complete without sample exhaustion.** Re-cost per-case phase durations and sample slots; adjust reservations/record representation or controlled durations—not the ten cases, monitoring policy or cap. **S:26–29,511–512,713–727; Plan:1187.**
+
+Preserve the useful writer design:
+
+- Fixed, nonrefundable slots.
+- Exclusive staging/final occupancy.
+- Capacity checks before writes.
+- Separate closure reservations.
+
+The worksheet reports **1,438,720 logical bytes** and **1,986,560 allocation-rounded content bytes** at allocation units no larger than 4096 bytes. Recalculate those figures for every correction and bind the actual volume. They are not bounds on NTFS metadata, caches or external writers. **W:46–82; S:56–97,137–181,381–384.**
+
+Prove that ordinary and expected-negative evidence fits its slots. Digest-only overflow receipts remain **INCOMPLETE**, never qualification. No reservation guarantees that failed hardware will publish even that receipt. **W:84–88,159–162.**
+
+### 5. Narrow expected negatives to their exact frozen stimulus
+
+The observer exempts `stale` and `gap` throughout the entire `stale_gap_read_error` case. **[INFERENCE] That can mask a later, unintended delay of the same type.** Limit the exception to the identified intentional event/phase; subsequent unrelated monitoring failures remain terminal. **S:540–542,575–578.**
+
+The read-error subcase currently catches `load(ROOT)` failing and records the exception name. That establishes a real I/O error, but not that the ordinary admission path rejects missing evidence. Route that deliberate error through the actual rejection boundary and establish that no work was admitted from it. **S:685–694,755–763.**
+
+Early exit/missing readiness must remain pre-work refusals; descendant and overflow cases must retain known identities, actual rejection and complete closure. No case-name-based safety waiver. **Plan:755,790–798.**
+
+### 6. Require an end-to-end witness, not a positive inner seal
+
+A qualifying counted batch needs all ten results, actual acquisition/gap evidence for required coverage, worker closure before the fresh final sample, observer reconciliation, outer-job reconciliation, complete seals and an observed timely parent return.
+
+The existing parent deliberately records `BEFORE_SEAL`; its post-seal timing check is additional evidence. Preserve that distinction. Neither the inner `CPU_FIXTURES_PASS_NOT_ADMISSION` nor a pre-seal positive status independently proves timely completion. **P:173–188; S:736–798,827–832; W:141–145.**
+
+Source/ownership/budget proofs admit the **counted CPU proof attempt**; the attempt supplies actual-context behavioral evidence. Do not require a previously passing batch to launch the first proof, but do not launch merely to discover whether ownership or writer bounds exist. **Plan:772–798.**
+
+## Hard blockers
+
+Before a batch: unresolved authoritative bindings/capacity, an inadequately independent control path, unaccounted cleanup, unresolved exit/identity handling, or sample/evidence reservations that cannot support the frozen behavior.
+
+During a batch: any unexpected missing monitoring, unknown ownership, binding drift, actual cap/resource breach, forced cleanup or incomplete safe closure ends live authority. **The second batch is not a safety retry**, and no extra hang/kill fixture is authorized to test the supervisor. Only controlled ordinary assertion repair with complete safe ownership, closure and evidence can use the ordinary correction branch. **Plan:784,794–798,1199–1213.**
+
+The impossibility of guaranteeing all Windows I/O completion is **not, by itself, the blocker**. Missing application-level bounds or required observed safety evidence is.
+
+Read-only review; no execution or edits.

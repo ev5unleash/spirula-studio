@@ -1,0 +1,66 @@
+import copy
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+
+def load(name):
+    return json.loads((here / name).read_text(encoding='utf-8'))
+
+def store(name, value):
+    path = here / name
+    with path.open('x', encoding='utf-8') as output:
+        json.dump(value, output, indent=2)
+
+reason = ('Ordinary native disk training currently publishes completed steps, allowing '
+          'different sampled epochs to interleave. Reuse ordered scheduled-shell/ready '
+          'delivery for all disk training without changing RNG, selection policy, '
+          'cache mode, fixture cases/counts, objective or precision.')
+build = load('substantive3-build-spec.json')
+build['label'] = 'substantive4-build'
+build['repair'] = {
+    'classification': 'substantive', 'ordinal': 4, 'reason': reason,
+    'invalidated_closure': ['ordinary disk training delivery', 'sampler consumer regression',
+                            'affected linked binaries', 'substantive3-c2-ingestion'],
+    'archive': 'before-substantive4', 'authorization': 'autonomous-goal-authorization.json',
+}
+build['substantive_repairs_used'] = 4
+store('substantive4-build-spec.json', build)
+manifest = copy.deepcopy(load('substantive3-gpu-manifest.json'))
+for row in manifest['sequence']:
+    old_label = row['label']
+    if old_label.startswith('substantive3-'):
+        row['label'] = old_label.replace('substantive3-', 'substantive4-', 1)
+        row.setdefault('repair_of', []).append(old_label)
+        row['arguments'] = [part.replace('/substantive3-c2-ingestion', '/substantive4-c2-ingestion')
+                            for part in row['arguments']]
+manifest['run_policy'] = ('Continuous solution authorization: substantive repair4. Same frozen '
+                          'cases/operators/counts/gates; fresh spent labels/output paths only. '
+                          'Full fixed C1 then C2A; unlaunched original C2B/C3 keep original labels. '
+                          'Retain all failures; no automatic retry/resampling or measurement-policy changes.')
+manifest['substantive_repairs_used'] = 4
+manifest['authorization'] = 'autonomous-goal-authorization.json'
+manifest['parent_manifest_sha256'] = hashlib.sha256((here / 'substantive3-gpu-manifest.json').read_bytes()).hexdigest()
+store('substantive4-gpu-manifest.json', manifest)
+resources = load('substantive3-c2-resources-spec.json')
+resources['label'] = 'substantive4-c1-resources'
+resources['substantive_repairs_used'] = 4
+store('substantive4-c1-resources-spec.json', resources)
+arm = load('substantive3-terminal-arm-spec.json')
+arm['label'] = 'substantive4-native-arm'
+arm['state'] = 'C1-native-default'
+arm['substantive_repairs_used'] = 4
+store('substantive4-native-arm-spec.json', arm)
+event = {
+    'event': 'substantive_repair_start', 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    'ordinal': 4, 'preparation_repairs_used': 4, 'substantive_repairs_used': 4,
+    'authorization': 'compatibility/autonomous-goal-authorization.json',
+    'archive': 'compatibility/before-substantive4', 'reason': reason,
+    'native_default_behavior_delta': 'Disk training delivery follows existing sampled schedule instead of decode completion order.',
+    'historical_failures_retained': True,
+}
+with (here.parent / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as output:
+    output.write(json.dumps(event) + '\n')
+print(json.dumps(event, indent=2))

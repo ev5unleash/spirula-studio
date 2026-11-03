@@ -1,0 +1,383 @@
+"""Explicit CPU-only smoke. Never imports or executes Spirula native binaries."""
+import argparse
+import copy
+import ctypes as C
+from ctypes import wintypes as W
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+
+from owned_job import (OwnedJob, admit_members, capture_helper_binding, _API,
+                       _check, _file_identity, EXT_LIMIT, SIZE, P, HANDLE, DWORD)
+
+FLAGS = 0x08000000 | 0x00000400 | 0x00000004 | 0x00080000
+
+class STARTUPINFO(C.Structure):
+    _fields_ = [('cb', DWORD), ('reserved', W.LPWSTR), ('desktop', W.LPWSTR),
+                ('title', W.LPWSTR), ('x', DWORD), ('y', DWORD), ('xs', DWORD),
+                ('ys', DWORD), ('xc', DWORD), ('yc', DWORD), ('fill', DWORD),
+                ('flags', DWORD), ('show', W.WORD), ('reserved2size', W.WORD),
+                ('reserved2', P), ('stdin', HANDLE), ('stdout', HANDLE), ('stderr', HANDLE)]
+class STARTUPINFOEX(C.Structure):
+    _fields_ = [('startup', STARTUPINFO), ('attributes', P)]
+class PROCESS_INFORMATION(C.Structure):
+    _fields_ = [('process', HANDLE), ('thread', HANDLE), ('pid', DWORD), ('tid', DWORD)]
+
+def save(path, value):
+    with Path(path).open('x', encoding='utf-8') as f:
+        json.dump(value, f, indent=2)
+        f.write('\n')
+
+def worker(role):
+    if role == 'unknown':
+        time.sleep(3)
+        return 0
+    if role == 'sleep-worker':
+        time.sleep(60)
+        return 0
+    if role == 'rogue-worker':
+        pythonw = Path(sys.executable).with_name('pythonw.exe')
+        if not pythonw.is_file():
+            raise RuntimeError('live unknown fixture requires adjacent pythonw.exe')
+        extra = subprocess.Popen([str(pythonw), str(Path(__file__).resolve()), '--role', 'unknown'])
+        try:
+            extra.wait(timeout=6)
+        finally:
+            if extra.poll() is None:
+                extra.kill()
+                extra.wait(timeout=2)
+            extra._handle.Close()
+    token = sys.stdin.readline()
+    if token != 'owned-job-pipe-proof\n':
+        raise RuntimeError('inherited stdin proof mismatch')
+    print('owned-job-stdout-proof', flush=True)
+    print('owned-job-stderr-proof', file=sys.stderr, flush=True)
+    time.sleep(2)
+    return 0
+
+def authority(args):
+    if args.case == 'solo':
+        save(args.record, {'authority_pid': os.getpid(), 'worker_pid': None})
+        time.sleep(2)
+        return 0
+    # Production's exact flags and STARTUPINFOEX/HANDLE_LIST/STD_HANDLES contract.
+    # The suspended worker is assigned to a nested job before resume.
+    import msvcrt
+    api = _API()
+    k = C.WinDLL('kernel32', use_last_error=True)
+    def bind(name, result, *types):
+        fn = getattr(k, name)
+        fn.restype, fn.argtypes = result, types
+        return fn
+    init = bind('InitializeProcThreadAttributeList', W.BOOL, P, DWORD, DWORD, C.POINTER(SIZE))
+    update = bind('UpdateProcThreadAttribute', W.BOOL, P, DWORD, SIZE, P, SIZE, P, P)
+    delete = bind('DeleteProcThreadAttributeList', None, P)
+    create = bind('CreateProcessW', W.BOOL, W.LPCWSTR, W.LPWSTR, P, P, W.BOOL, DWORD, P, W.LPCWSTR, P, P)
+    wait = bind('WaitForSingleObject', DWORD, HANDLE, DWORD)
+    get_exit = bind('GetExitCodeProcess', W.BOOL, HANDLE, C.POINTER(DWORD))
+    fds = []
+    attrs = None
+    initialized = False
+    inner = None
+    pi = PROCESS_INFORMATION()
+    try:
+        stdin_r, stdin_w = os.pipe()
+        fds.extend((stdin_r, stdin_w))
+        stdout_r, stdout_w = os.pipe()
+        fds.extend((stdout_r, stdout_w))
+        stderr_r, stderr_w = os.pipe()
+        fds.extend((stderr_r, stderr_w))
+        inherited = [msvcrt.get_osfhandle(fd) for fd in (stdin_r, stdout_w, stderr_w)]
+        for handle in inherited:
+            os.set_handle_inheritable(handle, True)
+        size = SIZE()
+        init(None, 1, 0, C.byref(size))
+        attrs = C.create_string_buffer(size.value)
+        _check(init(attrs, 1, 0, C.byref(size)), 'InitializeProcThreadAttributeList')
+        initialized = True
+        handle_list = (HANDLE * 3)(*inherited)
+        _check(update(attrs, 0, 0x20002, handle_list, C.sizeof(handle_list), None, None), 'HANDLE_LIST')
+        si = STARTUPINFOEX()
+        si.startup.cb = C.sizeof(si)
+        si.startup.flags = 0x100
+        si.startup.stdin, si.startup.stdout, si.startup.stderr = inherited
+        si.attributes = C.cast(attrs, P)
+        role = 'rogue-worker' if args.case == 'unknown' else ('sleep-worker' if args.case == 'cleanup' else 'worker')
+        command = subprocess.list2cmdline([sys.executable, str(Path(__file__).resolve()), '--role', role])
+        # A real Unicode environment block, as production's CREATE_UNICODE_ENVIRONMENT requires.
+        environment = C.create_unicode_buffer('\0'.join(key + '=' + value for key, value in sorted(os.environ.items(), key=lambda item: item[0].upper())) + '\0\0')
+        _check(create(sys.executable, C.create_unicode_buffer(command), None, None, True, FLAGS,
+                      environment, None, C.byref(si), C.byref(pi)), 'CreateProcessW(worker)')
+        inner = api.create_job(None, None)
+        _check(inner, 'nested CreateJobObjectW')
+        limits = EXT_LIMIT()
+        limits.basic.flags = 0x2000
+        _check(api.set_job(inner, 9, C.byref(limits), C.sizeof(limits)), 'nested kill-on-close')
+        _check(api.assign(inner, pi.process), 'nested worker assignment')
+        save(args.record, {'authority_pid': os.getpid(), 'worker_pid': int(pi.pid),
+                           'worker_command': command, 'worker_executable': _file_identity(sys.executable),
+                           'worker_flags': FLAGS, 'inherit_handles': True, 'handle_list': inherited,
+                           'startup_flags': 0x100, 'nested_job': True,
+                           'environment_sha256': hashlib.sha256(C.string_at(C.addressof(environment), C.sizeof(environment))).hexdigest(),
+                           'source_identity': _file_identity(__file__)})
+        status = api.resume(pi.process)
+        if status < 0:
+            raise RuntimeError('worker NtResumeProcess: ' + hex(status & 0xffffffff))
+        for fd in (stdin_r, stdout_w, stderr_w):
+            os.close(fd)
+            fds.remove(fd)
+        os.write(stdin_w, b'owned-job-pipe-proof\n')
+        os.close(stdin_w)
+        fds.remove(stdin_w)
+        if wait(pi.process, 12000) != 0:
+            raise TimeoutError('CPU worker deadline')
+        code = DWORD()
+        _check(get_exit(pi.process, C.byref(code)), 'worker exit code')
+        # Output is deliberately smaller than pipe capacity; worker exit makes these reads finite.
+        out = os.read(stdout_r, 4096).decode('utf-8')
+        err = os.read(stderr_r, 4096).decode('utf-8')
+        save(str(args.record) + '.pipes.json', {'stdout': out, 'stderr': err, 'worker_exit_code': int(code.value)})
+        if code.value or 'owned-job-stdout-proof' not in out or 'owned-job-stderr-proof' not in err:
+            raise RuntimeError('worker exit/pipe proof failed')
+        time.sleep(0.3)
+        return 0
+    finally:
+        if inner:
+            api.close(inner)
+        for handle in (pi.thread, pi.process):
+            if handle:
+                api.close(handle)
+        if initialized:
+            delete(attrs)
+        for fd in fds:
+            os.close(fd)
+
+def run_case(case, folder, binding):
+    record = folder / (case + '.launch.json')
+    command = [sys.executable, str(Path(__file__).resolve()), '--role', 'authority', '--case', case, '--record', str(record)]
+    job = OwnedJob()
+    proc = None
+    result = {'case': case, 'command': subprocess.list2cmdline(command), 'authority_flags': 4,
+              'python_identity': _file_identity(sys.executable), 'smoke_source': _file_identity(__file__),
+              'observer_source': _file_identity(Path(__file__).with_name('owned_job.py'))}
+    try:
+        proc = subprocess.Popen(command, creationflags=4, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        result['authority_pid'] = proc.pid
+        job.attach_resume(proc)
+        if case == 'cleanup':
+            deadline = time.monotonic() + 5
+            while not record.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not record.exists():
+                raise TimeoutError('cleanup authority readiness')
+        else:
+            proc.wait(timeout=18)
+        finish_started = time.monotonic()
+        result['evidence'] = job.finish()
+        result['finish_seconds'] = time.monotonic() - finish_started
+        out, err = proc.communicate(timeout=3)
+        result.update(authority_exit_code=proc.returncode, stdout=out.decode('utf-8', 'replace'), stderr=err.decode('utf-8', 'replace'))
+        result['authority_reaped'] = proc.poll() is not None
+        launch = json.loads(record.read_text(encoding='utf-8'))
+        result['launch'] = launch
+        workers = [launch['worker_pid']] if launch.get('worker_pid') else []
+        result['admission'] = admit_members(result['evidence'], authority_pid=proc.pid,
+                                           native_executable=sys.executable, worker_pids=workers,
+                                           worker_max=1 if workers else 0,
+                                           helper_max=1 if workers else 0, helper_binding=binding)
+    except BaseException:
+        result['exception'] = traceback.format_exc()
+        result.setdefault('evidence', job.finish())
+    finally:
+        if proc:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+            for stream in (proc.stdout, proc.stderr, proc.stdin):
+                if stream:
+                    stream.close()
+            proc._handle.Close()
+        save(folder / (case + '.result.json'), result)
+    return result
+
+def authority_identity_failure(folder, binding):
+    """A real suspended interpreter must never reach its sentinel write."""
+    sentinel = folder / 'identity-failure-authority-ran.sentinel'
+    source = 'from pathlib import Path; Path(' + repr(str(sentinel)) + ').write_text("AUTHORITY RAN", encoding="utf-8")'
+    command = [sys.executable, '-c', source]
+    resume_calls = []
+    class MissingAuthorityCommand(OwnedJob):
+        def _capture(self, pid):
+            super()._capture(pid)
+            if self.proc is not None and pid == self.proc.pid:
+                self.processes[pid]['command_line'] = None
+                self._error('injected authority command capture', 'explicit CPU failure fixture')
+    job = MissingAuthorityCommand()
+    original_resume = job.api.resume
+    def resume(handle):
+        resume_calls.append(True)
+        return original_resume(handle)
+    job.api.resume = resume
+    proc = None
+    result = {'command': subprocess.list2cmdline(command), 'authority_flags': 4,
+              'sentinel_path': str(sentinel), 'injected_field': 'command_line',
+              'sentinel_source': source, 'sentinel_source_sha256': hashlib.sha256(source.encode('utf-8')).hexdigest(),
+              'python_identity': _file_identity(sys.executable), 'passed': False}
+    try:
+        proc = subprocess.Popen(command, creationflags=4, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        refused = False
+        try:
+            job.attach_resume(proc)
+        except RuntimeError as exc:
+            result['refusal'] = str(exc)
+            refused = True
+        evidence = job.finish()
+        stdout, stderr = proc.communicate(timeout=3)
+        result.update(evidence=evidence, stdout=stdout.decode('utf-8', 'replace'),
+                      stderr=stderr.decode('utf-8', 'replace'), authority_exit_code=proc.returncode,
+                      authority_reaped=proc.poll() is not None, sentinel_exists=sentinel.exists(),
+                      resume_hook_calls=len(resume_calls))
+        result['admission'] = admit_members(evidence, authority_pid=proc.pid,
+                                           native_executable=sys.executable, worker_pids=[],
+                                           worker_max=0, helper_max=0, helper_binding=binding)
+        waits = evidence.get('retained_member_waits', [])
+        if (not refused or resume_calls or sentinel.exists() or not result['authority_reaped']
+                or not evidence['required_owned_cleanup'] or evidence['active_processes'] != 0
+                or result['admission']['accepted'] or not waits
+                or {item['pid'] for item in waits} != {proc.pid}
+                or any(item['wait_result'] != 0 or type(item['exit_code']) is not int for item in waits)):
+            raise AssertionError('incomplete authority identity must refuse resume and clean suspended authority without executing sentinel')
+        result['passed'] = True
+    except BaseException:
+        result['exception'] = traceback.format_exc()
+        result.setdefault('evidence', job.finish())
+    finally:
+        if proc:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+            for stream in (proc.stdout, proc.stderr, proc.stdin):
+                if stream:
+                    stream.close()
+            proc._handle.Close()
+        save(folder / 'authority-identity-failure.result.json', result)
+    return result
+
+def negatives(base, binding):
+    evidence = base['evidence']
+    authority_pid = base['authority_pid']
+    worker_pid = base['launch']['worker_pid']
+    helper = next(p for p in evidence['processes'] if p['pid'] != authority_pid and p['pid'] != worker_pid)
+    def admit(e, **overrides):
+        kwargs = dict(authority_pid=authority_pid, native_executable=sys.executable,
+                      worker_pids=[worker_pid], worker_max=1, helper_max=1, helper_binding=binding)
+        kwargs.update(overrides)
+        return admit_members(e, **kwargs)
+    fixtures = {}
+    def fixture(name, mutate=None, **overrides):
+        e = copy.deepcopy(evidence)
+        if mutate:
+            mutate(e)
+        result = admit(e, **overrides)
+        fixtures[name] = {'accepted': result['accepted'], 'errors': result['errors'], 'unknown_processes': result['unknown_processes'], 'other_native_children': result['other_native_children']}
+        if result['accepted']:
+            raise AssertionError('negative fixture admitted: ' + name)
+    def hp(e):
+        return next(p for p in e['processes'] if p['pid'] == helper['pid'])
+    fixture('missing_identity', lambda e: hp(e).update(command_line=None))
+    fixture('missing_notification', lambda e: e['notifications'].__setitem__(slice(None), [n for n in e['notifications'] if not (n['message_code'] == 6 and n['pid'] == helper['pid'])]))
+    fixture('unreconciled', lambda e: e.update(reconciled=False))
+    fixture('foreign_path', lambda e: hp(e).update(image='<HOST_PATH>', image_identity={**hp(e)['image_identity'], 'path': '<HOST_PATH>'}))
+    fixture('foreign_hash', lambda e: hp(e)['image_identity'].update(sha256='0' * 64))
+    fixture('foreign_parent', lambda e: hp(e).update(parent_pid=authority_pid))
+    fixture('foreign_command', lambda e: hp(e).update(command_line='conhost.exe 0xffffffff -ForceV1 --extra'))
+    fixture('insufficient_helper_budget', helper_max=0)
+    fixture('invalid_worker_budget', worker_max=2)
+    fixture('invalid_helper_budget', helper_max=2)
+    unsigned = copy.deepcopy(binding)
+    unsigned['signature']['status'] = 'NotSigned'
+    fixture('unsigned_binding', helper_binding=unsigned)
+    def add(e, template):
+        p = copy.deepcopy(template)
+        pid = max(x['pid'] for x in e['processes']) + 100000
+        p['pid'] = pid
+        e['processes'].append(p)
+        e['total_processes'] += 1
+        for code in (6, 7):
+            e['notifications'].append({'message_code': code, 'completion_key': 1, 'pid': pid})
+        return pid
+    worker = next(p for p in evidence['processes'] if p['pid'] == worker_pid)
+    fixture('native_extra', lambda e: add(e, worker))
+    fixture('second_helper', lambda e: add(e, helper))
+    second = copy.deepcopy(evidence)
+    pid = add(second, worker)
+    result = admit(second, worker_pids=[worker_pid, pid])
+    fixtures['second_worker'] = result
+    if result['accepted']:
+        raise AssertionError('second worker admitted')
+    return fixtures
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--role', choices=('authority', 'worker', 'rogue-worker', 'unknown', 'sleep-worker'))
+    parser.add_argument('--case', choices=('solo', 'production', 'unknown', 'cleanup'))
+    parser.add_argument('--record', type=Path)
+    args = parser.parse_args()
+    if os.name != 'nt':
+        raise RuntimeError('Windows CPU smoke only')
+    if args.role == 'authority':
+        return authority(args)
+    if args.role:
+        return worker(args.role)
+    if args.output_dir is None:
+        parser.error('--output-dir must name a fresh, nonexistent directory')
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    report = {'cpu_only': True, 'native_launches': 0, 'gpu_launches': 0,
+              'command': subprocess.list2cmdline([sys.executable, *sys.argv]),
+              'source_identity': _file_identity(__file__),
+              'observer_identity': _file_identity(Path(__file__).with_name('owned_job.py')),
+              'production_worker_flags': FLAGS, 'cases': {}, 'passed': False}
+    try:
+        binding = capture_helper_binding()
+        report['helper_binding'] = binding
+        report['authority_identity_failure'] = authority_identity_failure(args.output_dir, binding)
+        if not report['authority_identity_failure']['passed']:
+            raise AssertionError('live suspended authority identity failure fixture failed')
+        for case in ('solo', 'production', 'unknown', 'cleanup'):
+            report['cases'][case] = run_case(case, args.output_dir, binding)
+        solo, production, unknown, cleanup = (report['cases'][case] for case in ('solo', 'production', 'unknown', 'cleanup'))
+        for case in (solo, production, unknown, cleanup):
+            if 'exception' in case:
+                raise AssertionError(case['case'] + ': ' + case['exception'])
+        if not solo['admission']['accepted'] or solo['admission']['worker_children'] or solo['admission']['os_helper_children'] or solo['authority_exit_code']:
+            raise AssertionError('solo must reconcile and admit authority alone')
+        if not production['admission']['accepted'] or production['admission']['worker_children'] != 1 or production['admission']['os_helper_children'] != 1 or production['authority_exit_code']:
+            raise AssertionError('production flags must reconcile exactly authority + worker + real conhost')
+        if unknown['admission']['accepted'] or unknown['admission']['unknown_processes'] < 1 or not unknown['evidence']['reconciled']:
+            raise AssertionError('live extra pythonw descendant must reconcile but reject as unknown')
+        cleanup_evidence = cleanup['evidence']
+        waits = cleanup_evidence.get('retained_member_waits', [])
+        waited_pids = {item['pid'] for item in waits}
+        captured_pids = {item['pid'] for item in cleanup_evidence['processes']}
+        if (not cleanup_evidence['required_owned_cleanup'] or cleanup_evidence['active_processes'] != 0
+                or cleanup['admission']['accepted'] or not cleanup.get('authority_reaped')
+                or cleanup['finish_seconds'] > 15 or waited_pids != captured_pids
+                or not waits or any(item['wait_result'] != 0 or type(item['exit_code']) is not int for item in waits)):
+            raise AssertionError('bounded owned-only cleanup must signal all captured handles, reap authority, and reject admission')
+        report['negative_fixtures'] = negatives(production, binding)
+        report['passed'] = True
+    except BaseException:
+        report['exception'] = traceback.format_exc()
+    finally:
+        save(args.output_dir / 'smoke.json', report)
+    print(json.dumps({'passed': report['passed'], 'receipt': str(args.output_dir / 'smoke.json')}))
+    return 0 if report['passed'] else 1
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -1,0 +1,1 @@
+{"cpu_only":true,"training_invocations":0,"command":["<HOST_PATH>","-c","import runpy; runpy.run_path('run_original_mode_fault_capture27.py',run_name='__mp_main__'); print('D7_IMPORT_ONLY_OK')"],"exit_code":0,"stdout":"D7_IMPORT_ONLY_OK\n","stderr":""}

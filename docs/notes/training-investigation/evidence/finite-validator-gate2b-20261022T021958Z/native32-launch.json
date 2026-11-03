@@ -1,0 +1,1 @@
+{"command":["<HOST_PATH>","image-strip-source-run","--resume","<HOST_PATH>","--device","uuid:6fd345f7412111720f865c1655e51660","--output","<HOST_PATH>","--updates","32","--input-index","847","--completion-blocks"],"cwd":"<HOST_PATH>","utc":"2026-10-22T02:29:15.709556+00:00","overrides":{"VK_SDK_PATH":"<HOST_PATH>","SS_PPISP_REDUCTION":"staged"},"timeout_s":300}

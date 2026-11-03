@@ -1,0 +1,42 @@
+import datetime
+import json
+import os
+from pathlib import Path
+import sys
+
+BASE = Path(__file__).resolve().parent
+HISTORY = Path('<HOST_PATH>')
+sys.path.insert(0, str(HISTORY / 'compatibility'))
+from watchdog_capture26 import WatchdogCapture
+
+
+class ObservedWatchdog(WatchdogCapture):
+    def stop(self):
+        if self._process is not None:
+            self._report['owned_worker_pid'] = self._process.pid
+        return super().stop()
+
+
+def main():
+    target = BASE / 'h0-watchdog-admission.json'
+    if target.exists():
+        raise SystemExit('Watchdog admission label consumed')
+    watcher = ObservedWatchdog(BASE, 'h0-watchdog-admission')
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        watcher.start()
+        ready = watcher._report.get('status') == 'watching' and bool(watcher._report.get('startup', {}).get('ready'))
+    finally:
+        report = watcher.stop()
+    result = {'utc': started, 'wrapper_pid': os.getpid(), 'state': 'H0', 'action': 'h100_watchdog_admission', 'ready': ready, 'watchdog': report, 'native_invocations': 0, 'full_updates': 0, 'checkpoints': 0, 'native_cpu_config_proofs': 0, 'no_gpu_commands': True, 'policy_or_permissions_changed': False, 'preparation_repairs_used': 23, 'substantive_repairs_used': 18, 'budgets_reset': False}
+    with target.open('x', encoding='utf-8') as stream:
+        json.dump(result, stream, indent=2)
+    for ledger in [BASE / 'attempt-ledger.jsonl', HISTORY / 'attempt-ledger.jsonl']:
+        with ledger.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(result) + '\n')
+    print(json.dumps(result, indent=2))
+    raise SystemExit(0 if ready else 2)
+
+
+if __name__ == '__main__':
+    main()

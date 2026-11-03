@@ -1,0 +1,44 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+
+BASE = Path(__file__).resolve().parent
+WORK = Path('<HOST_PATH>')
+EXE = WORK / 'build_vulkan/g1_native_proof.exe'
+
+
+def main():
+    output = BASE / 'h0-cli-refusals.json'
+    sentinel = BASE / 'cli-refusal-must-not-exist'
+    if output.exists() or sentinel.exists():
+        raise SystemExit('Refusal label/output consumed')
+    base = ['image-strip-source-run', '--resume', 'MISSING_SOURCE', '--device', 'uuid:00000000000000000000000000000000', '--output', str(sentinel), '--updates', '32', '--input-index', '847']
+    world = ['--replicated-world-worker-device', 'uuid:00000000000000000000000000000001']
+    cases = [
+        ('native_cut', base + ['--cut', '1280'], '--cut is only valid'),
+        ('row_cut', base + ['--worker-device', world[1], '--cut', '1280'], '--cut is only valid'),
+        ('world_unaligned', base + world + ['--cut', '1281'], '64-aligned'),
+        ('world_duplicate', base + world + ['--cut', '1280', '--cut', '1472'], 'duplicate or missing option value'),
+        ('world_missing', base + world + ['--cut'], 'duplicate or missing option value'),
+        ('map_unaligned', ['replicated-world-native-map-source', '--resume', 'MISSING_SOURCE', '--device', base[4], '--output', str(sentinel), '--input-index', '847', '--cut', '1281'], '64-aligned'),
+        ('route_extent', ['replicated-world-source-route', '--resume', 'MISSING_SOURCE', '--device', base[4], '--worker-device', world[1], '--output', str(sentinel), '--input-index', '847', '--cut', '2880', '--native-mean-map', 'MISSING_MAP'], 'must be interior'),
+    ]
+    environment = {k: v for k, v in os.environ.items() if not k.upper().startswith(('SS_', 'SSPLAT_'))}
+    results = []
+    for name, args, message in cases:
+        p = subprocess.Popen([str(EXE)] + args, cwd=WORK, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = p.communicate(timeout=30)
+        passed = p.returncode != 0 and message in out + err and not sentinel.exists()
+        results.append({'case': name, 'pid': p.pid, 'command': [str(EXE)] + args, 'exit_code': p.returncode, 'stdout': out, 'stderr': err, 'expected_refusal': message, 'output_directory_absent': not sentinel.exists(), 'passed': passed})
+        if not passed:
+            break
+    value = {'all_passed': len(results) == len(cases) and all(r['passed'] for r in results), 'cpu_cli_invocations': len(results), 'gpu_training_invocations': 0, 'results': results}
+    with output.open('x', encoding='utf-8') as stream:
+        json.dump(value, stream, indent=2)
+    print(json.dumps({'all_passed': value['all_passed'], 'cpu_cli_invocations': len(results), 'cases': [{'case': r['case'], 'passed': r['passed'], 'exit_code': r['exit_code']} for r in results]}, indent=2))
+    raise SystemExit(0 if value['all_passed'] else 1)
+
+
+if __name__ == '__main__':
+    main()

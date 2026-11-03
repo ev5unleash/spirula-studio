@@ -1,0 +1,36 @@
+import copy
+import json
+from pathlib import Path
+import sys
+
+from run_native import HERE, identity
+
+cycle = int(sys.argv[1])
+if cycle not in (1, 2):
+    raise SystemExit('Only the two declared substantive repair cycles exist')
+base_path = HERE / 'initial-gpu-manifest.json'
+base = json.loads(base_path.read_text())
+manifest = copy.deepcopy(base)
+manifest['substantive_repairs_used'] = cycle
+manifest['base_manifest_sha256'] = identity(base_path)['sha256']
+manifest['sequence'] = []
+for row in base['sequence']:
+    if row.get('gpu') is False:
+        continue
+    initial_label = row['label']
+    consumed_labels = [initial_label] + [f'substantive{i}-' + initial_label.removeprefix('initial-')
+                                         for i in range(1, cycle)]
+    consumed = [name for name in consumed_labels if (HERE / (name + '.started.json')).exists()]
+    if consumed:
+        row['label'] = f'substantive{cycle}-' + initial_label.removeprefix('initial-')
+        if '--output' in row['arguments']:
+            position = row['arguments'].index('--output') + 1
+            row['arguments'][position] = str(Path(row['arguments'][position]).with_name(row['label']))
+        row['repair_of'] = consumed
+    manifest['sequence'].append(row)
+manifest['run_policy'] = 'Same frozen operators/subcases/gates. Once-per-cycle affected receipt reruns only; unconsumed names retain initial allowance. CPU finite receipt retained by unchanged classifier/test dependencies.'
+destination = HERE / f'substantive{cycle}-gpu-manifest.json'
+if destination.exists():
+    raise SystemExit('Repair manifest already frozen')
+destination.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+print(json.dumps({'manifest': str(destination), 'labels': [row['label'] for row in manifest['sequence']]}, indent=2))

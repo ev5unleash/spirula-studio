@@ -1,0 +1,122 @@
+import datetime, hashlib, json, re, shutil, subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+REPO = Path('<HOST_PATH>')
+SOURCE = Path('<HOST_PATH>')
+DATA = Path('<HOST_PATH>')
+REFERENCE = Path('<HOST_PATH>')
+
+def digest(path):
+    value = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b''):
+            value.update(chunk)
+    return value.hexdigest()
+
+def load(name):
+    return json.loads((ROOT/name).read_text(encoding='utf-8'))
+
+def rows(name):
+    return [json.loads(line) for line in (ROOT/name).read_text(encoding='utf-8').splitlines()]
+
+def fact(command):
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+
+assert not (ROOT/'closure.json').exists()
+reference = json.loads(REFERENCE.read_text())
+protected = {
+    'state': digest(SOURCE/'state.tar') == reference['source_state_sha256'],
+    'config': digest(SOURCE/'config.json') == reference['source_config_file_sha256'],
+    'jpeg': digest(DATA/'images/original-1/cam1/01548.jpg') == reference['fixed_input_jpeg_sha256'],
+}
+protected.update({name:digest(DATA/'sparse/0'/name)==sha for name,sha in reference['model_sha256'].items()})
+assert all(protected.values()), protected
+
+receipts = {name:load(name+'-receipt.json') for name in ['build','build-attempt2','build-attempt3','fixture-A','fixture-B','source-proof','source-proof-attempt2','failure-proof']}
+for name in ['build-attempt2','build-attempt3','fixture-A','fixture-B','source-proof-attempt2','failure-proof']:
+    assert receipts[name]['exit_code'] == 0, name
+    assert not receipts[name]['after']['trainer_processes'], name
+    assert all(receipts[name]['protected_inputs_after'].values()), name
+assert receipts['build']['exit_code'] == 1
+assert receipts['source-proof']['exit_code'] == 1
+
+validation = {}
+for name in ['fixture-A','fixture-B','source-proof','source-proof-attempt2','failure-proof']:
+    lines = (ROOT/(name+'.log')).read_text(encoding='utf-8',errors='replace').splitlines()
+    diagnostics = [line for line in lines if re.search(r'Validation (Error|Warning)|VUID-|UNASSIGNED-|SS_VK_VALIDATION=1 ignored', line, re.I)]
+    assert not diagnostics, {'log':name,'diagnostics':diagnostics}
+    validation[name] = {'requested':True,'diagnostics':diagnostics}
+
+source_rows = rows('source-proof-attempt2/rgb-grid-source-proof.jsonl')
+scope = next(row for row in source_rows if row['type']=='rgb_grid_scope')
+batch = next(row for row in source_rows if row['type']=='rgb_grid_batch')
+finite = next(row for row in source_rows if row['type']=='rgb_grid_finite_state')
+result = next(row for row in source_rows if row['type']=='rgb_grid_result')
+assert scope['source_state_sha256'] == reference['source_state_sha256']
+assert scope['config_sha256'] == 'ce38fc8c449bbae7f7412989b0290cbf976bf5fbb6d232d66f7d2c4f78499d61'
+assert scope['source_step']==10000 and scope['horizon']==30000 and scope['input_index']==847
+assert [batch['width'],batch['height']]==[2880,2880] and batch['input_indices']==[847]
+assert result['accepted'] and result['native_updates']==1 and result['native_completed_step']==10001
+assert result['both_full_rgb_last_ids_exact_native'] and result['final_capacity']==1000000
+assert finite['unexpected_nonfinite']==0 and not finite['decoded_packed_values_checked']
+comparisons = [row for row in source_rows if row['type']=='image_strip_comparison']
+assert all(row['accepted'] for row in comparisons)
+comparison_groups = {name:{'records':sum(row['comparison']==name for row in comparisons),'accepted':True,'observation_only':name=='appearance_before_vs_after_single_update'} for name in sorted({row['comparison'] for row in comparisons})}
+
+fault_rows = rows('failure-proof/rgb-grid-source-failure-proof.jsonl')
+fault = next(row for row in fault_rows if row['type']=='rgb_grid_fault_result')
+for key in ['accepted','update_refused','canonical_state_unchanged','session_checkpoint_refused','engine_checkpoint_refused','engine_checkpoint_refused_after_teardown','protected_source_unchanged','session_poisoned']:
+    assert fault[key], key
+assert fault['failure_kind']=='worker_loss' and fault['fault_injections']==1 and fault['joins']==0
+assert not fault['recovery_certified']
+
+manifest = load('active-candidate.json')
+candidate = Path(manifest['candidate_directory'])
+assert all(digest(candidate/name)==sha for name,sha in manifest['binary_sha256'].items())
+for relative in ['src/app','src/engine','src/backend/vulkan','src/backend/api','src/core','src/kernels/bilagrid','cmake']:
+    for snapshot in (candidate/relative).rglob('*'):
+        if snapshot.is_file() and snapshot.suffix in ['.h','.cpp','.cuh','.slang','.cmake','.txt']:
+            assert digest(snapshot)==digest(REPO/snapshot.relative_to(candidate)), str(snapshot)
+proof_relative = Path('src/backend/tests/engine/g1_native_proof.cpp')
+assert digest(candidate/proof_relative)==digest(REPO/proof_relative)
+docs = {relative:digest(REPO/relative) for relative in ['docs/testing.md','docs/notes/multi-gpu-training-execution-plan.md','src/backend/vulkan/README.md']}
+
+process_command = ['powershell.exe','-NoProfile','-Command',"Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(spirula|g1_native_proof)(<UNC_PATH>)?$' } | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"]
+raw = fact(process_command)
+processes = json.loads(raw) if raw else []
+assert not processes, processes
+free = {drive:shutil.disk_usage(drive+':/').free for drive in ['C','Y']}
+assert free['C']-8*1024**3 >= 10*1024**3, free
+assessment = {
+    'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    'status':'bounded_correctness_gate_complete',
+    'candidate_directory':str(candidate),'candidate_binary_sha256':manifest['binary_sha256'],
+    'protected_inputs_unchanged':protected,'source_scope':scope,'source_batch':batch,
+    'comparison_groups':comparison_groups,'finite_state':finite,'source_result':result,'worker_loss_result':fault,
+    'validation':validation,'documentation_sha256':docs,
+    'deviations':['firstbuildstoppedcommentbudgetpreflight','firstsourceattemptfailedbeforeupdatewrongworkerexecutable','launcher-onlyrepairrequiredsecondsuccessfuldevbuild'],
+    'fixtures':'bothpassedbeforelauncher-onlyrepair; numerical/readout/fixture sourceunchanged, see launcher-repair-source-comparison.json',
+    'no_performance_or_quality_claim':True,'no_profile_or_timingcampaign':True,
+    'unqualified':['measuredcopy_computeoverlap','ordinaryasynchronoussampler','fullnativeupdateparity','endpointquality','broadlifecycleandrecovery','speedup'],
+    'native_default_unchanged':True,'CUDA_used':False,'commits_pushes_PRs_performed':False,
+}
+(ROOT/'assessment.json').write_text(json.dumps(assessment,indent=2),encoding='utf-8')
+cleanup = []
+for name in ['preflight.py','run_gate.py','build.cmd','close.py']:
+    script = ROOT/name
+    archived = ROOT/(name+'.executed.txt')
+    assert script.exists() and not archived.exists(), name
+    original_hash = digest(script)
+    archived.write_bytes(script.read_bytes())
+    assert digest(archived)==original_hash
+    script.unlink()
+    cleanup.append({'removed_runnable':name,'archive':archived.name,'sha256':original_hash})
+closure = {
+    'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'assessment':'assessment.json',
+    'free_bytes':free,'gpus':fact(['nvidia-smi','--query-gpu=uuid,name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu','--format=csv,noheader']),
+    'trainer_processes':processes,'owned_script_cleanup':cleanup,
+    'worktree_retained':'containsunintegratedapprovedsourceandpreexistingchanges; noresourcesdeleted',
+}
+(ROOT/'closure.json').write_text(json.dumps(closure,indent=2),encoding='utf-8')
+print(json.dumps({'status':assessment['status'],'source_step':result['native_completed_step'],'fault_accepted':fault['accepted'],'validation_diagnostics':0,'protected_input_checks':protected,'remaining_trainers':processes,'free_C_GiB':round(free['C']/1024**3,2),'scripts_archived_and_removed':len(cleanup)},indent=2))

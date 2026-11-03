@@ -1,0 +1,1 @@
+{"schema_version":2,"job_id":"job-33d72ef07652a6f3","attempt_id":"att-61f9d8adf80303e5","phase":"sfm","device":"gpu-retarget-new","device_name":"New GPU","work_dir":"<HOST_PATH>","workspace":"<HOST_PATH>","result_path":"<HOST_PATH>","args":["auto","--definitely-invalid","--masks","<HOST_PATH>"],"expected_outputs":[],"payload":"{}","dataset_record":""}

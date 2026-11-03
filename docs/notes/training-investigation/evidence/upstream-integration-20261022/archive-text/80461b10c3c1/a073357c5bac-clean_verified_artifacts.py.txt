@@ -1,0 +1,85 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import zipfile
+
+ROOT = Path('<HOST_PATH>')
+EVIDENCE = Path('<HOST_PATH>')
+SCRIPT_NAMES = ['amend_merge_fixes.py', 'verify_integration.py', 'gui_smoke.py',
+                'static_gates.py', 'final_identity.py', 'finalize_merge.py',
+                'restore_investigation.py', 'worker_smoke.py', 'run_build.py',
+                'merge_with_policy.py', 'preserve_and_merge.py', 'clean_verified_artifacts.py']
+OWNED = [EVIDENCE / 'verify-cpu/scratch', EVIDENCE / 'verify-cpu/direct-artifacts',
+         EVIDENCE / 'verify-gpu/scratch']
+ARTIFACTS = ROOT / 'build_vulkan/Testing/Artifacts'
+for name in ['checkpoint_resolution_test-f241204324d042a44ddb',
+             'scheduler_test-4f559e921bfe8c1f4f56',
+             'command_argv_test-5bcb483dfe67a37aeb7d']:
+    OWNED.append(ARTIFACTS / name)
+
+
+def main():
+    script_archive = EVIDENCE / 'verification-scripts.zip'
+    fixture_archive = EVIDENCE / 'failed-fixture-artifacts.zip'
+    if script_archive.exists() or fixture_archive.exists():
+        raise RuntimeError('Cleanup archive already exists; preserve before proceeding')
+    digests = {}
+    with zipfile.ZipFile(script_archive, 'x', zipfile.ZIP_DEFLATED) as archive:
+        for name in SCRIPT_NAMES:
+            data = (EVIDENCE / name).read_bytes()
+            archive.writestr(name, data)
+            digests[name] = hashlib.sha256(data).hexdigest()
+    with zipfile.ZipFile(script_archive) as archive:
+        if set(archive.namelist()) != set(SCRIPT_NAMES) or archive.testzip() is not None:
+            raise RuntimeError('Script archive did not verify')
+        for name, digest in digests.items():
+            if hashlib.sha256(archive.read(name)).hexdigest() != digest:
+                raise RuntimeError('Script archive bytes differ: ' + name)
+    existing = [path for path in OWNED if path.exists()]
+    links = []
+    files = 0
+    with zipfile.ZipFile(fixture_archive, 'x', zipfile.ZIP_DEFLATED) as archive:
+        for base in existing:
+            prefix = ('verification/' + base.relative_to(EVIDENCE).as_posix()
+                      if base.is_relative_to(EVIDENCE) else 'registered/' + base.name)
+            for current, directories, names in os.walk(base, followlinks=False):
+                current = Path(current)
+                for name in list(directories):
+                    path = current / name
+                    if path.is_symlink() or path.is_junction():
+                        directories.remove(name)
+                        links.append({'path': prefix + '/' + path.relative_to(base).as_posix(),
+                                      'target': str(path.resolve()), 'contents_not_followed': True})
+                for name in names:
+                    path = current / name
+                    relative = prefix + '/' + path.relative_to(base).as_posix()
+                    if path.is_symlink():
+                        links.append({'path': relative, 'target': os.readlink(path), 'contents_not_followed': True})
+                    else:
+                        if not path.resolve().is_relative_to(base.resolve()):
+                            raise RuntimeError('File escapes owned fixture root: ' + str(path))
+                        archive.write(path, relative)
+                        files += 1
+        archive.writestr('link-metadata.json', json.dumps(links, indent=2))
+    with zipfile.ZipFile(fixture_archive) as archive:
+        if archive.testzip() is not None:
+            raise RuntimeError('Fixture archive integrity failed')
+    removed = []
+    for path in existing:
+        if path.is_symlink() or path.is_junction():
+            raise RuntimeError('Owned cleanup root became a link: ' + str(path))
+        shutil.rmtree(path)
+        removed.append(str(path))
+    report = {'script_archive': str(script_archive), 'script_sha256': digests,
+              'fixture_archive': str(fixture_archive), 'archived_fixture_files': files,
+              'links_not_followed': links, 'removed_owned_scratch': removed,
+              'script_files_pending_tool_removal': SCRIPT_NAMES,
+              'free_bytes_after': shutil.disk_usage(ROOT).free}
+    (EVIDENCE / 'cleanup-proof.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == '__main__':
+    main()

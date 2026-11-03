@@ -1,0 +1,42 @@
+"""Terminal accounting only: no repair, fixture, audit, root creation or process launch."""
+import ctypes,hashlib,json,os,pathlib,time,datetime
+L=pathlib.Path(__file__).parent;start=time.monotonic()
+K=ctypes.WinDLL('kernel32',use_last_error=True);K.OpenProcess.restype=ctypes.c_void_p
+close=json.loads((L/'a0r1-fixture.observer-close.json').read_text());pid=close['pid']
+h=K.OpenProcess(0x1000,False,pid);err=ctypes.get_last_error()
+proc={'recorded_observer_pid':pid,'retained_handle_lost_at_arm_exception':True,'historical_exit_code':'UNKNOWN','identity_reconciliation':'INCOMPLETE; observer error row did not retain successful process identities','query_utc':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+if h:
+ try:
+  code=ctypes.c_ulong()
+  if not K.GetExitCodeProcess(ctypes.c_void_p(h),ctypes.byref(code)):raise ctypes.WinError(ctypes.get_last_error())
+  proc.update(current_pid_present=True,current_exit_code=code.value,action='NO_TERMINATION: no retained creation identity; cannot safely establish current PID is owned historical observer')
+ finally:K.CloseHandle(ctypes.c_void_p(h))
+else:proc.update(current_pid_present=False,open_process_error=err,current_reconciliation='No PID exists now' if err==87 else 'UNKNOWN access/query failure',action='NONE')
+paths=sorted([p for p in L.iterdir() if p.is_file() and (p.name.startswith(('a0','autonomy-')) or p.name=='PRIVATE-HANDOFF.txt')],key=str)
+paths.append(pathlib.Path('<HOST_PATH>'))
+rows=[]
+for p in paths:
+ s=p.stat();rows.append({'path':str(p),'bytes':s.st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'device':s.st_dev,'file_id':s.st_ino})
+original_pins={'a0-audit-20261030.py':'985c169e7d4699453cded43a118635dbab570fbae488eddd5d9d67de340f0d18','a0-closure-20261030.json':'246f795b779b65c1f641870e5d21d0251d5f092bd2121733e1497f1cf3a63a3d','a0-audit-receipt-20261030.json':'ffb816fbeb735f3395c67b7c52849fce0d2c8ff8a48a698c7748910797cd1211','autonomy-contract-20261030.json':'df46fdef89dcb8d686840db972a6b2738f28120c7f923d88b0160a2a6835b96a'}
+pins={name:hashlib.sha256((L/name).read_bytes()).hexdigest()==expected for name,expected in original_pins.items()}
+fixture=[p for p in L.iterdir() if p.is_file() and p.name.startswith('a0r1-fixture')]
+root_rows=[];root_files=0;root_dirs=0;root_bytes=0
+for name in ('autonomy-m1-output-20261030-a0','autonomy-m1-output-20261030-a0r1'):
+ p=L/name;entry={'path':str(p),'exists_now':p.exists()}
+ if p.exists():
+  s=p.lstat();entry.update(file_id=s.st_ino,device=s.st_dev,attributes=s.st_file_attributes)
+  for d,ds,fs in os.walk(p,followlinks=False):
+   root_dirs+=1
+   for f in fs:root_files+=1;root_bytes+=(pathlib.Path(d)/f).lstat().st_size
+ root_rows.append(entry)
+r={'schema':'a0r1-terminal-accounting/v1','status':'STOPPED_FIXTURE_FAILED','observer_reconciliation':proc,'repair_cycles_consumed':1,'fixture_batches_consumed':1,'fixture_cases_completed':0,'fixture_internal_wall_s':0.0908655,'additional_audits_consumed':0,'historical_audits_consumed':1,'new_packet_roots_created':0,'builds':0,'registered_config_gates':0,'native_invocations':0,'device_queries':0,'training_updates':0,'checkpoints':0,'evaluations':0,'final_audit_freeze_reached':False,'frozen_terminal_source_and_evidence':rows,'original_pins_unchanged':pins,'fixture_aggregate_retained_bytes':sum(p.stat().st_size for p in fixture),'fixture_aggregate_retained_files':len(fixture),'fixture_limit_bytes':1048576,'packet_roots':root_rows,'control_scope':'All top-level a0*/autonomy-* files plus private handoff and canonical plan; historical M0/control campaigns are not new A0 packet artifacts. Includes all terminal artifacts, including this receipt.','control_bytes_before_this_receipt':sum(x['bytes'] for x in rows)+root_bytes,'control_files_including_this_receipt':len(rows)+root_files+1,'control_directories_including_packet_roots_and_ledger':root_dirs+1,'control_cap_bytes':67108864,'file_cap':256,'directory_cap':64,'charges_upper_bound_s':{'historical':369.05,'parent':60,'preparation':30,'fixture':60,'terminal_closure':30.95,'total_consumed_upper_bound':550,'audit_unexecuted_not_consumed':650},'command_wall_measurement':'fixture internal clock is measured, outer command duration not independently retained; conservative timeout reservations are nonrefundable charges, not measured elapsed wall. No untracked external command was run.','continuation':'TERMINATED; no retry or downstream execution'}
+p=L/'a0r1-terminal-accounting-20261030.json'
+r['terminal_recorder_internal_wall_before_publication_s']=time.monotonic()-start
+r['receipt_bytes']=0;r['control_bytes_including_this_receipt']=0
+for _ in range(10):
+ b=(json.dumps(r,indent=2)+'\n').encode();n=len(b)
+ if r['receipt_bytes']==n and r['control_bytes_including_this_receipt']==r['control_bytes_before_this_receipt']+n:break
+ r['receipt_bytes']=n;r['control_bytes_including_this_receipt']=r['control_bytes_before_this_receipt']+n
+b=(json.dumps(r,indent=2)+'\n').encode()
+with p.open('xb') as f:f.write(b)
+print(json.dumps({'status':r['status'],'observer_reconciliation':proc,'original_pins_unchanged':pins,'fixture_retained_bytes':r['fixture_aggregate_retained_bytes'],'control_bytes':r['control_bytes_including_this_receipt'],'control_files':r['control_files_including_this_receipt'],'control_directories':r['control_directories_including_packet_roots_and_ledger'],'receipt_bytes':len(b),'receipt_sha256':hashlib.sha256(b).hexdigest(),'charged_upper_bound_s':550}))

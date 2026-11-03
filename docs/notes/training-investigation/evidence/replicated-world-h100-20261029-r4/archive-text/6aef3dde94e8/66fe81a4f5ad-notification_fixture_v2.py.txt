@@ -1,0 +1,187 @@
+"""Offline investigation preparation; explicit execution is CPU-only.
+Three one-shot recorded observations, not admission fixes or campaign authority.
+Reuses the archived production-flags CPU authority unchanged. No GPU/native code.
+"""
+import argparse
+import ctypes as C
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+import types
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+BASE = ROOT / 'v2'
+R4 = ROOT.with_name('replicated-world-h100-20261029-r4')
+ARCHIVE = ROOT.with_name('replicated-world-helper-budget-20261029') / 'validated-helper-budget-source.zip'
+sys.path.insert(0, str(R4))
+from owned_job import OwnedJob, admit_members, EXT_LIMIT, _check, _file_identity
+
+CASES = ('sys-exit-0', 'sys-exit-1', 'os-exit-1')
+# CPU Python authority inherits its controller console; CREATE_NO_WINDOW would
+# create an authority-side conhost unlike the native GUI authority. Worker flags,
+# worker nested job, helper budget and all observer/admission gates are unchanged.
+AUTHORITY_FLAGS = 0x00000004
+AUTHORITY_DIFFERENCE = 'CPU Python authority inherits console: CREATE_SUSPENDED only; worker retains exact production flags and nested job'
+
+def save(path, value):
+    with Path(path).open('x', encoding='utf-8') as stream:
+        json.dump(value, stream, indent=2)
+        stream.write('\n')
+
+def archive_authority():
+    # Unchanged fixture implementation owns STARTUPINFOEX HANDLE_LIST, Unicode
+    # environment, exact production worker flags, nested kill-on-close job, and
+    # 12-second worker wait. __file__ intentionally routes its worker to this file.
+    with zipfile.ZipFile(ARCHIVE) as archive:
+        source = archive.read('smoke_helper_budget.py')
+    module = types.ModuleType('retained_notification_cpu_authority')
+    module.__file__ = str(Path(__file__).resolve())
+    exec(compile(source, str(ARCHIVE) + ':smoke_helper_budget.py', 'exec'), module.__dict__)
+    return module, {'bytes':len(source),'sha256':hashlib.sha256(source).hexdigest()}
+
+def worker():
+    case = os.environ['SPIRULA_NOTIFICATION_FIXTURE_CASE']
+    if case not in CASES:
+        raise RuntimeError('Unapproved CPU worker case')
+    if sys.stdin.readline() != 'owned-job-pipe-proof\n':
+        raise RuntimeError('Inherited pipe proof mismatch')
+    print('owned-job-stdout-proof', flush=True)
+    print('owned-job-stderr-proof', file=sys.stderr, flush=True)
+    time.sleep(.5)
+    if case == 'os-exit-1':
+        os._exit(1)
+    sys.exit(0 if case == 'sys-exit-0' else 1)
+
+def authority(record):
+    module, _ = archive_authority()
+    # Archived authority records the worker exit and pipe proof before raising on
+    # exit 1. That expected exception is retained verbatim, never suppressed.
+    args = argparse.Namespace(case='production', record=str(record))
+    return module.authority(args)
+
+def run_case(case, binding, archived_identity):
+    launch = BASE / (case + '.launch.json')
+    destination = BASE / (case + '.result.json')
+    if destination.exists() or launch.exists():
+        raise RuntimeError('CPU case already consumed; no retry: ' + case)
+    command = [sys.executable, str(Path(__file__).resolve()), '--role', 'authority', '--record', str(launch)]
+    env = dict(os.environ, SPIRULA_NOTIFICATION_FIXTURE_CASE=case)
+    result = {'case':case,'command':command,'authority_flags':AUTHORITY_FLAGS,
+              'cpu_fixture_authority_difference':AUTHORITY_DIFFERENCE,
+              'worker_flags':0x08000000|0x00000400|0x00000004|0x00080000,
+              'owned_active_process_limit':3,'worker_deadline_seconds':12,
+              'authority_deadline_seconds':18,'python_identity':_file_identity(sys.executable),
+              'observer_identity':_file_identity(R4/'owned_job.py'),
+              'script_identity':_file_identity(__file__),
+              'fixture_archive_identity':_file_identity(ARCHIVE),
+              'archived_fixture_entry_identity':archived_identity,
+              'observation_only':True,'missing_EXIT_gate_waived':False}
+    job = OwnedJob()
+    proc = None
+    started = time.monotonic()
+    try:
+        limits = EXT_LIMIT()
+        limits.basic.flags = 0x2000 | 0x8  # kill-on-close + active process limit
+        limits.basic.active_limit = 3
+        _check(job.api.set_job(job.job,9,C.byref(limits),C.sizeof(limits)), 'fixture active process bound')
+        proc = subprocess.Popen(command, env=env, creationflags=AUTHORITY_FLAGS,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        result['authority_pid'] = proc.pid
+        job.attach_resume(proc)  # Assign suspended authority, capture identity, then resume.
+        try:
+            proc.wait(timeout=18)
+        except subprocess.TimeoutExpired:
+            result['authority_timeout'] = True
+            raise
+    except BaseException:
+        result['exception'] = traceback.format_exc()
+    finally:
+        finish_started=time.monotonic()
+        try:
+            result['owned_job'] = job.finish()
+        except BaseException:
+            result['finish_exception'] = traceback.format_exc()
+        result['finish_seconds'] = time.monotonic()-finish_started
+        if proc is not None:
+            if proc.poll() is None:
+                result['controller_forced_authority_cleanup'] = True
+                proc.kill()
+            try:
+                out,err=proc.communicate(timeout=3)
+                result.update(authority_exit_code=proc.returncode,
+                              stdout=out.decode('utf-8','replace'),stderr=err.decode('utf-8','replace'))
+            except BaseException:
+                result['stream_exception']=traceback.format_exc()
+            for stream in (proc.stdout,proc.stderr,proc.stdin):
+                if stream:
+                    stream.close()
+            proc._handle.Close()
+        if launch.exists():
+            result['launch']=json.loads(launch.read_text(encoding='utf-8'))
+        pipes=Path(str(launch)+'.pipes.json')
+        if pipes.exists():
+            result['worker_pipes_and_exit']=json.loads(pipes.read_text(encoding='utf-8'))
+        if 'owned_job' in result and 'launch' in result:
+            evidence=result['owned_job']
+            result['admission']=admit_members(evidence,authority_pid=result['authority_pid'],
+                native_executable=sys.executable,worker_pids=[result['launch']['worker_pid']],
+                worker_max=1,helper_max=1,helper_binding=binding)
+            result['total_process_bound_respected']=evidence.get('total_processes',4)<=3
+            worker_pid=result['launch']['worker_pid']
+            result['worker_completion_notifications']=[n for n in evidence['notifications'] if n.get('pid')==worker_pid]
+            result['expected_worker_exit_code']=0 if case=='sys-exit-0' else 1
+            result['worker_exit_matches_case']=result.get('worker_pipes_and_exit',{}).get('worker_exit_code')==result['expected_worker_exit_code']
+        result['elapsed_seconds']=time.monotonic()-started
+        save(destination,result)
+    return result
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--role',choices=('authority','worker'))
+    parser.add_argument('--record',type=Path)
+    args=parser.parse_args()
+    if args.role=='worker':
+        worker()
+        return 0
+    if args.role=='authority':
+        if args.record is None:
+            raise RuntimeError('Authority record required')
+        return authority(args.record)
+    BASE.mkdir(exist_ok=True)
+    if (BASE/'notification-observations.json').exists() or any((BASE/(case+'.result.json')).exists() or
+            (BASE/(case+'.launch.json')).exists() for case in CASES):
+        raise RuntimeError('Investigation already consumed or partial; no replay')
+    _, archived_identity=archive_authority()
+    manifest=json.loads((R4/'manifest.frozen.json').read_text(encoding='utf-8-sig'))
+    binding=manifest['os_helper_binding']
+    results=[]
+    for case in CASES:
+        result=run_case(case,binding,archived_identity)
+        results.append(result)
+        if result.get('exception') or result.get('finish_exception') or result.get('stream_exception') or result.get('controller_forced_authority_cleanup') or not result.get('total_process_bound_respected',False):
+            break
+    summary={'schema':'cpu_notification_observation_v2','observation_only':True,
+             'cpu_fixture_authority_difference':AUTHORITY_DIFFERENCE,
+             'cases_requested':list(CASES),'cases_observed':[r['case'] for r in results],
+             'new_native_launches':0,'new_gpu_queries':0,'new_references':0,
+             'missing_EXIT_gate_waived':False,'no_admission_or_cleanup_semantics_changed':True,
+             'observations':[{'case':r['case'],'admission':r.get('admission'),
+                'authority_exit_code':r.get('authority_exit_code'),
+                'worker_exit':r.get('worker_pipes_and_exit'),
+                'worker_completion_notifications':r.get('worker_completion_notifications'),
+                'finish_seconds':r['finish_seconds'],'elapsed_seconds':r['elapsed_seconds'],
+                'exception':r.get('exception'),'finish_exception':r.get('finish_exception')} for r in results]}
+    save(BASE/'notification-observations.json',summary)
+    print(json.dumps(summary,indent=2))
+    return 0 if len(results)==3 and all(r.get('worker_exit_matches_case') and
+        r.get('total_process_bound_respected') and not r.get('exception') and
+        not r.get('finish_exception') for r in results) else 1
+
+if __name__=='__main__':
+    sys.exit(main())

@@ -1,0 +1,352 @@
+"""Read-only CPU inspection of native full-resume checkpoints. Requires NumPy.
+No device access, extraction, quantized decode/re-encode, or F32 shadow files.
+"""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+import tarfile
+import numpy as np
+
+# Exact config keys: never wildcard away objective/precision/appearance changes.
+RELOCATION_RUNTIME = {
+    'data', 'resume', 'output_dir_prefix', 'output_dir_name',
+    'viewer_port', 'disable_viewer', 'keep_viewer_alive', 'max_steps',
+    'steps_per_save', 'save_only_latest_checkpoint', 'save_full_checkpoint',
+    'save_eval_images',
+}
+WIDTHS = {'means': 3, 'quats': 4, 'scales': 3, 'opacities': 1, 'features_dc': 3}
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for b in iter(lambda: f.read(4 * 1024 * 1024), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def hashes(root):
+    return {p.name: digest(p) for p in sorted(root.iterdir()) if p.is_file()}
+
+
+def clean(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: clean(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clean(v) for v in value]
+    return value
+
+
+def flatten(value, prefix=''):
+    if isinstance(value, dict):
+        result = {}
+        for k, v in value.items():
+            result.update(flatten(v, prefix + '.' + k if prefix else k))
+        return result
+    return {prefix: clean(value)}
+
+
+def compare_config(a, b):
+    aa = flatten({k: v for k, v in a.items() if k not in RELOCATION_RUNTIME})
+    bb = flatten({k: v for k, v in b.items() if k not in RELOCATION_RUNTIME})
+    return [{'key': k, 'actual_present': k in aa, 'reference_present': k in bb,
+             'actual': aa.get(k), 'reference': bb.get(k)}
+            for k in sorted(aa.keys() | bb.keys()) if k not in aa or k not in bb or aa[k] != bb[k]]
+
+
+def metadata(root):
+    with tarfile.open(root / 'state.tar', 'r|') as t:
+        for m in t:
+            if m.name == 'state.json' and m.isfile():
+                if m.size > 4 * 1024 * 1024:
+                    raise ValueError('state.json exceeds bounded manifest limit')
+                return json.load(t.extractfile(m))
+    raise ValueError('missing state.json')
+
+
+def inspect(root, expected_step, horizon, reference=None):
+    report = {'checkpoint': str(root), 'errors': [], 'warnings': [], 'arrays': {},
+              'limits': ['CPU schema/semantic inspection is not a native restore or GPU training proof.',
+                         'Opaque quantized codes are byte-inspected, not decoded or quality-validated.',
+                         'NaN map digests are fingerprints, not exact map comparisons; map changes need matched native control.',
+                         'Decoded quantized finiteness is unverified: actual native host codecs are not invoked.',
+                         'Metadata omits dataset image identities; appearance image count is cross-checked from saved parameter extents.']}
+    errors = report['errors']
+    def require(ok, message):
+        if not ok:
+            errors.append(message)
+    before = hashes(root)
+    report['sha256_before'] = before
+    config = json.loads((root / 'config.json').read_text(encoding='utf-8'))
+    s = metadata(root)
+    report['metadata'] = s
+    report['config'] = clean(config)
+    require(s.get('format_version') == 2, 'unsupported native format_version')
+    require(s.get('full_resume') == 1, 'not a full-resume checkpoint')
+    require(s.get('step') == expected_step, 'step mismatch')
+    require(config.get('num_iterations') == horizon, 'training horizon mismatch')
+    require(isinstance(s.get('step'), int) and 0 <= s['step'] <= horizon, 'invalid native step')
+    n, cap, k = (s[x] for x in ('cur_num_splats', 'max_num_splats', 'num_sh'))
+    require(all(isinstance(x, int) for x in (n, cap, k)) and 0 <= n <= cap and cap > 0 and k >= 0,
+            'invalid active/capacity/K')
+    require(config.get('cap_max') == cap, 'config capacity disagrees with native capacity')
+    require(s.get('quant_codec') == 'joint_u_log_sqrt_g2_v1' and s.get('quant_block_size') == 256
+            and s.get('quant_eps') == 1e-15, 'unsupported codec contract')
+    b1 = {key: value for key, value in s.items() if 'b1' in key.lower() or 'owner' in key.lower() or 'contract' in key.lower()}
+    external_contracts = [p.name for p in root.iterdir() if 'b1' in p.name.lower() or 'contract' in p.name.lower()]
+    report['ordinary_contract'] = {'explicit_metadata': b1, 'contract_files': external_contracts,
+                                   'status': 'explicit_contract_present' if b1 or external_contracts else 'absent_in_native_metadata; ownership otherwise unknown'}
+    require(not b1 and not external_contracts, 'ordinary output carries explicit owner/B1/contract fields or files')
+    manifest = {}
+    for row in s.get('arrays', []):
+        require(row['name'] not in manifest, 'duplicate manifest slot: ' + row['name'])
+        manifest[row['name']] = row
+    expected = {}
+    bound_specs = {}
+    def slot(name, count, dtype='<f4'):
+        expected[name] = (count, np.dtype(dtype))
+    def quant(name, packed_bytes, blocks, lanes, used_blocks=None):
+        slot(name + '.q', packed_bytes, '|u1')
+        slot(name + '.qb', blocks * lanes)
+        bound_specs[name + '.qb'] = {'blocks': blocks, 'lanes': lanes,
+                                     'used_blocks': blocks if used_blocks is None else used_blocks}
+    fused = bool(s.get('use_fused_proj_bwd_optim'))
+    blocks = (cap + 255) // 256
+    used = (n + 255) // 256
+    shbits, valbits, nonbits = (s[x] for x in ('sh_optim_bits', 'sh_value_bits', 'non_sh_optim_bits'))
+    require(s.get('primitive') == '3dgs', 'unsupported primitive layout (missing allocation prerequisite)')
+    require(fused and (shbits, valbits, nonbits) == (8, 16, 16),
+            'unsupported optimizer layout: this inspector requires native FPBO SHmom8/SH16/nonSHmom16')
+    require(config.get('quantization_level') == 1, 'config precision is not native q1')
+    for key in ('packed', 'use_fused_proj_bwd_optim', 'use_per_splat_bias_correction'):
+        require(bool(config.get(key)) == bool(s.get(key)), 'config/native layout disagreement: ' + key)
+    for key, config_key in (('ppisp', 'use_ppisp'), ('bilagrid_rgb', 'use_bilateral_grid')):
+        require(bool(s.get(key, {}).get('enabled')) == bool(config.get(config_key)),
+                'config/native appearance disagreement: ' + key)
+    for component, width in WIDTHS.items():
+        slot('world.' + component, cap * width)
+        quant('eng.' + component + '_qfpbo', cap * width * 4, blocks, 4, used)
+    # FPBO RGB coefficient dimension is even-aligned; 256 splats per block.
+    # Values use 16 bits; joint SH moments use two 8-bit codes.
+    shbytes = blocks * 256 * ((3 * k + 1) // 2 * 2) * 2
+    quant('eng.sh_quant_fpbo', shbytes, blocks, 4, used)
+    quant('eng.world.sh_vq16_fpbo', shbytes, blocks, 2, used)
+    slot('eng.radii', cap)
+    slot('eng.accum_buffer', cap * 2)
+    if s.get('use_per_splat_bias_correction'):
+        slot('eng.bias_correction_steps', cap, '<i4')
+    if 'eng.visit_counters' in manifest:
+        slot('eng.visit_counters', cap, '<i4')
+    # PPISP extent supplies image count, not camera.num (which is batch size).
+    images = None
+    pp = s.get('ppisp', {})
+    if pp.get('enabled'):
+        row = manifest.get('eng.ppisp.params')
+        require(row is not None, 'missing active PPISP parameters')
+        if row and pp.get('num_params', 0) > 0:
+            denom = 4 * pp['num_params']
+            require(row['bytes'] % denom == 0, 'PPISP parameter extent not whole images')
+            images = row['bytes'] // denom
+            require(images > 0, 'empty PPISP image extent')
+            count = images * pp['num_params']
+            slot('eng.ppisp.params', count)
+            if pp.get('use_adagrad'):
+                slot('eng.ppisp.accum', count)
+            else:
+                slot('eng.ppisp.g1', count)
+                slot('eng.ppisp.g2', count)
+    report['appearance_image_count'] = images
+    for channel in ('rgb', 'depth', 'normal'):
+        bg = s.get('bilagrid_' + channel, {})
+        if not bg.get('enabled'):
+            continue
+        require(images is not None, 'bilagrid image-count prerequisite unavailable without PPISP')
+        if images is None:
+            continue
+        require(channel == 'rgb', 'unverified geometry bilagrid channel allocation')
+        count = images * bg['L'] * bg['H'] * bg['W'] * bg.get('C', 1)
+        base = 'eng.bg.' + channel
+        if bg.get('value_bits') in (8, 16):
+            quant(base + '.grids_q', count * bg['value_bits'] // 8, (count + 255) // 256, 2)
+        elif bg.get('value_bits') == 32:
+            slot(base + '.grids', count)
+        else:
+            require(False, 'unknown bilagrid value precision')
+        if bg.get('use_adagrad') and bg.get('optim_bits') == 8:
+            quant(base + '.bg_ag', count, (count + 255) // 256, 2)
+        elif bg.get('use_adagrad') and bg.get('optim_bits') == 32:
+            slot(base + '.accum', count)
+        else:
+            require(False, 'unverified bilagrid optimizer layout')
+    require(not s.get('background_sh', {}).get('enabled'), 'background SH allocation prerequisite unsupported')
+    for name in sorted(expected.keys() - manifest.keys()):
+        require(False, 'missing required native resume slot: ' + name)
+    for name in sorted(manifest.keys() - expected.keys()):
+        require(False, 'unrecognized/unvalidated saved slot: ' + name)
+    seen = set()
+    bounds = {}
+    with tarfile.open(root / 'state.tar', 'r|') as t:
+        members = set()
+        for m in t:
+            require(m.name not in members, 'duplicate tar member: ' + m.name)
+            members.add(m.name)
+            require(m.isfile(), 'non-file tar member: ' + m.name)
+            if m.name == 'state.json':
+                continue
+            if not m.name.endswith('.npy'):
+                require(False, 'unexpected tar member: ' + m.name)
+                continue
+            name = m.name[:-4]
+            seen.add(name)
+            f = t.extractfile(m)
+            version = np.lib.format.read_magic(f)
+            if version == (1, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_1_0(f)
+            elif version == (2, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_2_0(f)
+            else:
+                raise ValueError('unsupported NPY header version: ' + str(version))
+            require(not dtype.hasobject and dtype.fields is None and dtype.kind in 'fiu', 'unsupported NPY dtype: ' + name)
+            count = math.prod(shape)
+            bytecount = count * dtype.itemsize
+            require(len(shape) == 1 and not fortran, 'native saved slot must be flat C array: ' + name)
+            require(m.size - f.tell() == bytecount, 'NPY payload extent mismatch: ' + name)
+            row = manifest.get(name)
+            require(row is not None, 'array missing from native manifest: ' + name)
+            if row:
+                require(row['bytes'] == bytecount and np.dtype(row['descr']) == dtype,
+                        'manifest dtype/byte mismatch: ' + name)
+            if name in expected:
+                ec, ed = expected[name]
+                require(count == ec and dtype == ed, 'native allocation extent/dtype mismatch: ' + name)
+            width = WIDTHS.get(name[6:]) if name.startswith('world.') else None
+            category = ('opaque_quantized_codes' if name.endswith('.q') else 'codec_bounds' if name.endswith('.qb')
+                        else 'world_parameter' if width else 'clock_or_visits' if name in ('eng.bias_correction_steps', 'eng.visit_counters')
+                        else 'diagnostic_auxiliary' if name in ('eng.radii', 'eng.accum_buffer') else 'appearance_or_optimizer')
+            ar = {'shape': list(shape), 'dtype': dtype.str, 'bytes': bytecount, 'category': category}
+            report['arrays'][name] = ar
+            h = hashlib.sha256()
+            nanhash = hashlib.sha256()
+            totals = {'nan': 0, 'positive_inf': 0, 'negative_inf': 0}
+            active_totals = dict(totals)
+            component_nan = [0] * width if width else None
+            all_nan_rows = partial_nan_rows = 0
+            minval = maxval = None
+            offset = 0
+            values = []
+            chunk_elements = 262144
+            if width:
+                chunk_elements = chunk_elements // width * width
+            while offset < count:
+                take = min(chunk_elements, count - offset)
+                raw = f.read(take * dtype.itemsize)
+                if len(raw) != take * dtype.itemsize:
+                    raise ValueError('truncated NPY payload: ' + name)
+                h.update(raw)
+                a = np.frombuffer(raw, dtype=dtype)
+                if name in bound_specs:
+                    values.append(a.copy())
+                if dtype.kind == 'f':
+                    for key, fn in (('nan', np.isnan), ('positive_inf', np.isposinf), ('negative_inf', np.isneginf)):
+                        totals[key] += int(fn(a).sum())
+                    if width:
+                        active = a[:max(0, min(take, n * width - offset))]
+                        for key, fn in (('nan', np.isnan), ('positive_inf', np.isposinf), ('negative_inf', np.isneginf)):
+                            active_totals[key] += int(fn(active).sum())
+                        rows = active.reshape(-1, width)
+                        mask = np.isnan(rows)
+                        nanhash.update(mask.astype(np.uint8).tobytes())
+                        component_nan = [x + int(y) for x, y in zip(component_nan, mask.sum(axis=0))]
+                        all_nan_rows += int(mask.all(axis=1).sum())
+                        partial_nan_rows += int((mask.any(axis=1) & ~mask.all(axis=1)).sum())
+                if category == 'clock_or_visits':
+                    active = a[:max(0, min(take, n - offset))]
+                    if active.size:
+                        lo, hi = int(active.min()), int(active.max())
+                        minval = lo if minval is None else min(minval, lo)
+                        maxval = hi if maxval is None else max(maxval, hi)
+                        require(lo >= 0, 'negative active clock/visit: ' + name)
+                        if name == 'eng.bias_correction_steps':
+                            require(hi <= s['step'], 'per-splat clock exceeds global step')
+                offset += take
+            ar['payload_sha256'] = h.hexdigest()
+            if dtype.kind == 'f':
+                ar['whole_allocation_nonfinite'] = totals
+            if width:
+                ar['inactive_capacity_tail_nonfinite'] = {key: totals[key] - active_totals[key] for key in totals}
+                ar.update(active_nonfinite=active_totals, component_nan_counts=component_nan,
+                          active_nan_map_sha256=nanhash.hexdigest(), all_components_nan_rows=all_nan_rows,
+                          partial_nan_rows=partial_nan_rows, tail_elements=(cap - n) * width)
+                require(active_totals['positive_inf'] + active_totals['negative_inf'] == 0, 'Inf in active world parameter: ' + name)
+                if name == 'world.means':
+                    require(partial_nan_rows == 0, 'partial-NaN active means')
+                else:
+                    require(active_totals['nan'] == 0, 'unexpected NaN in active world parameter: ' + name)
+            if name == 'eng.ppisp.params':
+                require(sum(totals.values()) == 0, 'unexpected nonfinite active PPISP parameter')
+            if category == 'clock_or_visits':
+                ar.update(active_min=minval, active_max=maxval)
+            if values:
+                bounds[name] = np.concatenate(values)
+    require(seen == manifest.keys(), 'tar arrays do not exactly match manifest slots')
+    for name, spec in bound_specs.items():
+        if name not in bounds:
+            continue
+        a = bounds[name]
+        # Bound layout is validated below; allocation tails are separately reported.
+        lanes = spec['lanes']
+        if a.size != spec['blocks'] * lanes:
+            continue
+        rows = a.reshape(-1, lanes)
+        used_rows = rows[:spec['used_blocks']]
+        require(bool(np.isfinite(used_rows).all()), 'nonfinite used codec bounds: ' + name)
+        report['arrays'][name]['codec'] = spec
+        report['arrays'][name]['unused_bound_blocks'] = spec['blocks'] - spec['used_blocks']
+    report['clocks_and_visits'] = {name: ar for name, ar in report['arrays'].items() if ar['category'] == 'clock_or_visits'}
+    if 'eng.visit_counters' not in manifest:
+        report['warnings'].append('visit counters absent from native saved slots; visit history is unknown, not assumed zero')
+    if reference:
+        ref_config = json.loads((reference / 'config.json').read_text(encoding='utf-8'))
+        ref_s = metadata(reference)
+        diffs = compare_config(config, ref_config)
+        precision_keys = ('primitive', 'num_sh', 'packed', 'sh_optim_bits', 'sh_value_bits', 'non_sh_optim_bits',
+                          'use_fused_proj_bwd_optim', 'use_per_splat_bias_correction', 'quant_codec', 'quant_block_size', 'quant_eps',
+                          'bilagrid_rgb', 'bilagrid_depth', 'bilagrid_normal', 'background_sh', 'ppisp')
+        native_diffs = [{'key': key, 'actual': s.get(key), 'reference': ref_s.get(key)}
+                        for key in precision_keys if s.get(key) != ref_s.get(key)]
+        report['reference_comparison'] = {'config_differences': diffs, 'native_precision_differences': native_diffs,
+                                           'excluded_config_keys': sorted(RELOCATION_RUNTIME),
+                                           'nan_map_comparison': 'not performed; no unchanged-map requirement'}
+        require(not diffs, 'non-approved source config/objective differences')
+        require(not native_diffs, 'source native precision/layout differences')
+    after = hashes(root)
+    report['sha256_after'] = after
+    report['source_files_unchanged'] = before == after
+    require(before == after, 'checkpoint files changed during read-only inspection')
+    report['ok'] = not errors
+    return report
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('checkpoint', type=Path)
+    p.add_argument('--expected-step', type=int, required=True)
+    p.add_argument('--expected-horizon', type=int, default=30000)
+    p.add_argument('--reference', type=Path)
+    args = p.parse_args()
+    try:
+        report = inspect(args.checkpoint, args.expected_step, args.expected_horizon, args.reference)
+    except Exception as e:
+        report = {'ok': False, 'errors': [type(e).__name__ + ': ' + str(e)],
+                  'missing_prerequisite_or_corruption': True}
+    print(json.dumps(clean(report), indent=2, allow_nan=False))
+    return 0 if report['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,69 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from run_native import HERE, WORK, identity
+
+if len(sys.argv) != 5:
+    raise SystemExit('Usage: execute_manifest.py MANIFEST_JSON START_LABEL END_LABEL BUILD_LABEL')
+manifest_path = HERE / sys.argv[1]
+manifest = json.loads(manifest_path.read_text())
+start, end, build_label = sys.argv[2:]
+bound_path = HERE / (build_label + '.bound.json')
+bound = json.loads(bound_path.read_text())
+labels = [row['label'] for row in manifest['sequence']]
+if start not in labels or end not in labels or labels.index(start) > labels.index(end):
+    raise SystemExit('Invalid fixed manifest range')
+for row in manifest['sequence'][labels.index(start):labels.index(end) + 1]:
+    label = row['label']
+    for name, expected in bound['native_source_files'].items():
+        actual = identity(WORK / name) if (WORK / name).is_file() else None
+        if actual != expected:
+            raise SystemExit('Bound native source changed: ' + name)
+    for name, expected in bound['binaries'].items():
+        if identity(WORK / 'build_vulkan' / name) != expected:
+            raise SystemExit('Bound native binary changed: ' + name)
+    command = [str(WORK / 'build_vulkan' / row['executable']), *row['arguments']]
+    environment = dict(manifest['common_environment'])
+    if 'device' in row:
+        environment['SS_VK_DEVICE'] = manifest[row['device'] + '_device']
+    if row.get('gpu') is False:
+        environment = {}
+    output = None
+    if '--output' in row['arguments']:
+        output = Path(row['arguments'][row['arguments'].index('--output') + 1])
+        if output.exists():
+            raise SystemExit('Output already exists; cannot overwrite prior evidence: ' + str(output))
+    spec = {
+        'label': label, 'state': row['stage'], 'command': command,
+        'environment': environment, 'timeout_seconds': 1200,
+        'log_cap_bytes': row.get('log_cap_bytes', 8 * 1024 * 1024),
+        'preparation_repairs_used': manifest.get('preparation_repairs_used', 3), 'substantive_repairs_used': manifest.get('substantive_repairs_used', 0),
+        'protect_source': row.get('protect_source', row['stage'] == 'C3'),
+        'disk_admission': [
+            {'path': '<HOST_PATH>', 'planned_growth_bytes': 8589934592, 'reserve_bytes': 10737418240},
+            {'path': '<HOST_PATH>', 'planned_growth_bytes': 154618822656, 'reserve_bytes': 10737418240},
+        ],
+        'manifest_sha256': identity(manifest_path)['sha256'],
+        'bound_build': str(bound_path),
+        'bound_build_sha256': identity(bound_path)['sha256'],
+    }
+    spec_path = HERE / (label + '-spec.json')
+    if spec_path.exists():
+        raise SystemExit('Invocation spec already exists; no implicit retry: ' + label)
+    spec_path.write_text(json.dumps(spec, indent=2), encoding='utf-8')
+    print('Starting ' + label, flush=True)
+    result = subprocess.run([sys.executable, str(HERE / 'run_native.py'), str(spec_path)])
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    receipt = json.loads((HERE / (label + '.json')).read_text())
+    if receipt['exit_code'] or receipt['timed_out'] or receipt['log_cap_exceeded']:
+        raise SystemExit('Invalid child success receipt: ' + label)
+    if output is not None:
+        size = sum(path.stat().st_size for path in output.rglob('*') if path.is_file())
+        if 'output_cap_bytes' in row and size > row['output_cap_bytes']:
+            raise SystemExit('Output extent exceeded the frozen bound: ' + label)
+        if any(output.rglob('state.tar')):
+            raise SystemExit('Compatibility unexpectedly published a checkpoint: ' + label)
+    print('Passed ' + label, flush=True)

@@ -1,0 +1,161 @@
+CONTROLLED SUBTREE CPU SOURCE — REVIEW WORKSHEET (NOT AN ADMISSION RECEIPT)
+
+Status and authority
+--------------------
+This is the implementation requested by Main under implementation-packet.md and activation.json in this directory. It is NOT a completed causal-correction acceptance, CPU test pass, A0 admission, historical repair, independently protected observer, or evidenced Windows job root. Main alone owns the canonical master, activation, qualification reservations and acceptance receipts. No source-admission or gate PASS receipts were created by this implementation.
+
+Implementation activity performed: read source; copy immutable predecessors into this fresh directory; edit these copies; add c0_regressions.py; compute file hashes and reservation arithmetic. No source import/execution, compile, test, build, fixture, job/process creation, containment operation, hardware/GPU/native invocation, or global configuration change was performed by BoundaryDesign. All behavioral checks below remain for Main. The source interval is bounded by the assigned 3600 seconds, not a reset of a closed activation.
+
+Second bounded source correction — executed failure retained
+-----------------------------------------------------------
+Main reported actual no-spawn verification of the FIRST handoff: all three syntax/hash checks passed; capture_current_owner returned complete=true for actual Eval7216/parentOMP13452 without acquired faults or retained handles; scoped safety review found no patch-introduced blocker. Main's actual prove_failure_envelopes invocation FAILED with OverflowError at role_closure_2 (old line2334), capacity4096-64. That executed failure is ground truth; BoundaryDesign did not rerun it. Main records the first handoff plus failed proof as completed correction attempt1. This targeted repair is the remaining bounded correction, not a reset or an uncounted draft.
+
+Causal source evidence: compact_job1990-2039 emits each successful processes[].identity via bind(path), exactly {path,sha256}. The old success witness instead inserted _worst_reference, which includes state plus a complete failed-reference payload that this successful compact producer cannot emit. It also used only the batch-supervisor identity path rather than the longest actual role path. The failure therefore identified a success-witness/producer shape mismatch; it did not establish that the actual successful compact record needs a larger reservation.
+
+Repair: the local compact_witness(count) now uses the exact successful bound-reference shape, selects the maximum JSON-encoded identity-artifact path across role_graph(), and constructs each cardinality directly. Static correspondence: total_processes=count, active=0; exactly count process rows with DWORD-width pid/member=true; at most3*count notifications with one-digit allowed code/key1/DWORD pid; at most4*count+2 snapshots with DWORD total/active/terminated/repeat and count DWORD pids; exactly count retained waits with wait0 and DWORD exit. Boolean/empty-error fields match compact_job's returned keys. The one-member closure now has an explicit covering witness as well as the retained two-member witness, and the outer parent witness uses count=MAX_MEMBERS. No capacity, process role, schedule, storage reservation, production compaction rule, or failure-reference builder was widened or suppressed.
+
+Only supervisor witness code and this worksheet changed. Parent/regression sources and immutable dependencies remain unchanged. The corrected helper has NOT been imported/executed/tested here, so no passing serialization proof is claimed. Main must check the corrected source and execute the existing covering proof; previous source-bound owner capture/admission/freeze evidence must not be reused as if it bound this changed source. No CPU batch or controlled live creation was consumed by this correction. Source/control file hashes and actual byte charges must be refreshed; the output reservation arithmetic below is unchanged.
+
+First exercised-version provenance is retained create-once in attempt-01-failed-supervisor.py (176568 bytes, SHA256 d76f0cd4893a9f4ca8735db991c2733152fd2de8bd6beb4e94b884a5b4c80471), attempt-01-source-proof-worksheet.txt (22061 bytes, SHA256 6df0f5256209a082a9ece065252e76a228b9a583194fd7ebaa12ff231c7338c9), attempt-01-c0_parent.py and attempt-01-c0_regressions.py (the unchanged hashes listed below). The supervisor had already been edited when Main requested preservation: it was recovered by reversing the sole compact-witness edit, then its ORIGINAL SHA256 was verified and persisted bytes compared exactly. The original worksheet bytes were still retained in Eval and independently matched their original hash. attempt-01-source-bindings.json binds all four artifacts and records Main's executed failure, without recreating Main's traceback/current-owner capture. These artifacts are historical evidence, not alternate launch entrypoints. Include all five retained files in the complete control/storage graph. Their earlier handoff text is preserved verbatim; Main's subsequent executed failure is not retrospectively called unexecuted.
+
+Exact code bindings
+-------------------
+c0_supervisor.py: 176887 bytes
+ SHA256 839212409eaed8cb3f3177163c8acce9817a298b3f049827c420a91be757ca4a
+c0_parent.py: 41691 bytes
+ SHA256 e180e38f666b5fbd49cd406bbb502bf065916ab884a980d8d13b96f6c3a66ca3
+c0_regressions.py: 30910 bytes
+ SHA256 e2e0e7064d2dd8549891f0d254f52e0c46940a97f915a389becf41439a2b5a19
+This worksheet's final hash must be obtained separately; it does not recursively hash itself.
+
+Immutable dependencies (read, not modified):
+ <HOST_PATH>
+  27572 bytes; SHA256 0e3bd735b8963d8931c478203e8cf4504a227bbcc9a34f1be32e975bb8c2befc
+ <HOST_PATH>
+  31073 bytes; SHA256 b66c956a61da0a52baf462cffd0cfc3c07768966c236ad49ddee51e99f666bbd
+Predecessor copies came from multi-gpu-master-20261031-183111-readiness:
+ supervisor 148394 bytes / a2ddede16c1fce098e41bfd8358a6d565f786011f209ce1a24f86086364de02c
+ parent 26149 bytes / 2c7d2347a38c7f7f308438a71c08489ba08739cef5d6fbf3a1e18437ee64f34b
+Those historical files and all previous receipts remain untouched. PID14580 remains UNKNOWN.
+
+Causal boundary and contract delta
+---------------------------------
+The historical complete creation/assignment/root/owner chain was unavailable. CREATE_SUSPENDED followed by an unjobbed test and later AssignProcessToJobObject cannot close the creator-death orphan interval. Atomic JOB_LIST removes that interval but membership in the desired job does not prove absence of unknown ancestor jobs. No breakaway, WMI, scheduled-task, service, elevation, shell, configuration alteration, or alternate launcher is introduced.
+
+The implemented contract is the reviewed reduced-assurance controlled subtree: actual persistent Python Eval O remains outside Jguard, within UNKNOWN inherited ancestors, and is the sole noninheritable Jguard-handle custodian. S is atomically created suspended in Jguard through the existing JOB_LIST creator; source identity, accounting, retained capture, durable CREATED and RESUME_INTENT precede resume. S owns only its declared inner jobs. All descendants remain in Jguard. The in-process O observation thread is not an independent observer outside the unknown ancestors.
+
+Unknown ancestor limits, shared termination, loss of O, unavailable final closure, and delayed local enforcement during blocking OS/file operations remain accepted-environment risks, not facts repaired by this code. On actual O loss, last-close containment is a mitigation, never an independently witnessed final receipt. No later PID absence or incomplete journal reopens authority.
+
+Creation profile is exactly 0x0008040C: CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT. No CREATE_NO_WINDOW, CREATE_BREAKAWAY_FROM_JOB, AllocConsole or AttachConsole. Every process creation, including leaf and the four new probe roles, uses create_owned with explicit inherited NUL handles only. This is a source choice requiring the full current-context matrix, not a claim that historical no-helper behavior qualifies this context. Unexpected helpers or counts refuse; there is no post-observation allowlist.
+
+No-spawn entrypoints and call graph
+----------------------------------
+Set sys.dont_write_bytecode=True in the ACTUAL persistent Main Python Eval before loading source definitions. Do not create another Python process to acquire O's identity.
+
+1. c0_supervisor.capture_current_owner(session_id, session_file), currently line 415.
+   Caller supplies Main's real current session id/path. Function derives O using os.getpid(), obtains O's parent identity, creation FILETIME, image/command, image hashes, Windows sessions and console state. It retains both acquired rows and read/close failures. complete=False or any failed/retained-handle acquisition refuses preparation. No fallback PID is invented.
+   Call graph: identity_APIs -> import immutable helper declarations -> H._API bindings -> acquire_identity/_identity_fields -> bounded image hashing -> release_identity; plus ProcessIdToSessionId/GetConsoleWindow and file bindings. It does NOT call APIs' job constructor, create_owned, prepare, observer, sampler, run, or observed_run. It neither writes files nor needs a successful source/runtime admission. It does not authenticate a session merely from its filename: Main separately binds the actual durable session header/current context. Do not hash an entire live-appendable session log and demand immutability.
+2. preparation_contract and prepare (approximately lines 1544/1597) validate current immutable inputs and return a candidate manifest without publishing it or creating a job. They additionally inspect filesystem allocation/resources and call source encoding witnesses. These are preparation, not current-owner capture.
+3. prove_failure_envelopes / prove_preflight_encodings / prove_total_fit are source-bound review helpers, not runtime qualification. Main must exercise/check them before issuing source gates. This implementation did not execute them.
+4. The sole admitted batch entry is c0_parent.observed_run(manifest_path). run refuses direct invocation without its live witness wrapper. observed_run is single-shot per loaded parent context; generations are externally reserved, never automatically retried.
+
+The immutable helper is used for structures/function bindings; the new J constructor, creation and finish paths are the controlled implementation. The immutable sampler is used for its Entry structure; its standalone runner is not invoked. All native process creation sites remain the one create_owned path. No external command or A0 action is accepted by the CPU manifest.
+
+Current input contracts
+-----------------------
+source-admission.json is a Main-owned controlled-subtree/source-admission-1 receipt, status SOURCE_CONFORMANCE_ACCEPTED_FOR_CPU_QUALIFICATION. It binds activation, exact ordered source bindings (supervisor, parent, worksheet, regressions, immutable helper and sampler), limits/cases, and exactly ten separately bound gates:
+ authority, topology_custody, journal_replay, accounting, compound_faults,
+ return_finalization, physical_fit, matrix_regression_source, current_role, archive.
+Each gate must bind the same source-manifest hash and activation. This source does not create these receipts.
+
+Attempt authority schema: controlled-subtree/attempt-1; action CPU_QUALIFICATION; exact LIMITS/CASES, PROBES, max_members=22, current owner/OMP/session identities, activation/master/genesis/lock bindings, physical_fit binding, externally reserved generation 1 or 2, completed_corrections in [0,2), maximum two corrections, reserved_seconds=240 and reserved_output_bytes=16777216. generation-01 or generation-02 must be fresh and empty before prepare. Main provisions the real campaign genesis and retained-lock file. Generation 2 requires an explicitly accepted prior complete closure; safety-stopped/ambiguous predecessor cannot be silently replaced.
+
+Genesis schema: controlled-subtree/genesis-1, generation, owner, activation, session, directory, nonempty identity, previous_accepted_closure (null for first generation). Lock/genesis are regular non-reparse files. Prior accepted closure must explicitly attest actual return and lock finalization, not merely point at a CLOSED_OBSERVED file.
+
+Frozen schema controlled-subtree/cpu-batch-1 binds the complete environment, interpreter, source/dependencies, exact role/profile/stdio graph, current session provenance, allocation proof, output graph and encoding witnesses. validate rechecks them; no historical continuation_version/implementation_count authorizes this run.
+
+Implementation/conformance map
+------------------------------
+* Fault preservation: close_stream; acquire_identity/_identity_fields/release_identity; exception_faults/attach_exception; failure_record/cleanup_record; terminal_wrapper/parent_failure_seal. Simultaneous image read, stream close and process-handle close do not mask each other. Secondary row/host/parent-result data not carried through a particular envelope is explicitly marked unretained/incomplete. Unknown reason IDs, unretained handles, overflow and publication failures cannot become complete accepted evidence.
+* Bounded identity/profile: fixed image/command capacities, bounded hash reads, immutable identity tuples, no successful numeric-PID-only closure. Failure buffers never become plausible identities. Zero handles, partial PID-list results, assignment failure totals and missing capture refuse.
+* Topology/custody: APIs defines J; create_owned; Owned.launch; parent.run hooks. Jguard's first retained capture must account for S alone before resume. Kill-on-close, active-member cap and aggregate job-memory settings are set/read back. No inherited job handles.
+* Finite application waits: retained journal lock acquisition <=1s; ordinary thread lock acquisitions <=0.05s; named writer/topology locks and process waits honor available absolute horizons. Finite requested waits do NOT prove a blocking OS operation returned within the horizon; actual lateness or surviving I/O thread invalidates qualification.
+* Accounting: J._snapshot preserves accounting and complete PID-list observations; assigned!=returned refuses; failed assignment attempts can increase total. J.finish requires retained waits/exit queries, joined capture, notifications, complete identities and active zero, not TerminateJobObject success alone. Parent reconciliation equates outer total with unique full creation identities, never sums nested totals.
+* Journal: parent.AttemptJournal regular-file checks; retained noninheritable byte-range lock; create-only checksummed PENDING -> JOB_READY -> CREATED -> RESUME_INTENT -> RUNNING -> TERMINAL_PREPARED -> CLOSED_OBSERVED chain. Missing/torn/conflicting/changed records refuse. Failed fsync/flush is ambiguous, no retry. Lock/close failures remain observable; no pipe/broker journal.
+* Finalization: J.before_release calls parent.reconcile(prepared=True), writes prepared raw evidence and TERMINAL_PREPARED before remaining outer handle release. run then releases execution handles and actually returns/raises. _observed_run witnesses that real outcome, writes a create-only return/raise witness, then appends CLOSED_OBSERVED on qualified return. Retained journal lock closes afterward; Main must observe actual wrapper return plus journal_lock_finalization_observed. A durable CLOSED_OBSERVED alone is insufficient. I/O still alive retains lock/unknown activity and refuses clean closure.
+
+Exact role graph and finite regression schedule
+----------------------------------------------
+Original ten CASES and all original 17 role closures remain required: ten observers, six workers, one descendant leaf. There is one S. Added actual roles are exactly:
+ guard_owner_loss: lossowner O' and lossworker W' (two processes).
+ guard_supervisor_exit: probetarget (one process).
+ guard_supervisor_hang: probetarget (one process).
+Thus total outer identities must equal 22. This is a predeclared role capacity, not an extra helper allowance. Three S-owned probe inner-job closure receipts are required in addition to the unchanged original 17 receipts.
+
+Owner-loss probe: S owns Jprobe(2); O' owns the sole Jloss(1) handle; W' is in Jloss/Jprobe/Jguard. All identities, retained handles and outer capture acknowledgments precede the declared stimulus. O' publishes its pending surrogate journal/job readiness, then exits via os._exit(31), not an explicit Jloss-close simulation. S and actual O remain alive, hold process handles rather than Jloss duplicates, and reconcile actual exits/counts. The surrogate journal remains PENDING, must refuse replay and must NOT acquire CLOSED_OBSERVED. It proves only the scoped surrogate mitigation, never protection from unknown ancestors or historical closure.
+
+Exit probe: actual owned target waits for release then exits31. Hang probe: actual owned target remains unresponsive during a declared 0.25s interval; S publishes exact planned termination intent and calls only that owned job's TerminateJobObject(0xE111). Actual target exit, full retained waits, empty job and no unexpected finish cleanup remain mandatory. A planned target termination is not a generic forced-cleanup waiver.
+
+Clock: one 240s absolute envelope including 60s closure; work horizon180s. Original cases each <=8s (80s total); new three probes each <=8s (24s total); no-spawn companion regressions <=20s. Shared auxiliary allowance60s =20 regressions+24 probes+16 setup/transition, leaving margin inside180. The process graph and bytes are frozen before creation. No standalone probe precedes the full qualification attempt. Low-space and all original scientific/fixture semantics are not silently replaced.
+
+Actual-function tests provided, NOT EXECUTED HERE
+------------------------------------------------
+c0_regressions.run_all is invoked inside O's same qualification clock, before S creation, not as an independent batch:
+ - run_compound: success/read-only/close-only/read+close stream combinations and distinct process close, using production identity acquisition, persisted rows, census/reference/parent/terminal builders and bounded serialization.
+ - run_conversion_negatives: secondary identity/host/parent-result payloads, explicit incompleteness, retained handles, unknown details and undersized serialization refusal.
+ - run_archive_regressions: actual parent reconciliation rejects aggregate totals without a full identity ledger; actual activity classification distinguishes live I/O/retained job/never-started; historical PID14580 stays UNKNOWN.
+ - run_journal_regressions: nine actual retained-lock/file/fsync cases: normal, missing genesis, missing transition, torn/corrupt record, concurrent lock, flush failure, publication conflict, incomplete-owner replay, lock-close failure. These journal-only fixtures never qualify a job lifecycle.
+ - run_current_role: fresh actual O/OMP read-only capture must match independently frozen current-owner evidence.
+ - run_witness_regressions: executes production _observed_run return/raise publication and publication-failure propagation, with a declared no-job lower callable. It verifies wrapper order, not a fabricated job lifecycle pass.
+ - run_boundary_faults: production attach/finish paths with injected low-level missing membership, counted failed assignment, missing notifications, loss/hang observations and held-lock timeout. Injection is expressly not actual owner-loss proof.
+ - S.run_boundary_probes supplies the separately declared REAL owned process loss/exit/hang coverage after the full original matrix.
+
+Storage proof: independently recomputable, not asserted physical admission
+-------------------------------------------------------------------------
+The complete generated physical graph is S.reservations() plus R.output_bounds(), source/control files, explicitly enumerated late control files and a separately evidenced metadata/allocation bound. SLOTS final/pending aliases are mutually exclusive under the writer lock and create-only publication. Regression fixture files (including explicitly declared witness staging paths) are costed directly, not accidentally counted twice. Failure/partial files and the surrogate journal are included. audit_files refuses unregistered artifacts/reparse output paths.
+
+Arithmetic from the read source declarations, WITHOUT executing either module:
+ SLOTS: 275 reservations; logical capacities sum 4,316,160 bytes.
+ Regression/probe-journal files: 122 declared paths; logical sum 3,420,198 bytes.
+ At a HYPOTHETICAL verified 4096-byte allocation unit:
+  rounded SLOTS upper bound = 4,800,512 bytes;
+  rounded regression upper bound = 3,481,600 bytes;
+  subtotal = 8,282,112 bytes;
+  16MiB minus subtotal = 8,495,104 bytes for controls+tail+metadata.
+These figures are arithmetic, not evidence that this filesystem has 4096-byte units or that its metadata fits the remaining amount. Main must independently check the declarations and actual allocation geometry. A slot sum alone is explicitly insufficient.
+
+Recompute regression logical sum:
+ 2*14 + 9*(10*32768+1) + (8*32768+1) + 3*(2*2048+2*32768)
+ = 3,420,198.
+Nine journal fixtures each reserve manifest, genesis, before-corrupt, lock and seven transition files. Loss-journal reserves genesis, lock and seven transitions, even though expected owner loss writes only PENDING. Three witness fixtures reserve manifest, consumed marker, final witness and witness staging.
+
+Main supplies a hash-bound controlled-subtree/physical-cost-1 receipt, status SOURCE_PROVED_METADATA_AND_CONTROL_GRAPH, with:
+ allocation_unit; metadata_upper_bytes >=0; metadata_evidence binding;
+ controls (<=64) each exact binding and bytes, direct children of SOURCE_ROOT;
+ tail_files (<=64), exact remaining direct-child names and byte caps <=1MiB each;
+ control_tail_upper_bytes equal to SUM(ceil(cap/unit)*unit) over tail_files.
+The physical-cost receipt itself must be included in tail_files (no recursive self-hash claim). Existing root files must occur in controls or tail_files; uncosted control files refuse. Tail capacities include subsequent gate/admission/freeze/control receipts and staging where applicable. Core source/worksheet/activation files are compulsory controls. Exact immutable dependency/interpreter bindings are checked but no duplicate copy is created by this implementation. Main separately charges retained prior generations and shared storage against the aggregate campaign ledger.
+
+prove_total_fit checks:
+ SUM(rounded SLOTS) + SUM(rounded regression graph) + SUM(rounded actual controls)
+ + SUM(rounded declared tail files) + evidenced metadata_upper_bytes <= 16,777,216.
+It rechecks existing file sizes/types/paths and exact proof bindings. Main must supply the genuine complete metadata/control proof, including directory/MFT/index/allocation and finalization liabilities relevant to the scoped filesystem; this implementation does not invent one. No such physical-cost receipt exists from this agent, so physical fit remains UNVERIFIED and admission remains refused.
+
+Required Main verification / remaining boundaries
+-------------------------------------------------
+Before any batch: inspect this full change and source graph; syntax/static checks; exercise shared serialization/encoding witnesses against the exact candidate paths and current roles; independently validate source/fault/custody/journal/return proof and complete physical graph; obtain fresh no-spawn owner capture and authentic session-header binding; bind actual interpreter/environment/flags, immutable dependencies, generation authority and genuine metadata evidence. Publish source gates only when their evidence actually supports PASS. Then, and only under the externally reserved attempt, execute observed_run once and require the unchanged ten cases, original17 closures, companion regressions, three actual probes, full22 identity graph, complete journal/return/lock finalization and global time/storage limits. No tests/builds were run by this agent, so none are reported passed.
+
+A0 is intentionally NOT implemented or admitted here. Exact missing interfaces are a distinct frozen A0 action/command manifest and output graph; a source-compatible full1200s audit adapter; management or removal with equivalent fresh evidence of its three unmanaged git subprocesses; persistent 200ms observer/maxgap1000ms integration using the same custody model; and complete current source/assets/config/storage/dependency fit and qualification evidence. Fresh authenticated VCS snapshots do not presently exist and are not presumed. A normal CPU case is not A0. Any later supervisor-source change for an A0 seam requires a complete new qualification within the SAME two-batch/two-correction ceilings; no second runner, extra microgrant, counter reset or speculative stub is supplied.
+
+Primary API references underlying the source contract
+-----------------------------------------------------
+https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
+https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs
+https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags
+https://learn.microsoft.com/en-us/windows/win32/procthread/creation-of-a-console
+https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
+https://learn.microsoft.com/en-us/windows/win32/api/jobapi/nf-jobapi-isprocessinjob
+https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information
+https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_process_id_list
+https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-terminatejobobject
+These are API semantics, not measurements of the current launch or an ancestor-root attestation.

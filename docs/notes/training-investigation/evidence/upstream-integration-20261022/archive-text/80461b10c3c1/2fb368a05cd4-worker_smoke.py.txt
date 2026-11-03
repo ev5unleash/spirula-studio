@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""Throwaway private smoke for the scheduled worker after the upstream merge.
+
+Scenario prep: real `spirula worker` prep of two photo folders (Copy import,
+masking off) with a dataset_record declaring Frames; checks the copied pixels
+byte-for-byte, the result outputs and the written .spirula-dataset.json.
+
+Scenario merge: real native `spirula partition split` makes partition
+metadata from a synthetic COLMAP text model; two synthetic splat PLYs are
+merged on the CPU through `spirula worker` (phase merge, no device).
+
+Scenario merge-stop: same merge with SS_WORKER_CONTROL=1, STOP written to the
+worker's stdin while the native merge runs. Classification is honest:
+  post_return_stop  -> stopped/42, no outputs, native output file exists
+                       (native ran to completion; the post-return check fired)
+  pre_native_stop   -> stopped/42 and native output absent (not mid-run proof)
+  stop_too_late     -> success (STOP landed after the post-return check)
+Nothing here sleeps inside a tool; only the parent's STOP delay is timed.
+
+Inputs/outputs live under --scratch (deleted afterwards unless --keep-scratch);
+logs and JSON evidence go to --evidence (kept).
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import uuid
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MAX_SYNTHETIC_BYTES = 256 * 1024 * 1024  # all synthetic PLY inputs together
+PLY_PROPS = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
+             "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+ROW_BYTES = 4 * len(PLY_PROPS)
+PLY_HEADER_BYTES_MAX = 1024
+MAX_SPLATS_PER_PART = (MAX_SYNTHETIC_BYTES // 2 - PLY_HEADER_BYTES_MAX) // ROW_BYTES
+
+
+# ---------------------------------------------------------------- environment
+def isolated_env(root: Path, control: bool) -> dict:
+    """SsRunTest.cmake's isolation, minus every inherited SS_/SSPLAT_ knob."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("SS_", "SSPLAT_"))}
+    dirs = {"config": root / "config", "cache": root / "cache",
+            "home": root / "home", "tmp": root / "tmp"}
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+    env.update({
+        "APPDATA": str(dirs["config"]), "LOCALAPPDATA": str(dirs["cache"]),
+        "HOME": str(dirs["home"]), "USERPROFILE": str(dirs["home"]),
+        "XDG_CONFIG_HOME": str(dirs["config"]), "XDG_CACHE_HOME": str(dirs["cache"]),
+        "TMP": str(dirs["tmp"]), "TEMP": str(dirs["tmp"]), "TMPDIR": str(dirs["tmp"]),
+        "SS_NO_AUTO_FETCH": "1",
+    })
+    if control:
+        env["SS_WORKER_CONTROL"] = "1"
+    return env
+
+
+def ids(run_uuid: uuid.UUID, scenario: str):
+    digest = hashlib.sha256((run_uuid.hex + ":" + scenario).encode()).hexdigest()
+    return "job-" + run_uuid.hex[:16], "att-" + digest[:16]
+
+
+# ---------------------------------------------------------------------- PNG
+def write_png(path: Path, w: int, h: int, seed: int) -> None:
+    rows = bytearray()
+    for y in range(h):
+        rows.append(0)  # filter: none
+        for x in range(w):
+            rows += bytes(((x * 7 + seed * 41) & 255, (y * 5 + seed * 13) & 255,
+                           ((x ^ y) + seed * 29) & 255))
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
+    path.write_bytes(png)
+
+
+def png_pixels(path: Path):
+    """Decodes the 8-bit RGB, filter-0 PNGs written above; None otherwise."""
+    data = path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, idat, w = 8, b"", None
+    while pos < len(data):
+        n, tag = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if tag == b"IHDR":
+            w, h, depth, ctype = struct.unpack(">IIBB", body[:10])
+            if depth != 8 or ctype != 2:
+                return None
+        elif tag == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw = zlib.decompress(idat)
+    stride = 1 + 3 * w
+    if any(raw[i] != 0 for i in range(0, len(raw), stride)):
+        return None
+    return (w, len(raw) // stride, hashlib.sha256(raw).hexdigest())
+
+
+# ------------------------------------------------------------- prep payload
+def empty_stencil():
+    return {"mask": {"shapes": [], "image": ""}, "detect_border": False, "shrink": 0,
+            "cameras": []}
+
+
+def prep_input(path: Path, subdir: str):
+    # Every key the worker's strict decoder (WorkerRequest.cpp decode_input) requires.
+    return {
+        "path": str(path), "is_video": False, "subdir": subdir, "mask_dir": "",
+        "camera_model": "", "focal_factor": 0, "rig": 0, "rig_dual_fisheye": False,
+        "fps": 0, "clip_start": 0, "clip_end": 0, "lut": "", "lut_detected": "",
+        "sequential": False, "use_imu": True, "use_gps": True, "video_tracks": 0,
+        "subcameras": [],
+        "pano360": {"packing": 0, "track_w": 0, "track_h": 0, "face": 0, "strip": 0, "margin": 0},
+        "pano360_unsupported": False, "packed_lenses": 0, "heif": False,
+        "stencil": empty_stencil(),
+    }
+
+
+def prep_payload(inputs, workspace: Path, device: str):
+    # Every key decode_prep requires; values are PrepJob's defaults except
+    # photo_import=Copy (1), masking off and a fresh run (resume false).
+    return {
+        "inputs": inputs, "workspace": str(workspace), "resume": False,
+        "redo_frames": False, "redo_masks": False, "keep_masks": False,
+        "flip_found_masks": False, "photo_import": 1, "device": device,
+        "pano": {"mode": 0, "size": 0, "yaw": 0, "pitch": 0, "roll": 0},
+        "video_fps": 2, "adaptive_fps": False, "adaptive_range": 4, "sharp_window": 3,
+        "skip_blurry": False, "blur_px": 8, "blur_neighbour": True, "similar_bits": 0,
+        "blur_review": False, "keep_skipped": True, "review_frames": False,
+        "make_frames": True, "sort_frames": False, "sync_tracks": True,
+        "max_frames": 100000, "auto_rotate": True, "force_external_decode": False,
+        "ffmpeg_exe": "ffmpeg", "recorded_captures": [], "image_gamut": "",
+        "image_is_linear": None, "image_exposure": "", "mask_enable": False,
+        "mask_prompt": "", "mask_negative_prompt": "", "mask_feature_prompt": "",
+        "mask_keep_subject": False, "mask_dilate_ratio": 0.05, "mask_max_image_size": 1600,
+        "mask_threshold": 0.5, "mask_nms": 0.1, "mask_memory": False,
+        "mask_detect_every": 1, "mask_memory_frames": 0, "mask_clicks": [],
+        "mask_model_path": "", "mask_detector_path": "", "mask_detector_threshold": 0.3,
+    }
+
+
+def frames_record_plan(inputs):
+    # DatasetRecord.cpp decode_dataset_record_plan: version 1, settings_json and
+    # inputs_json as JSON-object strings, one Frames step.
+    return json.dumps({
+        "version": 1,
+        "settings_json": json.dumps({"photo_import": "copy"}),
+        "inputs_json": json.dumps({"inputs": [i["path"] for i in inputs]}),
+        "steps": [{"step": "frames", "fields": [], "made": []}],
+    })
+
+
+# ------------------------------------------------------------------ running
+def run_worker(exe: Path, request: dict, req_dir: Path, env: dict, log: Path,
+               timeout: float, stop_after: float = None):
+    """Runs one owned worker. The control pipe stays open until the worker
+    exits (EOF means controller loss to a worker under SS_WORKER_CONTROL); on
+    a timeout or any error this worker alone is killed and reaped."""
+    req_dir.mkdir(parents=True, exist_ok=True)
+    req_path = req_dir / f"request-{request['attempt_id']}.json"
+    request["result_path"] = str(req_dir / f"result-{request['attempt_id']}.json")
+    req_path.write_text(json.dumps(request, indent=2), encoding="utf-8")
+    cmd = [str(exe), "worker", "--request", str(req_path)]
+    started = time.monotonic()
+    stop_sent_at, stop_write_error, timed_out, rc = None, None, False, None
+    with open(log, "wb") as out:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+                                env=env, cwd=request["work_dir"])
+        try:
+            if stop_after is not None:
+                try:
+                    rc = proc.wait(timeout=stop_after)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.stdin.write(b"STOP\n")
+                        proc.stdin.flush()
+                        stop_sent_at = time.monotonic() - started
+                    except OSError as e:  # worker exited between wait and write
+                        stop_write_error = f"{type(e).__name__}: {e}"
+            if rc is None:
+                remaining = max(1.0, timeout - (time.monotonic() - started))
+                try:
+                    rc = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            rc_after = proc.wait()
+            if rc is None:
+                rc = rc_after
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+    elapsed = time.monotonic() - started
+    result_path = Path(request["result_path"])
+    result = None
+    if result_path.exists():
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            result = {"unreadable": str(e)}
+    return {"command": cmd, "request": request, "exit_code": rc, "timed_out": timed_out,
+            "elapsed_s": elapsed, "stop_sent_at_s": stop_sent_at,
+            "stop_write_error": stop_write_error, "result": result, "log": str(log)}
+
+
+def run_native(cmd, env, cwd, log: Path, timeout: float):
+    # subprocess.run kills and reaps its own child on timeout.
+    timed_out, rc = False, None
+    with open(log, "wb") as out:
+        try:
+            rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=cwd,
+                                timeout=timeout).returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    return {"command": [str(c) for c in cmd], "exit_code": rc, "timed_out": timed_out,
+            "log": str(log)}
+
+
+# --------------------------------------------------------------- scenarios
+def scenario_prep(a, scratch: Path, evidence: Path, run_uuid):
+    root = scratch / "prep"
+    folders = {"cam_a": root / "photos_a", "cam_b": root / "photos_b"}
+    expected = {}
+    for k, (sub, folder) in enumerate(folders.items()):
+        folder.mkdir(parents=True)
+        for i in range(3):
+            name = f"{sub}_{i:03d}.png"
+            write_png(folder / name, 64, 48, k * 10 + i)
+            expected[name] = {"sha256": hashlib.sha256((folder / name).read_bytes()).hexdigest(),
+                              "pixels": png_pixels(folder / name)}
+    workspace = root / "workspace"
+    inputs = [prep_input(p, s) for s, p in folders.items()]
+    job_id, att = ids(run_uuid, "prep")
+    request = {
+        "schema_version": 2, "job_id": job_id, "attempt_id": att, "phase": "prep",
+        "device": a.prep_device, "work_dir": str(root), "workspace": str(workspace),
+        "args": [], "payload": json.dumps(prep_payload(inputs, workspace, a.prep_device)),
+        "expected_outputs": [], "dataset_record": frames_record_plan(inputs),
+    }
+    env = isolated_env(scratch / "env-prep", control=False)
+    run = run_worker(a.spirula, request, root / "requests", env, evidence / "prep-worker.log",
+                     a.timeout)
+    checks = {}
+    res = run["result"] or {}
+    checks["exit_0_success"] = run["exit_code"] == 0 and res.get("outcome") == "success"
+    outputs = res.get("outputs", [])
+    image_dir = Path(outputs[0]) if outputs else None
+    checks["image_dir_in_workspace"] = bool(
+        image_dir and image_dir.is_dir() and
+        (image_dir.resolve() == workspace.resolve() or workspace.resolve() in image_dir.resolve().parents))
+    found = {}
+    if image_dir and image_dir.is_dir():
+        for f in image_dir.rglob("*"):
+            if f.is_file() and f.name in expected:
+                found[f.name] = {"path": str(f), "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
+                                 "pixels": png_pixels(f)}
+    checks["all_six_images_present"] = set(found) == set(expected)
+    checks["pixels_identical"] = all(
+        found.get(n, {}).get("pixels") == e["pixels"] and e["pixels"] is not None
+        for n, e in expected.items())
+    checks["result_images_6"] = res.get("images") == 6
+    record_path = workspace / ".spirula-dataset.json"
+    record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else None
+    frames = ((record or {}).get("steps") or {}).get("frames") or {}
+    checks["record_frames_complete"] = frames.get("complete") is True
+    fid = frames.get("id", "")
+    checks["record_frames_id_16hex"] = len(fid) == 16 and all(c in "0123456789abcdef" for c in fid)
+    checks["record_only_frames_step"] = set(((record or {}).get("steps") or {}).keys()) == {"frames"}
+    checks["record_settings_written"] = (record or {}).get("settings") == {"photo_import": "copy"}
+    checks["record_step_settings_frames"] = (
+        ((record or {}).get("step_settings") or {}).get("frames") == {"photo_import": "copy"})
+    return {"scenario": "prep", "run": run, "expected_images": expected, "found_images": found,
+            "record": record, "record_frames_captures": frames.get("captures", []),
+            "checks": checks, "passed": all(checks.values())}
+
+
+def write_colmap_model(dataset: Path, cameras: int, points: int):
+    model = dataset / "sparse" / "0"
+    model.mkdir(parents=True)
+    (model / "cameras.txt").write_text("1 PINHOLE 64 48 50 50 32 24\n", encoding="ascii")
+    lines = []
+    for i in range(cameras):
+        # Identity rotation; cameras spread along x (world centre = -t).
+        lines.append(f"{i + 1} 1 0 0 0 {-float(i):.6f} 0 0 1 img_{i:03d}.png")
+        lines.append("")
+    (model / "images.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
+    pts = []
+    for i in range(points):
+        x = (i % 97) / 96.0 * (cameras - 1)
+        y = ((i * 37) % 89) / 88.0 - 0.5
+        z = 2.0 + ((i * 53) % 83) / 82.0
+        pts.append(f"{i + 1} {x:.6f} {y:.6f} {z:.6f} 128 128 128 0.5")
+    (model / "points3D.txt").write_text("\n".join(pts) + "\n", encoding="ascii")
+
+
+def write_splat_ply(path: Path, n: int, x_lo: float, x_hi: float):
+    header = ("ply\nformat binary_little_endian 1.0\n" + f"element vertex {n}\n" +
+              "".join(f"property float {p}\n" for p in PLY_PROPS) + "end_header\n").encode("ascii")
+    assert len(header) <= PLY_HEADER_BYTES_MAX
+    row = struct.Struct("<" + "f" * len(PLY_PROPS))
+    span = x_hi - x_lo
+    with open(path, "wb") as f:
+        f.write(header)
+        buf = bytearray()
+        for i in range(n):
+            x = x_lo + span * ((i * 2654435761) % 1000003) / 1000003.0
+            y = ((i * 40503) % 65521) / 65521.0 - 0.5
+            z = 2.0 + ((i * 9973) % 32749) / 32749.0
+            buf += row.pack(x, y, z, 0, 0, 1, 0.5, 0.2, -0.1, 2.0,
+                            -4.0, -4.0, -5.0, 1.0, 0.0, 0.0, 0.0)
+            if len(buf) >= 1 << 22:
+                f.write(buf)
+                buf.clear()
+        f.write(buf)
+
+
+def merge_fixture(a, scratch: Path, evidence: Path, name: str, splats_per_part: int, env):
+    root = scratch / name
+    dataset = root / "dataset"
+    cameras = 12
+    write_colmap_model(dataset, cameras, 4000)
+    partition = root / "partition.json"
+    split = run_native([a.spirula, "partition", "split", str(dataset), "--parts", "2",
+                        "--source", "proximity", "-o", str(partition)],
+                       env, str(root), evidence / f"{name}-split.log", a.timeout)
+    parts = []
+    for k, (lo, hi) in enumerate(((0.0, (cameras - 1) * 0.6), ((cameras - 1) * 0.4, cameras - 1.0))):
+        ply = root / "parts" / f"part{k}" / "splat.ply"
+        ply.parent.mkdir(parents=True)
+        write_splat_ply(ply, splats_per_part, lo, hi)
+        parts.append(ply)
+    synthetic = sum(p.stat().st_size for p in parts)
+    assert synthetic <= MAX_SYNTHETIC_BYTES, synthetic
+    runs = root / "runs"
+    runs.mkdir()
+    return root, partition, parts, runs, split, synthetic
+
+
+def merge_request(a, root, partition, parts, runs, output, run_uuid, scenario):
+    job_id, att = ids(run_uuid, scenario)
+    args = [str(partition), "--runs", str(runs)]
+    for k, p in enumerate(parts):
+        args += ["--part", str(k), str(p)]
+    args += ["--output", str(output)]
+    return {"schema_version": 2, "job_id": job_id, "attempt_id": att, "phase": "merge",
+            "device": "", "work_dir": str(root), "workspace": "", "args": args, "payload": "",
+            "expected_outputs": [str(output)], "dataset_record": ""}
+
+
+def ply_vertices(path: Path):
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    end = head.find(b"end_header\n")
+    if not head.startswith(b"ply\n") or end < 0:
+        return None
+    for line in head[:end].decode("ascii", "replace").splitlines():
+        if line.startswith("element vertex "):
+            return int(line.split()[2])
+    return None
+
+
+def scenario_merge(a, scratch: Path, evidence: Path, run_uuid):
+    env = isolated_env(scratch / "env-merge", control=False)
+    root, partition, parts, runs, split, synthetic = merge_fixture(
+        a, scratch, evidence, "merge", a.plain_splats, env)
+    output = root / "merged" / "merged.ply"
+    output.parent.mkdir()
+    checks = {"split_exit_0": split["exit_code"] == 0 and partition.exists()}
+    run = run_worker(a.spirula, merge_request(a, root, partition, parts, runs, output, run_uuid, "merge"),
+                     root / "requests", env, evidence / "merge-worker.log", a.timeout)
+    res = run["result"] or {}
+    checks["exit_0_success"] = run["exit_code"] == 0 and res.get("outcome") == "success"
+    verts = ply_vertices(output) if output.exists() else None
+    checks["merged_ply_valid"] = bool(verts) and output.stat().st_size >= verts * ROW_BYTES
+    checks["merged_not_more_than_inputs"] = bool(verts) and verts <= 2 * a.plain_splats
+    return {"scenario": "merge", "split": split, "synthetic_bytes": synthetic, "run": run,
+            "merged_vertices": verts, "checks": checks, "passed": all(checks.values())}
+
+
+def scenario_merge_stop(a, scratch: Path, evidence: Path, run_uuid, plain_elapsed: float):
+    env = isolated_env(scratch / "env-stop", control=True)
+    root, partition, parts, runs, split, synthetic = merge_fixture(
+        a, scratch, evidence, "merge-stop", a.stop_splats, env)
+    attempts = []
+    # First, the uninterrupted duration of this size (no STOP), to place STOP.
+    output0 = root / "merged-baseline" / "merged.ply"
+    output0.parent.mkdir()
+    base = run_worker(a.spirula, merge_request(a, root, partition, parts, runs, output0, run_uuid,
+                                               "merge-stop-baseline"),
+                      root / "requests", isolated_env(scratch / "env-stop-base", control=False),
+                      evidence / "merge-stop-baseline.log", a.timeout)
+    base_ok = base["exit_code"] == 0 and (base["result"] or {}).get("outcome") == "success"
+    classification = "not_attempted"
+    if base_ok:
+        for k, fraction in enumerate((0.5, 0.3, 0.7)):
+            output = root / f"merged-stop-{k}" / "merged.ply"
+            output.parent.mkdir()
+            run = run_worker(a.spirula,
+                             merge_request(a, root, partition, parts, runs, output, run_uuid,
+                                           f"merge-stop-{k}"),
+                             root / "requests", env, evidence / f"merge-stop-{k}.log", a.timeout,
+                             stop_after=base["elapsed_s"] * fraction)
+            res = run["result"] or {}
+            stopped = (not run["timed_out"] and run["exit_code"] == 42 and
+                       res.get("outcome") == "stopped")
+            if run["timed_out"]:
+                classification = "timed_out_killed"
+            elif run["stop_sent_at_s"] is None:
+                # STOP never reached the pipe: the worker had already exited.
+                classification = ("stop_not_delivered" if res.get("outcome") == "success"
+                                  and run["exit_code"] == 0 else "unexpected")
+            elif stopped and not res.get("outputs") and output.exists():
+                classification = "post_return_stop"
+            elif stopped and not output.exists():
+                classification = "pre_native_stop"
+            elif run["exit_code"] == 0 and res.get("outcome") == "success":
+                classification = "stop_too_late"
+            else:
+                classification = "unexpected"
+            attempts.append({"fraction": fraction, "run": run, "native_output_exists": output.exists(),
+                             "classification": classification})
+            if classification in ("post_return_stop", "unexpected", "timed_out_killed"):
+                break
+    checks = {"baseline_success": base_ok,
+              "post_return_stop_observed": classification == "post_return_stop",
+              "stopped_result_has_no_outputs": all(
+                  not (t["run"]["result"] or {}).get("outputs")
+                  for t in attempts if t["classification"] in ("post_return_stop", "pre_native_stop"))}
+    return {"scenario": "merge-stop", "synthetic_bytes": synthetic,
+            "splats_per_part": a.stop_splats, "baseline": base, "attempts": attempts,
+            "classification": classification, "checks": checks, "passed": all(checks.values()),
+            "note": "STOP is honoured at the native call's edges; mid-run cancellation is "
+                    "not available to the native merge, so the post-return check is what "
+                    "this exercises. pre_native_stop does not prove mid-run behaviour."}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--spirula", type=Path, required=True, help="built spirula executable")
+    ap.add_argument("--run-uuid", type=uuid.UUID, required=True, help="parent-provided UUID")
+    ap.add_argument("--prep-device", required=True,
+                    help="resolved device id for the prep request (masking is off)")
+    ap.add_argument("--scenarios", default="prep,merge,merge-stop")
+    ap.add_argument("--plain-splats", type=int, default=20000)
+    ap.add_argument("--stop-splats", type=int, default=MAX_SPLATS_PER_PART)
+    ap.add_argument("--timeout", type=float, default=900.0)
+    ap.add_argument("--keep-scratch", action="store_true")
+    a = ap.parse_args()
+    if not a.spirula.is_file():
+        sys.exit(f"missing executable: {a.spirula}")
+    for n in (a.plain_splats, a.stop_splats):
+        if not 1 <= n <= MAX_SPLATS_PER_PART:
+            sys.exit(f"splats per part must be 1..{MAX_SPLATS_PER_PART} (256 MiB synthetic cap)")
+    a.spirula = a.spirula.resolve()
+    tag = a.run_uuid.hex
+    scratch = HERE / f"smoke-scratch-{tag}"
+    evidence = HERE / f"smoke-evidence-{tag}"
+    if scratch.exists() or evidence.exists():
+        sys.exit("scratch or evidence directory already exists for this UUID")
+    wanted = [s.strip() for s in a.scenarios.split(",") if s.strip()]
+    unknown = [s for s in wanted if s not in ("prep", "merge", "merge-stop")]
+    if not wanted or unknown:
+        sys.exit(f"unknown or empty scenarios: {unknown or wanted}")
+    scratch.mkdir()
+    evidence.mkdir()
+    report = {"run_uuid": str(a.run_uuid), "spirula": str(a.spirula), "argv": sys.argv,
+              "limits": {"max_synthetic_bytes": MAX_SYNTHETIC_BYTES, "row_bytes": ROW_BYTES,
+                         "max_splats_per_part": MAX_SPLATS_PER_PART},
+              "requested": wanted, "scenarios": [], "error": None, "passed": False}
+    try:
+        plain_elapsed = None
+        for s in wanted:
+            if s == "prep":
+                report["scenarios"].append(scenario_prep(a, scratch, evidence, a.run_uuid))
+            elif s == "merge":
+                r = scenario_merge(a, scratch, evidence, a.run_uuid)
+                plain_elapsed = r["run"]["elapsed_s"]
+                report["scenarios"].append(r)
+            else:
+                report["scenarios"].append(
+                    scenario_merge_stop(a, scratch, evidence, a.run_uuid, plain_elapsed))
+    except BaseException as e:  # every owned worker is already reaped by run_worker
+        report["error"] = f"{type(e).__name__}: {e}"
+        raise
+    finally:
+        # Passed only when every requested scenario ran and passed, with no error.
+        report["passed"] = (report["error"] is None and
+                            [s["scenario"] for s in report["scenarios"]] == wanted and
+                            all(s["passed"] for s in report["scenarios"]))
+        try:
+            (evidence / "report.json").write_text(json.dumps(report, indent=2, default=str),
+                                                  encoding="utf-8")
+        finally:
+            if not a.keep_scratch:
+                shutil.rmtree(scratch, ignore_errors=True)
+    print(json.dumps({"passed": report["passed"], "evidence": str(evidence),
+                      **{s["scenario"]: s.get("checks") for s in report["scenarios"]}}, indent=2))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,34 @@
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+BASE = Path(__file__).resolve().parent
+WORK = Path('<HOST_PATH>')
+
+
+def main():
+    output = BASE / 'h0-host-preflight.json'
+    if output.exists():
+        raise SystemExit('Preflight receipt already exists')
+    commands = {
+        'power_and_devices': ['nvidia-smi.exe', '--query-gpu=index,uuid,name,power.limit,enforced.power.limit,memory.total,memory.used,driver_version', '--format=csv,noheader'],
+        'processes_and_disks': ['powershell.exe', '-NoProfile', '-Command', 'Get-CimInstance Win32_Process | Where-Object { $_.Name -match "spirula|g1_native_proof" } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Depth 3; Get-PSDrive -PSProvider FileSystem | Select-Object Name,Used,Free | ConvertTo-Json'],
+        'power_task': ['powershell.exe', '-NoProfile', '-Command', '$t=Get-ScheduledTask -TaskName "NVIDIA-BothGPUs-PowerLimit-130W" -ErrorAction Stop; $i=$t|Get-ScheduledTaskInfo; [pscustomobject]@{TaskName=$t.TaskName;State=[string]$t.State;Actions=$t.Actions;LastTaskResult=$i.LastTaskResult;LastRunTime=$i.LastRunTime;NextRunTime=$i.NextRunTime}|ConvertTo-Json -Depth 6'],
+        'cmake_version': ['<HOST_PATH> Files (x86)/Microsoft Visual Studio/2022/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe', '--version'],
+        'msvc_version': ['<HOST_PATH> Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe'],
+        'slang_version': [str(WORK / 'build_vulkan/slang-2026.12.0.1-windows-x86_64/bin/slangc.exe'), '-version'],
+        'output_parent_creation': ['powershell.exe', '-NoProfile', '-Command', '$p="<HOST_PATH>"; $before=Test-Path -LiteralPath $p; New-Item -ItemType Directory -Path $p -Force -ErrorAction Stop | Out-Null; [pscustomobject]@{Path=$p;ExistedBefore=$before;ExistsAfter=(Test-Path -LiteralPath $p)}|ConvertTo-Json'],
+    }
+    results = {}
+    for label, command in commands.items():
+        result = subprocess.run(command, cwd=WORK, capture_output=True, text=True, errors='replace', timeout=30)
+        results[label] = {'command': command, 'exit_code': result.returncode, 'stdout': result.stdout, 'stderr': result.stderr}
+    with output.open('x', encoding='utf-8') as stream:
+        json.dump({'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'read_only_except_named_output_parent_creation': True, 'observations': results}, stream, indent=2)
+    print(json.dumps(results, indent=2))
+
+
+if __name__ == '__main__':
+    main()

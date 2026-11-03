@@ -1,0 +1,89 @@
+import datetime
+import difflib
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import zipfile
+
+OUT = Path(__file__).parent
+ROOT = Path('<HOST_PATH>')
+DOCS = ['docs/notes/multi-gpu-replicated-world-execution-plan.md', 'docs/notes/multi-gpu-training-execution-plan.md']
+
+def identity(p):
+    h = hashlib.sha256()
+    with p.open('rb') as f:
+        for b in iter(lambda: f.read(8 * 1024 * 1024), b''):
+            h.update(b)
+    return {'bytes': p.stat().st_size, 'sha256': h.hexdigest()}
+
+def save(name, obj):
+    (OUT / name).write_text(json.dumps(obj, indent=2) + '\n', encoding='utf-8')
+
+if (OUT / 'closeout.json').exists():
+    raise SystemExit('Closeout receipt exists; refusing replacement')
+before = json.loads((OUT / 'source-snapshot.json').read_text())
+admission = json.loads((OUT / 'admission.json').read_text())
+changed = [p for p, info in before['files'].items() if not (ROOT / p).is_file() or identity(ROOT / p) != info]
+assert set(changed) == set(DOCS), changed
+assert admission['status'] == 'unsupported_objective'
+assert admission['protected_files_unchanged'] and admission['no_publication']
+assert identity(ROOT / 'build_vulkan/spirula.exe') == before['build']['spirula.exe'] == admission['binary']
+assert admission['binary']['sha256'] == before['prior_verification']['spirula_sha256']
+patches = []
+link_count = 0
+with zipfile.ZipFile(OUT / 'initial-dirty-files.zip') as z:
+    for p in DOCS:
+        initial = z.read(p).decode('utf-8-sig').splitlines(keepends=True)
+        current = (ROOT / p).read_text(encoding='utf-8-sig')
+        diff = list(difflib.unified_diff(initial, current.splitlines(keepends=True), fromfile='before/' + p, tofile='after/' + p))
+        patches.extend(diff)
+        additions = '\n'.join(line[1:] for line in diff if line.startswith('+') and not line.startswith('+++'))
+        assert not re.search(r'(?i)([A-Z]:[<UNC_PATH>]|<HOST_PATH>|ds-1104|uuid:[0-9a-f]{32})', additions), p
+        for target in re.findall(r'\]\(([^)]+)\)', current):
+            if re.match(r'^[a-z]+://', target):
+                continue
+            part = target.split('#', 1)[0]
+            assert (ROOT / p).parent.joinpath(part).is_file() if part else True, target
+            link_count += 1
+(OUT / 'execution-documents.patch').write_text(''.join(patches), encoding='utf-8')
+process_command = ['powershell', '-NoProfile', '-Command', "Get-CimInstance Win32_Process -Filter \"Name = 'spirula.exe' OR Name = 'g1_native_proof.exe'\" | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Depth 3"]
+processes = subprocess.run(process_command, capture_output=True, timeout=30)
+(OUT / 'final-processes.stdout.log').write_bytes(processes.stdout)
+(OUT / 'final-processes.stderr.log').write_bytes(processes.stderr)
+assert processes.returncode == 0
+live = json.loads(processes.stdout.decode('utf-8-sig')) if processes.stdout.strip() else []
+assert not live, live
+helpers = ['w0_snapshot.py', 'w0_admission.py', 'resources.ps1', 'w7_closeout.py']
+with zipfile.ZipFile(OUT / 'execution-helper-evidence.zip', 'x', zipfile.ZIP_DEFLATED) as z:
+    for name in helpers:
+        z.write(OUT / name, name)
+for name in helpers:
+    (OUT / name).unlink()
+report = {
+    'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    'disposition': 'preparation_blocker_unsupported_protected_objective',
+    'graph': {'W0': 'rejected', **{f'W{i}': 'bypassed_not_passed' for i in range(1, 7)}, 'W7': 'complete_terminal_closeout'},
+    'blockers': ['Missing saved perceptual_loss inherits native ssim_blur_tolerant; reused spatial executor has no admitted halo contract.', 'Saved quantization_level=1 selects compact prepared images, outside F32 prepared-image lane; not overridden.'],
+    'unreached_evidence': ['Resolved PreparedForwardContext and native operator activation', 'Protected runtime dataset/input847/cut1472 revalidation', 'Current peak VRAM/route/lifetime proof', 'Worst-case campaign output growth admission', 'W1-W6 qualification and measurements'],
+    'preparation_repairs': 1, 'substantive_repairs': 0, 'qualification_invocations': 0,
+    'training_updates': 0, 'profile_arms': 0, 'timing_arms': 0,
+    'source_changed_only': changed, 'documents': {p: identity(ROOT / p) for p in DOCS},
+    'all_initial_native_sources_unchanged': True, 'protected_source_unchanged': True,
+    'final_binary': admission['binary'],
+    'build_receipt_reused': str(Path('<HOST_PATH>')),
+    'build_dependency_closure': 'Initial source hashes differ from prior verified build only in two execution documents; no native changes this execution; spirula binary SHA256 matches final-verification-identity.json and current CLI smoke.',
+    'smoke': {'command_receipt': 'admission.json', 'actual_program_exit': 1, 'expected_admission_refusal': True, 'before_dataset_engine_training': True},
+    'local_document_links_checked': link_count, 'final_training_proof_processes': live,
+    'helpers_archived_and_removed': helpers,
+    'no_created_worktrees_containers_or_images': True,
+    'disk_free_bytes': {d: shutil.disk_usage(d).free for d in ['<HOST_PATH>', '<HOST_PATH>']},
+    'recommendation': ['Native production default unchanged.', 'Before a new replicated-world campaign, settle faithful blur-tolerant objective and compact-image support/contract; do not force plain SSIM/F32 or disable preserved lanes.', 'More than two ranks, camera compaction and new transport ownership remain separate proposals.'],
+    'limits': ['Replicated-world implementation remains unstarted and architecture untested.', 'No numerical equivalence, quality or speedup claim.', 'No CUDA, new repository build, commit, push or PR.', 'Historical preparation/repair budgets remain in prior ledgers; not reset.'],
+}
+save('closeout.json', report)
+with (OUT / 'attempt-ledger.jsonl').open('a', encoding='utf-8') as f:
+    f.write(json.dumps({'utc': report['utc'], 'state': 'W7', 'action': 'terminal_closeout', 'disposition': report['disposition'], 'graph': report['graph'], 'receipt': 'closeout.json'}) + '\n')
+print(json.dumps(report, indent=2))

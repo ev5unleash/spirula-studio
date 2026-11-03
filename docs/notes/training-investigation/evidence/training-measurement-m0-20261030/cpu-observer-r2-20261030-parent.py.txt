@@ -1,0 +1,153 @@
+"""External CPU-only fixture ownership and deadline. No A0/native/device modes."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path('<HOST_PATH>')
+PREFIX = 'cpu-observer-r2-20261030'
+SPEC = ROOT / (PREFIX + '-parent-frozen.json')
+PLAN = Path('<HOST_PATH>')
+
+
+def digest(path):
+    with open(path, 'rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def check(binding):
+    path = Path(binding['path'])
+    if not path.is_absolute() or path.is_symlink() or path.is_junction() or digest(path) != binding['sha256']:
+        raise RuntimeError('binding changed: ' + str(path))
+    return path
+
+
+def totals():
+    new = [p for p in ROOT.glob(PREFIX + '*') if p.is_file()]
+    controls = [p for p in ROOT.iterdir() if p.is_file() and
+                (p.name.startswith(('a0', 'autonomy-', PREFIX)) or p.name == 'PRIVATE-HANDOFF.txt')]
+    return {'new_bytes': sum(p.stat().st_size for p in new),
+            'new_non_source_bytes': sum(p.stat().st_size for p in new if p.suffix != '.py'),
+            'control_bytes': sum(p.stat().st_size for p in controls) + PLAN.stat().st_size}
+
+
+def save(suffix, value, cap=262144):
+    data = (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
+    counts = totals()
+    if (len(data) > cap or counts['new_non_source_bytes'] + len(data) > 1048576 or
+            counts['new_bytes'] + len(data) > 8388608 or counts['control_bytes'] + len(data) + 65536 > 67108864):
+        raise RuntimeError('parent output cap refusal')
+    with (ROOT / (PREFIX + suffix)).open('xb') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def run():
+    started = time.monotonic()
+    result = {'schema': 'cpu-observer-r2-parent-result/v1', 'status': 'FAILED',
+              'original_failure': None, 'cleanup_failures': [], 'actual_fixture_exit': 'UNKNOWN',
+              'a0_admitted': False, 'm1_ready': False, 'new_packet_roots_created': 0}
+    job = proc = None
+    stdout = stderr = b''
+    try:
+        spec = json.loads(SPEC.read_text(encoding='utf-8'))
+        if spec['schema'] != 'cpu-observer-r2-parent/v1' or spec['outer_creationflags'] != 4:
+            raise RuntimeError('parent schema/ownership flags mismatch')
+        for key in ('parent', 'script', 'helper', 'executable', 'manifest', 'authority', 'consumption', 'preserved_evidence'):
+            check(spec[key])
+        if Path(spec['parent']['path']).resolve() != (ROOT / (PREFIX + '-parent.py')).resolve():
+            raise RuntimeError('wrong parent source')
+        if Path(spec['executable']['path']).resolve() != Path(sys.executable).resolve():
+            raise RuntimeError('wrong CPU interpreter')
+        manifest_path = Path(spec['manifest']['path'])
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        expected = [sys.executable, '-B', str((ROOT / (PREFIX + '.py')).resolve()), 'fixture', '--manifest', str(manifest_path)]
+        if spec['argv'] != expected or manifest['argv']['fixture'] != expected:
+            raise RuntimeError('parent frozen argv mismatch')
+        if spec['environment'] != manifest['environment'] or spec['watchdog_s'] != 45 or spec['overall_s'] != 60:
+            raise RuntimeError('parent environment/deadline mismatch')
+        baseline = json.loads(check(spec['preserved_evidence']).read_text(encoding='utf-8'))
+        for old in baseline['files']:
+            check(old)
+        save('-parent-started.json', {'manifest_sha256': digest(manifest_path),
+             'parent_source_sha256': digest(check(spec['parent'])), 'new_fixture_batches_consumed': 1})
+        module_spec = importlib.util.spec_from_file_location('cpu_r2_outer_owned_job', check(spec['helper']))
+        helper = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(helper)
+        job = helper.OwnedJob()
+        proc = subprocess.Popen(expected, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=4, env=spec['environment'], close_fds=True)
+        result['fixture_pid'] = proc.pid
+        result['outer_creationflags'] = 4
+        job.attach_resume(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=max(.01, 45 - (time.monotonic() - started)))
+        except subprocess.TimeoutExpired:
+            result['original_failure'] = 'outer watchdog expired; owned job termination requested'
+            helper._check(job.api.terminate(job.job, 0xE002), 'TerminateJobObject(CPU fixture only)')
+            stdout, stderr = proc.communicate(timeout=3)
+    except BaseException as exc:
+        result['original_failure'] = result['original_failure'] or repr(exc)
+    finally:
+        if job is not None:
+            try:
+                result['outer_job'] = job.finish()
+            except BaseException as exc:
+                result['cleanup_failures'].append({'operation': 'outer_job.finish', 'error': repr(exc)})
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                result['actual_fixture_exit'] = proc.wait(timeout=2)
+                if not stdout and not stderr:
+                    stdout, stderr = proc.communicate(timeout=1)
+            except BaseException as exc:
+                result['cleanup_failures'].append({'operation': 'retained_fixture_exit', 'error': repr(exc)})
+        result['stdout'] = {'bytes': len(stdout), 'text': stdout[:4096].decode('utf-8', errors='replace'), 'truncated': len(stdout) > 4096}
+        result['stderr'] = {'bytes': len(stderr), 'text': stderr[:4096].decode('utf-8', errors='replace'), 'truncated': len(stderr) > 4096}
+        try:
+            if len(stdout) > 4096 or len(stderr) > 4096:
+                raise RuntimeError('parent stream bound refused')
+            proof_path = ROOT / (PREFIX + '-fixture-batch.result.json')
+            if proof_path.exists():
+                proof = json.loads(proof_path.read_text(encoding='utf-8'))
+                result['fixture_result'] = {'path': str(proof_path), 'sha256': digest(proof_path),
+                    'status': proof['status'], 'cases': proof['cases'], 'wall_s_before_receipt': proof['wall_s_before_receipt']}
+            else:
+                proof = None
+            outer = result.get('outer_job', {})
+            if (result['original_failure'] or result['cleanup_failures'] or result['actual_fixture_exit'] != 0 or
+                    not outer.get('reconciled') or outer.get('active_processes') != 0 or
+                    not outer.get('retained_member_waits') or
+                    any(r['wait_result'] != 0 or r['exit_code'] is None for r in outer['retained_member_waits'])):
+                raise RuntimeError('outer retained lifecycle/closure not fully proved')
+            if (proof is None or proof['status'] != 'CPU_DIAGNOSTICS_COMPLETE_NOT_ADMISSION' or
+                    [r['name'] for r in proof['cases']] != manifest['cases'] or not all(r['passed'] for r in proof['cases'])):
+                raise RuntimeError('sole CPU fixture batch did not complete')
+            for row in proof['cases']:
+                if digest(ROOT / (PREFIX + '-fixture-' + row['name'] + '.result.json')) != row['result_sha256']:
+                    raise RuntimeError('fixture result changed')
+            for old in baseline['files']:
+                check(old)
+            result['preserved_evidence_files_unchanged'] = len(baseline['files'])
+            result['status'] = 'CPU_DIAGNOSTICS_COMPLETE_NOT_ADMISSION'
+        except BaseException as exc:
+            result['validation_failure'] = repr(exc)
+        result['wall_s_before_parent_receipt'] = time.monotonic() - started
+        if result['wall_s_before_parent_receipt'] >= 60:
+            result['status'] = 'FAILED'
+            result['deadline_failure'] = True
+        result['accounting_before_parent_receipt'] = totals()
+        save('-parent-result.json', result)
+    print(json.dumps({'status': result['status'], 'actual_fixture_exit': result['actual_fixture_exit'],
+                      'cases_completed': len(result.get('fixture_result', {}).get('cases', [])),
+                      'a0_admitted': False, 'm1_ready': False}))
+    return result
+
+
+CPU_R2_PARENT_RESULT = run()

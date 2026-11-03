@@ -1,0 +1,671 @@
+STANDING BATCH-01 CORRECTED CONTINUATION — SOURCE-ONLY HANDOFF
+
+STATUS: IMPLEMENTED, UNQUALIFIED; LAUNCH REFUSED pending independent source proof
+and current creation-bound isolation/accounting admission. This worksheet is not
+an independent proof-pass receipt. No target module was imported, compiled,
+executed or tested; no processes, fixture, build, native or device were launched.
+Only source copying/editing and independent reservation arithmetic occurred.
+
+INPUTS / SCOPE
+Historical read-only parent and supervisor:
+<HOST_PATH>
+Frozen corrective contract: ../corrective-delta.json.
+Current activation SHA256:
+6ef221e71ed0ed9204d5b085bd75ec38abb43c1bd4808d1b48e203bb1176e49e
+No historical file changed; historical PID 14580 identity, membership and cause
+remain UNKNOWN. Numeric exit/absence is not creation-identity closure evidence.
+This is a corrected copy using the existing parent and OwnedJob override seam,
+not a second runner or a launcher-policy change.
+
+WRITER / STORAGE PROOF (SOURCE ARITHMETIC, NOT RUNTIME QUALIFICATION)
+The original reserved create-only staging/writer mutex/size-before-write scheme
+is retained. Each role gains one 8192-byte raw terminal-evidence slot (17 roles).
+The parent gains one 65536-byte pre-reconciliation terminal-evidence slot.
+198 named slots: 1,414,656 logical bytes; 1,826,816 bytes rounded individually
+at 4096-byte allocation units. Cap remains 2,097,152 bytes (2 MiB).
+Allocation margin at that unit: 270,336 bytes. At smaller admitted units the
+rounded sum cannot increase. prepare still checks the actual allocation unit,
+reservation hash, capacity, exact command/ticket encodings and path limits.
+Source files/this worksheet are preparation/source proof, not batch outputs.
+Existing audit permits only these three source files and named output slots.
+Original pending/final mutual exclusion and oversize terminal fallback remain.
+An oversize fallback explicitly says original_not_retained/evidence_complete=false;
+it is NOT proof of complete evidence and MUST prevent admission. No claim is made
+that all possible UNKNOWN image/command payloads fit the raw terminal slots.
+
+EVIDENCE / UNKNOWN IDENTITIES
+Parent finish evidence is published to batch-terminal-evidence BEFORE role-map
+reconciliation and before compact_job is allowed to replace raw evidence.
+The record contains original work error, closure/controller error if known,
+forced-cleanup status, full available raw processes, notification and snapshot
+arrays, retained waits, accounting, new/exit PID sets, ACTIVE_ZERO and thread state.
+Unmatched PID lookup is now an explicit unmatched_identities list and terminal
+UNKNOWN rejection; no direct missing-key lookup discards the original witness.
+The failure parent seal links the pre-reconciliation raw record and retains the
+original error and explicit unmatched rows; a later reconciliation error does
+not overwrite the original work failure. If raw publication itself fails, the
+failure remains explicit in terminal_publication_error; never called complete.
+Each inner role publishes raw terminal evidence BEFORE role grammar or compact
+closure rejection. Complete raw records are not proof of admitted process roles.
+Original source-bound exact command, image hash, creation time, parent chain,
+member/retained-handle checks remain; helper_roles=[] and flags unchanged.
+No unknown role, excess member or command is accepted or retroactively renamed.
+
+THREADS / HANDLE OWNERSHIP
+No new thread/process role: existing parent work thread and inherited single
+owned-job capture thread only; no reaper. _observe overrides the inherited fresh
+300 ms post-stop tail. Port waits are <=20 ms and clipped to shared drain_end.
+finish always sets stop and joins before attempting capture-owned handle close.
+Live capture thread means handles retained and explicit incomplete closure;
+never racing CloseHandle against a known live capture thread.
+Controller uses terminate_owned, an exact-handle operation under control_lock;
+lock acquisition is bounded at 50 ms and cannot become a PID kill-tree fallback.
+finish closes job/port under the same lock, serializing termination and release.
+Close failures retain corresponding handle references and explicit errors.
+Role CreatedProcess handles close in finally, including grammar/check failures.
+Parent CreatedProcess handles close in finally after retained wait attempt.
+These are source control-flow assertions, not exercised Win32 shutdown evidence.
+
+ABSOLUTE DEADLINES / RESERVES
+Unchanged batch interval: 120 seconds; work boundary 90; cleanup budget 30.
+Parent outer finish ends at close_end-4; outer drain at close_end-6.
+finish reserves two seconds within its assigned deadline: first for capture join,
+last for retained waits and handle closure; remaining wait uses absolute time.
+Inner role finish receives min(close_end-4, CASE_END-1), preserving one second for
+its bounded evidence/closure publication. Shared 8-second case limit unchanged.
+No fresh relative post-stop drain or deferred cleanup extends the batch clock.
+The independent parent controller continues enforcing work/coverage/responsiveness
+and close deadlines. Any forced cleanup, lost monitoring, incomplete thread,
+accounting, notifications, wait or seal remains terminal and cannot pass.
+Parent join, observed return, witness write and final witness binding remain
+inside close_end. Evidence records finished_monotonic/deadline and explicitly
+rejects late closure. A late OS return is never backdated as timely completion.
+
+COUNTERS / CURRENT SESSION BINDINGS
+Current root is derived from the fresh private directory. Admission requires the
+exact activation SHA above, ACTIVE_STANDING_AUTONOMY_CPU_PREPARATION, capacity,
+current session-binding and an independent batch-01-admission receipt bound to
+both source files and this worksheet. No historical version-consumed authority.
+Parent consumption publication precedes any CreateProcess attempt, retains the
+historical five-source-version provenance, and charges standing batch 1 of 12
+at conservative 120 seconds including cleanup. Failed creation is consumed too.
+Create-only consumed/pending records prohibit replay. Later standing batch roots
+are checked for unexpected consumption; this source authorizes only batch-01.
+The old continuation_version=2 and implementation_count=5 identify source ancestry,
+not an active two-version/two-batch grant. No historical counters are reset.
+Current prepare checks Eval/OMP PIDs AND creation dates, parent chain, session
+file, hashes, Windows session and no-console owner against activation as well as
+session provenance. Historical self-comparison tautologies were removed here.
+No receipt generated by this source task asserts actual current isolation PASS.
+
+ADMISSION UNKNOWNS / REQUIRED INDEPENDENT ACTION
+1. ../session-binding.json must be created by the actual invoking Main Eval with
+   current creation identities and activation-bound session provenance.
+2. An independent reader must review source/control-flow/encoding/storage proof,
+   especially bounded UNKNOWN evidence payloads and exceptional join/close paths.
+   This worksheet does not prove arbitrary raw identity strings fit 8192/65536.
+3. Main must obtain an independent creation-bound current isolation/accounting
+   admission under the standing plan, with owned creation assignment and actual
+   host/Win32 semantics; no test/fixture launch is authorized by this worksheet.
+4. Only then may Main provide ../batch-01-admission.json with activation_sha256,
+   session_binding binding, source_proof_pass=true,
+   current_creation_bound_isolation_pass=true, live_authority_ended=false,
+   batch_index=1, new_actual_batches_consumed=0, batch_limit=12,
+   remaining_batch_seconds>=120, and exact ordered bindings in files for
+   c0_supervisor.py, c0_parent.py, source-proof-worksheet.txt.
+   Do NOT fabricate these fields merely to satisfy the guard.
+5. Main owns standing elapsed-time/64 MiB accounting, current live authority and
+   final independent source acceptance. This task grants neither PASS nor retry.
+
+COMMANDS / CALLS (DOCUMENTED ONLY; NOT RUN)
+No standalone shell command is an acceptable replacement for actual current Eval
+ownership. In the bound current Eval, with sys.dont_write_bytecode=True, Main may
+load the source only after independent source/isolation admission and invoke:
+  supervisor.prepare(actual_session_id, AUTHORITY/'session-binding.json')
+The returned command is exact frozen CPU role argv, not permission to launch it
+outside the parent. For the single admitted batch, the existing parent API is:
+  parent.observed_run(ROOT/'c0-frozen.json')
+Main must retain the observed return/error and ledger charge. No tests/builds/
+GPU/native commands were issued or recommended by this implementation task.
+
+INDEPENDENT REVIEW CORRECTION — ADMISSION HARD-REFUSED
+This amendment supersedes any suggestion above that receipts alone can admit
+this source. SOURCE_ADMISSION is now
+REFUSED_UNBOUNDED_ACQUISITION_FAILURE_EVIDENCE. Neither a source_proof_pass receipt
+nor an isolation receipt can bypass the refusal; a reviewed source correction
+and new freeze are required before any prepare/run/CLI call.
+
+Drain correction: terminate_end = drain_end - 1.0. Graceful waiting stops at
+terminate_end; forced termination therefore has a separate one-second capture
+interval before drain_end, followed by the original join/wait/close reserve.
+Existing errors no longer skip that post-termination interval while the capture
+thread remains live. Forced cleanup remains terminal even if fully reconciled.
+
+Fresh identity correction: session-binding must supply eval_creation_filetime
+and omp_creation_filetime as full 64-bit values. prepare compares the entire
+GetProcessTimes-derived value, not only truncated milliseconds, in addition to
+the existing activation-date and PID checks. These fresh values are not supplied
+or inferred by this source task.
+
+Ambient containment correction: before creating an owned job, query the current
+ambient job's extended limits. Query failure refuses. Flags BREAKAWAY_OK=0x800
+or SILENT_BREAKAWAY_OK=0x1000 refuse without modifying ambient limits, removing
+containment, or adding a creation breakaway flag. Reported ambient 0x3c00 includes
+both and is therefore unqualified for this source. Current ambient flags were
+not queried by this task. The new check precedes creation of job/port handles,
+so refusal does not leave an empty owned job behind.
+
+PRECISE UNSOLVED EVIDENCE BOUND
+Inherited H._capture still permits NtQueryInformationProcess command buffers up
+to 1,048,576 bytes. Its UNICODE.length field is uint16; actual string payload can
+contain up to 32,767 UTF-16 code units. Image acquisition permits 32,767 code
+units as well, and the path is repeated in image_identity.path. JSON ensure_ascii
+may use six bytes per code unit: 196,602 bytes per field, or 589,806 bytes for
+these three string occurrences alone per member. Eighteen members permit
+10,616,508 bytes for just those fields in the outer raw evidence, excluding
+record keys, notifications, snapshots, errors, waits, repeated inner-job evidence,
+seals and samples. Even one command field can exceed the 65,536-byte parent
+terminal slot; the 8,192-byte inner slot is smaller still. A buffer-size allowance
+is not a persisted-evidence bound. The inherited oversize fallback hashes and
+discards payload; that is NOT complete failure-evidence retention.
+
+Consequently this copy does not claim enforceable acquisition/storage fit and
+CANNOT LAUNCH. No truncation, hashing-as-retention, larger budget, unknown-role
+waiver, evidence deletion or helper change was used to claim a pass. A further
+source correction must bound acquisition BEFORE obtaining variable-size payloads,
+record every acquired field plus any refusal lengths/statuses without truncation,
+bound every error/notification/snapshot path, and fit all complete failure records
+within the unchanged 2 MiB budget. That is not proved by changing slot sizes or
+post-acquisition rejection. It requires independent review before replacing the
+hard refusal. Current ambient containment and exact FILETIME admission also remain
+mandatory even after that correction.
+
+SECOND SCOPED SOURCE CORRECTION — BOUNDED TEXT ACQUISITION, STILL REFUSED
+The prior inherited acquisition description above now describes the rejected
+predecessor, not this copy's _capture seam. _capture is overridden locally;
+the historical helper is unchanged and its variable acquisition is not called.
+
+Command acquisition first queries required bytes/status only. Required size,
+sizing status and fixed capacity 1040 bytes are retained. A requirement outside
+[sizeof(UNICODE),1040] is terminal UNKNOWN without reading the payload. For an
+admitted buffer, returned size/status and UNICODE length/maximum are retained.
+Only valid in-buffer text of <=1024 bytes (512 UTF-16 code units) is materialized.
+No oversized text is fetched and then truncated. Failed/overbound sizing remains
+an explicit refusal, not an empty command or admitted process.
+
+Image acquisition has a fixed 256-WCHAR destination and never retries a failure
+with a bigger buffer. Success permits at most 255 units; reported length, success,
+error and capacity are retained. An insufficient-buffer result does not read the
+partial buffer as an image. OpenProcess attempt statuses, parent-query status,
+creation-query status and retained-job membership status accompany acquired
+identity fields. Missing fields remain None and terminal UNKNOWN.
+Known role preflight now refuses argv exceeding 512 UTF-16 units or interpreter
+path exceeding 255 units, before any role creation. No actual preflight ran.
+
+Ambient 0x3c00 is no longer categorically rejected or labeled inherently unsafe.
+Its flags are recorded without alteration. Containment comes from explicit
+creation-time PROC_THREAD_ATTRIBUTE_JOB_LIST and suspended creation, not assumed
+ambient inheritance. attach_resume still demands retained-handle identity,
+membership in its explicit owned job, initial census=one and exact PID snapshot
+before NtResumeProcess. Nested role launch additionally waits for the outer
+retained capture acknowledgment before resume. This supports the source-level
+containment argument despite ambient silent breakaway; actual current job-list
+semantics and all-role closure remain independent isolation-admission questions.
+
+REMAINING COMPLETE-BOUND FAILURE (HARD REFUSAL UNCHANGED)
+Bounded string contribution is now <=512*6 + 2*255*6 = 6132 JSON bytes/member,
+or 110376 bytes across eighteen members, BEFORE keys, numeric fields, acquisition
+metadata, notifications, snapshots, waits, errors or surrounding records. Thus
+the current 65536-byte parent raw slot still cannot cover that text envelope;
+two-member inner text alone can require 12264 bytes, exceeding its 8192-byte slot.
+Current whole-map allocation is still 1826816 bytes at 4096-byte units, leaving
+270336 bytes within 2 MiB, but that slack is NOT a proof of every failure record.
+
+In particular _error still caps count at 32 and slices operation/error strings.
+Inherited snapshot/packet seams enforce limits AFTER acquisition and may leave
+one over-bound observation; cleanup can generate additional errors. Therefore
+all acquired failure evidence is NOT proven retained without truncation. Merely
+increasing slots or asserting typical ASCII error strings would not close this.
+This copy remains hard-refused, no receipt can admit it, and no runtime action
+is authorized. A complete correction must replace the error-acquisition scheme
+with a prebounded structured status protocol, account for every overflow witness
+and exception path, and resize/prove all failure records together within 2 MiB.
+No source proof PASS or empirical containment/closure result is claimed.
+
+FIRST EXPERT-RUNG CORRECTION — FAILED COMPLETE-SOURCE-PROOF; STILL HARD-REFUSED
+This is one expert-directed source correction of the SAME issue, not a new issue
+or an admitted source. It follows the two failed task-rung corrections above.
+No historical files, helper policy, process roles, counters or authority changed.
+The implementation remains unreachable through require_source_admission().
+
+ROOT CAUSE AND IMPLEMENTED DELTA
+The predecessor enforced storage after acquisition and after variable exception
+formatting. Its field-length cap did not bound the complete serialized graph.
+Its _error silently discarded error33 onward and sliced prior errors. Its packet
+and snapshot overrides called inherited acquisition before enforcing capacity.
+The inherited membership query could allocate/fetch up to65536 PIDs independently
+of the18-member graph. Merely enlarging terminal files cannot repair these facts.
+
+The fresh copy now checks packet reservation BEFORE dequeue. A full reservation
+records an explicit queue-UNKNOWN refusal and does not consume another packet.
+The inherited successful packet routine still appends each complete numeric
+packet before interpreting it. Snapshot acquisition now reserves a row BEFORE
+either Win32 query; membership buffer is exactly8+sizeof(SIZE)*max_members,
+with no growth/retry. Accounting success/error and three returned counters,
+membership success/error/header counts/capacity are retained before rejection.
+Failed membership never reads a partial PID array as identity. Complete bounded
+arrays are retained before _capture. Consecutive identical successful snapshots
+are run-length encoded with repeat_count, not silently discarded. Reaching the
+row cap refuses the next query even if that result might have been identical.
+This is intentionally fail-closed, not a claim that any queued or refused census
+was captured. Identity/member/notification mismatches remain terminal UNKNOWN.
+
+_error no longer truncates operation/error text or caps the number of errors.
+All eight explicit case/parent exception slices were removed. This preserves
+formatted observed failures in memory, but does NOT establish a serialized
+bound for Python exceptions; no such claim is made. The parent failure seal now
+references the already-published terminal record instead of duplicating its raw
+job graph into a smaller65536-byte seal.
+
+COMPLETE RESERVATION ARITHMETIC (NOT COMPLETE PAYLOAD PROOF)
+All198 named slots remain; only18 capacities changed. The17 role raw slots grow
+8192->20480 each:17*12288=208896 additional logical AND4096-rounded bytes.
+The outer raw slot grows65536->126976:61440 additional bytes, also4096-aligned.
+Total delta270336. Logical sum1414656+270336=1684992.
+Individually4096-rounded sum1826816+270336=2097152 EXACTLY2MiB.
+Rounded slack ZERO. At power-of-two allocation units dividing4096, rounding
+cannot exceed this total; actual unit/capacity/mutual exclusion remain preflight
+gates. No allowance for an extra output/path is implied. Source/proof bytes are
+in the separate preparation provenance allocation, not unlisted batch outputs.
+
+UNRESOLVED SOURCE FACTS — WHY THIS EXPERT ATTEMPT FAILED
+1. Outer text envelope still110376 bytes before metadata/packets/snapshots/errors.
+   New outer126976 leaves16600 bytes, not a demonstrated whole-record bound.
+   New inner20480 leaves8216 after two-member12264 text, likewise unproved.
+2. Arbitrary exception repr/str, observer_errors count, error duplication in
+   case/batch/return seals, and formatting exceptions remain unbounded producers.
+   Removing slices preserves text but does not make it fit. A structured
+   pre-acquisition status/error protocol must replace those producers; adding
+   another after-the-fact cap or digest is NOT a valid correction.
+3. QueryFullProcessImageNameW insufficient-buffer output does not establish the
+   exact required image length. reported_chars is ONLY that API's returned
+   in/out field, not a proved required-length measurement. The command sizing
+   query does retain required_bytes/status, but image refusal cannot yet satisfy
+   the exact-refused-length requirement. No empty/truncated image is admitted.
+4. Existing put(seal=True) oversize fallback still declares original_not_retained;
+   it is NOT complete retention and cannot be used to pass this source.
+5. Final accounting polls are not a complete chronological query/error journal;
+   RLE count, all query/error outputs, terminal writer/late-controller failure
+   paths and every terminal envelope need a common finite encoding proof.
+6. No successful covering source proof, import or execution occurred. Arithmetic
+   above follows displayed reservation declarations; it is not a test receipt.
+
+UNPROVED HOST / ISOLATION FACTS
+Actual current Eval/OMP full creation identities and session/activation binding;
+ambient-job flags and explicit creation-time JOB_LIST behavior for every nested
+role; no unintended inherited helper/descendant; retained-handle membership and
+outer acknowledgment before resume; completion delivery/order, exact packet/
+snapshot demand and PID reuse; complete capture on unexpected exit; file-image
+read/hash stability and OS/FS latency; fixed-buffer sizing API semantics;
+current allocation unit/free space/RAM and writer-mutex/staging behavior;
+query/termination/join/wait/close completion within absolute reserves; no live
+capture thread at handle release; timely durable terminal/publication/error
+closure within120s; caller-observed return and independent isolation admission.
+None was measured or inferred from prior historical evidence. PID14580 remains
+UNKNOWN. No test/import/process/native/GPU/build was run by this correction.
+
+HANDOFF
+First expert attempt is FAILED_SOURCE_COMPLETENESS, not a closed issue or PASS.
+Keep hard refusal and the same issue identity. The standing escalation policy
+permits a second expert correction, then expert-max after two failed expert
+corrections; this worksheet supplies no live authority or automatic replay.
+
+SECOND EXPERT-RUNG ANALYSIS — UNIVERSAL FAILURE-PATH PROOF REFUSED
+Same issue and same rung, no reset. Main requested a second correction including
+bounded structured statuses instead of arbitrary exception formatting, exact
+immutable evidence references, all failure paths and finite handles/threads.
+No further executable changes were made: the following distinction prevents a
+false source PASS and identifies the exact proof boundary.
+
+An enumerated operation/status protocol CAN have a finite serialized envelope:
+fixed operation IDs, DWORD/NTSTATUS integers, fixed refusal records, reserved
+query slots, fixed pointer/PID arrays and a fixed terminal state graph. Image
+required length UNKNOWN is representable without guessing it; an API that does
+not supply that length cannot supply an exact number. This is NOT evidence that
+such a protocol is impossible within2MiB. The current sources do not implement
+that protocol end to end; replacing exception str locally would be insufficient
+while ident/R.identity, host sampling, file binding, constructors, writer,
+controller and observed_run retain different acquisition/publication paths.
+
+There IS a precise conflict if "including failure paths" requires unconditional
+durable preservation and bounded shutdown even when the final evidence channel
+itself fails. At slot_writer open/write/fsync/rename, an OS or filesystem failure
+may occur after the last successful durable write. Its failure status is obtained
+after that write, so cannot have been contained in it. To durably preserve the
+new status requires another successful write. Another finite slot cannot prove
+that write succeeds; an entirely unavailable output volume makes all finite
+same-volume fallbacks fail. If the last attempted fallback fails, its own newly
+obtained status is again not durably recorded. A fixed-capacity in-memory record
+can preserve this observation only for a still-live caller; it cannot prove
+durable retention or survival after caller/process failure. Additional retries,
+unbudgeted output channels, deletion, or treating incomplete evidence as complete
+are not authorized and do not solve the universal guarantee.
+
+The current return boundary exhibits this directly: observed_run calls run
+before constructing a return witness; run exceptions bypass that witness.
+Witness publication can then fail independently. Its after-publication deadline
+check and final binding read can themselves produce a later observed failure.
+The source explicitly disclaims recursive self-proof. Likewise thread.join with
+an absolute timeout proves only that the caller stopped waiting; it does not
+prove the thread exited or that its held handles can safely close. A blocked OS
+operation need not return before the deadline. Retaining handles and declaring
+UNKNOWN is safe refusal, not proof of timely complete closure.
+
+Therefore unconditional all-failure-path durable completeness plus unconditional
+finite closure cannot be established by source, by a larger slot, or by a passing
+fixture. Conditional success and explicit incomplete terminal states are the
+only defensible host boundary. Such states must remain nonadmitted, and a live
+fault still ends authority. This analysis requests no relaxation of that rule.
+
+RESULT: second expert source-completeness attempt FAILED; hard refusal remains.
+No evidence justifies declaring the bounded conditional implementation complete.
+The same issue now reaches expert-max under the two-failed-expert rule. This is
+not a claim that the2MiB conditional protocol is impossible; it is a precise
+rejection of an unconditional failure-path guarantee and of this copy's source
+completeness. Expert-max must either supply the full conditional protocol/proof
+without hiding observations or close unresolved. No test/import/launch, helper
+change, new file/output channel or historical edit occurred in this analysis.
+
+EXPERT-MAX CORRECTION 1 — BOUNDED STRUCTURED EVIDENCE PROTOCOL (SOURCE PROOF)
+Where earlier sections describe predecessor schemas (string errors, unmatched
+identity rows, raw slot sizes, R.identity/R.census use), THIS section governs.
+Same issue/rung history (2 task + 2 expert failed); this is expert-max correction
+1 of at most 2. Implemented in the existing batch-01 seam only (c0_supervisor.py,
+c0_parent.py, this worksheet). Historical helper/sampler bytes unchanged and still
+hash-bound; no new process role, helper grammar, flag, case, limit or output
+channel outside the frozen 2 MiB slot map. SOURCE_ADMISSION is now
+REFUSED_PENDING_INDEPENDENT_SOURCE_REVIEW_EXPERT_MAX_1: still hard-refused. This
+correction does NOT self-admit; an independent reviewer must set the admitted
+value (new hash/freeze) and Main must still obtain creation-bound isolation.
+Nothing was imported, executed, launched, built or tested. Only (a) ast.parse of
+the two sources, (b) an op-name/attribute audit over the AST and (c) an
+independent replica of the witness/reservation arithmetic ran in Eval.
+Post-edit SHA256: c0_supervisor.py bcc2a4e7e7d850b678dc6287c09b2f8938c91ef060c103a9693a1668ced8256a
+                  c0_parent.py     4cd46b3e7ad3a29f7d7977be3aa96793b11cacf5e4d9e7fc2bd47b4a0ea15170
+(this worksheet cannot contain its own hash; Main binds it.)
+
+ROOT CAUSE ADDRESSED
+Every rejected predecessor bounded storage AFTER obtaining data: formatted
+exception text, unbounded sampler identity buffers (R.identity 32768/65536,
+repr errors in R.host_sample), JSON-escaped identity strings (6 bytes/unit),
+raw graphs copied into seals, and close/cleanup exceptions masking primaries.
+The correction replaces each producer with an acquisition whose output shape is
+fixed BEFORE the query, and sizes every persisted record by a worst-case witness.
+
+PROTOCOL
+1 Failure = [op, class, reason, status]: op indexes OPS (74 fixed names); class
+  indexes EXC (39 builtin names, -1 status-only, 0 UNLISTED); reason indexes the
+  deterministic ast.walk list of ALL string literals in the three hash-bound
+  sources (-1 no detail, -2 detail present but NOT acquired); status is an int
+  in [-2^31,2^32) (-3 = value outside, not acquired). OSError keeps winerror/
+  errno; strerror equal to FormatError/os.strerror(status) is derived (-1); a
+  filename or unregistered text is -2. KeyError(int) keeps the int (the
+  historical KeyError:14580 shape). str()/repr() of exceptions is never called.
+  fault_detail_complete() is false for class 0, reason -2 or status -3, which
+  makes evidence_complete false and the record non-admissible (fail closed).
+  The registry is preloaded in validate(); lookup failure yields -2, never raise.
+2 Identity rows: acquire_identity() allocates image 256 WCHAR and command
+  <=1040 bytes before the query; refused sizes are never read or retried; 15
+  integer statuses (acq) are retained with the fields. Persisted text is exact
+  UTF-16 code units as base64 (image <=680, command <=1368 ASCII bytes);
+  identity_view() decodes losslessly for comparisons. image_identity keeps
+  bytes+sha256 (path equals image; not duplicated). ident()/ident_row()/
+  expect_identity() replace the historical unbounded R.identity everywhere;
+  mismatches raise IdentityRefusal carrying the acquired row and <=12 faults.
+3 Owned job (SynchronizedOwnedJob): every inherited producer is overridden.
+  Packets reserved before dequeue (<=3m) and retained as [ok,error,msg,key,
+  payload] before interpretation; anomalies counted, rows never dropped.
+  Snapshots reserved before both queries (<=4m+2), membership buffer exactly m
+  entries; assigned!=returned (truncated census) is now a refusal; exact RLE.
+  Faults: job_fault_capacity(m)=20+11m versus the static path maximum 16+11m:
+  member bound 1 + identity 8m + observer 2 + attach 2 + controller/finish
+  terminate 3 + finish(accounting, body, terminate, join|final accounting,
+  reconciliation, port, job, late)=8 + retained wait/exit/close 3m. Overflow
+  is unreachable by that count and would be an explicit faults_beyond_capacity
+  counter (never silent). Reconciliation failure is a bitmask status.
+4 Census: sample() is local and bounded. The Toolhelp table is host-only
+  derivation input (not evidence, never persisted). bounded_tree() stops at the
+  first PID beyond 5 nodes and retains that PID; identities are acquired only
+  for an unexceeded tree; host sample is integer statuses for <=5 PIDs.
+  Any unexpected observer failure, schema-topology bound or journal append
+  failure publishes the complete raw census (<=5 rows, <=42 identity/table
+  faults, <=12 host faults, <=5 ownership/publication faults) to the new
+  create-only <case>-census-failure slot before the observer stops.
+5 Role/supervisor exceptions: publish_failure() writes a structured failure
+  record to the new <case>-<role>-failure / batch-supervisor-failure slot,
+  exit 25; publication failure exits 26 (exit status then the only surviving
+  channel; never complete); no admitted batch slot exits 27 without writing.
+6 Cleanup never masks a primary: Owned.finish keeps close faults (close_fault),
+  leaf cleanup faults ride on the primary (secondary_faults <=2), parent
+  retained wait and close are separate faults. cleanup_record() is used on
+  closure paths whose static call graph contains no identity acquisition;
+  a refusal there would be flagged identity_unretained (explicit, nonadmitted).
+7 Immutable references: reference() = {path, sha256, state=final} or explicit
+  pending/absent/unbound(+fault). Case seals reference census/failure/raw
+  slots; the parent seal references inner seal and terminal evidence (no raw
+  graph or inner seal copy); unmatched identities are PIDs + the referenced
+  pre-reconciliation raw record. run() no longer raises after consumption on
+  thread-closure/late outcomes: it returns a TERMINAL status so observed_run()
+  writes one create-only witness for every observed return OR raise.
+
+WORST-CASE ENVELOPES (independent replica arithmetic; prepare/validate repeat
+them in-source through the SAME builders and refuse before launch on overflow,
+with a 64-byte bool/None margin). Bytes / capacity:
+  role raw m=1            5239 /   8192    role raw m=2       9165 /  12288
+  outer raw m=18 wrapper 98446 / 106496    parent fail seal   4220 /  65536
+  role failure record     3082 /   4096    census failure    15195 /  16384
+  case seal (failure)     8530 /  12288    return witness     3671 /   4096
+  closure m=2             2409 /   4096    parent ok seal    42630 /  65536
+  compact sample          1205 /   1536    inner batch seal   4123 /   8192
+Smallest margin after the 64-byte allowance: return witness 361 bytes.
+Witnesses take every array at its reservation, u64 for every PID/pointer/ns/
+byte field, int32-min statuses, base64 text at full unit capacity, the longest
+case name and actual ROOT paths; JSON size is monotone in each fixed key's
+encoded width.
+
+RESERVATION ARITHMETIC (2 MiB UNCHANGED)
+226 named slots. Changes: role closure 8192->4096 (17); role raw 20480->8192
+(16) / 12288 (descendant worker); +17 role failure 4096; +10 census failure
+16384; case seal 8192->12288 (10); outer raw 126976->106496; +supervisor
+failure 4096; return witness 2048->4096. Logical 1,670,656 bytes. Rounded
+individually at 4096: 2,080,768 <= 2,097,152; slack 16,384. Power-of-two units
+dividing 4096 cannot round higher; prepare still measures the actual unit.
+
+CONDITIONAL BOUNDARY (UNCHANGED, EXPLICIT — NOT A GUARANTEE)
+A failure of the durable evidence channel itself (open/write/fsync/rename,
+volume loss) cannot be durably recorded by that channel: it survives only in
+memory (terminal_publication_error, witness_fault, exc.c0_witness_fault) or as
+exit status 26, is never complete and never admitted. A capture thread that
+outlives join keeps its handles (capture_join fault, evidence_complete=false);
+a late OS return is never backdated. put(seal=True) oversize fallback remains
+but is unreachable under the witnesses; if reached it is non-admitting.
+
+HOST/RUNTIME-ONLY EVIDENCE STILL REQUIRED (NOT PROVABLE FROM SOURCE)
+Actual QueryFullProcessImageNameW/NtQueryInformationProcess(60) sizing and
+status semantics; JOB_LIST containment with ambient flags; completion packet
+delivery/order and membership census consistency; PID reuse; GetLastError
+correctness; filesystem create-only/rename/fsync behaviour and allocation unit;
+timing of drain/terminate/join/wait/close within absolute reserves; Toolhelp
+parent links; actual role/supervisor exit statuses; current Eval/OMP identity,
+session binding and creation-bound isolation/accounting admission.
+
+INDEPENDENT REVIEW CHECKLIST
+Confirm: no producer outside fault()/failure_record()/cleanup_record() persists
+failure text; all acquisitions precede their reservation checks; the fault
+path count (16+11m) and census/host/carried/secondary bounds; witnesses mirror
+every runtime key; cleanup call graphs contain no identity acquisition; the
+duck-typed IdentityRefusal recognition across the parent's two module loads;
+run()/observed_run() witness behaviour. Only then replace SOURCE_ADMISSION.
+PID14580 remains UNKNOWN; no historical file, counter or receipt changed.
+
+EXPERT-MAX CORRECTION 2 — HANDLE RELEASE, POST-ACQUISITION CARRIAGE, WITNESS ACTIVITY
+THIS section governs wherever it differs from EXPERT-MAX CORRECTION 1 (bounds,
+envelopes, reservations, close_fault/close_faults, no_owned_work_follows).
+Rung: second and FINAL expert-max correction of this problem. Correction 1
+failed independent source review (P1 census post-acquisition loss, P1 ignored
+CloseHandle statuses, P1 NUL cleanup masking creation, P2 constant witness
+activity). Two failed expert-max corrections close the problem UNRESOLVED.
+SOURCE_ADMISSION = REFUSED_PENDING_INDEPENDENT_SOURCE_REVIEW_EXPERT_MAX_2: still
+hard-refused, not self-admitted; only an independent source/safety review may
+replace it, followed by a fresh freeze/hash and creation-bound isolation.
+Nothing was imported, executed, launched, built or tested. Eval ran only
+ast.parse, an AST op-registry/attribute audit and an independent replica of the
+witness and reservation arithmetic (no source module was imported or run).
+Post-edit SHA256: c0_supervisor.py 027cf9b23e944d8319d1fd661c06626b86de6d4713f1725124bf98958aa6d818
+                  c0_parent.py     2d135193b0e3f23f242d751c879145cc0a07bb39f2a8774a07be9ffbef125651
+Unchanged: owned_job.py 0e3bd735…c2befc, sampler b66c956a…f666bbd, activation,
+corrective-delta, session-binding. Only these three batch-01 files exist.
+
+FINDINGS -> ROOT CAUSE -> CORRECTION
+P1-a Census loss. Root cause: only predicate rejection and journal append were
+  routed to census-failure; guards, ticket/supervisor-identity reads, decoding
+  and topology-lock release raised out of the acquisition block with the raw
+  census. Now ONE try covers lock body, predicates, journal append and lock
+  release. Any exception after sample() returns writes, once, the complete raw
+  census + the partial predicate set + the exception's whole structure
+  (exception_faults: fault, refusal faults, secondaries, -2 marker for any
+  uncopied row/host) + its retained handle values to the create-only
+  census-failure slot, then re-raises the ORIGINAL exception (observer failure
+  slot gets it too). If that slot write itself fails, the write exception
+  carries the post-acquisition exception (attach_exception): boundary 1.
+  sample() never raises: each phase is a structured fault and every row is
+  appended BEFORE its handle is released.
+P1-b Ignored releases. Every release in the batch-01 sources now records its
+  status, is attempted once, keeps a failed handle's value (never closed again
+  or reused) and refuses terminally:
+   identity rows   release_identity: acq[15], row.retained_handle, identity_close
+   host per PID    _host_queries finally: host_private_close, host.retained_handles
+   Toolhelp        local process_links(): census_snapshot_close,
+                   snapshot_retained_handle (R.process_table is no longer
+                   called; only the R.Entry ctypes layout is used)
+   named mutexes   named_lock: mutex_release/mutex_close; secondary on a primary,
+                   else HandleRefusal; failed value retained; wait result kept
+   created process CreatedProcess.close: one attempt per handle,
+                   process_handle_close, .retained, HandleRefusal; poll() returns
+                   the cached exit after close (no handle use after close)
+   NUL             create_owned (P1-c)
+   job create      inherited constructor replaced: port_close/job_close as
+                   secondaries + retained values on the creation exception
+   job finish      member/port/job statuses (existing); finish now single-shot
+   streams         close_stream: secondary on a primary, else raise
+  Terminality: every retained value implies a fault, so identity ->
+  IdentityRefusal; census/host -> guards read_error -> census-failure, observer
+  stops; fresh_resources -> refusal carrying the whole host sample; job ->
+  unreconciled/retained_handle_pids -> compact_job refusal; parent -> reconcile
+  refusal. None can admit.
+P1-c NUL cleanup. create_owned tracks the primary explicitly; four distinct
+  outcomes: success; creation failure (NUL closed) = primary only; creation
+  failure + NUL close failure = primary + nul_close secondary + retained NUL
+  value; creation success + NUL close failure = HandleRefusal(nul_close,
+  retained NUL) with job.creation already set, so the owned suspended child
+  stays reachable by Owned.launch/parent finally for job termination and
+  close. H._check is no longer used in that cleanup.
+P2 Witness activity. run() publishes its IO thread and live result in
+  RUN_STATE; observed_run derives ongoing_owned_activity at witness time:
+  NONE_IO_THREAD_NEVER_STARTED | NONE_IO_THREAD_JOINED_OWNED_JOB_EMPTY (thread
+  terminated AND owned_job active 0, capture joined, no retained job/member
+  handles) | UNKNOWN_ONGOING_IO_THREAD_ALIVE | UNKNOWN_OWNED_JOB_NOT_PROVED_EMPTY.
+  no_owned_work_follows is derived (true only for NONE_*), never constant, and
+  end-to-end qualification also requires it. Consumption check and witness
+  construction sit inside the non-masking try (faults stay in memory).
+
+SAME-CLASS CLOSURE (other instances of the same defect)
+- Single-shot cleanup: Owned.finish returns/re-raises its FIRST outcome and
+  keeps a process-close exception whole (close_exc -> case seal close_records);
+  a second job finish after a failed one refuses; CreatedProcess.close is one
+  attempt. The run_case double finish can no longer retry waits/writes/closes.
+- Whole-exception carriage: leaf cleanup used to OVERWRITE c0_secondary; it now
+  attaches the finish exception and a distinct close exception whole. Census
+  ownership checks keep exception_faults per row.
+- Rows never lost after acquisition: publish_identity and role main check the
+  parent FIRST, then carry the acquired row through every later failure
+  (carried()); check_member never acquires (live = dict of rows already
+  acquired), so no refusal must carry two rows. Observed integers are kept as
+  status at the raise site (c0_status): mutex wait result, live/validate and
+  publish_identity session ids.
+- reason_registry/load/digest/image identity use non-masking reads; the
+  helper's _file_identity is no longer called.
+
+BOUNDS (static path maxima; witnesses use the larger constants)
+  carried refusal faults   ident_row 8; carried() 1+2+3+1=7; host 3+2=5;
+                           HandleRefusal 2 -> 8          CARRIED_FAULTS 12
+  secondary per primary    worker: release_exit put in topology lock 5
+                           (stream 1+writers 2+topology 2) + leaf finish 4
+                           + distinct leaf close 3 = 12; others <=7
+                                                         SECONDARY_FAULTS 16
+  retained values/record   worker 2 mutexes + leaf finish 2 + leaf pair 2 = 6
+                                                         RETAINED_HANDLES 20
+  census raw faults        snapshot 2 + tree 1 + 9x5 rows + exception 1 = 49
+  census ownership         2 x 4 non-parent rows + post-acquisition 4 = 12
+  host faults              disk, memory, exception + 2/PID; retained <= PIDs
+  job faults               18 + 11m path maximum      capacity 20 + 12m
+Exceeding any constant cannot truncate: a larger record fails its slot write
+closed (OverflowError -> exit 26, or the non-admitting seal fallback).
+
+WORST-CASE ENVELOPES (independent replica; prepare/validate repeat them through
+the SAME builders — failure/cleanup records via _witness_exception — checking
+row and host variants, 64-byte allowance). Bytes / capacity:
+  role raw m=1           5324 /   8192    role raw m=2           9327 /  12288
+  outer raw m=18       104422 / 106496    (host variant 102209)
+  parent failure seal    8802 /  65536    parent success seal   44710 /  65536
+  role failure (row)     3950 /   4096    role failure (host)    1737 /   4096
+  census failure        16455 /  20480    case seal (row)       15607 /  16384
+  return witness raise   4608 /   8192    return witness return   953 /   8192
+  role closure m=2       2409 /   4096    inner batch seal       4123 /   8192
+  compact sample         1205 /   1344
+Smallest spares after the allowance: compact sample 75, role failure 82, case
+seal 713 bytes (actual ROOT path; about 59 more path characters fit).
+
+RESERVATIONS (2 MiB, 120 s, 10 cases unchanged; 226 slots)
+Changes vs correction 1: case seal 12288->16384 (x10), census failure
+16384->20480 (x10), return witness 4096->8192, sample line 1536->1344 (journal
+73728->64512, x10). Logical 1,664,512; rounded per slot at 4096: 2,084,864 <=
+2,097,152; slack 12,288. prepare() still measures the actual allocation unit.
+
+CONDITIONAL BOUNDARIES (explicit; NOT guarantees)
+1 A failure of the durable channel itself (incl. the census-failure write)
+  cannot record itself durably: the raw census then exists only in memory, its
+  structure rides on the observer failure record; exit 26 if that write also
+  fails; witness/publication faults stay in memory. Never complete or admitted.
+2 CPython discards a file descriptor even when close() fails, so a stream's OS
+  handle cannot be retained by value; the failure is recorded and terminal.
+3 Accepted samples are journaled compactly by design: their identity fields
+  equal durable admitted <role>-identity records (checked before acceptance);
+  status vectors of fully successful acquisitions are not kept. Every
+  non-accepted observation keeps the full raw census.
+4 Binding/drift predicates over local files (digests, environment, paths)
+  record the failed predicate, not the drifted value.
+5 Pre-consumption preflight (prepare, validate/run before consumption) has no
+  admitted durable channel: in-memory refusals (rows included where raised by
+  ident/expect_identity) or exit 27; never batch evidence or admission.
+6 Capture thread outliving join, never-backdated late return and the
+  unreachable non-admitting oversize fallback are unchanged.
+
+HOST/RUNTIME-ONLY EVIDENCE (in addition to correction 1's list)
+Whether a handle whose CloseHandle/ReleaseMutex failed stays valid and whether
+its value can be reused; CRT/Python close behaviour; WAIT_FAILED error codes;
+the actual resolved ROOT length (case-seal spare); the frozen manifest size
+with the real environment and larger encoding proof (16384 slot; prepare
+refuses otherwise); Toolhelp snapshot consistency.
+
+PROOF STATUS (EXPLICIT)
+Complete as a SOURCE proof for the four findings and the bounded-evidence scope
+above, under boundaries 1-6. NOT complete as a runtime/host proof: the
+in-source witnesses have never executed (they run only in prepare/validate),
+the path-table bounds are manual static analysis, and every host/runtime-only
+item is unproved. Independent review must confirm, before SOURCE_ADMISSION:
+each release site above; no statement between sample() and the census write
+can lose the census; the four create_owned outcomes; single-shot finish/close;
+the activity derivation; path table vs constants; witnesses mirror runtime keys.
+No batch consumed (0/12). PID14580 remains UNKNOWN; no historical file, counter
+or receipt changed.

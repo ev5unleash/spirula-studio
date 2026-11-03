@@ -1,0 +1,1 @@
+<HOST_PATH> train --data <HOST_PATH> --eval-mode fraction --disable-viewer 1 --keep-viewer-alive 0 --steps-per-save 0 --output-dir-prefix <HOST_PATH> --output-dir-name preflight-native --num-iterations 400 --max-steps 30000 --device uuid:94f229c65f9bdd9e1ca44b33fd0e4ed9

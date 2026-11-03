@@ -1,0 +1,61 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+ROOT = Path('<HOST_PATH>')
+EVIDENCE = Path('<HOST_PATH>')
+POLICY = '27dff3c8f27db4b8b26e713553873053efd216c6'
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('kind', choices=['gui', 'headless'])
+    args = parser.parse_args()
+    if git('ls-files', '-u'):
+        raise RuntimeError('Unresolved index entries; build is premature')
+    for spec in ('HEAD:AGENTS.md', ':AGENTS.md'):
+        if git('rev-parse', spec) != POLICY:
+            raise RuntimeError(f'Protected policy mismatch: {spec}')
+    if git('hash-object', 'AGENTS.md') != POLICY:
+        raise RuntimeError('Protected working-tree policy mismatch')
+    free = shutil.disk_usage(ROOT).free
+    if free < 20 * 1024**3:
+        raise RuntimeError('Need 10 GiB planned-growth allowance plus 10 GiB reserve')
+    inherited = sorted(k for k in os.environ if k.startswith(('SS_', 'SSPLAT_')))
+    if inherited:
+        raise RuntimeError(f'Inherited Spirula overrides require inspection: {inherited}')
+    command = ['cmd.exe', '/d', '/c', str(ROOT / 'build_develop.bat'), '-DSS_BACKEND=vulkan',
+               '-DSS_BUILD_GUI=' + ('ON' if args.kind == 'gui' else 'OFF'),
+               '-DSS_ENABLE_PATENTED=OFF']
+    log_path = EVIDENCE / f'build-{args.kind}.log'
+    if log_path.exists():
+        number = 2
+        while (EVIDENCE / f'build-{args.kind}-{number}.log').exists():
+            number += 1
+        log_path = EVIDENCE / f'build-{args.kind}-{number}.log'
+    result = {'head': git('rev-parse', 'HEAD'), 'command': command,
+              'cwd': str(ROOT), 'log': str(log_path), 'free_before': free,
+              'inherited_spirula_overrides': inherited}
+    started = time.monotonic()
+    with log_path.open('wb') as log:
+        process = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+    result.update(exit_code=process.returncode, elapsed_seconds=time.monotonic() - started,
+                  free_after=shutil.disk_usage(ROOT).free)
+    result_path = log_path.with_suffix('.json')
+    result_path.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps(result, indent=2))
+    if result['free_after'] < 10 * 1024**3:
+        raise RuntimeError('Post-build reserve below 10 GiB')
+    raise SystemExit(process.returncode)
+
+
+if __name__ == '__main__':
+    main()
