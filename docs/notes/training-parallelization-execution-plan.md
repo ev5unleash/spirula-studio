@@ -1,6 +1,7 @@
 # Training parallelization: execution plan
 
-Status: **NOT STARTED.** Plan written 2026-11-02; nothing executed. Owner: Evan. Single writer: the main session.
+Status: **IN PROGRESS.** Plan written 2026-11-02; Phase 0 done 2026-11-03; Phase 1 running. Owner: Evan. Single writer:
+the main session.
 
 This plan supersedes the private multi-GPU autonomous master, which is closed (`CPU_READINESS_CLOSED_UNQUALIFIED`,
 SHA-256 `09361614a2f76d76c86aa55c94d33bde1212f814595fdfe933507fe17f15769c`), together with its readiness harness.
@@ -13,7 +14,7 @@ the [investigation report](training-investigation-report.md) and its [portfolio 
 Execution handoff
 Goal: Find which ways of parallelizing Spirula training give real gains: more trainings per day, and/or one training
   reaching native quality sooner. Test each proposed path to a decision without beating a dead horse.
-Active phase: Phase 0 (prerequisites); 0.1, 0.2 and 0.4 are done.
+Active phase: Phase 1 (screens); Phase 0 is done.
 Done when: tracks H, B, R, BR, S, T and C each have a terminal ledger entry (ADOPT, CLOSE with the named kill
   criterion, or BLOCKED with the named blocker), and the Phase 3 summary is written in this file.
 Acceptance and evidence: the quality, speed and validity rules under "Ground rules"; one folder per run under the
@@ -26,7 +27,7 @@ Prerequisites: none; 0.6 needs owner actions only if the two cards do not match.
 Stop and ask Evan: GPU or engineering budget exhausted; any change to a margin, threshold, kill criterion or arm
   recipe; an authority or policy gap; a host change beyond 0.6; a problem still unsolved after the escalation
   ladder (two failed attempts per rung: task -> expert -> expert-max).
-Readiness: READY. The rest of Phase 0 (0.3, 0.5–0.7) needs no owner input.
+Readiness: READY. Phase 0 is done; 0.6 ended MATCHED, so no owner action is pending.
 ```
 
 ## Owner decisions, 2026-11-02
@@ -57,6 +58,10 @@ Each entry is at most 120 words: change, authority, result, evidence, rollback.
 | 2026-11-02 | Verification of decisions 5–8: incremental Vulkan build (GUI on) passed; headless suite 38/38 passed, including `agent_leader_test` with workers reporting an NVIDIA GPU for feature, reconstruction and training; `sfm_bounded_schur_test` passed on an RTX 3060 (vendor 0x10de). Font coverage and the comment budget pass. `check_i18n.sh` and `check_private_paths.sh` fail only on pre-existing lines this change did not touch. Not exercised: the GUI worker lists and a real remote worker. |
 | 2026-11-02 | Owner: fix the older notes and project memory; git identity ev5unleash <ev5unleash@gmail.com>, set repo-local. Older notes now state the amended policy (`HANDOFF.md`, the device-scheduling, dataset-creation, headless-testing, headless-debugging and remote-worker notes, plus the report packet's overview, readiness chapter and source README); supersession banners added to the report and readiness chapter; packet `--verify-only` still passes. Project memory names this plan and the amended policy. Commits: worktree WIP `b2aa6aaf`, policy `91a2eea7`, then the report packet with this plan. No push. |
 | 2026-11-02 | Owner: reuse the earlier dataset; 0.4 done (see 0.4). The old "2880² inputs" note was wrong: 537 views are 3840², and mixed sizes keep FPBO. Owner: admit remote workers on a Vulkan test, not a name. The leader (`SupportsReconstructionBuild`, `SupportsTrainingBuild`) and the GUI's training and reconstruction worker lists required "vulkan" in the GPU name, which real device names lack; they now rely on the Reconstruction and Training capabilities, which a worker advertises only after its Vulkan probe approves a device (`approved_devices`). `agent_leader_test` now reports "NVIDIA GeForce RTX 3060": it failed before the fix (neither worker became eligible) and passes after; headless suite 38/38. Not exercised: a real remote worker, the GUI lists. |
+| 2026-11-03 | 0.3 done. Worktree on `investigation/parallel-training` at `18be06c` (path in the run index). Vulkan dev build (GUI off, backend tests on) passed; exe SHA-256 `510e0d611c58e39f865d52dff9a99daf40f76ecb29a3ce1e180ab2df4e38b11e`. Headless suite 16/17: `b1_merge_contract` fails on the unmodified base ("missing or mismatched saved config"; its fixture writes `{}` as `config.json` and expects the default-config hash). B1 is a closed path and no arm runs B1 code, so the base is accepted as is; cause not investigated. Track S items must not add failures. Rollback: remove the worktree and branch. |
+| 2026-11-03 | 0.5 done. `reference/python/quality_gate.py` now implements the ground-rule quality rule: ordered `eval_views`, finiteness and view-count validity; fixed primary margins on the mean of run means; the per-view secondary rule; the noise guard; per-card `training_time` ratios (`path@card`). Exit 0 PASS, 1 FAIL, 2 INVALID, 3 INCONCLUSIVE. Self-check on throwaway synthetic files built from a real 108-view `metrics.json`: pass, PSNR fail, L1 fail, NaN, reordered views, a 3.5 dB worst view and a noisy native arm each gave the expected verdict; files deleted. Rollback: revert the file. |
+| 2026-11-03 | 0.6, Track H: **MATCHED** (terminal). `uuid:94f229…` is `nvidia-smi` index 1 (bus 02), `uuid:6fd345…` index 0 (bus 01). Native, 2,000 steps: solo 195.9 vs 197.0 ms/update (0.6% apart); both at once, median busy SM clock 1,597 vs 1,515 MHz (5.4% apart). Both cards run at a 100 W power limit (default 170 W) on PCIe 4.0 x8, power-capped, `6fd345` 12 °C warmer; left unchanged (host change excluded). The 780 MHz stall did not recur. Either card may be used for timing; Track C stays eligible. GPU: about 0.7 h. Evidence: runs `H-*` in the evidence root. |
+| 2026-11-03 | 0.7 done. Recipes frozen as listed in 0.7 (`B2` in full there). Checks on `6fd345`: N, B2, R, BR and R0 each started and ran 40+ updates with the recipe exactly in `config.json` and no other difference from N. A 60-update `SS_PROFILE=1` B2 run rasterized `cameras=2` on every update (N: `cameras=1`) and ran the `fpbo.fpbo` kernel once per update, with no FPBO-off warning. Exposures: B2's 15,000 updates cover about 29,969 images (488 batches per 975-image epoch); N's 30,000 cover 30,000. GPU: about 0.25 h. |
 
 **Defaults** (proposed by the planner, approved by the owner 2026-11-02):
 - **Execution base:** clean commit `18be06c` on a new branch `investigation/parallel-training`.
@@ -120,7 +125,7 @@ Each entry is at most 120 words: change, authority, result, evidence, rollback.
 
 ## Phase 0: prerequisites
 
-Status: IN PROGRESS; 0.1, 0.2 and 0.4 done.
+Status: DONE 2026-11-03 (ledger). 0.6 ended MATCHED.
 
 **0.1 Policy (P0). Done 2026-11-02.** Option (a): `AGENTS.md` now deprecates only CUDA and supports Vulkan on any
 vendor, NVIDIA included (decision 5).
@@ -132,7 +137,7 @@ the linked worktrees. Local commits, no push:
 - **This checkout:** the policy change is `91a2eea7`; the report packet, this plan and the gate doc follow it on
   `continue/device-job-scheduling-headless`.
 
-**0.3 Execution base (agent).**
+**0.3 Execution base (agent). Done 2026-11-03;** `b1_merge_contract` fails on the base (ledger).
 - **Create the base.** Run `git worktree add <path> -b investigation/parallel-training 18be06c`. That commit is
   upstream/master `9a24f099` plus fork commits, and it has the features this plan relies on:
   - the `progressive_resolution*` options;
@@ -156,7 +161,7 @@ the linked worktrees. Local commits, no push:
   above 1, hence `--split-batch 0` in the batch-two arms.
 - If the dataset becomes unavailable, the owner names a replacement with at least 100 held-out views before Phase 1.
 
-**0.5 Scorer (agent).**
+**0.5 Scorer (agent). Done 2026-11-03.**
 - **Update `reference/python/quality_gate.py`** to implement:
   - the quality rule above: fixed primary margins, the per-view secondary rule and the noise guard;
   - an ordered `eval_views` identity check and a finiteness check;
@@ -165,7 +170,7 @@ the linked worktrees. Local commits, no push:
   cc_L1 0.0547) is looser than the 1% margin.
 - **Self-check** with throwaway synthetic files (pass, fail, NaN, reordered views); do not commit them.
 
-**0.6 Hardware qualification, Track H (agent plus owner actions; about 1.5 GPU-hours).**
+**0.6 Hardware qualification, Track H (agent plus owner actions; about 1.5 GPU-hours). Done 2026-11-03: MATCHED.**
 - **History:** in dual-GPU runs, card A sat at about 780 MHz and 47 W while card B ran at about 1,950 MHz. Solo, they
   reached 1,425 vs 1,882 MHz. The cause is unknown.
 - **Steps:**
@@ -181,7 +186,7 @@ the linked worktrees. Local commits, no push:
 - **Outcome:** MATCHED means either card can be used for timing and Track C stays eligible. UNMATCHED means timing uses
   the healthy card only and Track C is CLOSED, because every comparison stays on this pair (decision 6).
 
-**0.7 Arm recipes (agent, CPU-only).** Freeze these flag sets in the ledger before Phase 1:
+**0.7 Arm recipes (agent, CPU-only). Done 2026-11-03.** Freeze these flag sets in the ledger before Phase 1:
 - **`N` (native):** the run template only, 30,000 updates.
 - **`B2` (batch two):**
   - **Flags:** `--num-iterations 15000 --max-batch-per-epoch 488 --split-batch 0`.
@@ -207,10 +212,26 @@ the linked worktrees. Local commits, no push:
   - each `config.json` matches its recipe.
 - **Exposures:** record the actual images seen per run. 15,000 batch-two updates come to about 29,970 images, because
   every 975-image epoch ends with one single-image batch.
+- **Frozen `B2` flags** (2026-11-03; ×√2 values from the `18be06c` defaults):
+  `--num-iterations 15000 --max-batch-per-epoch 488 --split-batch 0 --refine-every 50 --refine-start-iter 250
+  --refine-stop-num-iter 1250 --refine-stop-iter 7000 --long-axis-split-opacity-k 0.5 0.55 7500
+  --background-noise-warmup 1000 --distortion-reg-warmup 3000 --normal-reg-warmup 3000 --alpha-reg-warmup 6000
+  --median-warmup 3000 --bilagrid-lr-warmup 500 --bilagrid-depth-lr-warmup 1000 --bilagrid-normal-lr-warmup 1000
+  --ppisp-lr-warmup 250 --steps-per-save 1000 --color-shift-reg-ema-period 375 --means-lr 0.000362039
+  --means-lr-final 4.52548e-06 --scales-lr 0.0282843 --scales-lr-final 0.00707107 --quats-lr 0.00212132
+  --opacities-lr 0.0353553 --features-dc-lr 0.00707107 --features-sh-lr 0.000353553 --features-sb-lr 0.00353553
+  --background-dc-lr 0.00353553 --background-sh-lr 0.000707107 --bilagrid-lr 0.00282843
+  --bilagrid-lr-final 0.000141421 --bilagrid-depth-lr 0.00282843 --bilagrid-depth-lr-final 0.000141421
+  --bilagrid-normal-lr 0.000707107 --bilagrid-normal-lr-final 5.65685e-05 --ppisp-lr 0.00282843
+  --ppisp-lr-final 2.82843e-05`.
+  The recipe source was found (`quality-b2-lr1.41421`); its changed fields are exactly these, including
+  `color_shift_reg_ema_period`, which the list above missed. `sh_degree_warmup_every`, `reg_warmup_length` and
+  `supervision_warmup` are 0 on this base and stay 0. `dead_after_epochs` is in epochs and needs no change. With
+  AdaGrad on for the bilateral grid and PPISP, their Adam rates are inert; they are scaled as in the source.
 
 ## Phase 1: screens
 
-Status: NOT STARTED; needs Phase 0.
+Status: IN PROGRESS. Stage-1 pairs started 2026-11-03: `94f229` runs N-1 then B2-1; `6fd345` runs N-2 then R-1.
 
 **Order of runs:**
 1. **Stage-1 pairs**, sequentially on each card:

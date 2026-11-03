@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Score a candidate training arm against native repeats from their metrics.json.
+"""Score a candidate training arm against native runs from their metrics.json.
 
 Usage:
-  quality_gate.py --native N1/metrics.json N2/... --candidate C1/metrics.json C2/...
-                  [--json out.json]
+  quality_gate.py --native N1/metrics.json[@CARD] ... --candidate C1/metrics.json[@CARD] ...
+                  [--expect-views 108] [--json out.json]
 
-Exit 0 pass, 1 fail, 2 bad input. Every constant of the rule is in RULE below;
-the rule is fixed before the runs are launched and never widened after one.
+The rule is docs/notes/training-parallelization-execution-plan.md, "Ground rules":
+validity, fixed primary margins on the mean of run means, the per-view secondary
+rule and the noise guard. `@CARD` tags a run with its GPU for per-card
+`training_time` ratios. Exit 0 PASS, 1 FAIL, 2 invalid input, 3 INCONCLUSIVE.
+Standard library only.
 """
 import argparse
 import json
+import math
 import statistics
 import sys
 
@@ -17,32 +21,19 @@ METRICS = ("psnr", "ssim", "l1", "cc_psnr", "cc_ssim", "cc_l1")
 HIGHER_BETTER = {"psnr": True, "ssim": True, "l1": False,
                  "cc_psnr": True, "cc_ssim": True, "cc_l1": False}
 
-# A fourth native repeat must pass this rule. The retired worst-of-three
-# zero-tolerance rule failed one on ~20% of aggregate checks by construction,
-# and a native range of 0.005 dB made a 0.01 dB loss a failure.
+# Fixed before the runs; any change needs the owner and a ledger entry.
 RULE = {
-    # Aggregate: candidate median-of-run-means may trail the native
-    # median-of-run-means by at most max(native run-mean range, floor).
-    "aggregate_floor": {"psnr": 0.10, "ssim": 0.003, "l1": 0.001,
-                        "cc_psnr": 0.10, "cc_ssim": 0.003, "cc_l1": 0.001},
-    # Per view: a view regresses when the candidate median trails the native
-    # median by more than max(that view's native range, floor).
+    # Primary: candidate mean of run means vs native mean of run means.
+    # Absolute margins, except L1 which may be at most native x (1 + rel).
+    "primary_abs": {"psnr": 0.10, "cc_psnr": 0.10, "ssim": 0.002, "cc_ssim": 0.002},
+    "primary_rel": {"l1": 0.01, "cc_l1": 0.01},
+    # Secondary (Oct 21 gate): a view regresses when the candidate median trails
+    # the native median by more than max(that view's native range, floor).
     "view_floor": {"psnr": 0.25, "ssim": 0.005, "l1": 0.002,
                    "cc_psnr": 0.25, "cc_ssim": 0.005, "cc_l1": 0.002},
-    # At most this fraction of views may regress, per metric.
     "view_fraction_max": 0.10,
-    # A single view this much worse in raw PSNR is a product failure.
-    "worst_view_psnr_db": -3.0,
+    "worst_view_psnr_db": 3.0,
 }
-
-
-def load(path):
-    with open(path, "r", encoding="utf-8") as f:
-        d = json.load(f)
-    missing = [m for m in METRICS if m not in d or not isinstance(d[m], list)]
-    if missing:
-        raise SystemExit(f"{path}: missing per-image lists {missing}")
-    return d
 
 
 def worse_by(metric, cand, ref):
@@ -50,88 +41,150 @@ def worse_by(metric, cand, ref):
     return (ref - cand) if HIGHER_BETTER[metric] else (cand - ref)
 
 
-def view_regressions(metric, cand_runs, ref_runs, n_views):
-    """Count views where median(cand) trails median(ref) beyond the ref range."""
+def primary_margin(metric, native_mean):
+    if metric in RULE["primary_rel"]:
+        return native_mean * RULE["primary_rel"][metric]
+    return RULE["primary_abs"][metric]
+
+
+def load(arg):
+    path, _, card = arg.partition("@")
+    with open(path, "r", encoding="utf-8") as f:
+        d = json.load(f)
+    return {"path": path, "card": card or None, "d": d}
+
+
+def invalid_reasons(run, ref_views, expect_views):
+    d, out = run["d"], []
+    for m in METRICS:
+        v = d.get(m)
+        if not isinstance(v, list):
+            out.append(f"missing per-view list {m}")
+        elif len(v) != expect_views:
+            out.append(f"{m} has {len(v)} views, expected {expect_views}")
+        elif not all(isinstance(x, (int, float)) and math.isfinite(x) for x in v):
+            out.append(f"{m} has a non-finite value")
+    views = d.get("eval_views")
+    if not isinstance(views, list) or len(views) != expect_views:
+        out.append("eval_views missing or wrong length")
+    elif views != ref_views:
+        first = next(i for i, (a, b) in enumerate(zip(views, ref_views)) if a != b)
+        out.append(f"eval_views differ from the first native run at index {first}")
+    t = d.get("training_time")
+    if not isinstance(t, (int, float)) or not math.isfinite(t):
+        out.append("training_time missing or non-finite")
+    return out
+
+
+def view_regressions(metric, cand, native, n_views):
     floor = RULE["view_floor"][metric]
-    count = 0
-    worst = 0.0
+    count, worst = 0, -math.inf
     for v in range(n_views):
-        c = statistics.median(r[metric][v] for r in cand_runs)
-        refs = [r[metric][v] for r in ref_runs]
-        tol = max(max(refs) - min(refs), floor)
+        c = statistics.median(r["d"][metric][v] for r in cand)
+        refs = [r["d"][metric][v] for r in native]
         w = worse_by(metric, c, statistics.median(refs))
         worst = max(worst, w)
-        if w > tol:
+        if w > max(max(refs) - min(refs), floor):
             count += 1
     return count, worst
+
+
+def timing(native, cand):
+    by_card = {}
+    for arm, runs in (("native", native), ("candidate", cand)):
+        for r in runs:
+            by_card.setdefault(r["card"], {"native": [], "candidate": []})[arm].append(
+                r["d"]["training_time"])
+    out = {}
+    for card, t in by_card.items():
+        row = {"native": t["native"], "candidate": t["candidate"]}
+        if t["native"] and t["candidate"]:
+            row["ratio"] = statistics.fmean(t["candidate"]) / statistics.fmean(t["native"])
+        out[str(card)] = row
+    return out
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--native", nargs="+", required=True)
     ap.add_argument("--candidate", nargs="+", required=True)
+    ap.add_argument("--expect-views", type=int, default=108)
     ap.add_argument("--json", help="write the full summary here")
     a = ap.parse_args()
-    if len(a.native) < 3 or len(a.candidate) < 3:
-        sys.exit("need at least three native and three candidate repeats")
 
     native = [load(p) for p in a.native]
     cand = [load(p) for p in a.candidate]
-    n_views = len(native[0]["psnr"])
-    for d, p in zip(native + cand, a.native + a.candidate):
-        if any(len(d[m]) != n_views for m in METRICS):
-            sys.exit(f"{p}: view count differs from {a.native[0]} ({n_views})")
+    ref_views = native[0]["d"].get("eval_views")
+    bad = {r["path"]: why for r in native + cand
+           if (why := invalid_reasons(r, ref_views, a.expect_views))}
+    summary = {"rule": RULE, "n_views": a.expect_views, "invalid": bad,
+               "native": [r["path"] for r in native], "candidate": [r["path"] for r in cand]}
+    if bad:
+        for p, why in bad.items():
+            print(f"INVALID {p}: {'; '.join(why)}")
+        summary["result"] = "INVALID"
+        return finish(summary, a.json, 2)
 
-    summary = {"rule": RULE, "n_views": n_views, "aggregate": {}, "views": {},
-               "training_time_s": {
-                   "native": [d.get("training_time") for d in native],
-                   "candidate": [d.get("training_time") for d in cand]}}
-    failures = []
-
-    print(f"views: {n_views}   native repeats: {len(native)}   candidate repeats: {len(cand)}\n")
-    print("| metric | native median of run means | native range | candidate | worse by | result |")
-    print("|---|---:|---:|---:|---:|---|")
+    n = a.expect_views
+    print(f"views: {n}   native runs: {len(native)}   candidate runs: {len(cand)}\n")
+    print("| metric | native mean | native range | margin | candidate mean | worse by | result |")
+    print("|---|---:|---:|---:|---:|---:|---|")
+    failures, noisy, summary["primary"] = [], [], {}
     for m in METRICS:
-        nm = [statistics.fmean(d[m]) for d in native]
-        cm = [statistics.fmean(d[m]) for d in cand]
-        ref, rng = statistics.median(nm), max(nm) - min(nm)
-        tol = max(rng, RULE["aggregate_floor"][m])
-        c = statistics.median(cm)
-        w = worse_by(m, c, ref)
-        ok = w <= tol
-        summary["aggregate"][m] = {"native_median": ref, "native_range": rng, "tolerance": tol,
-                                   "candidate_median": c, "worse_by": w, "pass": ok}
+        nm = [statistics.fmean(r["d"][m]) for r in native]
+        cm = [statistics.fmean(r["d"][m]) for r in cand]
+        ref, rng, c = statistics.fmean(nm), max(nm) - min(nm), statistics.fmean(cm)
+        margin, w = primary_margin(m, ref), worse_by(m, c, ref)
+        ok = w <= margin
+        if rng > margin:
+            noisy.append(f"{m}: native range {rng:.6g} > margin {margin:.6g}")
         if not ok:
-            failures.append(f"aggregate {m}: worse by {w:.6g} > tolerance {tol:.6g}")
-        print(f"| {m} | {ref:.6f} | {rng:.6f} | {c:.6f} | {w:+.6f} | {'pass' if ok else 'FAIL'} |")
+            failures.append(f"primary {m}: worse by {w:.6g} > margin {margin:.6g}")
+        summary["primary"][m] = {"native_mean": ref, "native_range": rng, "margin": margin,
+                                 "candidate_mean": c, "worse_by": w, "pass": ok}
+        print(f"| {m} | {ref:.6f} | {rng:.6f} | {margin:.6f} | {c:.6f} | {w:+.6f} | "
+              f"{'pass' if ok else 'FAIL'} |")
 
-    print("\n| metric | candidate regressing views | allowed | worst view | result |")
+    print("\n| metric | regressing views | allowed | worst view worse by | result |")
     print("|---|---:|---:|---:|---|")
+    summary["secondary"] = {}
     for m in METRICS:
-        count, worst = view_regressions(m, cand, native, n_views)
-        frac = count / n_views
-        ok = frac <= RULE["view_fraction_max"]
+        count, worst = view_regressions(m, cand, native, n)
+        ok = count / n <= RULE["view_fraction_max"]
         if not ok:
-            failures.append(f"views {m}: {count}/{n_views} regress ({frac:.1%}) > {RULE['view_fraction_max']:.0%}")
-        if m == "psnr" and -worst < RULE["worst_view_psnr_db"]:
+            failures.append(f"secondary {m}: {count}/{n} views regress")
+        if m == "psnr" and worst > RULE["worst_view_psnr_db"]:
             ok = False
-            failures.append(f"worst view raw psnr {-worst:.3f} dB < {RULE['worst_view_psnr_db']} dB")
-        summary["views"][m] = {"regressing": count, "fraction": frac,
-                               "worst_view_worse_by": worst, "pass": ok}
-        print(f"| {m} | {count}/{n_views} ({frac:.1%}) | {RULE['view_fraction_max']:.0%} | "
-              f"{-worst:+.4f} | {'pass' if ok else 'FAIL'} |")
+            failures.append(f"secondary psnr: a view is {worst:.3f} dB worse")
+        summary["secondary"][m] = {"regressing": count, "worst_worse_by": worst, "pass": ok}
+        print(f"| {m} | {count}/{n} | {RULE['view_fraction_max']:.0%} | {worst:+.4f} | "
+              f"{'pass' if ok else 'FAIL'} |")
 
-    summary["failures"] = failures
-    summary["pass"] = not failures
-    tt = summary["training_time_s"]
-    print(f"\ntraining_time_s (informational): native {tt['native']}  candidate {tt['candidate']}")
-    print("\nRESULT:", "PASS" if not failures else "FAIL")
-    for f_ in failures:
-        print("  -", f_)
-    if a.json:
-        with open(a.json, "w", encoding="utf-8") as f:
+    summary["timing"] = timing(native, cand)
+    print("\n| card | native training_time s | candidate training_time s | ratio |")
+    print("|---|---|---|---:|")
+    for card, t in summary["timing"].items():
+        ratio = f"{t['ratio']:.4f}" if "ratio" in t else "-"
+        print(f"| {card} | {[round(x, 1) for x in t['native']]} | "
+              f"{[round(x, 1) for x in t['candidate']]} | {ratio} |")
+
+    summary["failures"], summary["noise"] = failures, noisy
+    if noisy:
+        result, code = "INCONCLUSIVE", 3
+    else:
+        result, code = ("FAIL", 1) if failures else ("PASS", 0)
+    summary["result"] = result
+    print("\nRESULT:", result)
+    for line in noisy + failures:
+        print("  -", line)
+    return finish(summary, a.json, code)
+
+
+def finish(summary, path, code):
+    if path:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
-    sys.exit(0 if not failures else 1)
+    sys.exit(code)
 
 
 if __name__ == "__main__":
