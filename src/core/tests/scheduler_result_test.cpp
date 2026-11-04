@@ -115,8 +115,10 @@ int main(int argc, char** argv) {
         std::printf("%s %s\n", ok ? "ok  " : "FAIL", message);
         failures += !ok;
     };
+    const fs::path root = fs::temp_directory_path() /
+        ("spirula_scheduler_result_" + std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
-        const fs::path root = fs::current_path() / "protocol-fixture";
         fs::create_directories(root);
         const std::string exe = fs::absolute(fs::u8path(argv[0])).u8string();
         for (const char* mode : {"valid", "wrong-job", "wrong-attempt",
@@ -315,6 +317,10 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL scheduler protocol: %s\n", e.what());
         ++failures;
+    }
+    if (!failures) {
+        std::error_code ec;
+        fs::remove_all(root, ec);
     }
     return failures ? 1 : 0;
 }
