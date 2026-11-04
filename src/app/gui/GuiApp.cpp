@@ -16413,7 +16413,6 @@ void GuiApp::draw_basic_options() {
     }
     ui::help_on_hover(msg::opt_resolution_help);
 
-#if 0
     if (ui::Checkbox(fld::progressive_resolution, &_cfg.progressive_resolution))
         _cfg_ui.touched.insert("progressive_resolution");
     ui::help_on_hover(fld::progressive_resolution_help);
@@ -16445,7 +16444,6 @@ void GuiApp::draw_basic_options() {
         if (_cfg.progressive_splat_budget) draw_splat_budget(w);
         ImGui::Unindent();
     }
-#endif
 
     ImGui::SetNextItemWidth(w);
     if (ui::SliderInt(msg::opt_sh_degree, &_cfg.sh_degree, 0, 4))
