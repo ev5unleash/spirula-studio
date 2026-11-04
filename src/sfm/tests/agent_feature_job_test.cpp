@@ -119,7 +119,7 @@ int run_test(int, char**) {
         fw::writeRequestFile(request_file.u8string(), request);
 
         const agent::FeatureInputBundle staged = agent::StageFeatureInputs(
-            plan_file, request_file, images, masks, bundle_root, 1024 * 1024);
+            plan_file, request_file, images, masks, {}, bundle_root, 1024 * 1024);
         const std::set<std::string> expected_paths = {
             "nested/feature-plan.json", "request.json", "images/group/a.jpg",
             "images/group/b.jpg", "masks/group/a.png", "masks/group/b.png"};
@@ -280,7 +280,7 @@ int run_test(int, char**) {
         fs::create_directories(hash_reject_root);
         write_file(images / "group/a.jpg", "changed image");
         check(fails([&] {
-                  agent::StageFeatureInputs(plan_file, request_file, images, masks,
+                  agent::StageFeatureInputs(plan_file, request_file, images, masks, {},
                                             hash_reject_root, 1024 * 1024);
               }, "digest mismatch"),
               "staging rejects changed image content", failures);
@@ -292,7 +292,7 @@ int run_test(int, char**) {
         fs::create_directories(missing_mask_root);
         fs::remove(masks / "group/a.png");
         check(fails([&] {
-                  agent::StageFeatureInputs(plan_file, request_file, images, masks,
+                  agent::StageFeatureInputs(plan_file, request_file, images, masks, {},
                                             missing_mask_root, 1024 * 1024);
               }, "group/a.png"),
               "staging rejects a missing selected mask instead of using a decoy", failures);
@@ -311,13 +311,87 @@ int run_test(int, char**) {
         const fs::path traversal_root = root / "traversal-reject";
         fs::create_directories(traversal_root);
         check(fails([&] {
-                  agent::StageFeatureInputs(plan_file, hostile_request, images, masks,
+                  agent::StageFeatureInputs(plan_file, hostile_request, images, masks, {},
                                             traversal_root, 1024 * 1024);
               }, "dot-dot"),
               "request plan traversal is rejected before staging", failures);
         check(read_file(source / "outside-plan.json") == "untouched" &&
                   fs::is_empty(traversal_root),
               "traversal rejection leaves outside files and bundle root untouched", failures);
+
+        write_file(masks / "group/a.png", mask_bytes[0]);
+        const fs::path feature_masks = source / "feature_masks";
+        const std::string feature_mask_bytes = "feature mask A";
+        write_file(feature_masks / "group/a.png", feature_mask_bytes);
+        write_file(feature_masks / "group/decoy.png", "wrong feature mask");
+        fw::FeaturePlan fm_plan = plan;
+        fm_plan.images[0].feature_mask_path = "group/a.png";
+        fm_plan.images[0].feature_mask_digest = fw::sha256Text(feature_mask_bytes);
+        fm_plan.images[0].artifact_key = fw::imageArtifactKey(
+            fm_plan.images[0].source_digest, fm_plan.images[0].mask_digest,
+            fm_plan.extraction, fm_plan.images[0].feature_mask_digest);
+        fm_plan.dataset_digest = fw::datasetSnapshotDigest(fm_plan.images);
+        fm_plan.digest = fw::planDigest(fm_plan);
+        fw::FeatureRequest fm_request = request;
+        fm_request.plan_digest = fm_plan.digest;
+        fm_request.plan_path = "fm-plan.json";
+        fm_request.digest = fw::requestDigest(fm_request);
+        const fs::path fm_plan_file = records / "fm-plan.json";
+        const fs::path fm_request_file = records / "fm-request.json";
+        fw::writePlanFile(fm_plan_file.u8string(), fm_plan);
+        fw::writeRequestFile(fm_request_file.u8string(), fm_request);
+
+        const fs::path fm_bundle = root / "feature-mask-bundle";
+        fs::create_directories(fm_bundle);
+        const agent::FeatureInputBundle fm_staged = agent::StageFeatureInputs(
+            fm_plan_file, fm_request_file, images, masks, feature_masks, fm_bundle,
+            1024 * 1024);
+        std::set<std::string> fm_paths;
+        for (const agent::TransferFile& file : fm_staged.manifest) fm_paths.insert(file.path);
+        check(fm_paths.count("feature_masks/group/a.png") == 1 &&
+                  fm_paths.count("masks/group/a.png") == 1 &&
+                  !fs::exists(fm_bundle / "feature_masks/group/decoy.png") &&
+                  read_file(fm_staged.feature_mask_root / "group/a.png") == feature_mask_bytes,
+              "a selected feature mask stages under feature_masks/ beside the training mask",
+              failures);
+        check(!fails([&] {
+                  agent::VerifyFeatureInputs(fm_bundle, fm_plan, fm_request,
+                                             fm_staged.manifest, 1024 * 1024);
+              }),
+              "receiver verification accepts the staged feature mask", failures);
+        write_file(fm_bundle / "feature_masks/group/a.png", "feature mask B");
+        check(fails([&] {
+                  agent::VerifyFeatureInputs(fm_bundle, fm_plan, fm_request,
+                                             fm_staged.manifest, 1024 * 1024);
+              }, "digest mismatch"),
+              "receiver verification rejects a tampered feature mask", failures);
+
+        const fs::path fm_missing_root = root / "feature-mask-root-missing";
+        fs::create_directories(fm_missing_root);
+        check(fails([&] {
+                  agent::StageFeatureInputs(fm_plan_file, fm_request_file, images, masks, {},
+                                            fm_missing_root, 1024 * 1024);
+              }) && fs::is_empty(fm_missing_root),
+              "staging a feature-masked plan without a feature mask root fails cleanly",
+              failures);
+
+        for (const char* hostile : {"../outside.png", "/host/feature_masks/a.png"}) {
+            fw::FeaturePlan bad = fm_plan;
+            bad.images[0].feature_mask_path = hostile;
+            check(fails([&] { fw::datasetSnapshotDigest(bad.images); }),
+                  "a dot-dot or absolute feature mask path is rejected", failures);
+            std::string json = fw::writePlan(fm_plan);
+            const std::size_t key_at = json.find("\"feature_mask_path\"");
+            const std::string value = "\"group/a.png\"";
+            const std::size_t at =
+                key_at == std::string::npos ? key_at : json.find(value, key_at);
+            if (at == std::string::npos)
+                throw std::runtime_error("test plan feature mask field was not serialized");
+            json.replace(at, value.size(), "\"" + std::string(hostile) + "\"");
+            check(fails([&] { fw::readPlan(json); }),
+                  "a plan file naming a dot-dot or absolute feature mask path is rejected",
+                  failures);
+        }
     } catch (...) {
         std::error_code ec;
         fs::remove_all(root, ec);

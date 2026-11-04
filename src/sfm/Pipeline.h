@@ -186,9 +186,11 @@ feature_work::FeatureRequest makeFeatureRequest(
     const std::string& attempt_id, const std::string& supersedes = {});
 void validateFeaturePlanInputs(const feature_work::FeaturePlan& plan,
                                const std::string& image_root,
-                               const std::string& mask_root);
+                               const std::string& mask_root,
+                               const std::string& feature_mask_root);
 int extractFeatureRequest(const std::string& image_root,
                           const std::string& mask_root,
+                          const std::string& feature_mask_root,
                           const std::string& request_path,
                           const std::filesystem::path& output_dir,
                           const SfmConfig& cfg, ExtractStats& stats,

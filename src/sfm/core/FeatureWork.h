@@ -30,6 +30,8 @@ struct plan_image {
     std::string source_digest;
     std::string mask_path;
     std::string mask_digest;
+    std::string feature_mask_path;
+    std::string feature_mask_digest;
     std::string artifact_key;
     uint32_t owner_shard = 0;
     std::vector<std::string> chunks;
@@ -68,6 +70,7 @@ struct worker_binding {
     std::string request_path;
     std::string image_root;
     std::string mask_root;
+    std::string feature_mask_root;
     std::string model_root;
     std::string device;
     std::string output_dir;
@@ -180,7 +183,8 @@ inline std::string featurePath(const std::string& logical_name) {
 
 std::string imageArtifactKey(const std::string& source_digest,
                              const std::string& mask_digest,
-                             const recipe& extraction);
+                             const recipe& extraction,
+                             const std::string& feature_mask_digest = {});
 std::string datasetSnapshotDigest(const std::vector<plan_image>& images);
 std::string recipeDigest(const recipe& value);
 std::string planDigest(const plan& value);

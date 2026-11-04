@@ -110,6 +110,37 @@ static int cmdFeatureWorkTest(int, char**) {
     check(fw::imageArtifactKey(plan.images[0].source_digest, plan.images[0].mask_digest,
                                changedRecipe) != plan.images[0].artifact_key,
           "recipe changes the artifact key", failures);
+
+    fw::plan masked = plan;
+    masked.images[0].feature_mask_path = "frames/a.png";
+    masked.images[0].feature_mask_digest = fw::sha256Text("feature mask");
+    masked.images[0].artifact_key = fw::imageArtifactKey(
+        masked.images[0].source_digest, masked.images[0].mask_digest, masked.extraction,
+        masked.images[0].feature_mask_digest);
+    masked.dataset_digest = fw::datasetSnapshotDigest(masked.images);
+    masked.digest = fw::planDigest(masked);
+    check(masked.images[0].artifact_key != plan.images[0].artifact_key &&
+              masked.dataset_digest != plan.dataset_digest,
+          "feature mask content changes the artifact key and dataset digest", failures);
+    const fw::plan reread = fw::readPlan(fw::writePlan(masked));
+    check(reread.digest == masked.digest &&
+              reread.images[0].feature_mask_path == "frames/a.png" &&
+              reread.images[0].feature_mask_digest == masked.images[0].feature_mask_digest &&
+              reread.images[1].feature_mask_path.empty(),
+          "feature masks round-trip through the plan", failures);
+    const std::string plainJson = fw::writePlan(plan);
+    check(plainJson.find("feature_mask") == std::string::npos &&
+              fw::readPlan(plainJson).digest == plan.digest &&
+              fw::readPlan(plainJson).images[0].feature_mask_path.empty(),
+          "plans without feature masks keep the original format and load as unmasked", failures);
+    fw::plan absoluteMask = masked;
+    absoluteMask.images[0].feature_mask_path = "/host/feature_masks/a.png";
+    check(throws([&] { fw::datasetSnapshotDigest(absoluteMask.images); }),
+          "an absolute feature mask path is rejected", failures);
+    fw::plan halfMask = masked;
+    halfMask.images[0].feature_mask_digest.clear();
+    check(throws([&] { fw::datasetSnapshotDigest(halfMask.images); }),
+          "a feature mask path without its digest is rejected", failures);
     fw::collection_index shared;
     shared.plan_digest = fw::planDigest(identical);
     shared.complete = true;

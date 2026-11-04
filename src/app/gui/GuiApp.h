@@ -345,6 +345,7 @@ private:
         std::string workspace;
         std::string image_dir;
         std::string mask_dir;
+        std::string feature_mask_dir;
         std::string device;
         std::string prep_job_id;
         std::vector<std::string> shard_job_ids;

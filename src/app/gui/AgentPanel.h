@@ -25,6 +25,7 @@ public:
         std::filesystem::path request_path;
         std::filesystem::path image_root;
         std::filesystem::path mask_root;
+        std::filesystem::path feature_mask_root;
         std::uint64_t disk_budget_bytes = 0;
     };
 

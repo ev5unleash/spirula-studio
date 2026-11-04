@@ -1038,8 +1038,9 @@ static int cmdExtract(int argc, char** argv) {
                 feature_work::readRequestFile(feature_request);
             ExtractStats stats;
             const int rc =
-                extractFeatureRequest(image, cfg.mask_dir, feature_request,
-                                      output, cfg, stats, adopt_from);
+                extractFeatureRequest(image, cfg.mask_dir, cfg.feature_mask_dir,
+                                      feature_request, output, cfg, stats,
+                                      adopt_from);
             L::out(Tag::Extract, M::extract_request_done,
                    {(long long)request.shard, (long long)stats.images,
                     (long long)stats.reused,
@@ -1290,7 +1291,8 @@ static int cmdMap(int argc, char** argv) {
         if (cfg.image_dir.empty())
             return usageError("map",
                               "--feature-plan requires --images");
-        validateFeaturePlanInputs(*feature_plan, cfg.image_dir, cfg.mask_dir);
+        validateFeaturePlanInputs(*feature_plan, cfg.image_dir, cfg.mask_dir,
+                                  cfg.feature_mask_dir);
         if (output.empty())
             return usageError("map",
                               "--feature-plan requires --output");
@@ -1594,7 +1596,8 @@ static int cmdMap(int argc, char** argv) {
     recolorPoints(models, cfg);
     splitCamerasBySize(models, feats);
     if (feature_plan) {
-        validateFeaturePlanInputs(*feature_plan, cfg.image_dir, cfg.mask_dir);
+        validateFeaturePlanInputs(*feature_plan, cfg.image_dir, cfg.mask_dir,
+                                  cfg.feature_mask_dir);
         const fs::path destination = fs::absolute(fs::u8path(output));
         const fs::path staging = fs::u8path(
             destination.string() + ".import-" +

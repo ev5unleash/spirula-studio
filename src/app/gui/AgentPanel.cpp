@@ -1494,6 +1494,7 @@ struct AgentPanel::Impl {
                         request.feature.worker_id, request.feature.job_id,
                         request.feature.plan_path, request.feature.request_path,
                         request.feature.image_root, request.feature.mask_root,
+                        request.feature.feature_mask_root,
                         request.feature.disk_budget_bytes, &error);
                     if (!success && error.empty()) error = "leader is not running";
                     break;
@@ -2176,14 +2177,14 @@ struct AgentPanel::Impl {
                 {selected_job->kind->get(), selected_job->job_id,
                  selected_job->state->get()});
             ImGui::SetNextItemWidth(px(260.0f));
-            if (ImGui::BeginCombo("##stop-job-target", preview.c_str())) {
+            if (ui::BeginComboRaw("##stop-job-target", preview.c_str())) {
                 for (std::size_t i = 0; i < jobs.size(); ++i) {
                     const JobEntry& job = jobs[i];
                     if (!job.live) continue;
                     const std::string label = ui::format(ap::job_phase_state,
                         {job.kind->get(), job.job_id, job.state->get()});
                     ImGui::PushID(static_cast<int>(i));
-                    if (ImGui::Selectable(label.c_str(),
+                    if (ui::SelectableRaw(label,
                                           _selected_stop_job == job.job_id))
                         _selected_stop_job = job.job_id;
                     ImGui::PopID();

@@ -513,18 +513,21 @@ struct PrepResult {
     // a reconstruction left describes pictures that are no longer in images/.
     bool frames_rebuilt = false;
 };
+// Where PrepJob::mask_feature_prompt's masks go, beside masks/ and mirroring it.
+inline constexpr const char* kFeatureMaskDirName = "feature_masks";
 // The paths and mask convention a preparation will publish before it runs.
 // DatasetPrep, scheduled SfM and the GUI handoff all use this same decision;
 // actual completed output folders still win when the worker reports them.
 PrepResult planned_prep(const PrepJob& job);
-// Resolve the ordered worker prep outputs (image, optional mask, provenance)
-// without mistaking the provenance sidecar for a mask directory.
+// Resolve the ordered worker prep outputs (image, optional mask, optional
+// feature mask, provenance) without mistaking the sidecar for a mask directory.
 inline PrepResult resolve_prep_outputs(
     const PrepResult& planned, const std::vector<std::string>& outputs) {
     if (outputs.empty()) return planned;
     PrepResult out = planned;
     out.image_dir.clear();
     out.mask_dir.clear();
+    out.feature_mask_dir.clear();
     out.provenance_sidecar.clear();
     for (const std::string& path : outputs) {
         const std::filesystem::path value = std::filesystem::u8path(path);
@@ -533,6 +536,8 @@ inline PrepResult resolve_prep_outputs(
             out.provenance_sidecar = path;
         } else if (out.image_dir.empty()) {
             out.image_dir = path;
+        } else if (value.lexically_normal().filename() == kFeatureMaskDirName) {
+            out.feature_mask_dir = path;
         } else if (out.mask_dir.empty()) {
             out.mask_dir = path;
         }
@@ -776,8 +781,6 @@ struct DatasetPrepSinks {
 // dataset carries beside images/ and masks/ and which holds PNGs.
 bool is_mask_edits_folder(const std::string& path);
 
-// Where PrepJob::mask_feature_prompt's masks go, beside masks/ and mirroring it.
-inline constexpr const char* kFeatureMaskDirName = "feature_masks";
 bool is_feature_mask_folder(const std::string& path);
 
 // After PrepResult::frames_rebuilt: features/, matches.bin and the resume

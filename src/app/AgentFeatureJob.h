@@ -17,6 +17,7 @@ struct FeatureInputBundle {
     std::filesystem::path request_path;
     std::filesystem::path image_root;
     std::filesystem::path mask_root;
+    std::filesystem::path feature_mask_root;
     std::vector<TransferFile> manifest;
 };
 
@@ -27,6 +28,7 @@ FeatureInputBundle StageFeatureInputs(
     const std::filesystem::path& request_file,
     const std::filesystem::path& image_root,
     const std::filesystem::path& mask_root,
+    const std::filesystem::path& feature_mask_root,
     const std::filesystem::path& attempt_root,
     std::uint64_t disk_budget_bytes);
 

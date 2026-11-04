@@ -293,7 +293,8 @@ bool sfm_make_feature_plan(const std::vector<std::string>& model_args,
         if (fs::exists(plan_path)) {
             plan = sfm::feature_work::readPlanFile(plan_path.string());
             sfm::feature_work::validatePlan(plan);
-            sfm::validateFeaturePlanInputs(plan, prep.image_dir, prep.mask_dir);
+            sfm::validateFeaturePlanInputs(plan, prep.image_dir, prep.mask_dir,
+                                           prep.feature_mask_dir);
         } else {
             std::vector<std::string> args = {prep.image_dir, "-o", root.string()};
             for (size_t i = 0; i < model_args.size(); ++i) {
@@ -360,7 +361,12 @@ bool sfm_make_feature_plan(const std::vector<std::string>& model_args,
         }
         for (size_t i = 0; i + 1 < model_args.size(); ++i) {
             if (model_args[i] == "--masks" && !prep.mask_dir.empty()) {
-                out.extract_args = {"--masks", prep.mask_dir};
+                out.extract_args.insert(out.extract_args.end(),
+                                        {"--masks", prep.mask_dir});
+            } else if (model_args[i] == "--feature-masks" &&
+                       !prep.feature_mask_dir.empty()) {
+                out.extract_args.insert(out.extract_args.end(),
+                                        {"--feature-masks", prep.feature_mask_dir});
             } else if (model_args[i] == "--aliked-model" ||
                        model_args[i] == "--loma-detector-model" ||
                        model_args[i] == "--loma-descriptor-model") {

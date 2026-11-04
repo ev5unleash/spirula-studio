@@ -136,6 +136,13 @@ const JsonValue& required(const JsonValue& object, const char* key) {
     return *value;
 }
 
+// Fields added after the first plans were written: absent reads as empty, and
+// an empty value is never written, so older records keep their digests.
+std::string optionalString(const JsonValue& object, const char* key) {
+    const JsonValue* value = object.find(key);
+    return value ? stringValue(*value, key) : std::string();
+}
+
 void exactKeys(const JsonValue& object, std::initializer_list<const char*> keys,
                const char* kind) {
     std::set<std::string> allowed;
@@ -229,8 +236,11 @@ void emitImage(JsonWriter& writer, const plan_image& value) {
         .field("feature_path", value.feature_path)
         .field("source_digest", value.source_digest)
         .field("mask_path", value.mask_path)
-        .field("mask_digest", value.mask_digest)
-        .field("artifact_key", value.artifact_key)
+        .field("mask_digest", value.mask_digest);
+    if (!value.feature_mask_path.empty())
+        writer.field("feature_mask_path", value.feature_mask_path)
+            .field("feature_mask_digest", value.feature_mask_digest);
+    writer.field("artifact_key", value.artifact_key)
         .field("owner_shard", (long long)value.owner_shard);
     writer.key("chunks");
     emitStrings(writer, value.chunks);
@@ -277,7 +287,10 @@ void emitBinding(JsonWriter& writer, const worker_binding& value, bool withDiges
         .field("kind", "feature_work.worker_binding").key("request");
     emitRequest(writer, value.extraction_request, true);
     writer.field("request_path", value.request_path).field("image_root", value.image_root)
-        .field("mask_root", value.mask_root).field("model_root", value.model_root)
+        .field("mask_root", value.mask_root);
+    if (!value.feature_mask_root.empty())
+        writer.field("feature_mask_root", value.feature_mask_root);
+    writer.field("model_root", value.model_root)
         .field("device", value.device).field("output_dir", value.output_dir)
         .field("max_payload_bytes", (long long)value.max_payload_bytes)
         .field("max_images", (long long)value.max_images);
@@ -383,14 +396,20 @@ void validateImageFields(const plan_image& image) {
     text(image.source_digest, "source_digest");
     text(image.mask_path, "mask_path");
     text(image.mask_digest, "mask_digest");
+    text(image.feature_mask_path, "feature_mask_path");
+    text(image.feature_mask_digest, "feature_mask_digest");
     text(image.artifact_key, "artifact_key");
     pathField(image.logical_name, "logical_name");
     pathField(image.feature_path, "feature_path");
     pathField(image.mask_path, "mask_path", true);
+    pathField(image.feature_mask_path, "feature_mask_path", true);
     digestField(image.source_digest, "source_digest");
     if (image.mask_path.empty() != image.mask_digest.empty())
         fail("mask path and digest must agree");
     digestField(image.mask_digest, "mask_digest", true);
+    if (image.feature_mask_path.empty() != image.feature_mask_digest.empty())
+        fail("feature mask path and digest must agree");
+    digestField(image.feature_mask_digest, "feature_mask_digest", true);
 }
 
 void validatePlanFields(const plan& value) {
@@ -400,6 +419,7 @@ void validatePlanFields(const plan& value) {
     digestField(value.configuration_digest, "configuration_digest", true);
     validateRecipeFields(value.extraction);
     std::set<std::string> names, foldedNames, features, foldedFeatures, masks, foldedMasks;
+    std::set<std::string> featureMasks, foldedFeatureMasks;
     std::string previousFeaturePath;
     for (size_t i = 0; i < value.images.size(); ++i) {
         const plan_image& image = value.images[i];
@@ -419,8 +439,12 @@ void validatePlanFields(const plan& value) {
         if (!image.mask_path.empty() &&
             (!masks.insert(image.mask_path).second || !foldedMasks.insert(folded(image.mask_path)).second))
             fail("mask path collision");
-        if (image.artifact_key != imageArtifactKey(image.source_digest,
-                                                   image.mask_digest, value.extraction))
+        if (!image.feature_mask_path.empty() &&
+            (!featureMasks.insert(image.feature_mask_path).second ||
+             !foldedFeatureMasks.insert(folded(image.feature_mask_path)).second))
+            fail("feature mask path collision");
+        if (image.artifact_key != imageArtifactKey(image.source_digest, image.mask_digest,
+                                                   value.extraction, image.feature_mask_digest))
             fail("image artifact key is stale");
         std::set<std::string> imageChunks;
         if (!std::is_sorted(image.chunks.begin(), image.chunks.end()))
@@ -478,6 +502,7 @@ void validateBindingFields(const worker_binding& value) {
     pathField(value.request_path, "worker binding request_path");
     text(value.image_root, "worker binding image_root");
     text(value.mask_root, "worker binding mask_root");
+    text(value.feature_mask_root, "worker binding feature_mask_root");
     text(value.model_root, "worker binding model_root");
     text(value.device, "worker binding device");
     text(value.output_dir, "worker binding output_dir");
@@ -645,13 +670,15 @@ std::string recipeDigest(const recipe& value) {
 }
 
 std::string imageArtifactKey(const std::string& source_digest, const std::string& mask_digest,
-                             const recipe& extraction) {
+                             const recipe& extraction, const std::string& feature_mask_digest) {
     digestField(source_digest, "source_digest");
     digestField(mask_digest, "mask_digest", true);
+    digestField(feature_mask_digest, "feature_mask_digest", true);
     const std::string extractionDigest = recipeDigest(extraction);
     JsonWriter writer;
-    writer.object().field("source_digest", source_digest)
-        .field("mask_digest", mask_digest).field("recipe_digest", extractionDigest).end();
+    writer.object().field("source_digest", source_digest).field("mask_digest", mask_digest);
+    if (!feature_mask_digest.empty()) writer.field("feature_mask_digest", feature_mask_digest);
+    writer.field("recipe_digest", extractionDigest).end();
     return digestJson(writer);
 }
 
@@ -662,7 +689,11 @@ std::string datasetSnapshotDigest(const std::vector<plan_image>& images) {
         validateImageFields(image);
         writer.object().field("logical_name", normalizeRelativePath(image.logical_name))
             .field("source_digest", image.source_digest).field("mask_path", image.mask_path)
-            .field("mask_digest", image.mask_digest).end();
+            .field("mask_digest", image.mask_digest);
+        if (!image.feature_mask_path.empty())
+            writer.field("feature_mask_path", image.feature_mask_path)
+                .field("feature_mask_digest", image.feature_mask_digest);
+        writer.end();
     }
     writer.end();
     return digestJson(writer);
@@ -1055,7 +1086,8 @@ plan readPlan(const std::string& json) {
     for (const JsonValue& item : images.arr) {
         const JsonValue& image = objectValue(item, "plan image");
         exactKeys(image, {"global_index", "logical_name", "feature_path", "source_digest",
-                          "mask_path", "mask_digest", "artifact_key", "owner_shard", "chunks"},
+                          "mask_path", "mask_digest", "feature_mask_path", "feature_mask_digest",
+                          "artifact_key", "owner_shard", "chunks"},
                   "plan image");
         plan_image out;
         out.global_index = number32(required(image, "global_index"), "global_index");
@@ -1064,6 +1096,8 @@ plan readPlan(const std::string& json) {
         out.source_digest = stringValue(required(image, "source_digest"), "source_digest");
         out.mask_path = stringValue(required(image, "mask_path"), "mask_path");
         out.mask_digest = stringValue(required(image, "mask_digest"), "mask_digest");
+        out.feature_mask_path = optionalString(image, "feature_mask_path");
+        out.feature_mask_digest = optionalString(image, "feature_mask_digest");
         out.artifact_key = stringValue(required(image, "artifact_key"), "artifact_key");
         out.owner_shard = number32(required(image, "owner_shard"), "owner_shard");
         out.chunks = strings(required(image, "chunks"), "chunks");
@@ -1108,7 +1142,8 @@ request readRequest(const std::string& json) {
 worker_binding readWorkerBinding(const std::string& json) {
     const JsonValue& object = recordObject(json, "feature_work.worker_binding",
                                             {"schema", "kind", "request", "request_path", "image_root",
-                                             "mask_root", "model_root", "device", "output_dir",
+                                             "mask_root", "feature_mask_root", "model_root", "device",
+                                             "output_dir",
                                              "max_payload_bytes", "max_images", "digest"});
     worker_binding value;
     value.schema = number32(required(object, "schema"), "schema");
@@ -1135,6 +1170,7 @@ worker_binding readWorkerBinding(const std::string& json) {
     value.request_path = stringValue(required(object, "request_path"), "request_path");
     value.image_root = stringValue(required(object, "image_root"), "image_root");
     value.mask_root = stringValue(required(object, "mask_root"), "mask_root");
+    value.feature_mask_root = optionalString(object, "feature_mask_root");
     value.model_root = stringValue(required(object, "model_root"), "model_root");
     value.device = stringValue(required(object, "device"), "device");
     value.output_dir = stringValue(required(object, "output_dir"), "output_dir");

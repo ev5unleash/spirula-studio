@@ -1609,6 +1609,7 @@ GuiApp::GuiApp()
                     c.workspace = frozen.workspace;
                     c.image_dir = actual.image_dir;
                     c.mask_dir = actual.mask_dir;
+                    c.feature_mask_dir = actual.feature_mask_dir;
                 } catch (const std::exception& e) {
                     c.failed = true;
                     c.local_failure = true;
@@ -3322,9 +3323,9 @@ void GuiApp::draw_remote_training_controls() {
     ui::Text(amsg::remote_training_worker);
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::BeginDisabled(training_busy() || _batch_active);
-    if (ImGui::BeginCombo("##remote-training-worker", preview.c_str())) {
-        if (ImGui::Selectable(amsg::remote_training_local.get(),
-                              _training_worker_id.empty())) {
+    if (ui::BeginComboRaw("##remote-training-worker", preview.c_str())) {
+        if (ui::Selectable(amsg::remote_training_local,
+                           _training_worker_id.empty())) {
             _training_worker_id.clear();
         }
         for (const auto& worker : workers) {
@@ -3332,7 +3333,7 @@ void GuiApp::draw_remote_training_controls() {
             const std::string label = worker.label.empty()
                 ? worker.id
                 : worker.label + " [" + worker.id + "]";
-            if (ImGui::Selectable(label.c_str(),
+            if (ui::SelectableRaw(label,
                                   worker.id == _training_worker_id)) {
                 _training_worker_id = worker.id;
             }
@@ -4213,6 +4214,7 @@ void GuiApp::advance_feature_shards() {
         submission.request_path = fs::u8path(c.request_paths[shard]);
         submission.image_root = fs::u8path(c.image_dir);
         submission.mask_root = fs::u8path(c.mask_dir);
+        submission.feature_mask_root = fs::u8path(c.feature_mask_dir);
         submission.disk_budget_bytes = disk_budget;
         return _agent_panel.submit_feature_shard(std::move(submission));
     };
@@ -4319,6 +4321,7 @@ void GuiApp::advance_feature_shards() {
                 c.workspace = frozen.workspace;
                 c.image_dir = actual.image_dir;
                 c.mask_dir = actual.mask_dir;
+                c.feature_mask_dir = actual.feature_mask_dir;
                 c.sfm.prep = frozen;
                 c.sfm.device_selector = c.device;
                 c.sfm.geometry.device_uuid = c.device;
@@ -12759,11 +12762,10 @@ void GuiApp::draw_dataset_form(float height, bool running) {
                 ? _reconstruction_worker_id
                 : (selected->label.empty() ? selected->id : selected->label);
         ImGui::SetNextItemWidth(px(280.0f));
-        if (ImGui::BeginCombo(dmsg::remote_reconstruction_worker.get(),
-                              preview.c_str())) {
-            if (ImGui::Selectable(
-                    dmsg::remote_reconstruction_local.get(),
-                    _reconstruction_worker_id.empty())) {
+        if (ui::BeginCombo(dmsg::remote_reconstruction_worker,
+                           preview.c_str())) {
+            if (ui::Selectable(dmsg::remote_reconstruction_local,
+                               _reconstruction_worker_id.empty())) {
                 _reconstruction_worker_id.clear();
                 save_settings();
             }
@@ -12771,7 +12773,7 @@ void GuiApp::draw_dataset_form(float height, bool running) {
                 ImGui::PushID(worker.id.c_str());
                 const std::string label = worker.label.empty()
                     ? worker.id : worker.label + " (" + worker.id + ")";
-                if (ImGui::Selectable(label.c_str(),
+                if (ui::SelectableRaw(label,
                                       worker.id == _reconstruction_worker_id)) {
                     _reconstruction_worker_id = worker.id;
                     save_settings();

@@ -1798,11 +1798,11 @@ int run_feature_roundtrip(const fs::path& root) {
         root / "stale-source", "attempt-shared");
     check(server->SubmitFeatureShard(worker_id_a, "feature-success",
         success_fixture.plan_path, success_fixture.request_path,
-        success_fixture.image_root, success_fixture.mask_root, budget, &error),
+        success_fixture.image_root, success_fixture.mask_root, {}, budget, &error),
         "accepts a feature shard into asynchronous staging");
     check(server->SubmitFeatureShard(worker_id_b, "feature-stale",
         stale_fixture.plan_path, stale_fixture.request_path,
-        stale_fixture.image_root, stale_fixture.mask_root, budget, &error),
+        stale_fixture.image_root, stale_fixture.mask_root, {}, budget, &error),
         "submits the same request attempt ID for a second worker's shard");
     check(fake_a.WaitForInputs(1) &&
               wait_feature_state(*server, "feature-success", "attempt-shared",

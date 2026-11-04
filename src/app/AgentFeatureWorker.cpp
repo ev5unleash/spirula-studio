@@ -339,9 +339,9 @@ bool build_recipe_args(const fw::FeaturePlan& plan,
             return false;
         }
         // These values belong to the worker, not the leader's filesystem.
-        if (key == "masks" || key == "aliked-model" ||
+        if (key == "masks" || key == "feature-masks" || key == "aliked-model" ||
             key == "loma-detector-model" || key == "loma-descriptor-model") {
-            if (key == "masks" && !value.empty()) {
+            if ((key == "masks" || key == "feature-masks") && !value.empty()) {
                 error = "feature recipe contains a remote mask path";
                 return false;
             }
@@ -384,6 +384,7 @@ bool build_recipe_args(const fw::FeaturePlan& plan,
         return false;
     }
     config.mask_dir.clear();
+    config.feature_mask_dir.clear();
     config.sift.spv_path.clear();
     try {
         const fw::Recipe local = sfm::makeFeatureRecipe(config);
@@ -1428,6 +1429,10 @@ bool FeatureWorker::verify_inputs(const wire::FeatureOffer& offer,
         if (!prepared.input.mask_root.empty()) {
             prepared.args.push_back("--masks");
             prepared.args.push_back(prepared.input.mask_root.u8string());
+        }
+        if (!prepared.input.feature_mask_root.empty()) {
+            prepared.args.push_back("--feature-masks");
+            prepared.args.push_back(prepared.input.feature_mask_root.u8string());
         }
         prepared.args.insert(prepared.args.end(), recipe_args.begin(),
                              recipe_args.end());

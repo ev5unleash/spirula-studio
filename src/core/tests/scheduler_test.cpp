@@ -311,6 +311,21 @@ int main(int argc, char** argv) {
                       (root / ".spirula" / "prep-provenance.json").u8string(),
               "prep provenance sidecar is not bound as a mask");
     }
+    {
+        const app::PrepResult with_masks = app::resolve_prep_outputs(
+            {}, {(root / "images").u8string(), (root / "masks").u8string(),
+                 (root / app::kFeatureMaskDirName).u8string()});
+        const app::PrepResult feature_only = app::resolve_prep_outputs(
+            {}, {(root / "images").u8string(),
+                 (root / app::kFeatureMaskDirName).u8string()});
+        check(with_masks.mask_dir == (root / "masks").u8string() &&
+                  with_masks.feature_mask_dir ==
+                      (root / app::kFeatureMaskDirName).u8string() &&
+                  feature_only.mask_dir.empty() &&
+                  feature_only.feature_mask_dir ==
+                      (root / app::kFeatureMaskDirName).u8string(),
+              "prep feature-mask output binds feature_mask_dir, never mask_dir");
+    }
     check(!sched::path_claims_conflict({(root / "dataset").u8string(), false},
                                        {(root / "dataset-copy").u8string(), true}),
           "non-overlapping path claims stay independent");

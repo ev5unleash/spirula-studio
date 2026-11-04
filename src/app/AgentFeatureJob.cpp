@@ -383,6 +383,7 @@ std::vector<FileSpec> expected_files(const fw::FeaturePlan& plan,
                                      const fw::FeatureRequest& request,
                                      const fs::path& image_root,
                                      const fs::path& mask_root,
+                                     const fs::path& feature_mask_root,
                                      bool include_sources) {
     const fw::request portable = portable_request(plan, request);
     const std::string plan_bytes = fw::writePlan(plan);
@@ -416,6 +417,19 @@ std::vector<FileSpec> expected_files(const fw::FeaturePlan& plan,
                 const fs::path path = resolve_file(mask_root, image.mask_path);
                 mask.source = path;
                 mask.size = regular_file_size(path, mask_root, image.mask_path);
+            }
+            files.push_back(std::move(mask));
+        }
+        if (!image.feature_mask_path.empty()) {
+            if (include_sources && feature_mask_root.empty())
+                fail("selected feature masks require a feature mask root");
+            const std::string mask_path = "feature_masks/" + image.feature_mask_path;
+            safe_relative_path(mask_path);
+            FileSpec mask{mask_path, image.feature_mask_digest};
+            if (include_sources) {
+                const fs::path path = resolve_file(feature_mask_root, image.feature_mask_path);
+                mask.source = path;
+                mask.size = regular_file_size(path, feature_mask_root, image.feature_mask_path);
             }
             files.push_back(std::move(mask));
         }
@@ -582,6 +596,7 @@ FeatureInputBundle result_bundle(const fs::path& root,
     result.request_path = root / "request.json";
     result.image_root = root / "images";
     result.mask_root = root / "masks";
+    result.feature_mask_root = root / "feature_masks";
     result.manifest = std::move(manifest);
     return result;
 }
@@ -691,6 +706,7 @@ std::vector<TransferFile> inspect_feature_outputs(
         binding.request_path = "request.json";
         binding.image_root.clear();
         binding.mask_root.clear();
+        binding.feature_mask_root.clear();
         binding.model_root.clear();
         binding.device.clear();
         binding.output_dir.clear();
@@ -698,6 +714,7 @@ std::vector<TransferFile> inspect_feature_outputs(
         fw::validateWorkerBinding(plan, binding);
     } else if (binding.request_path != "request.json" ||
                !binding.image_root.empty() || !binding.mask_root.empty() ||
+               !binding.feature_mask_root.empty() ||
                !binding.model_root.empty() || !binding.device.empty() ||
                !binding.output_dir.empty()) {
         fail("worker binding contains unapproved worker-local paths");
@@ -801,6 +818,7 @@ void VerifyFeatureOutputs(
 FeatureInputBundle StageFeatureInputs(
     const fs::path& plan_file, const fs::path& request_file,
     const fs::path& image_root, const fs::path& mask_root,
+    const fs::path& feature_mask_root,
     const fs::path& attempt_root, std::uint64_t disk_budget_bytes) {
     std::vector<fs::path> created_dirs;
     std::vector<fs::path> created_files;
@@ -814,11 +832,19 @@ FeatureInputBundle StageFeatureInputs(
                 return !records.plan.images[index].mask_path.empty();
             });
         const fs::path masks = needs_masks ? safe_root(mask_root, "mask root") : fs::path{};
+        const bool needs_feature_masks = std::any_of(
+            request.image_indices.begin(), request.image_indices.end(),
+            [&](std::uint32_t index) {
+                return !records.plan.images[index].feature_mask_path.empty();
+            });
+        const fs::path feature_masks =
+            needs_feature_masks ? safe_root(feature_mask_root, "feature mask root")
+                                : fs::path{};
         const fs::path root = safe_root(attempt_root, "attempt root");
         require_empty_root(root);
 
         std::vector<FileSpec> files = expected_files(
-            records.plan, request, images, masks, true);
+            records.plan, request, images, masks, feature_masks, true);
         std::uint64_t total = 0;
         for (const FileSpec& file : files) add_size(total, file.size, disk_budget_bytes);
         const std::vector<TransferFile> manifest = manifest_for(files, disk_budget_bytes);
@@ -847,7 +873,7 @@ FeatureInputBundle VerifyFeatureInputs(
             manifest_map(approved_manifest, disk_budget_bytes);
 
         const std::vector<FileSpec> expected = expected_files(
-            expected_plan, request, {}, {}, false);
+            expected_plan, request, {}, {}, {}, false);
         if (expected.size() != approved.size())
             fail("approved manifest does not match selected feature inputs");
         std::map<std::string, std::string> expected_digests;

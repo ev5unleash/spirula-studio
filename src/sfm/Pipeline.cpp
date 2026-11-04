@@ -1673,7 +1673,7 @@ void makeWindowChunks(feature_work::FeaturePlan& plan,
 
 void applyFeatureRecipe(const feature_work::Recipe& recipe, SfmConfig& cfg) {
     static const std::set<std::string> local_paths = {
-        "masks", "aliked-model", "loma-detector-model", "loma-descriptor-model"};
+        "masks", "feature-masks", "aliked-model", "loma-detector-model", "loma-descriptor-model"};
     const auto found = recipe.settings.find("extraction_signature");
     if (found == recipe.settings.end())
         throw std::runtime_error("feature recipe has no extraction signature");
@@ -1775,6 +1775,7 @@ feature_work::Recipe makeFeatureRecipe(const SfmConfig& cfg) {
     }
     SfmConfig portable = cfg;
     portable.mask_dir.clear();
+    portable.feature_mask_dir.clear();
     portable.sift.spv_path.clear();
     if (isAlikedType(cfg.features))
         portable.aliked.model = "sha256:" + value.model_digest;
@@ -1803,6 +1804,10 @@ feature_work::FeaturePlan makeFeaturePlan(const std::string& image_root,
     MaskIndex masks(cfg.mask_dir);
     if (!cfg.mask_dir.empty() && !masks.valid())
         throw std::runtime_error("mask root is not a directory: " + cfg.mask_dir);
+    MaskIndex featureMasks(cfg.feature_mask_dir);
+    if (!cfg.feature_mask_dir.empty() && !featureMasks.valid())
+        throw std::runtime_error("feature mask root is not a directory: " +
+                                 cfg.feature_mask_dir);
     std::vector<fs::path> files;
     for (auto it = fs::recursive_directory_iterator(
              image_root, fs::directory_options::follow_directory_symlink);
@@ -1849,8 +1854,17 @@ feature_work::FeaturePlan makeFeaturePlan(const std::string& image_root,
                 item.image.mask_digest = stableFileDigest(mask);
             }
         }
+        if (featureMasks.valid()) {
+            const std::string mask = featureMasks.find(item.image.logical_name);
+            if (!mask.empty()) {
+                item.image.feature_mask_path = feature_work::normalizeRelativePath(
+                    relativeTo(mask, cfg.feature_mask_dir).generic_string());
+                item.image.feature_mask_digest = stableFileDigest(mask);
+            }
+        }
         item.image.artifact_key = feature_work::imageArtifactKey(
-            item.image.source_digest, item.image.mask_digest, plan.extraction);
+            item.image.source_digest, item.image.mask_digest, plan.extraction,
+            item.image.feature_mask_digest);
         pending.push_back(std::move(item));
     }
     if (masks.valid() &&
@@ -1929,7 +1943,8 @@ feature_work::FeatureRequest makeFeatureRequest(
 }
 void validateFeaturePlanInputs(const feature_work::FeaturePlan& plan,
                                const std::string& image_root,
-                               const std::string& mask_root) {
+                               const std::string& mask_root,
+                               const std::string& feature_mask_root) {
     feature_work::validatePlan(plan);
     for (const auto& image : plan.images) {
         const fs::path source =
@@ -1937,13 +1952,20 @@ void validateFeaturePlanInputs(const feature_work::FeaturePlan& plan,
         if (stableFileDigest(source) != image.source_digest)
             throw std::runtime_error("source image changed: " +
                                      image.logical_name);
-        if (image.mask_path.empty()) continue;
-        if (mask_root.empty())
-            throw std::runtime_error("the feature plan requires a mask root");
-        const fs::path mask =
-            fs::u8path(mask_root) / fs::u8path(image.mask_path);
-        if (stableFileDigest(mask) != image.mask_digest)
-            throw std::runtime_error("mask changed: " + image.mask_path);
+        if (!image.mask_path.empty()) {
+            if (mask_root.empty())
+                throw std::runtime_error("the feature plan requires a mask root");
+            const fs::path mask =
+                fs::u8path(mask_root) / fs::u8path(image.mask_path);
+            if (stableFileDigest(mask) != image.mask_digest)
+                throw std::runtime_error("mask changed: " + image.mask_path);
+        }
+        // Only extraction reads them; a consumer of finished features has none to check.
+        if (image.feature_mask_path.empty() || feature_mask_root.empty()) continue;
+        const fs::path feature_mask =
+            fs::u8path(feature_mask_root) / fs::u8path(image.feature_mask_path);
+        if (stableFileDigest(feature_mask) != image.feature_mask_digest)
+            throw std::runtime_error("feature mask changed: " + image.feature_mask_path);
     }
 }
 
@@ -2458,6 +2480,7 @@ int extractDirectory(const std::string& imagedir, const fs::path& outdir,
 }
 int extractFeatureRequest(const std::string& image_root,
                           const std::string& mask_root,
+                          const std::string& feature_mask_root,
                           const std::string& request_path,
                           const fs::path& output_dir,
                           const SfmConfig& cfg, ExtractStats& stats,
@@ -2489,6 +2512,10 @@ int extractFeatureRequest(const std::string& image_root,
     binding.mask_root =
         mask_root.empty() ? std::string()
                           : fs::absolute(fs::u8path(mask_root)).string();
+    binding.feature_mask_root =
+        feature_mask_root.empty()
+            ? std::string()
+            : fs::absolute(fs::u8path(feature_mask_root)).string();
     binding.device = effective.device_selector;
     binding.output_dir = root.string();
     binding.max_images = (uint32_t)request.image_indices.size();
@@ -2508,11 +2535,16 @@ int extractFeatureRequest(const std::string& image_root,
         feature_work::writeWorkerBindingFile(binding_path.string(), binding);
     }
 
-    bool plan_uses_masks = false;
-    for (const auto& image : plan.images)
+    bool plan_uses_masks = false, plan_uses_feature_masks = false;
+    for (const auto& image : plan.images) {
         plan_uses_masks = plan_uses_masks || !image.mask_path.empty();
+        plan_uses_feature_masks =
+            plan_uses_feature_masks || !image.feature_mask_path.empty();
+    }
     if (plan_uses_masks && mask_root.empty())
         throw std::runtime_error("the feature plan requires a mask root");
+    if (plan_uses_feature_masks && feature_mask_root.empty())
+        throw std::runtime_error("the feature plan requires a feature mask root");
 
     struct Reusable {
         feature_work::ImageReceipt receipt;
@@ -2616,6 +2648,7 @@ int extractFeatureRequest(const std::string& image_root,
         uint32_t global = 0;
         std::string source;
         std::string mask;
+        std::string feature_mask;
         fs::path output;
         std::pair<int, int> dims;
     };
@@ -2645,6 +2678,16 @@ int extractFeatureRequest(const std::string& image_root,
                 stats.masked_images++;
             }
         }
+        std::string feature_mask;
+        if (!image.feature_mask_path.empty()) {
+            const fs::path path = fs::u8path(binding.feature_mask_root) /
+                                  fs::u8path(image.feature_mask_path);
+            if (stableFileDigest(path) != image.feature_mask_digest)
+                throw std::runtime_error("feature mask changed: " +
+                                         image.feature_mask_path);
+            feature_mask = path.string();
+            if (mask.empty()) stats.masked_images++;
+        }
 
         const fs::path current_receipt = prepareContainedPath(
             root, "receipts/" + indexedJson(index), false);
@@ -2672,7 +2715,7 @@ int extractFeatureRequest(const std::string& image_root,
         if (!imageSize(source.string(), width, height) || width <= 0 || height <= 0)
             throw std::runtime_error("cannot decode image header " +
                                      image.logical_name);
-        work.push_back({index, source.string(), mask,
+        work.push_back({index, source.string(), mask, feature_mask,
                         prepareContainedPath(
                             root, "payload/" + image.feature_path, false),
                         {width, height}});
@@ -2693,23 +2736,25 @@ int extractFeatureRequest(const std::string& image_root,
         if (ap != bp) return ap > bp;
         return a.global < b.global;
     });
-    std::vector<std::string> paths, masks;
+    std::vector<std::string> paths, masks, feature_masks;
     std::vector<std::pair<int, int>> dims;
     std::vector<fs::path> outputs;
     paths.reserve(work.size());
     masks.reserve(work.size());
+    feature_masks.reserve(work.size());
     dims.reserve(work.size());
     outputs.reserve(work.size());
     for (const WorkImage& image : work) {
         paths.push_back(image.source);
         masks.push_back(image.mask);
+        feature_masks.push_back(image.feature_mask);
         dims.push_back(image.dims);
         outputs.push_back(image.output);
     }
 
     events::stage_begin(Stage::Extract, (int64_t)request.image_indices.size());
     extractBatch(
-        binding.image_root, effective, paths, dims, masks, {}, outputs,
+        binding.image_root, effective, paths, dims, masks, feature_masks, outputs,
         request.image_indices.size(), stats,
         [&](size_t local, const FeatureSet& features, const GrayImage& image) {
             const uint32_t index = work[local].global;
@@ -3807,7 +3852,8 @@ AutoResult run_auto(SfmConfig& cfg, const AutoInputs& in) {
         imported_index = feature_work::readCollectionIndexFile(
             (featdir / "index.json").string());
         feature_work::validateCollection(*imported_plan, *imported_index);
-        validateFeaturePlanInputs(*imported_plan, _imagedir, cfg.mask_dir);
+        validateFeaturePlanInputs(*imported_plan, _imagedir, cfg.mask_dir,
+                                  cfg.feature_mask_dir);
     }
 
     L::out(Tag::Run, M::run_header, {_imagedir, _workspace});
@@ -4144,7 +4190,8 @@ AutoResult run_auto(SfmConfig& cfg, const AutoInputs& in) {
     const size_t n_cameras = models.empty() ? 0 : models.front().cameras.size();
     splitCamerasBySize(models, feats);
     if (imported_plan) {
-        validateFeaturePlanInputs(*imported_plan, _imagedir, cfg.mask_dir);
+        validateFeaturePlanInputs(*imported_plan, _imagedir, cfg.mask_dir,
+                                  cfg.feature_mask_dir);
         const fs::path staging =
             ws / ("sparse.import-" + imported_plan->digest.substr(0, 12));
         const fs::path backup =

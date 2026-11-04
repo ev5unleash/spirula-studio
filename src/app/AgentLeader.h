@@ -221,6 +221,7 @@ public:
                             const std::filesystem::path& request_path,
                             const std::filesystem::path& image_root,
                             const std::filesystem::path& mask_root,
+                            const std::filesystem::path& feature_mask_root,
                             std::uint64_t disk_budget_bytes,
                             std::string* error = nullptr);
     bool SupersedeFeatureShard(const std::string& job_id,

@@ -998,6 +998,7 @@ struct FeatureStageTask final {
     std::filesystem::path request_path;
     std::filesystem::path image_root;
     std::filesystem::path mask_root;
+    std::filesystem::path feature_mask_root;
     std::string required_build;
     std::uint64_t disk_budget_bytes = 0;
 };
@@ -3456,7 +3457,7 @@ struct LeaderServer::Impl final {
             if (!std::filesystem::create_directory(io_attempt_root / "output", ec) || ec)
                 throw std::runtime_error("could not create feature output directory");
             bundle = StageFeatureInputs(task.plan_path, task.request_path,
-                task.image_root, task.mask_root, input_root,
+                task.image_root, task.mask_root, task.feature_mask_root, input_root,
                 task.disk_budget_bytes);
             return true;
         } catch (const std::exception& exception) {
@@ -7684,6 +7685,7 @@ bool LeaderServer::SubmitFeatureShard(
     const std::filesystem::path& request_path,
     const std::filesystem::path& image_root,
     const std::filesystem::path& mask_root,
+    const std::filesystem::path& feature_mask_root,
     std::uint64_t disk_budget_bytes, std::string* error) {
 #ifndef SS_TOOL_SFM
     (void)worker_id;
@@ -7692,6 +7694,7 @@ bool LeaderServer::SubmitFeatureShard(
     (void)request_path;
     (void)image_root;
     (void)mask_root;
+    (void)feature_mask_root;
     (void)disk_budget_bytes;
     SetError(error, "feature sharding is unavailable in this build");
     return false;
@@ -7829,6 +7832,7 @@ bool LeaderServer::SubmitFeatureShard(
     task.request_path = request_path;
     task.image_root = image_root;
     task.mask_root = mask_root;
+    task.feature_mask_root = feature_mask_root;
     task.required_build = required_build;
     task.disk_budget_bytes = disk_budget_bytes;
     {
