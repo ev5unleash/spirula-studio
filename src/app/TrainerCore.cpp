@@ -22,6 +22,7 @@
 #include "data/RandomPoints.h"
 #include "data/ScenePartition.h"
 #include "data/Json.h"
+#include "data/JsonWrite.h"
 #include "data/RegionProgram.h"
 #include "data/RoiDocument.h"
 #include "data/LabelField.h"
@@ -2440,6 +2441,10 @@ void TrainerSession::eval(const std::function<void(const EvalProgress&)>& on_pro
     int64_t next_slot = 0;
     bool stopped = false;
 
+    // One entry per scored slot, filled in slot order by this thread alone.
+    const fs::path image_root = fs::absolute(fs::path(cfg.data) / cfg.image_dir).lexically_normal();
+    std::vector<std::string> view_ids;
+
     for (size_t i = 0; i < eval_indices.size(); i++) {
         if (stop_requested.load() || worker_failed.load()) break;
         int64_t H = 0, W = 0, B = 0, Cc = 0;
@@ -2482,9 +2487,15 @@ void TrainerSession::eval(const std::function<void(const EvalProgress&)>& on_pro
 
         // Per POST-split view inside the batch (K faces of one input image).
         const int64_t view_px = H * W * Cc;
+        const int32_t cam = eval_indices[i];
+        const std::string image = json_quote(fs::absolute(eds.image_filenames[(size_t)cam])
+            .lexically_normal().lexically_relative(image_root).generic_string());
         for (int64_t v = 0; v < B; v++) {
             ViewJob job;
             job.index = next_slot++;
+            const int32_t face = (v < epost.K_per_camera[(size_t)cam])
+                ? epost.post_faces[(size_t)(epost.post_offsets[(size_t)cam] + v)] : -1;
+            view_ids.push_back("{\"image\": " + image + ", \"face\": " + std::to_string(face) + "}");
             job.H = (int)H; job.W = (int)W; job.C = (int)Cc;
             job.gt.assign(gt.begin() + (size_t)(v * view_px),
                           gt.begin() + (size_t)((v + 1) * view_px));
@@ -2578,6 +2589,14 @@ void TrainerSession::eval(const std::function<void(const EvalProgress&)>& on_pro
     for (const auto& [k, v] : avg)
         mf << ",\n    \"avg_" << k << "\": " << v;
     mf << ",\n    \"num_eval_images\": " << per_image.begin()->second.size();
+    mf << ",\n    \"eval_views\": [";
+    bool first_view = true;
+    for (size_t s = 0; s < scores.size() && s < view_ids.size(); ++s) {
+        if (!scores[s].filled) continue;
+        mf << (first_view ? "" : ", ") << view_ids[s];
+        first_view = false;
+    }
+    mf << "]";
     // Per-run training stats: a benchmark launches each scene as its own
     // process, so metrics.json is the only place it can read these.
     mf << ",\n    \"training_time\": " << training_time_s;
