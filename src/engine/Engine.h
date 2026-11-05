@@ -482,19 +482,9 @@ double engine_take_data_wait_seconds();
 // the worker is parked on, false abandons the pipeline. See DataManager.h.
 void engine_resolve_data_error(bool retry);
 
-// Pull the next batch from the DataManager, install it as GT + camera params,
-// and run the forward pass only -- no loss, no backward, no optimizer, no
-// densification. What an eval pass needs: it reuses the same decode, mask and
-// fisheye/equirect warp path training does, so eval GT is the warped GT and
-// not a host-side reconstruction of it.
-//
-// Afterwards `engine_copy_gt_rgb_to_host` and `engine_copy_render_to_host`
-// read the pair back. Returns the POST-split view count in the batch (K per
-// input image), or 0 when the stream is exhausted.
-//
-// Call `engine_setup_data_manager` with the eval split first; that replaces
-// the training DataManager, so this belongs after the training loop.
-int engine_eval_forward(std::string primitive, int sh_degree, bool packed);
+// Render one eval image by dataset index, using the training decode and warp path.
+// The installed GT remains available to the host-copy functions. Returns face count.
+int engine_eval_forward(int index, std::string primitive, int sh_degree, bool packed);
 
 // Same, for ONE image by dataset index (the GUI's compare view), rendering one
 // pass of its faces as step `cfg` would: returns that pass's views, `out_passes`
@@ -734,7 +724,7 @@ void engine_save_checkpoint(
 
 // Restore a preconfigured full-resume skeleton, including optimizer layout.
 // Returns the saved training step; see docs/training-resume.md.
-int engine_load_checkpoint(std::string input_dir);
+int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth = true);
 
 // Restore only matching allocated appearance values; byte-verify against archive.
 // Does not change world, optimizer state or training position. Returns payload count.

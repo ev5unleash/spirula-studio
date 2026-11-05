@@ -403,7 +403,7 @@ void engine_save_checkpoint(
 
 
 // Requires a configured full-resume skeleton; see docs/training-resume.md.
-int engine_load_checkpoint(std::string input_dir) {
+int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth) {
     EngineState& s = engine();
 
     fs::path tarpath = fs::path(input_dir) / "state.tar";
@@ -468,6 +468,7 @@ int engine_load_checkpoint(std::string input_dir) {
     // Restore each saved .npy into its pool slot by name.
     std::vector<char> host_stage;
     int restored = 0;
+    if (!restore_projective_depth) engine_clear_projective_depth();
     for (auto& m : members) {
         const std::string& fn = m.name;
         if (fn.size() < 4 || fn.compare(fn.size() - 4, 4, ".npy") != 0) continue;
@@ -476,6 +477,13 @@ int engine_load_checkpoint(std::string input_dir) {
         PoolSlot slot; uint32_t sub;
         if (!parse_saved_name(base, slot, sub))
             throw std::runtime_error("engine_load_checkpoint: unknown slot '" + base + "'");
+
+        if (!restore_projective_depth &&
+            (slot == PoolSlot::EngProjectiveState || slot == PoolSlot::EngProjectiveInformation)) continue;
+        if (slot == PoolSlot::EngProjectiveState)
+            s.projective_state.resize(slot,s.max_num_splats);
+        if (slot == PoolSlot::EngProjectiveInformation)
+            s.projective_information.resize(slot,s.max_num_splats);
 
         void*  ptr    = nullptr;
         size_t nbytes = 0;

@@ -35,6 +35,23 @@ all-zero reference depth must give zero depth loss and gradients, while valid
 depth must retain finite supervision. It covers masks, multiple scales and
 3-million-pixel frames.
 
+`projective_depth_test` checks anchor projection invariance, depth descent,
+bearing information, and packed observation indexing; it also supports the
+dump/compare workflow below. `fpbo_parity` and `fpbo_split_parity` exercise
+projective updates with compressed and full-precision optimizer state.
+`noise_moments` checks zero mean, covariance, and temporal independence for
+identical Gaussians in both exploration kernels.
+`projective_camera_batches` checks host/device camera maps, coincident virtual
+views, geometry-supervision fallback, and reset.
+`projective_memory` checks lazy camera/state allocation, zero disabled GPU
+capacity, release on disable, and enabled/disabled checkpoint restoration.
+`projective_resume` checks that full checkpoints retain their anchors, moments,
+and information. `eval_views_once` checks exact indexed traversal with CPU and
+disk caches, and `masked_eval_metrics` checks valid-pixel normalization, SSIM
+support, and masked color fitting. See
+[projective depth optimization](notes/projective-depth.md) for the update and
+evaluation definitions.
+
 **The same source builds under both backends.** Each file only touches
 `backend::`, the generated launch declarations, and `Tensor.h`. The workflow
 is dump-then-compare:
@@ -223,18 +240,23 @@ expectation, one executable. Neither exists yet.
 
 ## What to run before calling a change done
 
+`train_config_test` checks built-in training presets, loading older configs,
+omitting retired fields when saving, and rejecting invalid saved choices such
+as GPU image caching. It runs without a GPU on either backend.
+
 | change | gate |
 |---|---|
 | any kernel | CUDA build + Vulkan build + the relevant parity test on both |
 | engine logic | both builds + `engine_render_parity` + `engine_train_step`-level check |
-| config field | add the row in `src/config/TrainConfig.h`; check `spirula train --help` and the GUI's All Options editor |
+| config field | `train_config_test`; check `spirula train --help` and the GUI's All Options editor |
 | training-loop logic | `TrainerCore.cpp` — `build_step_config()` is the only place it lives |
 | build system | every mode in [build.md](build.md) |
 | a comment you wrote | `python3 tools/check_comment_length.py` — the build runs it anyway ([lints](build.md#lints)) |
 | `SS_FILE` or `SS_SOURCE_ROOT` | `source_path` on each toolchain — MSVC, GCC and nvcc spell `__FILE__` differently |
 | a mesh format, or which colors it carries | `mesh_format_roundtrip` — writes every format and reads it back through the other implementation |
 | the UV atlas | `uv_atlas_split` — tens of thousands of charts that fail to flatten and must split |
-| a preset field, or a batch row's shape | `preset_roundtrip_test` |
+| a preset field | `preset_roundtrip_test` |
+| a batch row's shape or training overrides | `batch_process_test` |
 | what a typed-in command line becomes, or what a message may carry into it | `command_argv_test` — the message stays one argument and stays JSON-safe |
 | the home screen's recent list, or how `gui.conf` stores it | `recent_list_test` |
 | a per-cell optimizer launcher (Vulkan) | `SS_OPTIM_SLICE_CELLS=2048` on `optim_parity` / `optimgeo_parity`, which forces the multi-slice path only an SH buffer past ~24M splats would otherwise take ([SH layouts](notes/sh-quant-layout.md)) |

@@ -300,10 +300,9 @@ Two paths, both gathering per destination pixel:
 
 ## Two-stage parse
 
-1. **`parse_dataset`** → `ParsedDataset`: per-**input** cameras in the raw
-   `train_frame="points"` frame — poses and points exactly as stored. The
-   normalized-frame similarity is computed only to obtain the
-   `train_frame_scale` scalar.
+1. **`parse_dataset`** → `ParsedDataset`: per-**input** cameras in the source
+   dataset frame, translated by `scene_center`. A normalized-frame similarity
+   supplies `train_frame_scale` and the viewer remapping.
 2. **`bake_post_split`** (`data/PostSplit.cpp`) → the post-split arrays
    `engine_setup_data_manager` consumes. This is either an identity (K=1)
    pass-through, or the split `camhost::plan_split_faces` plans for a wide
@@ -460,9 +459,9 @@ pixel count.
 
 That normalized-frame similarity is where `orientation_method` and
 `center_method` act — and only `up` / `poses` is implemented natively;
-anything else is approximated with a warning. Since `train_frame="points"`
-leaves splats in the raw frame, the choice moves `train_frame_scale` and the
-viewer's default camera, not the training coordinates. The unported methods
+anything else is approximated with a warning. Since training uses the dataset
+frame, the choice moves `train_frame_scale` and the viewer's default camera,
+not the training coordinates. The unported methods
 (`pca`, `vertical`, `gsplat`, `focus`) still have a working Python reference:
 [notes/pose-normalization.md](notes/pose-normalization.md).
 
@@ -772,6 +771,19 @@ degrees of elevation, 120 apart in azimuth -- rather than axis-aligned:
   `docs/notes/imu-gps-for-sfm.md` is the plan for what will.
 - **The operator.** Whoever is holding it is in the downward and rearward views
   of every frame of most captures, and wants masking out.
+
+## Training after dataset creation
+
+On the GUI's New Dataset screen, enable **Start training after dataset creation**
+to begin training when all dataset steps finish successfully. Choose a built-in
+or saved training preset and optionally override the step count, maximum splats,
+SH degree and floater suppression. Empty numeric fields and **Floater suppression
+per preset** inherit the preset's values. These controls are also available
+for batch training and partition queueing.
+
+The training settings are captured when dataset creation starts. Failed or
+cancelled dataset jobs do not start training. Training uses the resulting image
+and mask folders and writes runs under the dataset's `outputs/` folder.
 
 ## Frames out of a video
 
