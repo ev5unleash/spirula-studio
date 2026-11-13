@@ -1,29 +1,37 @@
 #pragma once
 
+// Cross-platform owned subprocesses for external tools (colmap, ffmpeg).
+// These APIs terminate owned descendants on cancel/kill, owner death, or
+// direct-child exit. Windows uses non-inherited kill-on-close jobs assigned at
+// creation; POSIX uses an owner-death pipe guardian and isolated process group.
+// run_process/finish join managed cleanup; kill only signals cancellation.
+// POSIX tools must retain private lease FDs/metadata and stay in their group.
+// Inside a scheduler worker run_process defers to app::proc's worker tree.
+// open_url is detached. The CLI decoder links this GUI-free implementation too.
+
 #include "app/Subprocess.h"
 
 #include <cstddef>
+#include <atomic>
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace gui {
 
-constexpr int kSpawnFailed = -1;
-constexpr int kCancelled   = -2;
+// Exit codes returned by run_process in addition to the child's own.
+constexpr int kSpawnFailed = -1;   // executable not found / spawn error
+constexpr int kCancelled   = -2;   // cancel flag was set; process killed
 
-inline int run_process(const std::vector<std::string>& argv,
-                       const std::string& cwd,
-                       const std::function<void(const std::string&)>& on_line,
-                       const std::atomic<bool>& cancel) {
-    app::proc::ProcessOptions opts;
-    opts.argv = argv;
-    opts.cwd = cwd;
-    opts.on_line = on_line;
-    opts.cancel = &cancel;
-    app::proc::ProcessResult res = app::proc::run_process(opts);
-    if (res.outcome == app::proc::ProcessOutcome::Cancelled) return kCancelled;
-    if (res.outcome == app::proc::ProcessOutcome::SpawnFailed) return kSpawnFailed;
-    return res.exit_code;
-}
+// Blocking; call from a worker. Empty cwd inherits; stderr is merged into stdout.
+// on_line receives complete lines without newlines. Cancellation is polled ~10 Hz.
+// on_poll runs on the same worker even while the child produces no output.
+int run_process(const std::vector<std::string>& argv,
+                const std::string& cwd,
+                const std::function<void(const std::string&)>& on_line,
+                const std::atomic<bool>& cancel,
+                const std::function<void()>& on_poll = {});
 
 // A child whose STDIN this process writes -- raw frames into an encoder.
 // Its merged stdout and stderr still arrive line by line, on a thread of the
@@ -37,7 +45,7 @@ public:
     // False once the child has stopped reading, which is how a crashed
     // encoder is noticed.
     bool write(const void* data, size_t bytes);
-    // Close its stdin and wait: the exit code, or kSpawnFailed.
+    // Close stdin and join owned cleanup: exit code, or kSpawnFailed.
     int finish();
     void kill();
 
@@ -56,7 +64,26 @@ public:
                std::function<void(const std::string&)> on_line);
     // Up to `bytes`; 0 at end of stream or on error. Blocks.
     size_t read(void* data, size_t bytes);
-    // Wait for the child: its exit code, or kSpawnFailed.
+    // Join owned cleanup: exit code, or kSpawnFailed.
+    int finish();
+    void kill();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
+
+// One caller per read/write; join both before finish() drains stdout.
+// kill() unblocks I/O; the destructor kills and joins. stderr feeds on_stderr.
+class ProcessDuplex {
+public:
+    ProcessDuplex();
+    ~ProcessDuplex();
+    bool start(const std::vector<std::string>& argv,
+               std::function<void(const std::string&)> on_stderr);
+    // Full write or false; read may be short and returns zero at EOF/error.
+    bool write(const void* data, size_t bytes);
+    size_t read(void* data, size_t bytes);
     int finish();
     void kill();
 
@@ -78,6 +105,11 @@ std::vector<std::string> split_args(const std::string& s);
 // command line. Quotes curl (” ’), a backslash becomes '/', spaces collapse.
 std::string safe_arg(const std::string& text);
 
+// What stands for the summary inside a finish command (a batch queue's, or
+// --finish-command's). Braces because the alternatives are punctuation a shell
+// would eat: `<>` is redirection, `%..%` and `$..` are variables.
+inline constexpr char kMessageToken[] = "{message}";
+
 // split_args(command) with every `token` inside an argument replaced by
 // safe_arg(value). The value lands in ONE argument whether or not the token
 // was quoted, so nothing in it can be read as syntax.
@@ -85,6 +117,8 @@ std::vector<std::string> command_argv(const std::string& command,
                                       const std::string& token,
                                       const std::string& value);
 
+// Hands a URL to the desktop's default browser and returns immediately; false
+// when nothing could be launched, the caller's cue to show the address.
 inline bool open_url(const std::string& url) {
     return app::proc::open_url(url);
 }

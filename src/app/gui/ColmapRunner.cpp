@@ -276,6 +276,7 @@ void ColmapRunner::take_dense(ColmapJob& job) {
 void ColmapRunner::take_masking(app::PrepJob& prep) {
     std::lock_guard<std::mutex> lk(_mu);
     prep.mask_enable = _live.mask_enable;
+    prep.inference_devices = _live.inference_devices;
     prep.mask_prompt = _live.mask_prompt;
     prep.mask_negative_prompt = _live.mask_negative_prompt;
     prep.mask_feature_prompt = _live.mask_feature_prompt;
@@ -436,6 +437,7 @@ app::PrepJob ColmapRunner::prep_job(const ColmapJob& job) {
     // masking use the same GPU as everything else. COLMAP's own device
     // routing is untouched.
     pj.device = job.device;
+    pj.inference_devices = job.inference_devices;
     pj.selection = job.selection;
     pj.skip_blurry = job.skip_blurry;
     pj.blur_px = job.blur_px;
@@ -492,6 +494,8 @@ void ColmapRunner::run(ColmapJob job) {
             log("Resuming previous run in " + ws.string() +
                 " (completed stages are reused)");
         app::PrepJob pj = prep_job(job);
+        std::string identity_error;
+        if (!app::snapshot_frame_sources(pj, identity_error)) return fail(identity_error);
         const app::DatasetRecord rec = read_plan_record(ws.string(), pj);
         const PlanRequest req = job.request;
         DatasetPlan plan = plan_dataset(plan_job(job, pj), prior, rec, req);

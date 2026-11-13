@@ -136,6 +136,10 @@ void MappingWork::placed(int64_t done, int64_t total) {
     raise(_place * (_merge > 0.0 ? x : x * std::sqrt(x)));
 }
 
+void MappingWork::initialized(int64_t done, int64_t total) {
+    if (total > 0) raise(_place * std::clamp((double)done / (double)total, 0.0, 1.0));
+}
+
 void MappingWork::levels(int64_t done, int64_t total) {
     if (total <= 0) return;
     raise(_place + _merge * std::min(1.0, (double)done / (double)total));
@@ -178,7 +182,8 @@ void apply_sfm_status(RunProgress& progress, const RunStatus& status,
             break;
         // One bar over the whole step, whatever it is doing: a seed retry comes
         // back to seeding mid-run, and the finishing solves place no image.
-        case 2: case 3: case 4: case 8: case 9:
+        case 2: case 3: case 4: case 8: case 9: case 11:
+            if (status.stage == 11) map.initialized(status.done, status.total);
             if (status.stage == 2) map.placed(status.done, status.total);
             if (status.stage == 3) map.levels(status.done, status.total);
             if (status.stage == 9) map.refining();

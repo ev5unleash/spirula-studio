@@ -51,7 +51,7 @@ void FeatureWatcher::run(std::string image_dir, std::string mask_dir,
                          std::string features_dir, FilmReel* film,
                          std::string thumb_dir, bool mask_flipped) {
     std::error_code ec;
-    const auto groups = app::group_frames_by_camera(image_dir, mask_dir);
+    const auto groups = app::group_frames_by_camera(image_dir, {mask_dir});
     std::vector<fs::path> files;
     for (const auto& [_, paths] : groups)
         for (const std::string& path : paths) files.emplace_back(path);

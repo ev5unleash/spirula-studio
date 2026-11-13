@@ -46,6 +46,8 @@ struct TargetLayout {
     bool    ppisp = false;
     std::string ppisp_param_type;
     bool    ppisp_use_adagrad = false;
+    // (grid, floats per control point) of the calibration warp's table.
+    std::optional<std::array<int, 2>> calib_warp;
 };
 
 // True when `state` (a checkpoint's state.json) disagrees with `t` in any way

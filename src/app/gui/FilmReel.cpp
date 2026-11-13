@@ -85,6 +85,20 @@ app::DatasetPrepSinks make_prep_sinks(RunProgress& progress, RunFilms films) {
         }
         films.frames->relist(std::move(listed));
     };
+    sinks.relist_masks = [films](std::vector<app::PrepFrame> frames) {
+        if (!films.masks) return;
+        std::vector<FilmFrame> listed;
+        listed.reserve(frames.size());
+        for (app::PrepFrame& frame : frames) {
+            FilmFrame f;
+            f.name = std::move(frame.name);
+            f.image_path = std::move(frame.image_path);
+            f.mask_path = std::move(frame.mask_path);
+            f.feature_mask_path = std::move(frame.feature_mask_path);
+            listed.push_back(std::move(f));
+        }
+        films.masks->relist(std::move(listed));
+    };
     sinks.picks = films.picks;
     return sinks;
 }
@@ -333,8 +347,8 @@ void FilmReel::loader_loop() {
 // ---------------------------------------------------------------------------
 
 OutputWatch::OutputWatch(FilmReel* reel, fs::path dir, fs::path images,
-                         fs::path depths, bool fresh_only)
-    : _reel(reel), _dir(std::move(dir)), _images(std::move(images)),
+                         fs::path depths, bool fresh_only, bool atomic_outputs)
+    : _reel(reel), _atomic_outputs(atomic_outputs), _dir(std::move(dir)), _images(std::move(images)),
       _depths(std::move(depths)) {
     if (!_reel || !fresh_only) return;
     for (const std::string& f : listing()) {
@@ -349,7 +363,11 @@ std::vector<std::string> OutputWatch::listing() const {
     for (fs::recursive_directory_iterator
              it(_dir, fs::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec))
-        if (it->is_regular_file(ec)) out.push_back(it->path().string());
+        if (it->is_regular_file(ec)) {
+            const auto extension = it->path().extension().string();
+            if (extension == ".png" || extension == ".jpg" || extension == ".jpeg")
+                out.push_back(it->path().string());
+        }
     return out;
 }
 
@@ -372,7 +390,7 @@ void OutputWatch::poll(bool flush) {
     }
     std::sort(found.begin(), found.end());
 
-    if (!flush) {
+    if (!flush && !_atomic_outputs) {
         _ripe = std::move(found);
         return;
     }

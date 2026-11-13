@@ -415,7 +415,7 @@ bool readJournal(const fs::path& file, const std::string& signature,
                  const std::vector<ImageEntry>& images,
                  std::unordered_map<uint64_t, TwoViewMatches>& kept,
                  std::vector<uint64_t>& done, uint64_t& putative) {
-    std::ifstream f(file, std::ios::binary);
+    spirula::BufferedInputFile f(file, std::ios::binary);
     uint32_t version = 0;
     if (!f || !magic_is(f, "VKR2") || !check_signature(f, signature) ||
         !read_u32(f, version) || version != kJournalVersion)

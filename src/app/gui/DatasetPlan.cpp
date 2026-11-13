@@ -92,6 +92,8 @@ bool masks_wanted(const app::PrepJob& job) {
     if (job.mask_enable) return true;
     for (const app::PrepInput& in : job.inputs)
         if (!in.mask_dir.empty() || !in.stencil.empty()) return true;
+    for (const auto& [scan, st] : job.scan_stencils)
+        if (!st.empty()) return true;
     return false;
 }
 
@@ -142,7 +144,8 @@ void add_lenses(app::StepFields& f, const app::PrepJob& p, const std::string& ca
     const std::vector<app::CameraGroup> rows = app::camera_groups(p.inputs);
     const std::vector<std::string> models =
         app::camera_group_models(p.inputs, rows, camera_model);
-    for (const app::PrepInput& in : p.inputs)
+    for (const app::PrepInput& in : p.inputs) {
+        if (!in.scan.empty()) continue;
         for (const std::string& leaf : leaf_folders(p, in)) {
             int best = -1;
             for (size_t r = 0; r < rows.size(); r++) {
@@ -165,6 +168,7 @@ void add_lenses(app::StepFields& f, const app::PrepJob& p, const std::string& ca
             add(f, "lens", scope_of(leaf), model);
             if (focal > 0) add(f, "focal", scope_of(leaf), num(focal));
         }
+    }
 }
 
 // The rigs build_rigs() will make, as their member folders and what is known
@@ -217,13 +221,15 @@ void add_rigs(app::StepFields& f, const app::PrepJob& p) {
 
 void add_sequences(app::StepFields& f, const app::PrepJob& p) {
     for (const app::PrepInput& in : p.inputs)
-        for (const std::vector<std::string>& members : app::input_sequences(p, in))
+        for (const std::vector<std::string>& members :
+             in.scan.empty() ? app::input_sequences(p, in) : std::vector<std::vector<std::string>>{})
             add(f, "sequence", joined(members), "on");
 }
 
 // Only what is switched off, so a run from before the switches compares equal.
 void add_sensors(app::StepFields& f, const app::PrepJob& p) {
     for (const app::PrepInput& in : p.inputs) {
+        if (!in.scan.empty()) continue;
         if (!in.use_imu) add(f, in.is_video ? "imu" : "attitude", scope_of(in.subdir), "off");
         if (!in.use_gps) add(f, "gps", scope_of(in.subdir), "off");
     }
@@ -236,7 +242,8 @@ std::string image_dir_field(const app::PrepJob& p) {
 
 int effective_camera_mode(const app::PrepJob& p, int mode) {
     size_t folders = 0;
-    for (const app::PrepInput& in : p.inputs) folders += leaf_folders(p, in).size();
+    for (const app::PrepInput& in : p.inputs)
+        if (in.scan.empty()) folders += leaf_folders(p, in).size();
     return mode == 0 && folders > 1 ? 1 : mode;
 }
 
@@ -461,7 +468,10 @@ app::StepRecord legacy_frames(const std::string& workspace, const app::PrepJob& 
     r.present = r.complete = true;
     r.fields = frames_fields(j);
     r.fields.erase(std::remove_if(r.fields.begin(), r.fields.end(),
-                                  [](const app::StepField& f) { return f.key == "frame_indices"; }),
+                                  [](const app::StepField& f) {
+                                      return f.key == "frame_indices" || f.key == "source_inventory" ||
+                                             f.key == "source_content";
+                                  }),
                    r.fields.end());
     for (app::StepField& f : r.fields)
         if (f.key == "decoder") f.value = j.force_external_decode ? "ffmpeg" : "builtin";
@@ -506,7 +516,10 @@ void apply_legacy_recon(const std::vector<std::string>& a, const std::string& im
         else if (flag == "--camera-mode") job.camera_mode = index_in(kSfmCameraMode, take(), 1);
         else if (flag == "--mapper") job.mapper = index_in(kSfmMapper, take(), 0);
         else if (flag == "--features") job.features = index_in(kSfmFeatures, take(), 0);
-        else if (flag == "--matcher") job.matcher = take() == "bruteforce" ? 0 : 1;
+        else if (flag == "--matcher") {
+            const std::string m = take();
+            job.matcher = m == "bruteforce" ? 0 : m == "flexglue" ? 2 : 1;
+        }
         else if (flag == "--pairs") job.pairs = index_in(kSfmPairs, take(), 0);
         else if (flag == "--overlap") job.overlap = (int)to_float(take());
         else if (flag == "--no-loop-closure") job.loop_closure = false;
@@ -654,6 +667,11 @@ app::StepFields frames_fields(const app::PrepJob& job) {
         if (input_in_dataset(job, in)) continue;
         const std::string scope = scope_of(in.subdir);
         add(f, "input", scope, norm_path(in.path));
+        add(f, "source_inventory", scope, app::frame_source_identity(job, in, false));
+        const size_t index = app::input_index(job, in);
+        if (index < job.source_content.size())
+            add(f, "source_content", scope, job.source_content[index]);
+        if (in.active_lens >= 0) add(f, "active_lens", scope, app::lens_dirs(job, in).front());
         if (!in.is_video) continue;
         video = true;
         const bool every = app::every_frame(job, in);
@@ -719,8 +737,12 @@ app::StepFields masks_fields(const app::PrepJob& job) {
         else if (!input_masks_in_dataset(job, in))
             add(f, "found_masks", scope, norm_path(in.mask_dir));
         if (!in.mask_dir.empty() && job.flip_found_masks) add(f, "flip_masks", scope, "on");
-        if (!in.stencil.empty()) add(f, "stencil", scope, stencil_digest(in.stencil));
+        if (!in.stencil.empty() && in.scan.empty())
+            add(f, "stencil", scope, stencil_digest(in.stencil));
     }
+    // Under the scan, which the plan knows before its photographs are inputs.
+    for (const auto& [scan, st] : job.scan_stencils)
+        if (!st.empty()) add(f, "scan_stencil", norm_path(scan), stencil_digest(st));
     if (!job.mask_enable) return f;
     const bool feature = !job.mask_feature_prompt.empty();
     if (!segment && !feature) return f;
@@ -786,6 +808,10 @@ app::StepFields model_fields(const SfmJob& job) {
     add_rigs(f, p);
     add_sequences(f, p);
     add_sensors(f, p);
+    // The scans' photographs are inputs only once the run has taken them out,
+    // so the plan before it names them by scan; how they go in is the scan's.
+    if (job.lidar.enabled() && job.lidar.scan_photos && !job.lidar.in_frame)
+        for (const std::string& c : job.lidar.with_photos) add(f, "scan_photos", norm_path(c), "on");
     add(f, "masks_for_features", "", onoff(masks_reach_features(p, job.mask_features)));
     add(f, "feature_only_masks", "",
         onoff(p.mask_enable && !p.mask_feature_prompt.empty()));
@@ -980,9 +1006,15 @@ DatasetPlan plan_dataset(const PlanJob& job, const app::WorkspaceState& ws,
     } else if (req.redo_frames) {
         set(fr, Act::Redo, Why::Requested);
     } else if (!rf.present) {
-        set(fr, Act::Reuse, Why::Unrecorded);
+        set(fr, Act::Redo, Why::Unrecorded);
+        fr.can_keep = false;
+        fr.ask = true;
     } else {
-        compare(fr, rf, diff(rf.fields, frames_fields(job.prep)));
+        app::StepFields recorded = rf.fields;
+        if (job.prep.source_content.empty())
+            recorded.erase(std::remove_if(recorded.begin(), recorded.end(),
+                [](const app::StepField& f) { return f.key == "source_content"; }), recorded.end());
+        compare(fr, rf, diff(recorded, frames_fields(job.prep)));
         // A rule no looser than the one the frames were made with keeps only
         // frames the dataset already has, each with its camera. It is applied
         // to them where they lie, and nothing made from them is made again.
@@ -1020,6 +1052,17 @@ DatasetPlan plan_dataset(const PlanJob& job, const app::WorkspaceState& ws,
                 fr.ask = !req.redo_frames;
                 break;
             }
+        }
+    }
+    if (!fixed(app::Step::Frames) && ws.frames && !req.redo_frames) {
+        bool identity_changed = false;
+        for (const FieldChange& c : fr.changes)
+            identity_changed = identity_changed || c.key == "source_inventory" ||
+                               c.key == "source_content";
+        if (identity_changed) {
+            set(fr, Act::Redo, Why::Stale);
+            fr.can_keep = false;
+            fr.ask = true;
         }
     }
 
@@ -1232,6 +1275,7 @@ void restore_record_inputs(const app::DatasetRecord& rec, app::PrepJob& job,
                 rows[i].lut = rates.rows[i].lut;
                 rows[i].clip_start = rates.rows[i].clip_start;
                 rows[i].clip_end = rates.rows[i].clip_end;
+                rows[i].active_lens = rates.rows[i].active_lens;
             }
         if (same_rows(clicks)) job.mask_clicks = clicks.clicks;
         if (!rows.empty()) camera_model = rows[0].camera_model;

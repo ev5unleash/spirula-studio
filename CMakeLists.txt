@@ -1,4 +1,10 @@
 cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
+if(POLICY CMP0156)
+    cmake_policy(SET CMP0156 NEW)
+endif()
+if(POLICY CMP0179)
+    cmake_policy(SET CMP0179 NEW)
+endif()
 project(spirula_studio LANGUAGES C CXX)  # CUDA enabled by the cuda backend module
 enable_testing()
 

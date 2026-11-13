@@ -416,7 +416,7 @@ static void testMatches(const fs::path& dir, int& fails) {
 
     const fs::path oldCamera = dir / "v3.bin";
     fs::copy_file(file, oldCamera);
-    fs::resize_file(oldCamera, fs::file_size(oldCamera) - 1);
+    fs::resize_file(oldCamera, fs::file_size(oldCamera) - 2);  // measured + calibrated bytes
     patchU32(oldCamera, 4, 3);
     check(readMatches(oldCamera.string()).focal_measured.empty(),
           "v3 camera metadata remains readable", fails);

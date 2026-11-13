@@ -7,6 +7,7 @@
 // parse; it is not COLMAP's SQLite database.
 #pragma once
 
+#include "core/BufferedFile.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -21,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -38,8 +40,7 @@ struct FeatureMatch {
     uint32_t idx1 = 0, idx2 = 0;
 };
 
-// Keep the `cap` matches of smallest `dist` (parallel to `m`), ordered as
-// std::partial_sort leaves them.
+// Keep the `cap` matches of smallest `dist` (parallel to `m`). Zero means no cap.
 inline void keepClosest(std::vector<FeatureMatch>& m, const std::vector<float>& dist,
                         size_t cap) {
     if (cap == 0 || m.size() <= cap) return;
@@ -113,6 +114,12 @@ struct ImageEntry {
     uint32_t num_features = 0;
 };
 
+// Relative rotation R_j = R_ji R_i, before sensor-guided verification.
+struct PairRotationObs {
+    uint32_t i = 0, j = 0;
+    Mat3 R_ji;
+};
+
 struct MatchesDatabase {
     std::vector<ImageEntry> images;
     std::vector<TwoViewMatches> pairs;
@@ -129,6 +136,8 @@ struct MatchesDatabase {
     // apart from `focal_prior` because the mapper treats the two differently:
     // it re-refines a measured focal and leaves a given one alone (D45).
     std::vector<uint8_t> focal_measured;
+    std::optional<std::vector<PairRotationObs>> sensor_calibration;
+    uint64_t sensor_calibration_fingerprint = 0;
     bool hasCameras() const {
         return !cameras.empty() && camera_ids.size() == images.size();
     }
@@ -187,7 +196,8 @@ inline std::vector<GroupOverlap> verifiedGroupOverlap(
 namespace matches_detail {
 
 constexpr uint32_t kOldestVersion = 2;
-constexpr uint32_t kCurrentVersion = 4;
+constexpr uint32_t kCurrentVersion = 5;
+constexpr uint32_t kMaxSensorObs = 600;
 constexpr uint64_t kMaxFileBytes = 4ull << 30;
 constexpr uint64_t kMaxAllocation = 1ull << 30;
 
@@ -220,7 +230,7 @@ inline size_t checkedSize(uint64_t value, const std::string& path) {
 }
 
 struct Reader {
-    std::ifstream file;
+    spirula::BufferedInputFile file;
     std::string path;
     uint64_t size = 0;
     uint64_t offset = 0;
@@ -320,6 +330,11 @@ inline void validateDatabase(const MatchesDatabase& db, const std::string& path)
     std::sort(keys.begin(), keys.end());
     for (size_t i = 1; i < keys.size(); i++)
         if (keys[i] == keys[i - 1]) bad(path, "duplicate image pair");
+    if (db.sensor_calibration) {
+        if (db.sensor_calibration->size() > kMaxSensorObs) bad(path, "bad sensor calibration");
+        for (const PairRotationObs& o : *db.sensor_calibration)
+            if (o.i >= nimg || o.j >= nimg) bad(path, "bad sensor calibration");
+    }
 
     if (db.cameras.empty()) {
         if (!db.camera_ids.empty() || !db.focal_prior.empty() || !db.focal_measured.empty())
@@ -366,6 +381,9 @@ inline uint64_t encodedSize(const MatchesDatabase& db, const std::string& path) 
         bytes = add(bytes, add(4, mul(db.camera_ids.size(), 4, path), path), path);
         bytes = add(bytes, db.cameras.size(), path);
     }
+    bytes = add(bytes, 1, path);
+    if (db.sensor_calibration)
+        bytes = add(bytes, add(12, mul(db.sensor_calibration->size(), 80, path), path), path);
     if (bytes > kMaxFileBytes) bad(path, "file-size bound exceeded");
     return bytes;
 }
@@ -578,6 +596,25 @@ inline MatchesDatabase parse(const std::string& path) {
                 }
             }
         }
+        if (version >= 5) {
+            const uint8_t calibrated = r.value<uint8_t>();
+            if (calibrated > 1) bad(path, "invalid sensor-calibration flag");
+            if (calibrated) {
+                const uint32_t n = r.value<uint32_t>();
+                if (n > kMaxSensorObs || n > r.remaining() / 80)
+                    bad(path, "bad sensor calibration");
+                budget.take(mul(n, sizeof(PairRotationObs), path), path);
+                auto& obs = db.sensor_calibration.emplace(checkedSize(n, path));
+                for (PairRotationObs& o : obs) {
+                    o.i = r.value<uint32_t>();
+                    o.j = r.value<uint32_t>();
+                    r.read(o.R_ji.data(), sizeof o.R_ji);
+                    if (o.i >= nimg || o.j >= nimg) bad(path, "bad sensor calibration");
+                }
+                if (r.remaining() != 0)
+                    db.sensor_calibration_fingerprint = r.value<uint64_t>();
+            }
+        }
         if (r.remaining() != 0) bad(path, "trailing bytes");
         return db;
     } catch (const std::bad_alloc&) {
@@ -590,8 +627,9 @@ inline MatchesDatabase parse(const std::string& path) {
 }  // namespace matches_detail
 
 // ---------------------------------------------------------------------------
-// matches.bin -- "VKMT", u32 version=4; v2 stops after the pairs, v3 adds
-// cameras, and v4 adds one measured-focal byte per camera.
+// matches.bin -- "VKMT", u32 version=5; v2 stops after the pairs, v3 adds
+// cameras, v4 adds one measured-focal byte per camera, and v5 adds sensor
+// calibration observations. An engaged empty sample records a failed fit.
 // ---------------------------------------------------------------------------
 
 inline void writeMatches(const std::string& path, const MatchesDatabase& db) {
@@ -600,9 +638,9 @@ inline void writeMatches(const std::string& path, const MatchesDatabase& db) {
     const std::string tmp = matches_detail::tempSibling(path);
     try {
         {
-            std::ofstream f(tmp, std::ios::binary);
+            spirula::BufferedOutputFile f(tmp, std::ios::binary);
             if (!f) throw std::runtime_error("cannot write " + path);
-            const uint32_t version = 4;
+            const uint32_t version = matches_detail::kCurrentVersion;
             const uint32_t nimg = (uint32_t)db.images.size();
             f.write("VKMT", 4);
             f.write((const char*)&version, 4);
@@ -654,6 +692,18 @@ inline void writeMatches(const std::string& path, const MatchesDatabase& db) {
                         db.focal_measured.empty() ? 0 : db.focal_measured[i];
                     f.write((const char*)&measured, 1);
                 }
+            }
+            const uint8_t calibrated = db.sensor_calibration.has_value();
+            f.write((const char*)&calibrated, 1);
+            if (calibrated) {
+                const uint32_t n = (uint32_t)db.sensor_calibration->size();
+                f.write((const char*)&n, 4);
+                for (const PairRotationObs& o : *db.sensor_calibration) {
+                    f.write((const char*)&o.i, 4);
+                    f.write((const char*)&o.j, 4);
+                    f.write((const char*)o.R_ji.data(), 9 * 8);
+                }
+                f.write((const char*)&db.sensor_calibration_fingerprint, 8);
             }
             f.flush();
             if (!f) throw std::runtime_error("cannot write " + path);
