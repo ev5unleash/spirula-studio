@@ -80,6 +80,22 @@ int main() {
         require(actual.x == expected.x && actual.y == expected.y && actual.z == expected.z
             && actual.w == expected.w && actual_information == information,"lazy camera upload erased restored moments");
         cfg.lr_projective_depth = 0; engine_prepare_projective_depth(cfg); require_no_projective_memory();
+        dm.train_batch_size = 2;
+        std::vector<float> viewmats(viewmat); viewmats.insert(viewmats.end(),viewmat.begin(),viewmat.end());
+        engine_setup_data_manager(dm,{0,0},{0,0},{image.string(),image.string()},{},{},{},{16,16},{16,16},{},{},
+            viewmats,{20,20,8,8,20,20,8,8},std::vector<float>(16,0),{},{},{},{},{},{},{},{0,1},{});
+        EngineStepConfig requested;
+        requested.optim.split_batch = requested.optim.use_fused_proj_bwd_optim = true;
+        requested.optim.sh_value_bits = 16; requested.optim.sh_optim_bits = 8; requested.optim.non_sh_optim_bits = 16;
+        const OptimConfig resolved = engine_managed_step_config(requested).optim;
+        require(resolved.split_batch && !resolved.use_fused_proj_bwd_optim,"two-camera split batches kept FPBO");
+        engine().optim.use_fused_proj_bwd_optim = false;
+        engine_ensure_optim_state(8,16,16,false);
+        engine_save_checkpoint((root/"split").string(),true,7,512,&resolved);
+        bool rejected = false;
+        try { engine_save_checkpoint((root/"fused").string(),true,7,512,&requested.optim); }
+        catch (const std::runtime_error&) { rejected = true; }
+        require(rejected,"save accepted a fused layout the optimizer does not hold");
         engine_reset(); fs::remove_all(root);
     } catch (const std::exception& e) {
         std::fprintf(stderr,"%s\n",e.what()); engine_reset(); fs::remove_all(root); return 1;

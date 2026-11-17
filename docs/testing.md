@@ -64,6 +64,8 @@ device preferences or download models.
 12 steps with a 256-splat cap and full checkpoints every five steps, then resumes
 through the scheduler/worker to step 24. It validates checkpoint contents using
 the production readers and matches the request/result identity and output paths.
+The direct run uses two cameras per split batch, requiring non-fused optimizer
+state across full checkpoint saves and scheduled resume.
 Longer finite attempts synchronize on a readable checkpoint before cooperative
 stop or force-stop. The former must be resumable; the latter must be interrupted,
 not successful, and retain a valid checkpoint. `checkpoint_resolution_test`
@@ -116,6 +118,8 @@ identical Gaussians in both exploration kernels.
 views, geometry-supervision fallback, and reset.
 `projective_memory` checks lazy camera/state allocation, zero disabled GPU
 capacity, release on disable, and enabled/disabled checkpoint restoration.
+It also checks that full saves accept the resolved non-fused optimizer layout
+and reject a requested fused layout that the optimizer does not hold.
 `projective_resume` checks that full checkpoints retain their anchors, moments,
 and information. `eval_views_once` checks exact indexed traversal with CPU and
 disk caches, and `masked_eval_metrics` checks valid-pixel normalization, SSIM

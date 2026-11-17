@@ -485,6 +485,10 @@ std::map<std::string, float> engine_train_step_managed(
     bool packed,
     const EngineStepConfig& cfg);
 
+// The config engine_train_step_managed runs: split_batch vs FPBO resolved for
+// the configured DataManager. Checkpoint save/resume layouts must use it too.
+EngineStepConfig engine_managed_step_config(const EngineStepConfig& cfg);
+
 // The progressive-resolution divisor of the last managed step (1 = loaded size).
 int engine_train_resolution_divisor();
 // Seconds managed steps waited for the DataManager since the last call; resets it.
