@@ -381,6 +381,34 @@ Vulkan-only checks on supported non-NVIDIA hardware for GPU changes.
 `docs/testing.md` describes the runners and retained parity tooling; its legacy
 CUDA/NVIDIA instructions are superseded by the support policy above.
 
+### Long runs and benchmarks
+
+A full SfM benchmark takes about an hour; most questions do not need one.
+
+- **Climb a ladder, cheapest rung first:** a unit test or kernel bench
+  (seconds), the small fixture (minutes), a mid-size fixture (10–15 min),
+  then the full capture, only to confirm the final candidate against a
+  same-build baseline. Fix the full-run budget before starting.
+- **Reuse frozen inputs.** `--reuse-features keep --reuse-matches keep` on a
+  frozen workspace copy skips extraction and matching; `spirula sfm ba
+  <model>` replays BA on a saved model in minutes.
+- **Gate on the narrowest timer.** `SS_SFM_MAP_PROF=1` prints per-stage
+  `[prof]` lines, including the `cpu ba:` sub-phases. Whole-BA time moved
+  170–250 s between identical runs on a shared host; the `linear` bucket
+  moved 41 s. Claim only gains above three times the measured spread.
+- **A stills-only fixture is a correctness proxy, not a timing proxy.** It
+  has no rig, no sequence pairing and none of the large dense or CG solves:
+  one speedup measured 6.8% there and 18–20% on the full capture.
+- **Byte identity is the gate for identical-arithmetic changes.** Compare
+  `cameras.bin`, `images.bin` and `points3D.bin`. Mapping is deterministic at
+  a fixed thread count; `SS_SFM_BA_THREADS` changes task partitions and so
+  rounding. Run the baseline twice first to confirm.
+- **Timed runs need a quiet host:** one at a time, no builds or tests
+  alongside, all inputs hashed before and after.
+- **Windows:** from a non-interactive `cmd`, call `.\build_develop.bat`; the
+  bare name can fail with "not recognized". A worktree's `.bat` files must
+  have CRLF line endings.
+
 ## Comments — write fewer, and shorter
 
 This section exists because the codebase is 14% comment by line and a lot of
