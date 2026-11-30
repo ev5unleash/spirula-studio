@@ -17,9 +17,6 @@ namespace gui {
 
 namespace {
 
-const ImVec4 kOk(0.35f, 0.85f, 0.45f, 1.0f);
-const ImVec4 kErr(1.0f, 0.35f, 0.35f, 1.0f);
-
 const spirula::i18n::Msg& quality_label(const spirula::dense::DenseConfig& config) {
     namespace D = spirula::i18n::msg::dense;
     if (config.matches_preset("fast")) return D::quality_fast;
@@ -70,7 +67,7 @@ void GuiApp::poll_dense_progress() {
     if ((!running && !_dense_live) || _workspace.empty()) return;
     if (!_show_preview) {
         if (_dense_model_read.valid() && _dense_model_read.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-            _dense_model_read.get();
+            (void)_dense_model_read.get();
         return;
     }
     const double now = ImGui::GetTime();
@@ -132,7 +129,7 @@ void GuiApp::draw_dense_options() {
 
     ImGui::Indent();
     auto& config = _dense.config;
-    ImGui::SetNextItemWidth(px(260.0f));
+    ImGui::SetNextItemWidth(px(kFieldW));
     if (ui::BeginCombo(D::preset, quality_label(config).get())) {
         const std::pair<const char*, const spirula::i18n::Msg*> choices[] = {
             {"fast", &D::quality_fast}, {"balanced", &D::quality_balanced}, {"high", &D::quality_high}};
@@ -164,7 +161,7 @@ void GuiApp::draw_dense_options() {
         ui::TextColored(kOk, D::model_ready);
     }
     if (!_workspace.empty() && dense_completed(_workspace) && !dataset_busy()) {
-        if (ui::Button(D::preview)) request_open_splat(spirula::dense::artifact_files(_workspace).cloud.string());
+        if (ui::Button(D::preview)) request_open_splat(spirula::dense::default_cloud(_workspace).ply.string());
         ui::help_on_hover_disabled(D::preview_help);
     }
 
@@ -298,6 +295,16 @@ void GuiApp::draw_dense_advanced() {
         config.image_cache_bytes = (uint64_t)mib << 20; edited = true;
     }
     ui::help_on_hover_disabled(D::image_cache_help);
+    ImGui::SetNextItemWidth(number);
+    if (ui::InputInt(D::cpu_workers, &config.cpu_workers)) {
+        config.cpu_workers = std::clamp(config.cpu_workers, 0, 1024); edited = true;
+    }
+    ui::help_on_hover_disabled(D::cpu_workers_help);
+    ui::Text(D::temp_dir);
+    ui::help_on_hover_disabled(D::temp_dir_help);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    edited |= ui::InputTextRaw("##dense-temp-dir", &config.temp_dir);
+    ui::help_on_hover_disabled(D::temp_dir_help);
     ui::Text(D::checkpoint);
     ui::help_on_hover_disabled(D::checkpoint_help);
     ImGui::SetNextItemWidth(-FLT_MIN);

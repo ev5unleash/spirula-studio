@@ -27,8 +27,8 @@ const char* covisibility_source_name(CovisibilitySource s);
 bool covisibility_source_from_name(const std::string& s, CovisibilitySource& out);
 
 // Graph cuts the joint camera-point visibility graph; ViewGraph cuts the
-// cameras by covisibility and derives the regions from camera positions.
-enum class PartitionMethod { Graph = 0, ViewGraph };
+// cameras by covisibility. Voronoi uses convex camera-centroid cells.
+enum class PartitionMethod { Graph = 0, ViewGraph, Voronoi };
 const char* partition_method_name(PartitionMethod m);
 bool partition_method_from_name(const std::string& s, PartitionMethod& out);
 
@@ -51,17 +51,22 @@ struct PartitionOptions {
     CovisibilitySource source = CovisibilitySource::Auto;
     // Projection covisibility subsamples the cloud to this many points.
     int max_projected_points = 200000;
+    float projection_depth_slack = 0.0f;
     // Proximity covisibility: neighbours per camera.
     int proximity_neighbours = 8;
 };
 
-// Who sees what: point i is seen by frames [beg[i], beg[i+1]) of `frame`.
+// Projection rows are shared by nearby file-order points to bound observer storage.
 struct Covisibility {
     std::vector<int64_t> beg;
     std::vector<int32_t> frame;
+    std::vector<int32_t> point_row;
     graph::WeightedGraph cameras;
+    bool camera_graph_built = true;
     CovisibilitySource source = CovisibilitySource::Proximity;
-    int64_t num_points() const { return beg.empty() ? 0 : (int64_t)beg.size() - 1; }
+    int64_t num_points() const { return point_row.empty() ? (beg.empty() ? 0 : (int64_t)beg.size() - 1) : (int64_t)point_row.size(); }
+    int64_t begin(int64_t i) const { return beg[point_row.empty() ? (size_t)i : (size_t)point_row[(size_t)i]]; }
+    int64_t end(int64_t i) const { return beg[(point_row.empty() ? (size_t)i : (size_t)point_row[(size_t)i]) + 1]; }
     bool has_tracks() const { return !frame.empty(); }
 };
 
@@ -151,6 +156,15 @@ std::vector<std::string> write_region_masks(const ParsedDataset& ds, const doubl
                                             const std::string& dir, bool flip_existing,
                                             double* masked_share = nullptr,
                                             const Region* region = nullptr, const Sim3& to_region = {});
+
+// write_region_masks, or the masks an earlier call kept under `cache_root` for the same cameras,
+// points, labels, region and existing masks, copied to `dir`; `*reused` says which. The last few
+// sets are kept. "" computes every time, and a cache that cannot be used only costs the reuse.
+std::vector<std::string> cached_region_masks(const ParsedDataset& ds, const double* xyz, int64_t n,
+                                             const uint8_t* point_inside, const std::string& dir,
+                                             bool flip_existing, const std::string& cache_root,
+                                             double* masked_share = nullptr, const Region* region = nullptr,
+                                             const Sim3& to_region = {}, bool* reused = nullptr);
 
 // A distinct colour per part for displays, 0..1 RGB, stable across runs.
 void part_color(int part, float rgb[3]);

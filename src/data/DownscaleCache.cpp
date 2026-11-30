@@ -2,6 +2,7 @@
 
 #include "core/PngWrite.h"
 #include "data/DatasetParser.h"
+#include "data/ImageDiscovery.h"
 
 #include "external/stb_image.h"
 #include "external/stb_image_write.h"
@@ -85,6 +86,69 @@ int scaled_side(int full, int d, const std::string& mode) {
     return std::max(1, (int)r);
 }
 
+namespace {
+
+// `image`'s file under the owned folder beside its image folder, in `shape`/.
+std::string owned_path(const std::string& image, const std::string& shape,
+                       const std::string& image_dir) {
+    if (format_of(image) == Format::None) return "";
+    std::error_code ec;
+    const auto stamp = fs::last_write_time(image, ec);
+    if (ec) return "";
+    const auto size = fs::file_size(image, ec);
+    if (ec) return "";
+    const fs::path src = fs::absolute(image, ec).lexically_normal();
+    if (ec) return "";
+    fs::path root = image_dir.empty() ? src.parent_path() : fs::absolute(image_dir, ec).lexically_normal();
+    if (ec) return "";
+    if (root.filename().empty()) root = root.parent_path();
+    std::string rel = dsparse::relative_under(src.string(), root.string());
+    if (rel.empty()) { root = src.parent_path(); rel = src.filename().string(); }
+    const std::string key = src.filename().string() + "." +
+        std::to_string((long long)stamp.time_since_epoch().count()) + "-" + std::to_string(size) + ".png";
+    // Keeping PNGs outside the image tree prevents SfM from discovering them as photos.
+    return (root.parent_path() / image_discovery::kProgressiveCache / root.filename() / shape /
+            fs::path(rel).parent_path() / key).string();
+}
+
+}  // namespace
+
+std::string path_for_size(const std::string& image, int width, int height,
+                          const std::string& image_dir) {
+    return owned_path(image, std::to_string(width) + "x" + std::to_string(height), image_dir);
+}
+
+std::string path_for_fitted(const std::string& image, int width, int height,
+                            const std::string& image_dir, int turns_cw, const float* over) {
+    std::string shape = std::to_string(width) + "x" + std::to_string(height) + "-fit";
+    if (turns_cw & 3) shape += "-r" + std::to_string(turns_cw & 3);
+    if (over) {
+        // The colour's exact bits, as any other composites to other pixels.
+        uint32_t bits[3];
+        std::memcpy(bits, over, sizeof bits);
+        char hex[32];
+        std::snprintf(hex, sizeof hex, "-bg%08x%08x%08x", (unsigned)bits[0], (unsigned)bits[1],
+                      (unsigned)bits[2]);
+        shape += hex;
+    }
+    return owned_path(image, shape, image_dir);
+}
+
+bool has_room(const std::string& cached, uint64_t bytes) {
+    std::error_code ec;
+    fs::path at = fs::path(cached).parent_path();
+    while (!fs::exists(at, ec) && at.has_relative_path()) at = at.parent_path();
+    const fs::space_info room = fs::space(at, ec);
+    return !ec && room.available > bytes + std::max<uint64_t>(4ull << 30, room.capacity / 20);
+}
+
+bool usable_size(const std::string& cached, int width, int height) {
+    int w, h, n;
+    static const uint8_t iend[4] = {'I', 'E', 'N', 'D'};
+    return stbi_info(cached.c_str(), &w, &h, &n) && w == width && h == height &&
+           format_of(cached) == Format::Png && tail_has(cached, iend, 4);
+}
+
 bool usable(const std::string& cached, const std::string& image, int d) {
     int cw, chh, cn, iw, ih, in;
     if (!stbi_info(cached.c_str(), &cw, &chh, &cn) ||
@@ -106,8 +170,9 @@ bool usable(const std::string& cached, const std::string& image, int d) {
 }
 
 std::vector<uint8_t> encode(Format fmt, const void* px, int w, int h, int channels,
-                            int bits) {
-    if (fmt == Format::Png) return png::encode(px, w, h, channels, bits);
+                            int bits, bool fast) {
+    if (fmt == Format::Png)
+        return png::encode(px, w, h, channels, bits, fast ? MZ_BEST_SPEED : MZ_DEFAULT_LEVEL);
     if (fmt != Format::Jpeg || bits != 8 || (channels != 1 && channels != 3)) return {};
     std::vector<uint8_t> out;
     auto append = [](void* ctx, void* data, int size) {

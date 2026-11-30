@@ -20,14 +20,36 @@
 #include "kernels/loss/PerSplatLoss.cuh"
 #include "kernels/pixelwise/PixelWise.cuh"
 #include "primitives/Primitive.cuh"
+#include "engine/EngineConfig.h"
 
 // Explicit primitive -> rendered channel set. The only place the engine encodes
-// what each primitive renders; update here when adding a primitive (e.g. a
-// normal-rendering one would return RGB_DN).
-inline RenderOutputType engine_primitive_pixel_type(const std::string& primitive) {
-    if (primitive == "3dgs" || primitive == "mip" || primitive == "3dgut")
+// what each primitive renders; update here when adding a primitive. 3DGUT
+// renders a normal only when asked; 2DGS always does.
+inline RenderOutputType engine_primitive_pixel_type(const std::string& primitive,
+                                                    bool want_normal = false) {
+    if (primitive == "3dgs" || primitive == "mip")
         return RenderOutputType::RGB_D;
+    if (primitive == "3dgut")
+        return want_normal ? RenderOutputType::RGB_DN : RenderOutputType::RGB_D;
+    if (primitive == "2dgs")
+        return RenderOutputType::RGB_DN;
     throw std::runtime_error("engine_primitive_pixel_type: unknown primitive: " + primitive);
+}
+
+// The loss terms that read the rendered normal (the per-pixel loss in
+// shaders/per_pixel_losses.slang).
+inline bool engine_loss_reads_render_normal(
+    const std::array<float, (int)LossWeightIndex::length>& w, bool has_gt_normal) {
+    return w[(int)LossWeightIndex::NormalReg] != 0.0f ||
+           w[(int)LossWeightIndex::NormalDistReg] != 0.0f ||
+           w[(int)LossWeightIndex::MedianRenderNormalReg] != 0.0f ||
+           (has_gt_normal && w[(int)LossWeightIndex::NormalSup] != 0.0f);
+}
+
+// 3DGUT and 2DGS rasterize per-pixel rays, write world-geometry gradients from
+// the rasterizer, and share 3DGUT's projection backward and fused optimizer.
+inline bool engine_primitive_eval3d(const std::string& primitive) {
+    return primitive == "3dgut" || primitive == "2dgs";
 }
 
 // Pick the distortion channel set from the per-channel weights, restricted to
@@ -198,9 +220,9 @@ struct GTData {
     // [B, H, W, 3] in the form it was decoded in when that needs no colour
     // conversion, else float32 (core/PixelFormat.h); never widened in place.
     TorchTensorView        rgb;
-    DeviceTensor3D<float>  depth;
-    DeviceTensor3D<float3> normal;
-    DeviceTensor3D<bool>   alpha;
+    DeviceTensor3D<float>   depth;
+    DeviceTensor3D<float3>  normal;
+    DeviceTensor3D<uint8_t> alpha;
     bool has_gt   = false;
     bool has_mask = false;
 };
@@ -436,23 +458,30 @@ struct BilagridNormal {
 };
 
 // Background blending. Applied BEFORE bilagrid/PPISP. Noise and Pseudorandom
-// are the same stateless blend over a different draw; Sh is a trained skybox,
-// SH(world ray dir) + DC color, and carries the only persistent state here.
+// are the same stateless blend over a different draw; Sh and Sv are trained
+// skyboxes of the world ray direction, and carry the only persistent state here.
 struct EngineBackground {
-    enum class Mode { None = 0, Noise = 1, Sh = 2, Pseudorandom = 3,
-                      Color = 4, Random = 5 };
+    // The base fill; `suppress` draws over it outside a bound mask's segments.
+    enum class Mode { None = 0, Color = 1, Sh = 2, Sv = 3 };
     Mode mode    = Mode::None;
-    bool enabled = false;
+    BackgroundSuppression suppress = BackgroundSuppression::None;
+    bool enabled = false;               // mode != None || suppress != None
 
     // Common config (set at init time)
-    int  splat_transfer = 0;             // noise mode: display -> working space
+    int  splat_transfer = 0;             // the draw: display -> working space
     bool splat_is_linear = false;
 
-    // Color mode: the user's colour. `color` is what the blend wants (working
-    // space); `color_display` is what the viewer wants back, kept rather than
-    // round-tripped so a clamping transfer cannot move it.
+    // engine_background_view: a viewer render binds no mask, and draws grey
+    // unless view_draw (the draw) or view_base (no draw, the base fill).
+    bool view_active = false;
+    bool view_draw   = false;
+    bool view_base   = false;
+
+    // What the last forward blended with, replayed by the per-stage backward.
+    AppearanceChainParams fwd_params;
+
+    // Color mode: the user's colour in the working space the blend wants.
     float3 color         = {0.0f, 0.0f, 0.0f};
-    float3 color_display = {0.0f, 0.0f, 0.0f};
 
     // SH mode config
     int  sh_degree       = 0;            // 0..4
@@ -465,10 +494,21 @@ struct EngineBackground {
     DeviceVector<float3> sh_g1, sh_g2;
     bool sh_optim_initialized = false;
 
-    // Per-iter, resized each forward. fwd_pre_blend_rgb is kept in BOTH modes
-    // (the backward reads it); fwd_background is the skybox image (Sh mode).
+    // Spherical Voronoi: sites [K,3], log sharpness [K], colors [K,3] in one
+    // array (shaders/spherical_voronoi.slang) and its Adam moments.
+    int sv_cells = 0;
+    int sv_version = 0;  // 0 `sv`, 1 `sv_1` (core/SphericalVoronoi.h)
+    DeviceVector<float> sv_params, sv_g1, sv_g2;
+    bool sv_optim_initialized = false;
+
+    // Per forward: the per-stage backward's input and the skybox image (dead
+    // at the loss). The backward's render of it and SV's log-sum-exp are
+    // valid in pool phase instance bwd_epoch.
     DeviceTensor3D<float3> fwd_pre_blend_rgb;
     DeviceTensor3D<float3> fwd_background;
+    DeviceTensor3D<float3> bwd_background;
+    DeviceVector<float> bwd_lse;
+    uint32_t bwd_epoch = 0;
 
     // Stashed at forward time so backward can reconstruct the random skybox
     // (Noise mode) and so the optim step can run after backward (both modes).
@@ -563,9 +603,9 @@ struct CalibWarpState {
     int64_t zeroed_rows = 0;
     // While gt points at the warped copies: the step's own ground truth.
     TorchTensorView src_gt;
-    DeviceTensor3D<float>  src_depth;
-    DeviceTensor3D<float3> src_normal;
-    DeviceTensor3D<bool>   src_alpha;
+    DeviceTensor3D<float>   src_depth;
+    DeviceTensor3D<float3>  src_normal;
+    DeviceTensor3D<uint8_t> src_alpha;
     bool swapped = false;
     bool active_this_step = false;
 };
@@ -748,6 +788,21 @@ struct EngineState {
     // once. Not a function-local static: engine_reset() frees the pool, and a
     // flag outliving it leaves the next scene reading the reallocated buffer.
     bool    v_losses_uploaded = false;
+
+    // Stochastic viewer renders (engine/EngineStochastic.cpp): a running sum per
+    // channel (engine_arm_stochastic), restarted whenever its key moves.
+    struct Stochastic {
+        struct Sum {
+            uint64_t key = 0;
+            uint32_t frames = 0;
+        };
+        std::map<int, Sum> sums;
+        bool     armed = false;
+        int      arm_channel = 0;
+        uint64_t arm_key = 0;
+        uint32_t last_frames = 0;  // what the last forward averaged; 0: not stochastic
+        uint64_t revision = 0;     // moves whenever the splats change outside a train step
+    } stochastic;
 
     WorldSplats    world;
     CameraTable    camera;

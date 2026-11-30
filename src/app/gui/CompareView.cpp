@@ -8,8 +8,11 @@
 #include "app/gui/edit/MeshDoc.h"
 #include "app/gui/edit/PointsDoc.h"
 #include "app/gui/edit/SplatDoc.h"
+#include "app/gui/render/ModelSource.h"
 #include "checkpoint/SplatPly.h"
 #include "core/Camera.h"
+#include "core/HostMemory.h"
+#include "backend/api/BackendRuntime.h"
 #include "data/Json.h"
 #include "engine/Engine.h"
 #include "i18n/catalog/Edit.h"
@@ -31,6 +34,19 @@ namespace rmsg = spirula::i18n::msg::render;
 namespace gui {
 
 namespace {
+
+std::string promotion_error(const SplatViewer& source, bool editing) {
+    const uint64_t count = uint64_t(source.num_splats());
+    const uint64_t rest = uint64_t((source.sh_degree()+1)*(source.sh_degree()+1)-1);
+    const uint64_t available = spirula::availableCommitBytes();
+    if (editing && available && count*(112+12*rest)+(256ull<<20) > available*3/4)
+        return msg::viewer_hardware_edit_memory.get();
+    const auto memory = backend::memory_usage();
+    // World attributes at minimum SH8 precision plus projection records, AABBs and depth.
+    if (memory.has_total && count*(96+3*rest) > memory.total_bytes)
+        return msg::viewer_hardware_compute_memory.get();
+    return {};
+}
 
 // The placement, as the row-major 3x4 similarity ViewportPanel takes.
 // `base_*` is the alignment onto the first model's frame; the hand
@@ -110,6 +126,30 @@ int CompareView::index_of(const std::string& path) const {
     for (int i = 0; i < count(); i++)
         if (_models[(size_t)i]->path == path) return i;
     return -1;
+}
+
+std::vector<std::string> CompareView::paths() const {
+    std::vector<std::string> out;
+    for (const auto& m : _models) out.push_back(m->path);
+    return out;
+}
+
+int CompareView::primary_pane() const {
+    if (_render_index >= 0 && _render_index < count()) return _render_index;
+    if (_edit_index >= 0 && _edit_index < count()) return _edit_index;
+    return count() > 0 ? 0 : -1;
+}
+
+CompareView::PaneSource CompareView::pane_source(int index) {
+    PaneSource p;
+    if (index < 0 || index >= count()) return p;
+    Model& m = *_models[(size_t)index];
+    p.ready = m.src.ready();
+    p.asked = m.path;
+    p.file = m.src.file();
+    p.splats = m.src.kind() == SplatViewer::Kind::Splats;
+    if (m.src.kind() == SplatViewer::Kind::Points) p.dataset = m.src.dataset_dir();
+    return p;
 }
 
 void CompareView::set_shown(const std::string& path, bool on,
@@ -201,6 +241,10 @@ std::vector<std::string> CompareView::drain_log() {
 // ---------------------------------------------------------------------------
 
 void CompareView::attach(Model& m) {
+    if (m.src.kind() == SplatViewer::Kind::Splats && m.src.hardware() && !HardwareSplatRenderer::available()) {
+        m.src.open(m.path, m.slot, &_engine_mutex, 0);
+        return;
+    }
     switch (m.src.kind()) {
         case SplatViewer::Kind::Points:
             // A reconstruction has cameras worth seeing; a loose point file
@@ -214,8 +258,11 @@ void CompareView::attach(Model& m) {
                                         m.src.scene_key());
             break;
         default:
-            m.panel.attach_scene(m.src.render_config(), m.src.make_hooks(),
-                                 m.src.scene_key());
+            if (m.src.hardware())
+                m.panel.attach_hardware(m.src.render_config(), m.src.file(), m.src.scene_key(),
+                                        m.src.frame_center(), m.src.frame_unit());
+            else
+                m.panel.attach_scene(m.src.render_config(), m.src.make_hooks(), m.src.scene_key());
             // A file being looked at can be drawn a different way than it was
             // trained; a training session cannot, so only this path offers the
             // controls.
@@ -340,10 +387,45 @@ void CompareView::poll() {
         if (gone == _edit_index && edit_dirty()) confirm_discard_edits(drop);
         else drop();
     }
+    for (int i = 0; i < count(); ++i) {
+        auto& m = *_models[(size_t)i];
+        if (m.attached && m.src.kind() == SplatViewer::Kind::Splats &&
+            !m.src.hardware() && m.src.hardware_supported() && HardwareSplatRenderer::available() &&
+            m.panel.allocation_failed() &&
+            (i != _edit_index || (!_edit_loading.load() && !edit_dirty())) &&
+            (i != _render_index || (!_render.exporting() && !_render.dirty())) && !m.after_compute_load) {
+            if (i == _edit_index) end_edit();
+            if (i == _render_index) end_render();
+            m.action_error = msg::viewer_hardware_recovered.get();
+            m.panel.detach();
+            m.src.release_screen_buffers();
+            m.src.close();
+            if (count() == 1) {
+                std::lock_guard<std::mutex> lk(_engine_mutex);
+                engine_reset(); _overlay_key.clear();
+            }
+            m.src.open(m.path, m.slot, &_engine_mutex, 1);
+            m.attached = false;
+        }
+    }
     for (auto& m : _models)
         if (!m->attached && m->src.ready()) attach(*m);
     ensure_viewer_overlay();
     update_placements();
+    for (int i = 0; i < count(); ++i) {
+        auto& m = *_models[(size_t)i];
+        if (m.after_compute_load && m.src.state() == SplatViewer::State::Failed) {
+            m.action_error = m.src.error();
+            m.after_compute_load = 0;
+            m.src.open(m.path, m.slot, &_engine_mutex, 1);
+            continue;
+        }
+        if (!m.attached || !m.after_compute_load) continue;
+        const int action = m.after_compute_load;
+        m.after_compute_load = 0;
+        if (action == 1) begin_edit(i);
+        else begin_render(i);
+    }
     if (_edit_when_ready && _edit_index < 0 && !_edit_loading.load() &&
         !_models.empty() && _models[0]->attached) {
         _edit_when_ready = false;
@@ -443,14 +525,20 @@ void CompareView::begin_edit(int index) {
     end_edit();
     Model& m = *_models[index];
     if (!m.src.ready()) return;
+    if (m.src.hardware() && m.src.kind() == SplatViewer::Kind::Splats) {
+        m.action_error = promotion_error(m.src, true);
+        if (!m.action_error.empty()) return;
+        m.panel.detach();
+        m.src.open(m.path, m.slot, &_engine_mutex, false);
+        m.attached = false;
+        m.after_compute_load = 1;
+        return;
+    }
     _edit_index = index;
     _edit_error.clear();
-    if (_render_allowed)
-        _edit.set_to_render([this] {
-            if (_edit_index >= 0) begin_render(_edit_index);
-        });
-    else
-        _edit.set_to_render(nullptr);
+    _edit.set_to_render([this] {
+        if (_edit_index >= 0) begin_render(_edit_index);
+    });
     // A model saved moved takes its camera projects with it.
     _edit.set_on_saved([this](const std::string& source, const std::string& saved,
                               const spirula::Sim3& placement) {
@@ -563,6 +651,16 @@ void CompareView::begin_render(int index) {
         });
         return;
     }
+    auto& m = *_models[(size_t)index];
+    if (m.src.hardware() && m.src.kind() == SplatViewer::Kind::Splats) {
+        m.action_error = promotion_error(m.src, false);
+        if (!m.action_error.empty()) return;
+        m.panel.detach();
+        m.src.open(m.path, m.slot, &_engine_mutex, false);
+        m.attached = false;
+        m.after_compute_load = 2;
+        return;
+    }
     if (_render_index >= 0 && _render_index != index) end_render(true);
     _render_index = index;
     feed_render();
@@ -670,20 +768,10 @@ void CompareView::feed_render() {
         si.uid = m.uid;
         si.pane = i;
         si.name = display_name(m.src.file().empty() ? m.path : m.src.file());
+        si.view = render::source_view_of(m.src);
         render::SourceView& v = si.view;
-        v.key = m.src.scene_key();
-        spirula::Sim3 file_to_norm;
-        switch (m.src.kind()) {
-            case SplatViewer::Kind::Points: {
-                v.kind = render::SourceView::Points;
-                v.ds = &m.src.points();
-                v.post = &m.src.post();
-                double T[16], A[16];
-                for (int k = 0; k < 16; k++) T[k] = v.ds->train_to_normalized[k];
-                dsparse::invert_affine4x4(T, A);
-                double a[12];
-                for (int k = 0; k < 12; k++) a[k] = A[k];
-                file_to_norm = spirula::Sim3::from_3x4(a);
+        switch (v.kind) {
+            case render::SourceView::Points: {
                 // Up as the pane shows it: the parsers' guess while it levels
                 // the cameras, else the file's own +Z, which a measured or
                 // hand-placed frame is known to have.
@@ -693,22 +781,10 @@ void CompareView::feed_render() {
                     si.up[k] = level ? v.ds->normalized_rotation[6 + k] : (k == 2 ? 1.0 : 0.0);
                 break;
             }
-            case SplatViewer::Kind::Mesh:
-                v.kind = render::SourceView::Mesh;
-                v.mesh = &m.src.mesh();
+            case render::SourceView::Mesh:
                 si.dataset = run_dataset(m.src.file());
-                for (int k = 0; k < 12; k++) v.mesh_t2n[k] = m.src.mesh_to_normalized()[k];
-                file_to_norm = spirula::Sim3::from_3x4(m.src.mesh_to_normalized());
                 break;
-            default: {
-                v.kind = render::SourceView::Splats;
-                float t[12];
-                m.src.to_view_frame(t);
-                file_to_norm = spirula::Sim3::from_3x4(t);
-                v.cfg = m.src.render_config();
-                v.hooks = m.src.make_hooks();
-                v.file = m.src.file();
-                v.sh_max = m.src.sh_degree();
+            default:
                 si.dataset = run_dataset(v.file);
                 // Splats deleted in the editor stay deleted in the render,
                 // even while an effect rewrites the others.
@@ -722,12 +798,10 @@ void CompareView::feed_render() {
                     v.alive = _alive;
                 }
                 break;
-            }
         }
-        v.file_to_norm = file_to_norm;
         float e[12];
         m.panel.edit_transform(e);
-        v.norm_to_world = file_to_norm.inverse() * spirula::Sim3::from_3x4(e);
+        v.norm_to_world = v.norm_to_world * spirula::Sim3::from_3x4(e);
         out.push_back(std::move(si));
     }
     for (render::SourceInfo& si : out) {
@@ -923,9 +997,6 @@ void CompareView::draw_toolbar() {
         if (ui::Checkbox(msg::compare_wipe, &_wipe) && _wipe) _link = true;
         ui::help_on_hover(msg::compare_wipe_help);
     }
-    // Shared controls keep every pane's image the same size.
-    if (_link && !_models.empty() && _models[0]->attached)
-        _models[0]->panel.draw_nav_controls();
 }
 
 void CompareView::draw_placement_popup(int index) {
@@ -991,6 +1062,30 @@ void CompareView::draw_pane(int index, const ImVec2& size, const std::function<v
         ui::help_on_hover_raw(f.c_str());
     }
     if (m.src.ready()) {
+    #if 0
+        if (m.src.kind() == SplatViewer::Kind::Splats && m.src.hardware_supported() &&
+            HardwareSplatRenderer::available() && !edit_dirty()) {
+            ImGui::SameLine();
+            bool hardware = m.src.hardware();
+            ImGui::BeginDisabled(_render.exporting());
+            if (ui::CheckboxRaw("OpenGL", &hardware)) {
+                m.action_error.clear();
+                if (index == _edit_index) end_edit(false);
+                if (index == _render_index) end_render();
+                m.panel.detach();
+                m.src.release_screen_buffers();
+                m.src.close();
+                if (hardware && count() == 1) {
+                    std::lock_guard<std::mutex> lk(_engine_mutex);
+                    engine_reset(); _overlay_key.clear();
+                }
+                m.src.open(m.path, m.slot, &_engine_mutex, hardware ? 1 : 0);
+                m.attached = false;
+            }
+            ImGui::EndDisabled();
+            ui::help_on_hover(msg::viewer_hardware_help);
+        }
+    #endif
         // The way in and out of editing lives on the pane it edits: with two
         // models open, which one a toolbar button meant would be a guess.
         ImGui::SameLine();
@@ -1006,23 +1101,21 @@ void CompareView::draw_pane(int index, const ImVec2& size, const std::function<v
         }
         if (on) ImGui::PopStyleColor(2);
         ui::help_on_hover(emsg::enter_edit_help);
-        if (_render_allowed) {
-            ImGui::SameLine();
-            const bool rendering = _render_index == index;
-            if (rendering) {
-                const ImVec4 c = ImGui::GetStyle().Colors[ImGuiCol_ButtonActive];
-                ImGui::PushStyleColor(ImGuiCol_Button, c);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, c);
-            }
-            ImGui::BeginDisabled(rendering && _render.exporting());
-            if (ui::Button(rendering ? rmsg::leave_render : rmsg::enter_render)) {
-                if (rendering) end_render();
-                else begin_render(index);
-            }
-            ImGui::EndDisabled();
-            if (rendering) ImGui::PopStyleColor(2);
-            ui::help_on_hover(rmsg::enter_render_help);
+        ImGui::SameLine();
+        const bool rendering = _render_index == index;
+        if (rendering) {
+            const ImVec4 c = ImGui::GetStyle().Colors[ImGuiCol_ButtonActive];
+            ImGui::PushStyleColor(ImGuiCol_Button, c);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, c);
         }
+        ImGui::BeginDisabled(rendering && _render.exporting());
+        if (ui::Button(rendering ? rmsg::leave_render : rmsg::enter_render)) {
+            if (rendering) end_render();
+            else begin_render(index);
+        }
+        ImGui::EndDisabled();
+        if (rendering) ImGui::PopStyleColor(2);
+        ui::help_on_hover(rmsg::enter_render_help);
     }
     if (m.src.ready()) {
         ImGui::SameLine();
@@ -1044,9 +1137,10 @@ void CompareView::draw_pane(int index, const ImVec2& size, const std::function<v
                               (long long)m.src.sh_degree()});
     }
 
-    // Navigation is the view's, not a pane's: linked, it lives on the toolbar.
-    m.panel.show_nav_controls(!_link);
-    m.panel.set_controls_pad(std::max(0.0f, _controls_h - m.panel.controls_height()));
+    if (!m.action_error.empty()) ui::TextDisabledRaw(m.action_error);
+
+    // The pane's title row already counts its points or triangles.
+    m.panel.show_counts(false);
     switch (m.src.state()) {
         case SplatViewer::State::Loading:
             ui::TextDisabled(msg::viewer_loading);
@@ -1133,7 +1227,6 @@ void CompareView::draw(float height) {
             _models[(size_t)_render_index]->panel.set_image_width(0.0f);
             draw_pane(_render_index, avail);
         }
-        _controls_h = 0.0f;
         return;
     }
     if (wipe) {
@@ -1174,20 +1267,21 @@ void CompareView::draw(float height) {
         }
     }
 
-    // What the tallest pane's controls took, for the next frame's padding.
-    // A frame late, which nobody sees: it only changes when the window is
-    // resized or a model is added.
-    _controls_h = 0.0f;
-    for (auto& m : _models)
-        _controls_h = std::max(_controls_h, m->panel.controls_height());
-
-    // The link, applied after every pane has handled its input.
+    // The link, applied after every pane has handled its input. A pose moves
+    // the others when it moves; the navigation mode and speed when edited.
     if (_link && n > 1) {
         ViewportPanel* master = wipe ? &_models[0]->panel : link_master();
         if (master)
             for (auto& m : _models)
                 if (&m->panel != master) m->panel.sync_view_from(*master);
+        for (auto& src : _models) {
+            if (src->panel.nav_edits() == src->nav_edits_seen) continue;
+            for (auto& m : _models)
+                if (m != src) m->panel.copy_nav_settings(src->panel);
+            break;
+        }
     }
+    for (auto& m : _models) m->nav_edits_seen = m->panel.nav_edits();
 }
 
 }  // namespace gui
