@@ -5,6 +5,14 @@
 #include "shaders/screen_layout.h"
 #include "engine/EngineCommon.h"
 #include "engine/EngineState.h"
+#include "engine/EngineInternal.h"
+#include "kernels/loss/ObservationBlur.cuh"
+#include "data/JsonWrite.h"
+#include "i18n/catalog/Data.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
 
 #include <stdexcept>
 #include <variant>
@@ -341,24 +349,25 @@ static inline DeviceTensorFloatND _fnd_view(float* ptr, int64_t N, int64_t P) {
 }
 
 
-void engine_clear_projective_depth() {
+void engine_clear_projective_depth(bool preserve_centers) {
     auto& s = engine();
     s.optim.observe_projective = {};
     s.projective_state = DeviceVector<float4>();
     s.projective_information = DeviceVector<float>();
-    s.projective_centers = DeviceVector<float4>();
+    if (!preserve_centers) s.projective_centers = DeviceVector<float4>();
     auto& pool = DevicePool::global();
     pool.free(PoolSlot::EngProjectiveState);
     pool.free(PoolSlot::EngProjectiveInformation);
-    pool.free(PoolSlot::EngProjectiveCenters);
+    if (!preserve_centers) pool.free(PoolSlot::EngProjectiveCenters);
 }
 
 static ProjectiveDepthOptim projective_depth_state(const OptimConfig& cfg) {
     auto& s = engine();
     ProjectiveDepthOptim depth;
     if (cfg.lr_projective_depth <= 0) {
-        if (s.projective_state.data_ptr() || s.projective_information.data_ptr() || s.projective_centers.data_ptr())
-            engine_clear_projective_depth();
+        if (s.projective_state.data_ptr() || s.projective_information.data_ptr() ||
+            (!s.pose.enabled && s.projective_centers.data_ptr()))
+            engine_clear_projective_depth(s.pose.enabled);
         return depth;
     }
     if (!s.bilagrid_cur_cam_indices.data_ptr() || s.bilagrid_cur_cam_indices.size() == 0) return depth;
@@ -586,7 +595,7 @@ void engine_fused_proj_bwd_optim_step(int step, const OptimConfig& cfg) {
             g1, g2,
             sh_packed_opt, sh_bounds_opt,
             sh_value_packed_opt, sh_value_bounds_opt,
-            non_sh, visit, projective_depth_state(cfg),
+            non_sh, visit, projective_depth_state(cfg), engine_pose_view_gradient(),
             engine().optim.radii,
             densify_score,
             cfg.lr_means, cfg.lr_quats, cfg.lr_scales,
@@ -862,4 +871,157 @@ void engine_optim_step(int step, const OptimConfig& cfg) {
             cfg.sh_reg_weight, 0.0f, sb,
             grad_scale, zero_grad);
     }
+}
+
+void engine_init_observation_blur(bool enabled, float max_sigma, int total_steps,
+                                 bool pose_enabled, int physical_images,
+                                 int physical_batch_size, int post_cameras) {
+    auto& b = engine().observation_blur;
+    if (!enabled) {
+        if (b.enabled)
+            throw std::runtime_error("Reset the engine before disabling observation blur");
+        return;
+    }
+#ifndef SS_BACKEND_VULKAN
+    throw std::runtime_error(spirula::i18n::msg::data::observation_blur_vulkan_required.get());
+#endif
+    if (b.enabled)
+        throw std::runtime_error("Observation blur was already initialized");
+    if (!std::isfinite(max_sigma) || max_sigma <= 0.0f || max_sigma > 8.0f ||
+        total_steps <= 0 || physical_images <= 0 || physical_batch_size <= 0 ||
+        post_cameras < physical_images)
+        throw std::runtime_error("Invalid observation blur bounds, schedule or camera catalog");
+    b.max_sigma = max_sigma;
+    b.total_steps = total_steps;
+    // Zero-based updates in [ceil(start*T), ceil(stop*T)).
+    b.start_step = (int)(((int64_t)total_steps * (pose_enabled ? 30 : 5) + 99) / 100);
+    b.stop_step = (int)(((int64_t)total_steps * 60 + 99) / 100);
+    const double p = (double)std::min(physical_batch_size, physical_images) / physical_images;
+    b.horizon = std::max(1, (int)std::lround((b.stop_step - b.start_step) * p));
+    b.u.resize(PoolSlot::EngBlurU, post_cameras); b.u.zero();
+    b.grad.resize(PoolSlot::EngBlurGrad, post_cameras); b.grad.zero();
+    b.m.resize(PoolSlot::EngBlurM, post_cameras); b.m.zero();
+    b.v.resize(PoolSlot::EngBlurV, post_cameras); b.v.zero();
+    b.counts.resize(PoolSlot::EngBlurCounts, post_cameras); b.counts.zero();
+    b.horizons.resize(PoolSlot::EngBlurHorizons, post_cameras);
+    std::vector<int32_t> horizons(post_cameras, b.horizon), ids(post_cameras);
+    std::iota(ids.begin(), ids.end(), 0);
+    backend::memcpy_sync(b.horizons.data_ptr(), horizons.data(), horizons.size()*sizeof(int32_t),
+                         backend::MemcpyKind::HostToDevice);
+    b.identity_rows.resize(PoolSlot::EngBlurIdentityRows, post_cameras);
+    backend::memcpy_sync(b.identity_rows.data_ptr(), ids.data(), ids.size()*sizeof(int32_t),
+                         backend::MemcpyKind::HostToDevice);
+    JsonWriter spec;
+    spec.object().field("mode", "gaussian").field("schedule_version", 1)
+        .field("rows", post_cameras).field("physical_images", physical_images)
+        .field("physical_batch_size", physical_batch_size).field("max_sigma", max_sigma)
+        .field("variance_knot", .25f).field("linear_penalty", .001f)
+        .field("total_steps", total_steps).field("start_step", b.start_step)
+        .field("stop_step", b.stop_step).field("horizon", b.horizon)
+        .field("lr_start", .1f).field("lr_end", .01f).end();
+    auto manifest = json_parse(engine().correction_manifest_json);
+    manifest.obj.emplace_back("observation_blur", json_parse(spec.str()));
+    JsonValue buffers;
+    buffers.type = JsonValue::Type::Array;
+    for (auto it = manifest.obj.begin(); it != manifest.obj.end(); ++it) {
+        if (it->first == "buffers") { buffers = std::move(it->second); manifest.obj.erase(it); break; }
+    }
+    for (const char* name : {"eng.blur.u", "eng.blur.m", "eng.blur.v",
+                             "eng.blur.counts", "eng.blur.horizons"})
+        buffers.arr.push_back(json_parse(json_quote(name)));
+    manifest.obj.emplace_back("buffers", std::move(buffers));
+    JsonWriter resolved;
+    json_write(resolved, manifest);
+    engine_set_correction_manifest(resolved.str());
+    b.enabled = true;
+}
+
+void engine_observation_blur_begin_step(int step, int max_steps, int64_t cameras) {
+    auto& b = engine().observation_blur;
+    if (!b.enabled) return;
+    if (max_steps != b.total_steps || cameras <= 0)
+        throw std::runtime_error("Observation blur training schedule/camera count changed");
+    b.in_training = true;
+    b.learning = step >= b.start_step && step < b.stop_step;
+    b.observed_count = 0;
+    if (b.learning) {
+        b.grad.zero();
+        b.observed_rows.resize(PoolSlot::EngBlurObservedRows, cameras);
+    }
+}
+
+void engine_observation_blur_prepare(float downscale, int64_t identity_offset) {
+    auto& b = engine().observation_blur;
+    if (!b.enabled) return;
+    if (!std::isfinite(downscale) || downscale < 1.0f)
+        throw std::runtime_error("Invalid observation blur render downscale");
+    const int64_t n = engine().camera.num;
+    auto rows = engine().bilagrid_cur_cam_indices;
+    if (!rows.data_ptr()) {
+        if (identity_offset < 0 || identity_offset + n > b.identity_rows.size())
+            throw std::runtime_error("Observation blur batch exceeds the camera catalog");
+        rows = DeviceVector<int32_t>({(uint64_t)(b.identity_rows.data_ptr()+identity_offset),4,{n,1}});
+    }
+    if (rows.size() != n)
+        throw std::runtime_error("Observation blur camera indices do not match the render");
+    b.current_rows = rows;
+    const int taps = (int)std::ceil(3.0f * b.max_sigma) + 1;
+    b.taps.resize(PoolSlot::EngBlurTaps, n, taps);
+    b.dtaps.resize(PoolSlot::EngBlurDTaps, n, taps);
+    if (b.downscales.size() != n || b.downscale != downscale) {
+        b.downscales.resize(PoolSlot::EngBlurDownscales, n);
+        b.downscales_host.assign((size_t)n, downscale);
+        backend::memcpy_sync(b.downscales.data_ptr(), b.downscales_host.data(),
+                             n*sizeof(float), backend::MemcpyKind::HostToDevice);
+        b.downscale = downscale;
+    }
+    observation_blur_taps(b.u, rows, b.downscales, b.max_sigma, b.taps, b.dtaps);
+    if (b.learning) {
+        if (b.observed_count + n > b.observed_rows.size())
+            throw std::runtime_error("Observation blur step exceeded its declared camera count");
+        backend::memcpy_sync(b.observed_rows.data_ptr() + b.observed_count,
+                             rows.data_ptr(), n*sizeof(int32_t), backend::MemcpyKind::DeviceToDevice);
+        b.observed_count += n;
+    }
+}
+
+void engine_observation_blur_optim_step() {
+    auto& b = engine().observation_blur;
+    if (!b.enabled) return;
+    if (b.learning && b.observed_count) {
+        const int64_t n = b.u.size();
+        auto column = [n](DeviceVector<float> x) {
+            return DeviceTensor2D<float>({(uint64_t)x.data_ptr(),4,{n,1}});
+        };
+        DeviceVector<int32_t> rows({(uint64_t)b.observed_rows.data_ptr(),4,{b.observed_count,1}});
+        sparse_row_adam_step(column(b.u), column(b.grad), column(b.m), column(b.v),
+                             b.counts, b.horizons, rows, .001f, 0.0f,
+                             0.0f, 1.0f, 0.0f, 0.0f, engine().optim.grad_scale, true);
+    }
+    b.in_training = false;
+    b.learning = false;
+}
+
+EngineCorrectionSummary engine_correction_summary() {
+    EngineCorrectionSummary result;
+    const auto& b = engine().observation_blur;
+    if (b.enabled) {
+        result.sigma.resize((size_t)b.u.size());
+        result.blur_steps.resize((size_t)b.counts.size());
+        backend::memcpy_sync(result.sigma.data(), b.u.data_ptr(), result.sigma.size()*sizeof(float),
+                             backend::MemcpyKind::DeviceToHost);
+        backend::memcpy_sync(result.blur_steps.data(), b.counts.data_ptr(), result.blur_steps.size()*sizeof(int32_t),
+                             backend::MemcpyKind::DeviceToHost);
+        for (float& x : result.sigma) x = b.max_sigma * std::sqrt(std::clamp(x, 0.0f, 1.0f));
+    }
+    const auto& p = engine().pose;
+    if (p.enabled) {
+        std::vector<int32_t> counts((size_t)p.counts.size());
+        backend::memcpy_sync(counts.data(),p.counts.data_ptr(),counts.size()*sizeof(int32_t),
+                             backend::MemcpyKind::DeviceToHost);
+        result.pose_steps.reserve(p.host_rows.size());
+        for (int row : p.host_rows) result.pose_steps.push_back(row < 0 ? 0 : counts[row]);
+        result.refined_viewmats = engine_get_refined_camera_snapshot();
+    }
+    return result;
 }

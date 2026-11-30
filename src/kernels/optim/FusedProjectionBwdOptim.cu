@@ -415,6 +415,7 @@ void fused_projection_bwd_optimizer_3dgs(
     const std::optional<TorchTensorView> sh_value_bounds,
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    DeviceTensor2D<float>* v_viewmats,
     DeviceVector<float> radii,
     DeviceVector<float> densify_score,
     const float lr_means,
@@ -441,6 +442,7 @@ void fused_projection_bwd_optimizer_3dgs(
     std::variant<int32_t, TorchTensorView> step,
     int quantization_level
 ) {
+    if (v_viewmats) throw std::runtime_error("fused_projection_bwd_optimizer_3dgs: view-matrix gradient is Vulkan-only");
     const int max_sh_degree = sh_only_degree(color, "fused_projection_bwd_optimizer_3dgs");
     _fused_projection_bwd_optimizer_dispatch<Vanilla3DGS>(
         num_splats, max_sh_degree, splats_world, viewmats, intrins, image_width, image_height,
@@ -484,6 +486,7 @@ void fused_projection_bwd_optimizer_mip(
     const std::optional<TorchTensorView> sh_value_bounds,
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    DeviceTensor2D<float>* v_viewmats,
     DeviceVector<float> radii,
     DeviceVector<float> densify_score,
     const float lr_means,
@@ -510,6 +513,7 @@ void fused_projection_bwd_optimizer_mip(
     std::variant<int32_t, TorchTensorView> step,
     int quantization_level
 ) {
+    if (v_viewmats) throw std::runtime_error("fused_projection_bwd_optimizer_mip: view-matrix gradient is Vulkan-only");
     const int max_sh_degree = sh_only_degree(color, "fused_projection_bwd_optimizer_mip");
     _fused_projection_bwd_optimizer_dispatch<MipSplatting>(
         num_splats, max_sh_degree, splats_world, viewmats, intrins, image_width, image_height,
@@ -553,6 +557,7 @@ void fused_projection_bwd_optimizer_3dgut(
     const std::optional<TorchTensorView> sh_value_bounds,
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    DeviceTensor2D<float>* v_viewmats,
     DeviceVector<float> radii,
     DeviceVector<float> densify_score,
     const float lr_means,
@@ -579,6 +584,7 @@ void fused_projection_bwd_optimizer_3dgut(
     std::variant<int32_t, TorchTensorView> step,
     int quantization_level
 ) {
+    if (v_viewmats) throw std::runtime_error("fused_projection_bwd_optimizer_3dgut: view-matrix gradient is Vulkan-only");
     const int max_sh_degree = sh_only_degree(color, "fused_projection_bwd_optimizer_3dgut");
     _fused_projection_bwd_optimizer_dispatch<Vanilla3DGUT>(
         num_splats, max_sh_degree, splats_world, viewmats, intrins, image_width, image_height,

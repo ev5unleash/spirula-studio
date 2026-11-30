@@ -13,10 +13,12 @@
 #include "data/ResolutionSchedule.h"
 #include "core/HostMemory.h"
 #include "checkpoint/SplatPly.h"
+#include "checkpoint/DatasetIdentity.h"
 #include "config/TrainConfigJson.h"
 #include "core/ColorSpace.h"
 #include "core/ImageFile.h"
 #include "i18n/catalog/Log.h"
+#include "i18n/catalog/Data.h"
 #include "data/CameraMath.h"
 #include "data/ImageProbe.h"
 #include "data/RandomPoints.h"
@@ -47,6 +49,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <set>
 #include <thread>
 
 #ifdef _OPENMP
@@ -59,6 +62,7 @@
 
 namespace fs = std::filesystem;
 namespace lmsg = spirula::i18n::msg::log;
+namespace dmsg = spirula::i18n::msg::data;
 
 // Progress lines carrying a path or a count. See i18n/Message.h: whole
 // sentences with {0} placeholders, never concatenated fragments.
@@ -809,6 +813,14 @@ std::string train_config_error(const TrainConfig& c) {
         !error.empty()) return error;
     SS_CONFIG_FIELDS(SS_CHECK_CHOICE)
 #undef SS_CHECK_CHOICE
+    if (c.eval_mode == "list" && c.eval_list.empty())
+        return dmsg::eval_list_required.get();
+    if (c.eval_camera_frame != "original" && c.pose_refinement == "off")
+        return dmsg::eval_pose_required.get();
+    if (c.observation_blur != "off" &&
+        (!std::isfinite(c.observation_blur_max_sigma) ||
+         c.observation_blur_max_sigma <= 0.0f || c.observation_blur_max_sigma > 8.0f))
+        return dmsg::observation_blur_sigma_invalid.get();
     if (c.quantization_level != 0 && c.quantization_level != 1)
         return lmsg::bad_quantization_level.get();
     if (c.sb_lobes < 0 || c.sb_lobes > ColorBasis::kMaxSbLobes)
@@ -990,6 +1002,7 @@ void TrainerSession::load_dataset() {
     pcfg.normal_dir           = cfg.normal_dir;
     pcfg.validation_fraction  = cfg.validation_fraction;
     pcfg.eval_mode            = cfg.eval_mode;
+    pcfg.eval_list            = cfg.eval_list;
     pcfg.eval_interval        = cfg.eval_interval;
     pcfg.train_split_fraction = cfg.train_split_fraction;
     pcfg.outlier_threshold    = cfg.outlier_threshold;
@@ -1056,6 +1069,26 @@ void TrainerSession::load_dataset() {
     post = bake_post_split(
         ds, cfg.warp_to_pinhole, cfg.warp_spherical_to_pinhole,
         resolve_face_fit(cfg), cfg.warp_back_face);
+    _panel_images.clear();
+    _panel_catalog = ParsedDataset{};
+    _panel_post = PostSplitCameras{};
+    _last_panel_step = -1;
+    if (!cfg.eval_panel.empty()) {
+        DatasetParserConfig canonical = pcfg;
+        canonical.eval_mode = "all";
+        canonical.validation_fraction = 0;
+        canonical.train_resolution_divisor = 1;
+        _panel_catalog = parse_dataset(cfg.data, canonical, cfg.data_format);
+        // Same canonical world frame as training, independent of holdout/resolution.
+        if (cfg.relative_scale.has_value())
+            for (int64_t i = 0; i < _panel_catalog.num_cameras; ++i)
+                for (int r = 0; r < 3; ++r)
+                    _panel_catalog.c2w[(size_t)i*12+r*4+3] *= *cfg.relative_scale;
+        _panel_images = read_eval_panel(cfg.eval_panel, _panel_catalog);
+        _panel_post = bake_post_split(_panel_catalog, false, false);
+        // Panel decoding needs cameras and pixels, never another seed cloud.
+        _panel_catalog.points = ColmapPoints3D{};
+    }
 
     // Warp-path guards, plus: a modality no weight reads is not loaded at all.
     alpha_images = probe_alpha_masks(ds.image_filenames);
@@ -1462,7 +1495,23 @@ void TrainerSession::setup_engine(const SplatCloud* raw_initial_world) {
         post.input_intrins, post.input_dist_coeffs,
         post.redistort_models, post.redistort_params,
         ds.train_indices, ds.val_indices);
+    engine_set_dataset_identity(ckpt::dataset_identity(ds, post));
     engine_set_view_stats(dm.deficit_sampling);
+    engine_init_observation_blur(cfg.observation_blur == "gaussian",
+        cfg.observation_blur_max_sigma, cfg.num_iterations, cfg.pose_refinement != "off",
+        (int)num_train, train_bs, (int)post.n_post);
+    if (cfg.pose_refinement != "off") {
+        // Match the viewer's scene radius: fixed max camera |position| in the
+        // training frame, with the same zero-radius floor.
+        double radius = 0;
+        for (int64_t i = 0; i < post.n_post; ++i) {
+            const float* m = post.c2w_flip.data()+12*i;
+            radius = std::max(radius,std::sqrt(double(m[3])*m[3]+double(m[7])*m[7]+double(m[11])*m[11]));
+        }
+        engine_init_pose_refinement(cfg.pose_refinement,cfg.pose_anchor_groups,cfg.num_iterations,
+            train_bs,(float)std::max(radius,1e-6),post.viewmats,post.post_offsets,
+            post.K_per_camera,ds.source_groups,ds.train_indices);
+    }
 
     // ---- Bilagrid / PPISP init -----------------------------------------
     // Enablement conditions are static here (dataset modalities known up
@@ -1636,6 +1685,7 @@ void TrainerSession::save_checkpoint(int step, bool full) {
     fs::path ckpt = out_dir / name;
     fs::create_directories(ckpt);
     engine_save_checkpoint(ckpt.string(), full, step);
+    eval_panel(step);
     if (cfg.save_only_latest_checkpoint) {
         std::vector<fs::path> stale;
         for (const auto& e : fs::directory_iterator(out_dir)) {
@@ -1927,6 +1977,14 @@ void TrainerSession::train(const TrainerCallbacks& cb) {
         save_checkpoint(step, cfg.save_full_checkpoint || step < cfg.num_iterations);
         log(lfmt(lmsg::checkpoint_saved, {fs::absolute(out_dir).string()}));
     }
+    if (!cfg.eval_panel.empty() && _last_panel_step != step) {
+        std::lock_guard<std::mutex> lk(engine_mutex);
+        eval_panel(step);
+    }
+    if (cfg.observation_blur != "off" || cfg.pose_refinement != "off") {
+        std::lock_guard<std::mutex> lk(engine_mutex);
+        engine_save_correction_summary(out_dir.string());
+    }
 
     // Steps THIS run, not cur_step: a resumed run's clock starts here too, and
     // a count that included the checkpoint's steps would not match the time.
@@ -2034,6 +2092,137 @@ void quantize_8bit(std::vector<float>& rgb) {
 
 }  // namespace
 
+void TrainerSession::eval_panel(int step) {
+    if (cfg.eval_panel.empty() || _last_panel_step == step) return;
+    if (_panel_images.empty()) throw std::runtime_error("eval_panel was not resolved at dataset startup");
+    const auto& catalog = _panel_catalog;
+    const auto& cameras = _panel_post;
+    DataManagerConfig dm;
+    dm.synchronous_only = true;
+    dm.seed = 1;
+    dm.load_masks = true; // canonical masks, even when training ignores masks
+    dm.load_depths = dm.load_normals = false;
+    dm.flip_mask = cfg.flip_mask;
+    dm.alpha_masks = probe_alpha_masks(catalog.image_filenames);
+    dm.exif_quarter_turns = catalog.exif_quarter_turns;
+    if (cfg.background_mode == "color") {
+        dm.composite_alpha = dm.alpha_masks;
+        dm.composite_color = cfg.background_color;
+    }
+    DataManager decoder(dm, catalog.camera_models, catalog.camera_distortions,
+        catalog.image_filenames, catalog.mask_filenames, {}, {},
+        catalog.widths, catalog.heights,
+        cameras.any_warp ? cameras.K_per_camera : std::vector<int32_t>{},
+        cameras.any_warp ? cameras.post_offsets : std::vector<int32_t>{},
+        cameras.viewmats, cameras.intrins, cameras.dist_coeffs,
+        cameras.any_warp ? cameras.post_widths : std::vector<int32_t>{},
+        cameras.any_warp ? cameras.post_heights : std::vector<int32_t>{},
+        cameras.any_warp ? cameras.face_axes : std::vector<float>{},
+        cameras.input_intrins, cameras.input_dist_coeffs,
+        cameras.redistort_models, cameras.redistort_params, {}, {});
+    const bool need_refined = cfg.eval_camera_frame != "original";
+    const auto refined = need_refined ? engine_get_refined_camera_snapshot() : std::vector<float>{};
+    if (need_refined && (cfg.pose_refinement == "off" || refined.size() != post.viewmats.size()))
+        throw std::runtime_error("Refined eval_panel requires an initialized P2 camera snapshot");
+    std::map<std::string, size_t> trained;
+    if (need_refined)
+        for (size_t i = 0; i < ds.image_keys.size(); ++i) trained.emplace(ds.image_keys[i], i);
+    const std::vector<std::string> frames = cfg.eval_camera_frame == "both"
+        ? std::vector<std::string>{"original", "refined"}
+        : std::vector<std::string>{cfg.eval_camera_frame};
+    const fs::path root = out_dir / "eval_panel" / ("step_" + std::to_string(step));
+    fs::create_directories(root);
+    JsonWriter metrics;
+    metrics.object().field("step", step).key("images").array();
+    auto score = [&](const std::vector<uint8_t>& gt, const std::vector<uint8_t>& prediction,
+                     const std::vector<uint8_t>& mask, int H, int W, int erosion) {
+        int64_t support = 0;
+        double squared = 0;
+        for (size_t i = 0; i < mask.size(); ++i) {
+            if (!mask[i]) continue;
+            ++support;
+            for (int c = 0; c < 3; ++c) {
+                const double delta = (double(prediction[3*i+c]) - gt[3*i+c]) / 255.0;
+                squared += delta*delta;
+            }
+        }
+        metrics.object().field("valid", support > 0).field("support", (long long)support);
+        metrics.field("psnr_exact", support > 0 && squared == 0);
+        metrics.key("psnr_masked");
+        if (support > 0 && squared > 0) metrics.value(10 * std::log10(3.0 * support / squared));
+        else metrics.raw("null");
+        metrics.key("bands").object();
+        const auto bands = image_band_metrics(gt.data(), prediction.data(), H, W, mask.data(), erosion);
+        int low = 1;
+        for (const auto& band : bands) {
+            const auto name = std::to_string(low) + "-" + std::to_string(low*2);
+            metrics.key(name.c_str()).object().field("valid", band.valid)
+                .field("support", (long long)band.support);
+            metrics.key("gain"); if (band.valid) metrics.value(band.gain); else metrics.raw("null");
+            metrics.key("corr"); if (band.valid) metrics.value(band.correlation); else metrics.raw("null");
+            metrics.key("normalized_error");
+            if (band.valid) metrics.value(band.normalized_error); else metrics.raw("null");
+            metrics.end();
+            low *= 2;
+        }
+        metrics.end().end();
+    };
+    for (const auto& image : _panel_images) {
+        DecodedBatch batch;
+        decoder.fetch_one(image.index, batch);
+        const auto original = batch.viewmats;
+        for (const auto& frame : frames) {
+            batch.viewmats = original;
+            const auto row = trained.find(image.key);
+            if (frame == "refined" && row != trained.end()) {
+                const size_t offset = (size_t)post.post_offsets[row->second] * 16;
+                const auto corrected = refined_panel_view(original.data(),
+                    post.viewmats.data()+offset, refined.data()+offset);
+                std::copy(corrected.begin(), corrected.end(), batch.viewmats.begin());
+            }
+            batch.build_views();
+            auto rendered = engine_panel_forward(batch, cfg.primitive, cfg.sh_degree, cfg.packed);
+            if (rendered.num != 1 || rendered.width != catalog.widths[(size_t)image.index] ||
+                rendered.height != catalog.heights[(size_t)image.index])
+                throw std::runtime_error(lfmt(dmsg::eval_panel_dimensions, {image.key}));
+            auto gt = to_png_bytes(rendered.gt), prediction = to_png_bytes(rendered.rgb);
+            const auto output_key = eval_panel_output_key(image.key);
+            const fs::path base = root / frame / fs::path(output_key);
+            fs::create_directories(base.parent_path());
+            auto png = [&](const char* suffix, const std::vector<uint8_t>& bytes, int channels) {
+                const auto path = base.string() + "." + suffix + ".png";
+                if (!stbi_write_png(path.c_str(), rendered.width, rendered.height, channels,
+                                    bytes.data(), rendered.width * channels))
+                    throw std::runtime_error(lfmt(dmsg::file_unwritable, {path}));
+            };
+            png("render", prediction, 3); png("gt", gt, 3); png("mask", rendered.mask, 1);
+            metrics.object().field("key", image.key).field("frame", frame)
+                .field("output_key", output_key).field("width", rendered.width)
+                .field("height", rendered.height).key("whole");
+            score(gt, prediction, rendered.mask, rendered.height, rendered.width, 65);
+            metrics.key("regions").object();
+            for (const auto& region : image.regions) {
+                const int W = region.x1-region.x0, H = region.y1-region.y0;
+                std::vector<uint8_t> rg((size_t)W*H*3), rp(rg.size()), rm((size_t)W*H);
+                for (int y = 0; y < H; ++y) {
+                    const size_t offset = (size_t)(y+region.y0)*rendered.width+region.x0;
+                    std::copy_n(gt.data()+3*offset, (size_t)W*3, rg.data()+(size_t)y*W*3);
+                    std::copy_n(prediction.data()+3*offset, (size_t)W*3, rp.data()+(size_t)y*W*3);
+                    std::copy_n(rendered.mask.data()+offset, W, rm.data()+(size_t)y*W);
+                }
+                metrics.key(region.name.c_str());
+                score(rg, rp, rm, H, W, 33);
+            }
+            metrics.end().end();
+        }
+    }
+    metrics.end().end();
+    std::ofstream file(root / "metrics.json");
+    if (!(file << metrics.str()))
+        throw std::runtime_error(lfmt(dmsg::file_unwritable, {(root / "metrics.json").string()}));
+    _last_panel_step = step;
+}
+
 void TrainerSession::eval(const std::function<void(const EvalProgress&)>& on_progress) {
     // eval_mode "all" trains on every frame, so nothing is held out.
     if (cfg.eval_mode == "all") return;
@@ -2049,6 +2238,7 @@ void TrainerSession::eval(const std::function<void(const EvalProgress&)>& on_pro
     pcfg.normal_dir           = cfg.normal_dir;
     pcfg.validation_fraction  = 0.0f;      // no early-stop holdout inside eval
     pcfg.eval_mode            = cfg.eval_mode;
+    pcfg.eval_list            = cfg.eval_list;
     pcfg.eval_interval        = cfg.eval_interval;
     pcfg.train_split_fraction = cfg.train_split_fraction;
     pcfg.outlier_threshold    = cfg.outlier_threshold;

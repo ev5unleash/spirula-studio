@@ -652,7 +652,7 @@ the engine level.
     camera-loop gradients + per-splat regularizers (per_splat_losses.slang)
     + in-place Adam on all six attributes with optional 16-bit qadam non-SH
     state, 8-bit qadam SH state and the 16-bit SH value codec (LEVEL axis).
-    11 spec axes; block reduces via the deterministic oq_block_reduce
+    14 spec axes; world-gradient blocks use the deterministic oq_block_reduce
     helpers. `fpbo_parity`: two steps from the zero quantized state, 1.81M
     floats + 915k codes over 5 configs. Two test-design caveats mirrored
     from CUDA semantics: N must be a multiple of the 256 block (the CUDA
@@ -662,6 +662,13 @@ the engine level.
     g1/g2 units make u = g1/sqrt(g2) unbounded for radii==0 splats, so +-1
     quantum decode differences amplify chaotically — inherent to the lossy
     codec, on CUDA too).
+  - Quantgrad and FPBO accept an optional caller-zeroed `[C,4,4]` camera-gradient
+    output, including the colour loop. Its disabled specialization omits that
+    work and preserves the historical outputs.
+    `PoseCorrection.cpp` / `pose_correction.slang` compose and gather corrected
+    cameras and chain gradients through the normalized SE(3) coordinates.
+    The engine owns gauges, sparse row updates and projective-centre refresh:
+    [pose model and lifecycle](../../../docs/notes/pose-refinement.md).
   - Porting this slice surfaced a HOST bug worth remembering:
     `backend::vk::SpecList` had a fixed 8-entry array and the 11-spec fpbo
     dispatch overflowed it in the initializer-list constructor (clobbering
@@ -851,6 +858,12 @@ the engine level.
     `SS_VK_SSIM_THREADS=256|512` overrides selection for comparisons.
     Both use the same shared allocation; scalar reduction reuses the dead
     moment buffer rather than enlarging the loss-map buffer.
+  - `masked_blur.slang` supplies the shared mask-normalized separable forward
+    and transpose used by blur-tolerant SSIM and observation blur. The
+    `ObservationBlur.cpp` launcher adds runtime variance taps and derivatives;
+    sparse row Adam in `optimizer.slang` updates only deduplicated observed rows.
+    Observation blur is opt-in and absent from latent evaluation/export renders:
+    [model, schedule and resume](../../../docs/notes/observation-blur.md).
   - `canny.slang` (canny rgb/scalar + BT.601 residual luma + Tukey
     biweight) with globally-clamped loads -> per-pixel deterministic, so
     even the RobustEdgeAware densification map compares tight.

@@ -356,4 +356,6 @@ struct EngineStepConfig {
     BilagridStepConfig   bilagrid;
     PpispStepConfig      ppisp;
     BackgroundStepConfig background;
+    // Loaded observation pixels per rendered pixel (progressive resolution).
+    float observation_blur_downscale = 1.0f;
 };

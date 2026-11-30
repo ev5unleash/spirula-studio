@@ -1615,6 +1615,9 @@ bool apply_partition(ParsedDataset& ds, const ScenePartition& p, int part,
     keep_rows(ds.camera_models, n, 1, keep.data());
     keep_rows(ds.camera_distortions, n, 1, keep.data());
     keep_rows(ds.image_filenames, n, 1, keep.data());
+    keep_rows(ds.image_keys, n, 1, keep.data());
+    keep_rows(ds.camera_ids, n, 1, keep.data());
+    keep_rows(ds.source_groups, n, 1, keep.data());
     keep_rows(ds.mask_filenames, n, 1, keep.data());
     keep_rows(ds.depth_filenames, n, 1, keep.data());
     keep_rows(ds.normal_filenames, n, 1, keep.data());

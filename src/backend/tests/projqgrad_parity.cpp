@@ -341,7 +341,7 @@ int main(int argc, char** argv) {
                 ttv(d_intr, {C, 4}), W, H, cams[cfg.cam],
                 dist_fixture::kTierNames[cfg.dist], dist_tv(cfg.dist),
                 cam_ids, gauss_ids, aabb_2d, v_screen,
-                v_world, gq, q_packed, q_bounds, (uint32_t)NUM_SH,
+                v_world, nullptr, gq, q_packed, q_bounds, (uint32_t)NUM_SH,
                 quant_src ? 8 : 32, 256);
             backend::device_synchronize();
             if (check_error("bwd")) return 1;

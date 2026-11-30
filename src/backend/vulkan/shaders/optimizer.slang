@@ -433,3 +433,73 @@ void increment_i32(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     uint idx = (wg.y * p.wgs_per_row + wg.x) * 256 + tid;
     if (idx < p.n) p.data[idx] += 1;
 }
+
+// Small nuisance rows (one blur coordinate or six normalized pose coordinates).
+// One lane owns the complete row, including projection and its update counter.
+struct SparseRowAdamParams {
+    float* param;
+    float* grad;
+    float* exp_avg;
+    float* exp_avg_sq;
+    int* counts;
+    int* horizons;
+    int* rows;
+    uint nrows, width, nlisted, wgs_per_row;
+    float linear_grad, quadratic_grad, scalar_min, scalar_max;
+    float rotation_max, translation_max, grad_scale;
+    uint zero_grad;
+};
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void sparse_row_adam(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                     uniform SparseRowAdamParams p) {
+    uint i = (wg.y * p.wgs_per_row + wg.x) * 256u + tid;
+    if (i >= p.nlisted) return;
+    int row = p.rows[i];
+    if (uint(row) >= p.nrows) return;
+    // ponytail: batch lists are small; quadratic dedup avoids persistent marks
+    // and counter-reset machinery. Replace with sort/unique for large batches.
+    for (uint j = 0; j < i; ++j)
+        if (p.rows[j] == row) return;
+    int count = p.counts[row] + 1;
+    float k = float(count);
+    float lr = max(0.01f, 0.1f * pow(0.1f, k / float(max(p.horizons[row], 1))));
+    float bc1 = 1.0f - pow(kBeta1, k);
+    float bc2 = 1.0f - pow(kBeta2, k);
+    float x[6];
+    for (uint c = 0; c < p.width; ++c) {
+        uint cell = uint(row) * p.width + c;
+        float old = p.param[cell];
+        float g = p.grad[cell] * p.grad_scale + p.linear_grad + p.quadratic_grad * old;
+        // A zero pose norm bound locks that block, including its moments.
+        bool locked = p.width == 6 && (c < 3 ? p.rotation_max : p.translation_max) == 0.0f;
+        if (locked) {
+            x[c] = 0.0f;
+            continue;
+        }
+        float m = kBeta1 * p.exp_avg[cell] + (1.0f - kBeta1) * g;
+        float v = kBeta2 * p.exp_avg_sq[cell] + (1.0f - kBeta2) * g * g;
+        x[c] = old - lr * (m / bc1) / (sqrt(v / bc2) + kAdamEps);
+        p.exp_avg[cell] = m;
+        p.exp_avg_sq[cell] = v;
+    }
+    if (p.width == 1) {
+        x[0] = clamp(x[0], p.scalar_min, p.scalar_max);
+    } else {
+        for (uint block = 0; block < 2; ++block) {
+            uint c = block * 3;
+            float norm = sqrt(x[c]*x[c] + x[c+1]*x[c+1] + x[c+2]*x[c+2]);
+            float bound = block == 0 ? p.rotation_max : p.translation_max;
+            float scale = norm > bound ? bound / norm : 1.0f;
+            x[c] *= scale; x[c+1] *= scale; x[c+2] *= scale;
+        }
+    }
+    for (uint c = 0; c < p.width; ++c) {
+        uint cell = uint(row) * p.width + c;
+        p.param[cell] = x[c];
+        // Last use of the old gradient precedes any store (MoltenVK rule).
+        if (p.zero_grad != 0) p.grad[cell] = 0.0f;
+    }
+    p.counts[row] = count;
+}

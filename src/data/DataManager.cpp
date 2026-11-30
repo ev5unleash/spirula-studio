@@ -1216,6 +1216,10 @@ DataManagerImpl::DataManagerImpl(
         build_train_schedule_locked();
     }
 
+    if (_cfg.synchronous_only) {
+        _cfg.cache_mode = CacheMode::DISK;
+        return;
+    }
     if (_cfg.cache_mode == CacheMode::CPU) {
         preload_cpu_cache();
     } else {

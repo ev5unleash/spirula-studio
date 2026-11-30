@@ -5,7 +5,11 @@
 // src/lpips/, which the eval reaches through TrainerCore's LpipsHooks.
 
 #include <cstdint>
+#include <array>
 #include <vector>
+#include <string>
+
+struct ParsedDataset;
 
 namespace spirula {
 
@@ -35,5 +39,36 @@ void color_correct_into(const float* img, const float* ref,
                         int64_t num_pixels, int C, std::vector<float>& out,
                         int num_iters = 5, float eps = 0.5f / 255.0f,
                         const uint8_t* mask = nullptr);
+
+struct BandMetric {
+    bool valid = false;
+    double gain = 0, correlation = 0, normalized_error = 0;
+    int64_t support = 0;
+};
+
+// RGB and masks use PNG bytes; mask >127 means kept.
+// Grayscale quantization and reflect101 borders match the stored OpenCV comparator.
+std::array<BandMetric, 4> image_band_metrics(
+    const uint8_t* gt, const uint8_t* prediction, int H, int W,
+    const uint8_t* mask = nullptr, int erosion_size = 65);
+
+struct EvalPanelRegion {
+    std::string name;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+};
+struct EvalPanelImage {
+    int32_t index = -1;
+    std::string key;
+    std::vector<EvalPanelRegion> regions;
+};
+std::vector<EvalPanelImage> read_eval_panel(const std::string& path,
+                                           const ParsedDataset& catalog);
+// Relative PNG base: escape '%' as '%25' and parent components as '%2E%2E'.
+// The canonical identity key remains unchanged in metrics and checkpoints.
+std::string eval_panel_output_key(const std::string& key);
+// Vnative * inverse(Vface) * Vface_refined; shared right SE(3) delta.
+std::array<float, 16> refined_panel_view(const float* native_original,
+                                        const float* face_original,
+                                        const float* face_refined);
 
 }  // namespace spirula

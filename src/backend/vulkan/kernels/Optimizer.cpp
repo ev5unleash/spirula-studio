@@ -718,3 +718,47 @@ void fused_optim_3dgs_geometry(
     vkk::dispatch_ring("optim_geometry.fused_optim_3dgs_geometry", spec,
                        f.per_row, f.rows, 1, &p, sizeof(p));
 }
+
+void sparse_row_adam_step(
+    DeviceTensor2D<float> param, DeviceTensor2D<float> grad,
+    DeviceTensor2D<float> exp_avg, DeviceTensor2D<float> exp_avg_sq,
+    DeviceVector<int32_t> counts, DeviceVector<int32_t> horizons,
+    DeviceVector<int32_t> rows, float linear_grad, float quadratic_grad,
+    float scalar_min, float scalar_max, float rotation_max, float translation_max,
+    float grad_scale, bool zero_grad
+) {
+    if (!param.data_ptr() || rows.size() == 0) return;
+    const int64_t n = param.size<0>(), width = param.size<1>();
+    if (n <= 0 || (width != 1 && width != 6) || n > UINT32_MAX / width ||
+        !grad.data_ptr() || grad.size<0>() != n || grad.size<1>() != width ||
+        !exp_avg.data_ptr() || exp_avg.size<0>() != n || exp_avg.size<1>() != width ||
+        !exp_avg_sq.data_ptr() || exp_avg_sq.size<0>() != n || exp_avg_sq.size<1>() != width ||
+        !counts.data_ptr() || counts.size() != n ||
+        !horizons.data_ptr() || horizons.size() != n || !rows.data_ptr() ||
+        rows.size() < 0 || rows.size() > UINT32_MAX ||
+        !std::isfinite(linear_grad) || !std::isfinite(quadratic_grad) || !std::isfinite(grad_scale) ||
+        !std::isfinite(scalar_min) || !std::isfinite(scalar_max) || scalar_min > scalar_max ||
+        !std::isfinite(rotation_max) || rotation_max < 0.0f ||
+        !std::isfinite(translation_max) || translation_max < 0.0f)
+        throw std::runtime_error("sparse_row_adam_step: incompatible rows, state or bounds");
+    struct SparseRowAdamParams {
+        uint64_t param, grad, exp_avg, exp_avg_sq, counts, horizons, rows;
+        uint32_t nrows, width, nlisted, wgs_per_row;
+        float linear_grad, quadratic_grad, scalar_min, scalar_max;
+        float rotation_max, translation_max, grad_scale;
+        uint32_t zero_grad;
+    } p{};
+    static_assert(sizeof(SparseRowAdamParams) == 104, "Slang sparse row Adam ABI");
+    p.param = (uint64_t)param.data_ptr(); p.grad = (uint64_t)grad.data_ptr();
+    p.exp_avg = (uint64_t)exp_avg.data_ptr(); p.exp_avg_sq = (uint64_t)exp_avg_sq.data_ptr();
+    p.counts = (uint64_t)counts.data_ptr(); p.horizons = (uint64_t)horizons.data_ptr();
+    p.rows = (uint64_t)rows.data_ptr();
+    p.nrows = (uint32_t)n; p.width = (uint32_t)width; p.nlisted = (uint32_t)rows.size();
+    p.linear_grad = linear_grad; p.quadratic_grad = quadratic_grad;
+    p.scalar_min = scalar_min; p.scalar_max = scalar_max;
+    p.rotation_max = rotation_max; p.translation_max = translation_max;
+    p.grad_scale = grad_scale;
+    p.zero_grad = zero_grad ? 1u : 0u;
+    vkk::dispatch_flat_budgeted("optimizer.sparse_row_adam", backend::vk::SpecList{},
+                                rows.size(), 256, &p, sizeof(p), &p.wgs_per_row);
+}

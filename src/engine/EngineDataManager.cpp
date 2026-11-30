@@ -2,6 +2,7 @@
 #include "core/ColorSpace.h"
 #include "data/DataManager.h"
 #include "engine/Engine.h"
+#include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
 #include "i18n/catalog/Log.h"
@@ -374,6 +375,7 @@ std::map<std::string, float> engine_train_step_managed(
     // ---- Fast path: single homogeneous sub-batch (unchanged behavior) -----
     if (stp.subs.size() == 1) {
         const DecodedBatch& b = *stp.subs[0];
+        cfg.observation_blur_downscale = (float)b.resolution_divisor;
         static std::vector<int32_t> _bg_idx_buf;   // reused across steps
         build_bg_idx(b, _bg_idx_buf);
         TorchTensorView bilagrid_cam_indices(
@@ -434,6 +436,7 @@ std::map<std::string, float> engine_train_step_managed(
         build_bg_idx(b, bg_bufs[i]);
 
         HeteroSubBatch hs;
+        hs.observation_blur_downscale = (float)b.resolution_divisor;
         hs.width        = (int)b.width;
         hs.height       = (int)b.height;
         hs.num          = (int)b.num;
@@ -476,7 +479,6 @@ void engine_resolve_data_error(bool retry) {
 // ---------------------------------------------------------------------------
 // Forward-only paths: take a batch, install it, render it. See Engine.h.
 // ---------------------------------------------------------------------------
-static TorchTensorView _tv_null() { return {0, 0, {}}; }
 
 // Slice [k_start, k_start + k_count) off the leading dim; null passes through.
 static TorchTensorView _slice_rows(const TorchTensorView& tv, int64_t k_start,
@@ -561,6 +563,153 @@ static int _install_and_forward(const DecodedBatch& b, std::string primitive,
     forward_3dgs(std::move(primitive), sh_degree, packed,
                  /*output_median=*/false, 0);
     return _batch_views(b, 0);
+}
+
+namespace {
+
+// Only camera and GT uploads overwrite persistent slots in a panel forward.
+// Save those bytes, not the world/optimizer; projection uses private radii.
+struct PanelBuffer {
+    PoolSlot slot;
+    TorchTensorView view;
+    std::vector<uint8_t> bytes;
+    PanelBuffer(PoolSlot slot_, TorchTensorView view_) : slot(slot_), view(std::move(view_)) {
+        void* ptr = nullptr;
+        size_t size = 0;
+        if (!std::get<0>(view) || !DevicePool::global().lookup(slot, kSubMain, ptr, size) ||
+            ptr != (void*)std::get<0>(view)) return;
+        size_t used = std::get<1>(view);
+        for (int64_t dim : std::get<2>(view)) used *= (size_t)dim;
+        bytes.resize(used);
+        backend::memcpy_sync(bytes.data(), ptr, used, backend::MemcpyKind::DeviceToHost);
+    }
+    TorchTensorView restore() {
+        if (!bytes.empty()) {
+            void* ptr = DevicePool::global().acquire<uint8_t>(slot, bytes.size());
+            backend::memcpy_sync(ptr, bytes.data(), bytes.size(), backend::MemcpyKind::HostToDevice);
+            std::get<0>(view) = (uint64_t)ptr;
+        }
+        return view;
+    }
+};
+
+struct PanelState {
+    EngineState& s;
+    CameraTable camera;
+    GTData gt;
+    PanelBuffer views, intrins, distortion, rgb, alpha;
+    std::string primitive;
+    int sh_degree;
+    bool packed;
+    AppearanceState appearance;
+    bool pp_before, pp_after;
+    DeviceTensor3D<float3> cs_pre, pp_pre, bg_pre, bg_image;
+    uint32_t bg_seed;
+    float bg_randomize;
+    unsigned bg_block;
+    bool bg_pending, bg_match;
+    bool skip_depth, score;
+    PixelFormat image_fmt;
+    float kernel_cut;
+    DeviceVector<int32_t> tile_active;
+    explicit PanelState(EngineState& state)
+        : s(state), camera(s.camera), gt(s.gt),
+          views(PoolSlot::CamViewmats, _dt2d_tv(camera.viewmats)),
+          intrins(PoolSlot::CamIntrins, _dv_tv(camera.intrins)),
+          distortion(PoolSlot::CamDistCoeffs, _dt2d_tv(camera.dist_coeffs)),
+          rgb(PoolSlot::GtRgb, gt.rgb), alpha(PoolSlot::GtAlpha, _dt3d_tv(gt.alpha)),
+          primitive(s.primitive), sh_degree(s.sh_degree), packed(s.packed),
+          appearance(s.appearance), pp_before(s.ppisp.forward_pending),
+          pp_after(s.ppisp.forward_pending_after_encode),
+          cs_pre(s.color_space.fwd_pre), pp_pre(s.ppisp.fwd_pre),
+          bg_pre(s.background.fwd_pre_blend_rgb), bg_image(s.background.fwd_background),
+          bg_seed(s.background.cur_seed), bg_randomize(s.background.cur_randomize_weight),
+          bg_block(s.background.cur_block_px), bg_pending(s.background.match_luma_pending),
+          bg_match(s.background.cur_match_luma), skip_depth(s.fwd.skip_depth_pending),
+          score(s.fwd.score_pending), image_fmt(s.fwd.image_fmt_pending),
+          kernel_cut(s.fwd.kernel_cut), tile_active(s.fwd.tile_active) {
+        s.panel_forward = true;
+        s.ppisp.forward_pending = s.ppisp.forward_pending_after_encode = false;
+        s.appearance.transient_pending = false;
+        s.background.cur_seed = 0;
+        s.background.cur_randomize_weight = 0;
+        s.background.match_luma_pending = false;
+        s.fwd.skip_depth_pending = s.fwd.score_pending = false;
+        s.fwd.image_fmt_pending = PixelFormat::F32;
+        s.fwd.kernel_cut = 0;
+        s.fwd.tile_active = DeviceVector<int32_t>();
+    }
+    ~PanelState() {
+        camera.viewmats = DeviceTensor2D<float4>(views.restore());
+        camera.intrins = DeviceVector<float4>(intrins.restore());
+        camera.dist_coeffs = DeviceTensor2D<float>(distortion.restore());
+        gt.rgb = rgb.restore();
+        gt.alpha = DeviceTensor3D<bool>(alpha.restore());
+        s.camera = camera; s.gt = gt;
+        s.primitive = std::move(primitive); s.sh_degree = sh_degree; s.packed = packed;
+        s.appearance = appearance;
+        s.ppisp.forward_pending = pp_before; s.ppisp.forward_pending_after_encode = pp_after;
+        s.color_space.fwd_pre = cs_pre; s.ppisp.fwd_pre = pp_pre;
+        s.background.fwd_pre_blend_rgb = bg_pre; s.background.fwd_background = bg_image;
+        s.background.cur_seed = bg_seed; s.background.cur_randomize_weight = bg_randomize;
+        s.background.cur_block_px = bg_block; s.background.match_luma_pending = bg_pending;
+        s.background.cur_match_luma = bg_match;
+        s.fwd.skip_depth_pending = skip_depth; s.fwd.score_pending = score;
+        s.fwd.image_fmt_pending = image_fmt; s.fwd.kernel_cut = kernel_cut;
+        s.fwd.tile_active = tile_active;
+        s.panel_forward = false;
+    }
+};
+} // namespace
+
+EnginePanelImage engine_panel_forward(const DecodedBatch& batch, std::string primitive,
+                                      int sh_degree, bool packed, int pass) {
+    if (engine().panel_forward) throw std::runtime_error("Nested panel forward");
+    PanelState restore(engine());
+    _install_batch(batch, false, true, pass);
+    forward_3dgs(std::move(primitive), sh_degree, packed, false, 0);
+    EnginePanelImage out;
+    const auto shape = engine_get_render_rgb_shape();
+    out.num = (int)std::get<0>(shape);
+    out.height = (int)std::get<1>(shape);
+    out.width = (int)std::get<2>(shape);
+    const size_t pixels = (size_t)out.num * out.height * out.width;
+    out.rgb.resize(pixels * 3); out.gt.resize(pixels * 3);
+    const std::vector<int64_t> dims{out.num, out.height, out.width, 3};
+    engine_copy_render_to_host(TorchTensorView{(uint64_t)out.rgb.data(), 4, dims},
+        _tv_null(), _tv_null(), _tv_null(), _tv_null());
+    engine_copy_gt_rgb_to_host(TorchTensorView{(uint64_t)out.gt.data(), 4, dims});
+    out.mask.assign(pixels, 255);
+    const auto ms = engine_get_gt_alpha_shape();
+    const int64_t mh = std::get<1>(ms), mw = std::get<2>(ms);
+    if (std::get<0>(ms) == out.num && mh > 0 && mw > 0) {
+        std::vector<uint8_t> source((size_t)out.num * mh * mw);
+        engine_copy_gt_alpha_to_host(TorchTensorView{(uint64_t)source.data(), 1,
+            {out.num, mh, mw, 1}});
+        for (int b = 0; b < out.num; ++b)
+            for (int y = 0; y < out.height; ++y)
+                for (int x = 0; x < out.width; ++x) {
+                    const int64_t sy = std::min<int64_t>((int64_t)((y + .5) * mh / out.height), mh-1);
+                    const int64_t sx = std::min<int64_t>((int64_t)((x + .5) * mw / out.width), mw-1);
+                    out.mask[((size_t)b*out.height+y)*out.width+x] =
+                        source[((size_t)b*mh+sy)*mw+sx] ? 255 : 0;
+                }
+    }
+    return out;
+}
+
+void engine_set_refined_camera_snapshot(const std::vector<float>& post_viewmats) {
+    if (post_viewmats.size() % 16) throw std::runtime_error("Refined camera snapshot must contain 4x4 rows");
+    engine().refined_camera_snapshot = post_viewmats;
+}
+
+std::vector<float> engine_get_refined_camera_snapshot() {
+    const auto& p = engine().pose;
+    if (!p.enabled) return engine().refined_camera_snapshot;
+    std::vector<float> result(p.host_rows.size()*16);
+    backend::memcpy_sync(result.data(),p.composed.data_ptr(),result.size()*sizeof(float),
+                         backend::MemcpyKind::DeviceToHost);
+    return result;
 }
 
 int engine_eval_forward(int index, std::string primitive, int sh_degree, bool packed) {

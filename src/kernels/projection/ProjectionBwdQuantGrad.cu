@@ -197,6 +197,7 @@ void projection_3dgs_backward_quantgrad(
     const DeviceTensor2D<uint2> aabb,
     const std::vector<DeviceTensorFloatND>& v_splats_screen,
     const std::vector<DeviceTensorFloatND>& v_splats_world,
+    DeviceTensor2D<float>* v_viewmats,
     GradQuantBuffers gq,
     const std::optional<TorchTensorView> sh_value_packed,
     const std::optional<TorchTensorView> sh_value_bounds,
@@ -204,6 +205,7 @@ void projection_3dgs_backward_quantgrad(
     const int sh_value_bits,
     const int64_t sh_value_bounds_stride
 ) {
+    if (v_viewmats) throw std::runtime_error("projection_3dgs_backward_quantgrad: view-matrix gradient is Vulkan-only");
     const int max_sh_degree = sh_only_degree(color, "projection_3dgs_backward_quantgrad");
     _projection_bwd_quantgrad_dispatch<Vanilla3DGS>(
         num_splats, max_sh_degree, splats_world, viewmats, intrins,
@@ -230,6 +232,7 @@ void projection_mip_backward_quantgrad(
     const DeviceTensor2D<uint2> aabb,
     const std::vector<DeviceTensorFloatND>& v_splats_screen,
     const std::vector<DeviceTensorFloatND>& v_splats_world,
+    DeviceTensor2D<float>* v_viewmats,
     GradQuantBuffers gq,
     const std::optional<TorchTensorView> sh_value_packed,
     const std::optional<TorchTensorView> sh_value_bounds,
@@ -237,6 +240,7 @@ void projection_mip_backward_quantgrad(
     const int sh_value_bits,
     const int64_t sh_value_bounds_stride
 ) {
+    if (v_viewmats) throw std::runtime_error("projection_mip_backward_quantgrad: view-matrix gradient is Vulkan-only");
     const int max_sh_degree = sh_only_degree(color, "projection_mip_backward_quantgrad");
     _projection_bwd_quantgrad_dispatch<MipSplatting>(
         num_splats, max_sh_degree, splats_world, viewmats, intrins,
@@ -263,6 +267,7 @@ void projection_3dgut_backward_quantgrad(
     const DeviceTensor2D<uint2> aabb,
     const std::vector<DeviceTensorFloatND>& v_splats_screen,
     const std::vector<DeviceTensorFloatND>& v_splats_world,
+    DeviceTensor2D<float>* v_viewmats,
     GradQuantBuffers gq,
     const std::optional<TorchTensorView> sh_value_packed,
     const std::optional<TorchTensorView> sh_value_bounds,
@@ -270,6 +275,7 @@ void projection_3dgut_backward_quantgrad(
     const int sh_value_bits,
     const int64_t sh_value_bounds_stride
 ) {
+    if (v_viewmats) throw std::runtime_error("projection_3dgut_backward_quantgrad: view-matrix gradient is Vulkan-only");
     const int max_sh_degree = sh_only_degree(color, "projection_3dgut_backward_quantgrad");
     _projection_bwd_quantgrad_dispatch<Vanilla3DGUT>(
         num_splats, max_sh_degree, splats_world, viewmats, intrins,

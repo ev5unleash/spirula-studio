@@ -22,7 +22,7 @@ struct ProjectionQgradParams {
     uint64_t camera_id_bounds, camera_ids;
     uint64_t aabb;
     uint64_t vs_screen;
-    uint64_t vw_means, vw_quats, vw_scales;
+    uint64_t vw_means, vw_quats, vw_scales, v_viewmats;
     uint64_t gq_means_packed, gq_means_bounds;
     uint64_t gq_quats_packed, gq_quats_bounds;
     uint64_t gq_scales_packed, gq_scales_bounds;
@@ -38,7 +38,7 @@ struct ProjectionQgradParams {
     uint32_t num_sh_buffer;
     uint32_t sb_base;
 };
-static_assert(sizeof(ProjectionQgradParams) == 30 * 8 + 8 + 8 * 4,
+static_assert(sizeof(ProjectionQgradParams) == 31 * 8 + 8 + 8 * 4,
               "params layout must match the slang struct");
 
 using vkk::or_fallback;
@@ -58,6 +58,7 @@ void launch_projection_qgrad_vk(
     const DeviceTensor2D<uint2>& aabb,
     const std::vector<DeviceTensorFloatND>& v_splats_screen,
     const std::vector<DeviceTensorFloatND>& v_splats_world,
+    DeviceTensor2D<float>* v_viewmats,
     GradQuantBuffers gq,
     const std::optional<TorchTensorView>& sh_value_packed,
     const std::optional<TorchTensorView>& sh_value_bounds,
@@ -101,6 +102,7 @@ void launch_projection_qgrad_vk(
     if (gq.dc_packed) gq_mask |= 16;
     if (gq.sh_packed) gq_mask |= 32;
     const bool world_grad_add = vwb.raw_data(0) != nullptr;
+    const bool viewmat_grad = (v_viewmats != nullptr);
 
     ProjectionQgradParams p{};
     p.means = (uint64_t)wb.raw_data(0);
@@ -130,6 +132,8 @@ void launch_projection_qgrad_vk(
     p.vw_means = or_fallback((uint64_t)vwb.raw_data(0));
     p.vw_quats = or_fallback((uint64_t)vwb.raw_data(1));
     p.vw_scales = or_fallback((uint64_t)vwb.raw_data(2));
+    p.v_viewmats = or_fallback(
+        (uint64_t)(viewmat_grad ? v_viewmats->data_ptr() : nullptr));
     p.gq_means_packed = or_fallback(gq.means_packed);
     p.gq_means_bounds = or_fallback(gq.means_bounds);
     p.gq_quats_packed = or_fallback(gq.quats_packed);
@@ -158,7 +162,8 @@ void launch_projection_qgrad_vk(
                                antialiased ? 1u : 0u, spec_bits,
                                packed ? 1u : 0u,    cs.sb_lobes,
                                eval3d ? 1u : 0u,    gq_mask,
-                               world_grad_add ? 1u : 0u, cd.dist};
+                               world_grad_add ? 1u : 0u,
+                               viewmat_grad ? 1u : 0u, cd.dist};
     vkk::dispatch_ring("projection_qgrad.projection_qgrad", spec, f.per_row,
                        f.rows, 1, &p, sizeof(p));
 }
@@ -183,6 +188,7 @@ void projection_3dgs_backward_quantgrad(
     const DeviceTensor2D<uint2> aabb,
     const std::vector<DeviceTensorFloatND>& v_splats_screen,
     const std::vector<DeviceTensorFloatND>& v_splats_world,
+    DeviceTensor2D<float>* v_viewmats,
     GradQuantBuffers gq,
     const std::optional<TorchTensorView> sh_value_packed,
     const std::optional<TorchTensorView> sh_value_bounds,
@@ -194,7 +200,7 @@ void projection_3dgs_backward_quantgrad(
         /*eval3d=*/false, /*antialiased=*/false, num_splats, color,
         splats_world, viewmats, intrins, image_width, image_height,
         camera_model, distortion, dist_coeffs, camera_ids, gaussian_ids, aabb,
-        v_splats_screen, v_splats_world, gq, sh_value_packed,
+        v_splats_screen, v_splats_world, v_viewmats, gq, sh_value_packed,
         sh_value_bounds, num_sh_buffer, sh_value_bits,
         sh_value_bounds_stride);
 }
@@ -215,6 +221,7 @@ void projection_mip_backward_quantgrad(
     const DeviceTensor2D<uint2> aabb,
     const std::vector<DeviceTensorFloatND>& v_splats_screen,
     const std::vector<DeviceTensorFloatND>& v_splats_world,
+    DeviceTensor2D<float>* v_viewmats,
     GradQuantBuffers gq,
     const std::optional<TorchTensorView> sh_value_packed,
     const std::optional<TorchTensorView> sh_value_bounds,
@@ -226,7 +233,7 @@ void projection_mip_backward_quantgrad(
         /*eval3d=*/false, /*antialiased=*/true, num_splats, color,
         splats_world, viewmats, intrins, image_width, image_height,
         camera_model, distortion, dist_coeffs, camera_ids, gaussian_ids, aabb,
-        v_splats_screen, v_splats_world, gq, sh_value_packed,
+        v_splats_screen, v_splats_world, v_viewmats, gq, sh_value_packed,
         sh_value_bounds, num_sh_buffer, sh_value_bits,
         sh_value_bounds_stride);
 }
@@ -247,6 +254,7 @@ void projection_3dgut_backward_quantgrad(
     const DeviceTensor2D<uint2> aabb,
     const std::vector<DeviceTensorFloatND>& v_splats_screen,
     const std::vector<DeviceTensorFloatND>& v_splats_world,
+    DeviceTensor2D<float>* v_viewmats,
     GradQuantBuffers gq,
     const std::optional<TorchTensorView> sh_value_packed,
     const std::optional<TorchTensorView> sh_value_bounds,
@@ -258,7 +266,7 @@ void projection_3dgut_backward_quantgrad(
         /*eval3d=*/true, /*antialiased=*/false, num_splats, color,
         splats_world, viewmats, intrins, image_width, image_height,
         camera_model, distortion, dist_coeffs, camera_ids, gaussian_ids, aabb,
-        v_splats_screen, v_splats_world, gq, sh_value_packed,
+        v_splats_screen, v_splats_world, v_viewmats, gq, sh_value_packed,
         sh_value_bounds, num_sh_buffer, sh_value_bits,
         sh_value_bounds_stride);
 }

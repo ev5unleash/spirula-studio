@@ -56,9 +56,34 @@ static void saved_config() {
     check(!spirula::train_config_error(cfg).empty(), "quantization validation is preserved");
 }
 
+static void correction_and_panel_config() {
+    TrainConfig cfg;
+    check(cfg.observation_blur == "off" && cfg.pose_refinement == "off" &&
+          cfg.observation_blur_max_sigma == 8 && cfg.eval_camera_frame == "original",
+          "corrections default off and fixed panel defaults to original");
+    cfg.eval_mode = "list";
+    check(!spirula::train_config_error(cfg).empty(), "list holdout requires an explicit key file");
+    cfg.eval_list = "heldout.txt";
+    cfg.eval_panel = "panel.txt";
+    check(spirula::train_config_error(cfg).empty(), "key-list holdout and panel rows are accepted");
+    cfg.eval_camera_frame = "refined";
+    check(!spirula::train_config_error(cfg).empty(), "refined panel without P2 must fail");
+    cfg.pose_refinement = "image";
+    check(spirula::train_config_error(cfg).empty(), "refined panel with P2 is accepted");
+    cfg.eval_camera_frame = "both";
+    cfg.pose_refinement = "source_rigid";
+    check(spirula::train_config_error(cfg).empty(), "both panel frames with source-rigid P2 are accepted");
+    cfg.observation_blur = "anisotropic";
+    check(!spirula::train_config_error(cfg).empty(), "unsupported observation model is rejected");
+    cfg.observation_blur = "gaussian";
+    cfg.eval_camera_frame = "unknown";
+    check(!spirula::train_config_error(cfg).empty(), "unknown panel camera frame is rejected");
+}
+
 int main() {
     presets();
     saved_config();
+    correction_and_panel_config();
     if (failures) return 1;
     std::puts("train_config_test: OK");
     return 0;

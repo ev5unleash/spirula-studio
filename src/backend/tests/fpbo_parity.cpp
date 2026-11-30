@@ -426,7 +426,7 @@ int main(int argc, char** argv) {
                dist_fixture::kTierNames[cfg.dist], dist_tv(cfg.dist),
                cam_ids, gauss_ids, aabb_2d, v_world,
                v_screen, g1_world, g2_world, shq_tv, shq_b_tv, shv_tv,
-               shv_b_tv, non_sh, visit, depth, radii, densify_score,
+               shv_b_tv, non_sh, visit, depth, nullptr, radii, densify_score,
                /*lr_means=*/1.6e-4f, /*lr_quats=*/1e-3f, /*lr_scales=*/5e-3f,
                /*lr_opacs=*/5e-2f, /*lr_features_dc=*/2.5e-3f,
                /*lr_features_sh=*/1.25e-4f, /*lr_features_sb=*/2.5e-3f,

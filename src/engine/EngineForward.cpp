@@ -219,10 +219,13 @@ void forward_3dgs(
     // engine().optim.skip_grad_zero mirrors that same "is this the first
     // sub-batch of the train step?" flag and is set by the sub-batch
     // dispatcher in EngineTrainStep.cpp.
-    engine().optim.radii.resize(PoolSlot::EngRadii, engine().max_num_splats);
-    if (!engine().optim.skip_grad_zero) {
-        engine().optim.radii.zero();
-    }
+    DeviceVector<float> panel_radii;
+    DeviceVector<float>& radii = engine().panel_forward ? panel_radii : engine().optim.radii;
+    if (engine().panel_forward)
+        radii.resize_dynamic(VramCategory::SplatXImg, "eng.panel.radii", engine().max_num_splats);
+    else
+        radii.resize(PoolSlot::EngRadii, engine().max_num_splats);
+    if (engine().panel_forward || !engine().optim.skip_grad_zero) radii.zero();
 
     // SH VALUE-quant pointers. When sh_value_bits != 32, the canonical SH
     // storage lives in engine().world.features_sh_quant{8,16}{,_fpbo} (the
@@ -283,7 +286,7 @@ void forward_3dgs(
                 (uint32_t)engine().camera.width, (uint32_t)engine().camera.height,
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
-                engine().optim.radii,
+                radii,
                 sh_value_packed_opt, sh_value_bounds_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
             cam_ids = a; gauss_ids = b; aabb_vec = c; depths_vec = d;
             engine().fwd.splats_s = e;
@@ -294,7 +297,7 @@ void forward_3dgs(
                 (uint32_t)engine().camera.width, (uint32_t)engine().camera.height,
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
-                engine().optim.radii,
+                radii,
                 sh_value_packed_opt, sh_value_bounds_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
             cam_ids = a; gauss_ids = b; aabb_vec = c; depths_vec = d;
             engine().fwd.splats_s = e;
@@ -305,7 +308,7 @@ void forward_3dgs(
                 (uint32_t)engine().camera.width, (uint32_t)engine().camera.height,
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
-                engine().optim.radii,
+                radii,
                 sh_value_packed_opt, sh_value_bounds_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
             cam_ids = a; gauss_ids = b; aabb_vec = c; depths_vec = d;
             engine().fwd.splats_s = e;
@@ -329,7 +332,7 @@ void forward_3dgs(
                 (uint32_t)engine().camera.width, (uint32_t)engine().camera.height,
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
-                engine().optim.radii,
+                radii,
                 sh_value_packed_opt, sh_value_bounds_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
             aabb_2d = a; depths_2d = b;
             engine().fwd.splats_s = c;
@@ -340,7 +343,7 @@ void forward_3dgs(
                 (uint32_t)engine().camera.width, (uint32_t)engine().camera.height,
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
-                engine().optim.radii,
+                radii,
                 sh_value_packed_opt, sh_value_bounds_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
             aabb_2d = a; depths_2d = b;
             engine().fwd.splats_s = c;
@@ -351,7 +354,7 @@ void forward_3dgs(
                 (uint32_t)engine().camera.width, (uint32_t)engine().camera.height,
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
-                engine().optim.radii,
+                radii,
                 sh_value_packed_opt, sh_value_bounds_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
             aabb_2d = a; depths_2d = b;
             engine().fwd.splats_s = c;
@@ -378,8 +381,15 @@ void forward_3dgs(
     if (primitive != "3dgut")  // the 3DGUT rasterizer draws the full gaussian
         ellipse.max_sigma = engine().fwd.kernel_cut;
 
-    auto& bin = bin_choice();
-    engine().fwd.macro_log2 = engine_bin_macro_log2();
+    BinTileChoice panel_bin;
+    if (engine().panel_forward) {
+        const uint64_t key = ((uint64_t)engine().camera.width << 32) | (uint32_t)engine().camera.height;
+        const auto found = engine().bin_tile_auto.find(key);
+        if (found != engine().bin_tile_auto.end()) panel_bin = found->second;
+    }
+    auto& bin = engine().panel_forward ? panel_bin : bin_choice();
+    engine().fwd.macro_log2 = engine().bin_tile_request != 0
+        ? std::max(macro_log2_from_pixels(engine().bin_tile_request), bin.floor) : bin.macro_log2;
     const int macro_before = engine().fwd.macro_log2;
 
     auto [isect_ids, flatten_ids, tile_offsets] = do_intersect_tile_generic(

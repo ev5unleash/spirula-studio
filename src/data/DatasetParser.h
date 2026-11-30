@@ -146,6 +146,7 @@ struct DatasetParserConfig {
     //   "interval" -> index % eval_interval == 0 is eval, rest train.
     //   "filename" -> basename contains "train" / "eval".
     std::string eval_mode = "all";
+    std::string eval_list;
     float       train_split_fraction = 0.9f;
     int         eval_interval = 8;
 
@@ -215,6 +216,10 @@ struct ParsedDataset {
     // that have no such auxiliary file, or empty vectors when no image has
     // one (the DataManager convention).
     std::vector<std::string> image_filenames;
+    // Ordered physical-image identity, retained through selection and face bake.
+    std::vector<std::string> image_keys;
+    std::vector<int32_t> camera_ids;    // original COLMAP calibration id; -1 otherwise
+    std::vector<std::string> source_groups;
     std::vector<std::string> mask_filenames;
     std::vector<std::string> depth_filenames;
     std::vector<std::string> normal_filenames;
@@ -361,6 +366,7 @@ struct PostSplitCameras {
     // Which entry of camhost::fisheye_face_axes / equirect_face_axes that
     // frame is, -1 at K == 1; the GUI's unfolded-cube layout reads it.
     std::vector<int32_t> post_faces;     // [N_post]
+    std::vector<int32_t> physical_indices; // [N_post], input image row
 
     // Per-INPUT copies for the wide-warp kernel; empty when !any_warp.
     std::vector<float>   input_intrins;      // [N, 4]
@@ -430,6 +436,10 @@ ResolvedCenter parse_center(const DatasetParserConfig& cfg, const double* c2w,
 // "all". `names` are image filenames (used by eval_mode="filename").
 std::vector<int64_t> train_subset(int64_t n, const std::vector<std::string>& names,
                                   const DatasetParserConfig& cfg);
+
+std::string image_key(const std::string& path, const std::string& image_dir);
+std::string source_group(const std::string& key);
+std::vector<std::string> read_image_key_list(const std::string& path);
 
 // validation_fraction partition of 0..N-1 into ds.train_indices/val_indices.
 void assign_val_split(ParsedDataset& ds, float validation_fraction);

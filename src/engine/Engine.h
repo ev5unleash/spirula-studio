@@ -398,6 +398,7 @@ struct HeteroSubBatch {
     TorchTensorView gt_normal{0, 0, {}};
     TorchTensorView gt_alpha{0, 0, {}};
     TorchTensorView bilagrid_cam_indices{0, 0, {}};
+    float observation_blur_downscale = 1.0f;
 };
 
 
@@ -721,6 +722,45 @@ void engine_save_checkpoint(
     bool full_dump,
     int step
 );
+
+// Ordered canonical identity and resolved correction constants/schedules.
+// Correction values/moments/counts are saved through their registered pool slots.
+void engine_set_dataset_identity(const std::string& identity_json);
+void engine_set_correction_manifest(const std::string& manifest_json);
+
+// Initialize before full resume. Rows use the canonical POST camera ordering.
+// Disabled initialization is allocation-free. The nominal physical batch fixes K.
+void engine_init_observation_blur(bool enabled, float max_sigma, int total_steps,
+                                 bool pose_enabled, int physical_images,
+                                 int physical_batch_size, int post_cameras);
+
+// Immutable POST catalog; each physical input supplies its source group and faces.
+// Empty train_indices means every physical image is trained.
+void engine_init_pose_refinement(const std::string& mode, const std::string& anchor_groups,
+    int total_steps, int physical_batch_size, float scene_radius,
+    const std::vector<float>& post_viewmats, const std::vector<int32_t>& post_offsets,
+    const std::vector<int32_t>& face_counts, const std::vector<std::string>& source_groups,
+    const std::vector<int32_t>& train_indices);
+
+struct EnginePanelImage {
+    int width = 0, height = 0, num = 0;
+    std::vector<float> rgb, gt;
+    std::vector<uint8_t> mask; // native render size, 0/255
+};
+// Production latent forward of an explicit immutable batch; no manager install
+// and no persistent training writes. Captures host output, then restores camera/GT.
+EnginePanelImage engine_panel_forward(const DecodedBatch& batch, std::string primitive,
+                                      int sh_degree, bool packed, int pass = 0);
+void engine_set_refined_camera_snapshot(const std::vector<float>& post_viewmats);
+std::vector<float> engine_get_refined_camera_snapshot();
+
+struct EngineCorrectionSummary {
+    std::vector<float> sigma, refined_viewmats;
+    std::vector<int32_t> pose_steps, blur_steps;
+};
+EngineCorrectionSummary engine_correction_summary();
+// Writes learned correction values in canonical POST ordering; no render mutation.
+void engine_save_correction_summary(const std::string& output_dir);
 
 // Restore a preconfigured full-resume skeleton, including optimizer layout.
 // Returns the saved training step; see docs/training-resume.md.

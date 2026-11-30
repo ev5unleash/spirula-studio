@@ -114,6 +114,8 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(bool, save_full_checkpoint, false, "run", "advanced", "")              \
     X(bool, save_eval_images, false, "run", "advanced", "")                  \
     X(bool, eval_lpips, true, "run", "advanced", "")                         \
+    X(std::string, eval_panel, "", "run", "advanced", "<file>")              \
+    X(std::string, eval_camera_frame, "original", "run", "advanced", "original|refined|both") \
     X(std::string, lpips_checkpoints, "", "run", "advanced", "<folder>")     \
     X(bool, log_performance, false, "run", "advanced", "")                   \
     X(int, viewer_port, 7007, "run", "advanced", "")                         \
@@ -156,7 +158,8 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(std::string, progressive_resolution_schedule, "", "dataset", "advanced", "none") \
     X(bool, progressive_splat_budget, true, "dataset", "advanced", "")       \
     X(std::string, progressive_splat_budget_schedule, "", "dataset", "advanced", "none") \
-    X(std::string, eval_mode, "all", "dataset", "advanced", "fraction|filename|interval|all") \
+    X(std::string, eval_mode, "all", "dataset", "advanced", "fraction|filename|interval|all|list") \
+    X(std::string, eval_list, "", "dataset", "advanced", "<file>")           \
     X(int, eval_interval, 8, "dataset", "advanced", "")                      \
     X(float, train_split_fraction, 0.9f, "dataset", "advanced", "")          \
     X(float, validation_fraction, 0.0f, "dataset", "expert", "")             \
@@ -296,6 +299,10 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(float, quat_norm_reg, 0.01f, "shape", "advanced", "")                  \
                                                                              \
     /* ==== correction -- per-photo exposure, white balance and lens response ==== */ \
+    X(std::string, observation_blur, "off", "correction", "advanced", "off|gaussian") \
+    X(float, observation_blur_max_sigma, 8.0f, "correction", "expert", "")   \
+    X(std::string, pose_refinement, "off", "correction", "advanced", "off|image|source_rigid") \
+    X(std::string, pose_anchor_groups, "", "correction", "expert", "none")  \
     X(bool, use_bilateral_grid, true, "correction", "basic", "")             \
     X(std::string, bilagrid_type, "ppisp", "correction", "basic", "affine|ppisp|loglinear") \
     X(TrainVec3i, bilagrid_shape, train_v3i(16, 16, 8), "correction", "basic", "") \
@@ -405,6 +412,7 @@ struct TrainConfig {
     X(metashape_psx) X(train_resolution_divisor) X(downscale_rounding_mode) \
     X(exif_orientation) X(orientation_method) X(center_method) X(auto_scale_poses) \
     X(outlier_threshold) X(scene_center) X(scene_center_threshold) X(eval_mode) \
+    X(eval_list) \
     X(train_split_fraction) \
     X(eval_interval) X(depth_unit_scale_factor) X(validation_fraction) \
     X(warp_to_pinhole) X(warp_spherical_to_pinhole) X(warp_face_fit) \

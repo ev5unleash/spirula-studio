@@ -145,6 +145,10 @@ PostSplitCameras bake_post_split(const ParsedDataset& ds,
     out.post_distortions.assign((size_t)n_post, (int32_t)CameraDistortionType::None);
     out.face_axes.assign((size_t)n_post * 9, 0.f);
     out.post_faces.assign((size_t)n_post, -1);
+    out.physical_indices.resize((size_t)n_post);
+    for (int64_t i = 0; i < N; ++i)
+        std::fill_n(out.physical_indices.begin() + out.post_offsets[(size_t)i],
+                    out.K_per_camera[(size_t)i], (int32_t)i);
 
     // POST-split c2w staging (double).
     std::vector<double> post_c2w((size_t)n_post * 12);

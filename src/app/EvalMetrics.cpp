@@ -1,16 +1,116 @@
 #include "app/EvalMetrics.h"
+#include "data/DatasetParser.h"
+#include "i18n/catalog/Data.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
 namespace spirula {
+
+namespace {
+std::filesystem::path checked_panel_key(const std::string& key) {
+    const auto relative = std::filesystem::path(key);
+    if (key.empty() || key == "." || relative.has_root_path() ||
+        key.find('\\') != std::string::npos ||
+        relative.lexically_normal().generic_string() != key)
+        throw std::runtime_error(i18n::format(i18n::msg::data::canonical_key_invalid, {key}));
+    return relative;
+}
+}
+
+std::string eval_panel_output_key(const std::string& key) {
+    std::string output;
+    for (const auto& component : checked_panel_key(key)) {
+        if (!output.empty()) output += '/';
+        if (component == "..") {
+            output += "%2E%2E";
+        } else {
+            for (char ch : component.generic_string()) {
+                if (ch == '%') output += "%25";
+                else output += ch;
+            }
+        }
+    }
+    return output;
+}
+
+std::vector<EvalPanelImage> read_eval_panel(const std::string& path,
+                                           const ParsedDataset& catalog) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error(i18n::format(i18n::msg::data::file_unreadable, {path}));
+    std::map<std::string, int32_t> lookup;
+    for (size_t i = 0; i < catalog.image_keys.size(); ++i)
+        if (!lookup.emplace(catalog.image_keys[i], (int32_t)i).second)
+            throw std::runtime_error(i18n::format(i18n::msg::data::canonical_key_duplicate, {catalog.image_keys[i]}));
+    std::vector<EvalPanelImage> out;
+    std::map<std::string, size_t> positions;
+    std::set<std::pair<std::string, std::string>> seen;
+    std::string line;
+    int line_number = 0;
+    while (std::getline(in, line)) {
+        ++line_number;
+        std::istringstream row(line);
+        std::string key, region, extra;
+        if (!(row >> key) || key[0] == '#') continue;
+        const auto found = lookup.find(key);
+        if (found == lookup.end()) throw std::runtime_error(i18n::format(i18n::msg::data::image_key_unknown, {path, key}));
+        checked_panel_key(key);
+        EvalPanelRegion box;
+        if (row >> region) {
+            box.name = region;
+            if (!(row >> box.x0 >> box.y0 >> box.x1 >> box.y1) || (row >> extra) ||
+                box.x0 < 0 || box.y0 < 0 || box.x1 <= box.x0 || box.y1 <= box.y0 ||
+                box.x1 > catalog.widths[(size_t)found->second] ||
+                box.y1 > catalog.heights[(size_t)found->second])
+                throw std::runtime_error(i18n::format(i18n::msg::data::eval_panel_region_invalid, {line_number}));
+        }
+        if (!seen.emplace(key, region).second)
+            throw std::runtime_error(i18n::format(i18n::msg::data::eval_panel_region_duplicate, {key, region}));
+        auto position = positions.emplace(key, out.size());
+        if (position.second) out.push_back({found->second, key, {}});
+        if (!region.empty()) out[position.first->second].regions.push_back(std::move(box));
+    }
+    if (!in.eof()) throw std::runtime_error(i18n::format(i18n::msg::data::file_unreadable, {path}));
+    if (out.empty()) throw std::runtime_error(i18n::format(i18n::msg::data::eval_panel_empty, {path}));
+    return out;
+}
+
+std::array<float, 16> refined_panel_view(const float* native_original,
+                                        const float* face_original,
+                                        const float* face_refined) {
+    if (std::equal(face_original, face_original + 16, face_refined)) {
+        std::array<float, 16> unchanged;
+        std::copy_n(native_original, 16, unchanged.begin());
+        return unchanged;
+    }
+    double original[16], inverse[16], delta[16]{};
+    for (int i = 0; i < 16; ++i) original[i] = face_original[i];
+    dsparse::invert_affine4x4(original, inverse);
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            for (int k = 0; k < 4; ++k)
+                delta[r*4+c] += inverse[r*4+k] * face_refined[k*4+c];
+    std::array<float, 16> result{};
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            double value = 0;
+            for (int k = 0; k < 4; ++k) value += native_original[r*4+k] * delta[k*4+c];
+            result[(size_t)r*4+c] = (float)value;
+        }
+    return result;
+}
 
 namespace {
 
@@ -423,6 +523,119 @@ void color_correct_into(const float* img, const float* ref,
     }
     // An odd iteration count leaves the answer in the scratch half.
     if (cur != out.data()) std::memcpy(out.data(), cur, nv * sizeof(float));
+}
+
+namespace {
+
+int reflect101(int x, int n) {
+    if (n <= 1) return 0;
+    const int period = 2 * (n - 1);
+    x %= period;
+    if (x < 0) x += period;
+    return x < n ? x : period - x;
+}
+
+std::vector<double> band_gaussian(const std::vector<double>& src, int H, int W, int sigma) {
+    // GaussianBlur's automatically chosen CV_32F kernel spans +/-4 sigma.
+    const int radius = 4 * sigma;
+    std::vector<double> kernel((size_t)2 * radius + 1);
+    double sum = 0;
+    for (int i = -radius; i <= radius; ++i) {
+        const double v = std::exp(-double(i * i) / (2 * sigma * sigma));
+        kernel[(size_t)(i + radius)] = v;
+        sum += v;
+    }
+    for (auto& v : kernel) v /= sum;
+    std::vector<double> tmp(src.size()), out(src.size());
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            double value = 0;
+            for (int k = -radius; k <= radius; ++k)
+                value += src[(size_t)y * W + reflect101(x + k, W)] * kernel[(size_t)(k + radius)];
+            tmp[(size_t)y * W + x] = value;
+        }
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            double value = 0;
+            for (int k = -radius; k <= radius; ++k)
+                value += tmp[(size_t)reflect101(y + k, H) * W + x] * kernel[(size_t)(k + radius)];
+            out[(size_t)y * W + x] = value;
+        }
+    return out;
+}
+
+} // namespace
+
+std::array<BandMetric, 4> image_band_metrics(
+    const uint8_t* gt, const uint8_t* prediction, int H, int W,
+    const uint8_t* mask, int erosion_size) {
+    if (!gt || !prediction || H <= 0 || W <= 0 || erosion_size <= 0 || !(erosion_size & 1))
+        throw std::runtime_error("image_band_metrics: invalid image or erosion size");
+    const size_t count = (size_t)H * W;
+    std::vector<double> g(count), p(count);
+    for (size_t i = 0; i < count; ++i) {
+        // OpenCV PNG IMREAD_GRAYSCALE delegates to libpng's no-gamma,
+        // fixed-point BT.601 conversion; both coefficients and result truncate.
+        auto luma = [i](const uint8_t* rgb) {
+            const unsigned gray = (9797u*rgb[3*i] + 19234u*rgb[3*i+1] +
+                                   3737u*rgb[3*i+2]) >> 15;
+            return gray / 255.0;
+        };
+        g[i] = luma(gt); p[i] = luma(prediction);
+    }
+    std::vector<uint8_t> valid(count, 1);
+    if (mask) {
+        // Integral count of excluded pixels: square erosion, with OpenCV's
+        // neutral (kept) outside border. No quadratic 65x65 mask scan.
+        const size_t stride = (size_t)W + 1;
+        std::vector<int64_t> integral(((size_t)H + 1) * stride, 0);
+        for (int y = 0; y < H; ++y) {
+            int64_t row = 0;
+            for (int x = 0; x < W; ++x) {
+                row += mask[(size_t)y * W + x] <= 127;
+                integral[((size_t)y + 1) * stride + x + 1] =
+                    integral[(size_t)y * stride + x + 1] + row;
+            }
+        }
+        const int r = erosion_size / 2;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const int y0 = std::max(0, y-r), y1 = std::min(H, y+r+1);
+                const int x0 = std::max(0, x-r), x1 = std::min(W, x+r+1);
+                const auto excluded = integral[(size_t)y1*stride+x1] - integral[(size_t)y0*stride+x1] -
+                    integral[(size_t)y1*stride+x0] + integral[(size_t)y0*stride+x0];
+                valid[(size_t)y*W+x] = excluded == 0;
+            }
+    }
+    const int64_t support = std::count(valid.begin(), valid.end(), uint8_t(1));
+    std::array<BandMetric, 4> result{};
+    auto g_lo = band_gaussian(g, H, W, 1);
+    auto p_lo = band_gaussian(p, H, W, 1);
+    for (int band = 0, sigma = 2; band < 4; ++band, sigma *= 2) {
+        auto g_hi = band_gaussian(g, H, W, sigma);
+        auto p_hi = band_gaussian(p, H, W, sigma);
+        double gg = 0, pp = 0, gp = 0, gs = 0, ps = 0, error = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!valid[i]) continue;
+            const double a = g_lo[i] - g_hi[i], b = p_lo[i] - p_hi[i];
+            gg += a*a; pp += b*b; gp += a*b; gs += a; ps += b;
+            error += (b-a)*(b-a);
+        }
+        auto& out = result[(size_t)band];
+        out.support = support;
+        const double gv = gg - gs*gs / std::max<int64_t>(support, 1);
+        const double pv = pp - ps*ps / std::max<int64_t>(support, 1);
+        out.valid = support > 1000 && gg > 1e-24 && gv > 1e-24 && pv > 1e-24;
+        if (out.valid) {
+            out.gain = gp / gg;
+            out.correlation = std::clamp((gp - gs*ps/support) / std::sqrt(gv*pv), -1.0, 1.0);
+            out.normalized_error = error / gg;
+        }
+        g_lo.swap(g_hi); p_lo.swap(p_hi);
+    }
+    return result;
 }
 
 }  // namespace spirula

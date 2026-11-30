@@ -17,7 +17,7 @@ struct FpboParams {
     uint64_t viewmats, intrins, dist_coeffs;
     uint64_t camera_id_bounds, camera_ids, aabb;
     uint64_t vs_screen;
-    uint64_t vw_means, vw_quats, vw_scales, vw_opacities, vw_dc;
+    uint64_t vw_means, vw_quats, vw_scales, vw_opacities, vw_dc, v_viewmats;
     uint64_t g1_means, g1_quats, g1_scales, g1_opacities, g1_dc, g1_sh;
     uint64_t g2_means, g2_quats, g2_scales, g2_opacities, g2_dc, g2_sh;
     uint64_t sh_packed, sh_quant_bounds, sh_value_packed, sh_value_bounds;
@@ -46,7 +46,7 @@ struct FpboParams {
     uint32_t has_visit, skip_unrendered_reg;
     uint32_t sb_base, _pad0;
 };
-static_assert(sizeof(FpboParams) == 52 * 8 + 21 * 4 + 17 * 4,
+static_assert(sizeof(FpboParams) == 53 * 8 + 21 * 4 + 17 * 4,
               "params layout must match the slang struct");
 
 using vkk::or_fallback;
@@ -73,6 +73,7 @@ void launch_fpbo_vk(
     const std::optional<TorchTensorView>& sh_value_bounds,
     NonShQuantState non_sh,
     SplatVisitState visit, ProjectiveDepthOptim depth,
+    DeviceTensor2D<float>* v_viewmats,
     DeviceVector<float>& radii,
     DeviceVector<float>& densify_score,
     const float lr_means, const float lr_quats, const float lr_scales,
@@ -166,6 +167,8 @@ void launch_fpbo_vk(
     p.vw_scales = or_fallback((uint64_t)vwb.raw_data(2));
     p.vw_opacities = or_fallback((uint64_t)vwb.raw_data(3));
     p.vw_dc = or_fallback((uint64_t)vwb.raw_data(4));
+    p.v_viewmats = or_fallback(
+        (uint64_t)(v_viewmats ? v_viewmats->data_ptr() : nullptr));
     p.g1_means = or_fallback((uint64_t)g1b.raw_data(0));
     p.g1_quats = or_fallback((uint64_t)g1b.raw_data(1));
     p.g1_scales = or_fallback((uint64_t)g1b.raw_data(2));
@@ -260,6 +263,7 @@ void launch_fpbo_vk(
         level1 ? 1u : 0u,
         (level1 && non_sh.enabled) ? 1u : 0u,
         vw_mask,
+        v_viewmats ? 1u : 0u,
         cd.dist};
     vkk::dispatch_ring("fpbo.fpbo", spec, f.per_row, f.rows, 1, &p,
                        sizeof(p));
@@ -275,7 +279,7 @@ void launch_fpbo_vk(
         camera_ids,                                                         \
         gaussian_ids, aabb, v_splats_world, v_splats_screen,                \
         g1_splats_world, g2_splats_world, sh_packed, sh_quant_bounds,       \
-        sh_value_packed, sh_value_bounds, non_sh, visit, depth, radii,             \
+        sh_value_packed, sh_value_bounds, non_sh, visit, depth, v_viewmats, radii,             \
         densify_score,                                                      \
         lr_means, lr_quats, lr_scales, lr_opacs, lr_features_dc,            \
         lr_features_sh, lr_features_sb, max_gauss_ratio,                    \
@@ -303,7 +307,8 @@ void launch_fpbo_vk(
         const std::optional<TorchTensorView> sh_quant_bounds,               \
         const std::optional<TorchTensorView> sh_value_packed,               \
         const std::optional<TorchTensorView> sh_value_bounds,               \
-        NonShQuantState non_sh, SplatVisitState visit, ProjectiveDepthOptim depth,                      \
+        NonShQuantState non_sh, SplatVisitState visit, ProjectiveDepthOptim depth, \
+        DeviceTensor2D<float>* v_viewmats,                                  \
         DeviceVector<float> radii,                                          \
         DeviceVector<float> densify_score, const float lr_means,            \
         const float lr_quats, const float lr_scales, const float lr_opacs,  \
@@ -327,7 +332,7 @@ static void _fpbo_call(bool eval3d, bool antialiased, _FPBO_PARAMS) {
                    gaussian_ids, aabb,
                    v_splats_world, v_splats_screen, g1_splats_world,
                    g2_splats_world, sh_packed, sh_quant_bounds,
-                   sh_value_packed, sh_value_bounds, non_sh, visit, depth, radii,
+                   sh_value_packed, sh_value_bounds, non_sh, visit, depth, v_viewmats, radii,
                    densify_score, lr_means, lr_quats, lr_scales, lr_opacs,
                    lr_features_dc, lr_features_sh, lr_features_sb,
                    max_gauss_ratio,

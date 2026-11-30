@@ -437,7 +437,7 @@ static void run(ColorBasis basis, bool eval3d, const char* cam) {
         qg(N, basis, d.splats, ttv(d.vm, {C, 16}), ttv(d.intr, {C, 4}), W, H,
            cam, "NONE", ttv(d.dist, {C, kCameraDistortionParams}),
            DeviceVector<int32_t>{}, DeviceVector<int32_t>{}, f.aabb_dev, v_screen,
-           vw0, gq, std::nullopt, std::nullopt, (uint32_t)s.K, 32, 256);
+           vw0, nullptr, gq, std::nullopt, std::nullopt, (uint32_t)s.K, 32, 256);
         backend::device_synchronize();
         const std::vector<int8_t> codes = download<int8_t>(gq_sh, N * 3 * s.K);
         const std::vector<float> bd = download<float>(gq_b, 2 * nb);
@@ -476,7 +476,7 @@ static void run(ColorBasis basis, bool eval3d, const char* cam) {
            "NONE", ttv(d.dist, {C, kCameraDistortionParams}),
            DeviceVector<int32_t>{}, DeviceVector<int32_t>{}, f.aabb_dev, zw,
            v_screen, g1, g2, std::nullopt, std::nullopt, std::nullopt,
-           std::nullopt, NonShQuantState{}, SplatVisitState{}, {},
+           std::nullopt, NonShQuantState{}, SplatVisitState{}, {}, nullptr,
            DeviceVector<float>(ttv(radii, {N, 1})), DeviceVector<float>{},
            1e-4f, 1e-3f, 5e-3f, 5e-2f, 2.5e-3f, 1e-4f, 2.5e-3f,
            /*max_gauss_ratio=*/10.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,

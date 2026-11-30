@@ -264,7 +264,7 @@ static int run(int lobes) {
             "PINHOLE", dist_fixture::kTierNames[0],
             ttv(d_dist, {C, kCameraDistortionParams}), DeviceVector<int32_t>{},
             DeviceVector<int32_t>{}, aabb, v_world, v_screen, g1_world,
-            g2_world, shq, shq_b, shv, shv_b, f_non_sh, SplatVisitState{}, f_depth, radii,
+            g2_world, shq, shq_b, shv, shv_b, f_non_sh, SplatVisitState{}, f_depth, nullptr, radii,
             dv<float>(f_score, N), kLrMeans, kLrQuats,
             kLrScales, kLrOpacs, kLrDc, kLrSh, kLrSb,
             /*max_gauss_ratio=*/10.f,

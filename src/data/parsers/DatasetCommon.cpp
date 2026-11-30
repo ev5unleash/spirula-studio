@@ -198,6 +198,38 @@ static std::vector<int64_t> linspace_indices(int64_t n, int64_t count) {
     return out;
 }
 
+std::string image_key(const std::string& path, const std::string& image_dir) {
+    const fs::path relative = fs::path(path).lexically_normal().lexically_relative(
+        fs::path(image_dir).lexically_normal());
+    if (relative.empty() || relative == ".")
+        throw std::runtime_error(spirula::i18n::format(spirula::i18n::msg::data::canonical_key_invalid, {path}));
+    return relative.generic_string();
+}
+
+std::string source_group(const std::string& key) {
+    const size_t slash = key.find('/');
+    return slash == std::string::npos ? "" : key.substr(0, slash);
+}
+
+std::vector<std::string> read_image_key_list(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error(spirula::i18n::format(spirula::i18n::msg::data::file_unreadable, {path}));
+    std::vector<std::string> keys;
+    std::set<std::string> seen;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const auto last = line.find_last_not_of(" \t\r");
+        const std::string key = line.substr(first, last - first + 1);
+        if (!seen.insert(key).second)
+            throw std::runtime_error(spirula::i18n::format(spirula::i18n::msg::data::image_key_list_duplicate, {path, key}));
+        keys.push_back(key);
+    }
+    if (!in.eof()) throw std::runtime_error(spirula::i18n::format(spirula::i18n::msg::data::file_unreadable, {path}));
+    return keys;
+}
+
 std::vector<int64_t> train_subset(int64_t n, const std::vector<std::string>& names,
                                   const DatasetParserConfig& cfg) {
     std::vector<int64_t> keep;
@@ -222,6 +254,17 @@ std::vector<int64_t> train_subset(int64_t n, const std::vector<std::string>& nam
                     "eval_mode=filename requires 'train'/'eval' in every image "
                     "name; got " + names[i]);
         }
+    } else if (cfg.eval_mode == "list") {
+        const auto heldout = read_image_key_list(cfg.eval_list);
+        const std::set<std::string> catalog(names.begin(), names.end());
+        if ((int64_t)catalog.size() != n)
+            throw std::runtime_error(spirula::i18n::msg::data::canonical_keys_duplicate.get());
+        const std::set<std::string> selected(heldout.begin(), heldout.end());
+        for (const auto& key : heldout)
+            if (!catalog.count(key))
+                throw std::runtime_error(spirula::i18n::format(spirula::i18n::msg::data::image_key_unknown, {cfg.eval_list, key}));
+        for (int64_t i = 0; i < n; ++i)
+            if (!selected.count(names[(size_t)i])) keep.push_back(i);
     } else {
         throw std::runtime_error("unknown eval_mode " + cfg.eval_mode);
     }

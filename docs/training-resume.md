@@ -50,6 +50,49 @@ splats for viewing, export and meshing, but cannot continue training.
 **Stop without saving** writes nothing, and `steps_per_save = 0` disables
 checkpoints entirely, including the one on stop.
 
+## Dataset identity and learned corrections
+
+New checkpoints record ordered image keys, original calibration IDs, calibration
+hashes and split-face descriptors. Full resume rejects mismatches before changing
+engine state; it does not remap learned rows. Keys are relative to `image_dir`
+with `/` separators, so relocating an otherwise unchanged dataset is supported.
+Image bytes are not hashed: do not replace images under an existing checkpoint.
+
+Enabled correction modes also record their constants, schedule and row mapping.
+Full saves include their parameters, optimizer moments, row-local counters and
+horizons. A correction-bearing archive missing identity or correction metadata is
+rejected. Genuine legacy/feature-off checkpoints remain loadable; enabling a new
+correction initializes its state fresh without restarting the training schedule.
+The appearance-only import below does not restore correction state.
+
+## Fixed evaluation panels and holdout lists
+
+`--eval-mode list --eval-list heldout.txt` holds out exact canonical image keys,
+one per line. Blank lines and `#` comments are ignored; unknown or duplicate keys
+are errors. Selection preserves the full catalog's world frame and seed points.
+
+`--eval-panel panel.txt` selects trained or held-out images independently:
+
+```text
+sharp/frame.png
+soft/frame.png detail 16 24 144 112
+```
+
+A region uses native, half-open `x0 y0 x1 y1` pixel coordinates. The default
+`--eval-camera-frame original` evaluates latent renders without observation blur.
+Panel evaluation does not replace the training data manager or alter persistent
+training state.
+
+At saves and training end, `eval_panel/step_<n>/<frame>/` receives
+`<key>.render.png`, `<key>.gt.png` and `<key>.mask.png`.
+`eval_panel/step_<n>/metrics.json` contains all requested frames.
+Canonical keys outside `image_dir` can contain `..`; output components encode
+`..` as `%2E%2E` and literal `%` as `%25`, without changing ordinary paths.
+Metrics retain the original `key` and expose the encoded `output_key`.
+They contain masked PSNR and native DoG-band gain, correlation and normalized
+error for whole images and regions. Insufficient or degenerate bands have
+`valid: false`, not a passing score.
+
 ## Internal forward-only import
 
 `TrainerSession::setup_engine(const SplatCloud*)` accepts raw exported Gaussian

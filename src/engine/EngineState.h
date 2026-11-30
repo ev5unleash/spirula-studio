@@ -628,6 +628,33 @@ struct VisitStats {
     DeviceVector<uint32_t> cam_cnt;   // [num_post]
 };
 
+// One row per physical native observation, or per warped display-domain face.
+// POST camera ids are already exactly this indexing; no per-step remapping.
+struct ObservationBlurState {
+    bool enabled = false, learning = false, in_training = false;
+    float max_sigma = 8.0f, downscale = 1.0f;
+    int total_steps = 0, start_step = 0, stop_step = 0, horizon = 1;
+    int64_t observed_count = 0;
+    DeviceVector<float> u, grad, m, v;
+    DeviceVector<int32_t> counts, horizons, identity_rows, observed_rows, current_rows;
+    DeviceVector<float> downscales;
+    std::vector<float> downscales_host;
+    DeviceTensor2D<float> taps, dtaps;
+};
+
+// Canonical POST cameras map to physical-image or source-group twist rows.
+// Base cameras never change; composed cameras are one immutable step snapshot.
+struct PoseCorrectionState {
+    bool enabled = false, learning = false, translation_enabled = false;
+    int total_steps = 0, start_step = 0, stop_step = 0, rows = 0;
+    float radius = 1;
+    int64_t observed_count = 0;
+    DeviceTensor2D<float> xi, grad, m, v, base, composed, batch, view_grad;
+    DeviceVector<int32_t> counts, horizons, post_rows, identity, observed_rows, batch_ids;
+    DeviceVector<int32_t> current_ids;
+    std::vector<int32_t> host_rows, physical_first;
+};
+
 struct EngineState {
     DeviceVector<float4> projective_state, projective_centers;
     DeviceVector<float> projective_information;
@@ -642,6 +669,11 @@ struct EngineState {
     int     sh_degree      = 0;
     int     sb_lobes       = 0;
     bool    packed         = false;
+    std::string dataset_identity_json;
+    // Resolved enabled-feature constants/schedules; actual tensors use saved pool slots.
+    std::string correction_manifest_json = "{}";
+    bool panel_forward = false;
+    std::vector<float> refined_camera_snapshot; // trained post rows, empty without P2
     VisitStats visit;
     // Binning tile edge in pixels the caller asked for, or 0 to let the
     // forward choose from the measured splat footprint (engine_set_bin_tile_size).
@@ -680,6 +712,8 @@ struct EngineState {
     GTData         gt;
     SplatGrad      grad;
     SplatOptim     optim;
+    ObservationBlurState observation_blur;
+    PoseCorrectionState pose;
 
     // The region a run may grow in (engine_set_region), laid out as
     // shaders/region.slang reads it, and the per-splat draw weight the test

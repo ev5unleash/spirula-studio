@@ -53,8 +53,8 @@ MODULES = {
         " scatter utilities.",
     ),
     "Loss.h": (
-        ["kernels/loss/FusedSSIM.cuh", "kernels/loss/PerPixelLoss.cuh", "kernels/loss/PerSplatLoss.cuh"],
-        "Fused SSIM, multi-scale per-pixel losses, per-splat losses.",
+        ["kernels/loss/FusedSSIM.cuh", "kernels/loss/ObservationBlur.cuh", "kernels/loss/PerPixelLoss.cuh", "kernels/loss/PerSplatLoss.cuh"],
+        "Fused SSIM, masked observation blur, multi-scale per-pixel losses, per-splat losses.",
     ),
     "Background.h": (
         ["kernels/background/BackgroundSphericalHarmonics.cuh"],

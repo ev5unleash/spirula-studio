@@ -145,7 +145,8 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
     int sh_degree,
     bool packed,
     TorchTensorView bilagrid_cam_indices,
-    const EngineStepConfig& cfg
+    const EngineStepConfig& cfg,
+    int64_t identity_offset = 0
 ) {
     // Times the whole fwd+bwd for the binning search. Free: the loss values
     // this returns are read back from the device, so the call already ends on
@@ -159,6 +160,7 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
         !cfg.optim.use_fused_proj_bwd_optim && (cfg.optim.quantization_level != 0);
 
     _set_cur_cam_indices(bilagrid_cam_indices);
+    engine_pose_prepare(identity_offset);
     engine_max_weight_begin_step(step, max_steps, cfg.densify);
 
     // Pick the distortion channel set from the per-channel weights, restricted
@@ -225,6 +227,8 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
         forward_3dgs(primitive, sh_degree, packed, /*output_median=*/false, (int)dist_type);
     }
     _engine_step_image_stages(bilagrid_cam_indices);
+    if (engine().observation_blur.enabled)
+        engine_observation_blur_prepare(cfg.observation_blur_downscale, identity_offset);
 
     engine_prepare_projective_depth(cfg.optim);
     auto losses = engine_compute_loss_backward(
@@ -260,10 +264,15 @@ static void _engine_step_optim_and_densify(
     const EngineStepConfig& cfg,
     std::map<std::string, float>& loss_dict
 ) {
+    if (engine().observation_blur.enabled)
+        engine_observation_blur_optim_step();
     {
         SplatStageTimer stage_timer;
         engine_optim_step(step, cfg.optim);
+        if (engine().optim.use_fused_proj_bwd_optim)
+            engine_pose_chain_gradient();
     }
+    engine_pose_optim_step();
 
     if (engine().background.enabled) {
         engine_background_optim_step(step, cfg.background);
@@ -340,6 +349,9 @@ std::map<std::string, float> _engine_train_step_after_setup(
     // sub-batched fwd/bwd helper re-uploads cam_indices per sub-batch, so
     // we run this once here (with the FULL batch indices) before that
     // happens.
+    if (engine().observation_blur.enabled)
+        engine_observation_blur_begin_step(step, max_steps, engine().camera.num);
+    engine_pose_begin_step(step, max_steps, engine().camera.num);
     _set_cur_cam_indices(bilagrid_cam_indices);
     engine_viewer_capture_thumbnails(bilagrid_cam_indices);
 
@@ -433,6 +445,9 @@ static std::map<std::string, float> _engine_train_step_split_one_per_camera(
             step, max_steps, std::move(primitive), sh_degree, packed,
             bilagrid_cam_indices, cfg);
     }
+    if (engine().observation_blur.enabled)
+        engine_observation_blur_begin_step(step, max_steps, B);
+    engine_pose_begin_step(step, max_steps, B);
 
     // Background per-iter params are set once for the full step (the
     // background blend reads them per-camera inside the forward kernel).
@@ -499,7 +514,7 @@ static std::map<std::string, float> _engine_train_step_split_one_per_camera(
         engine_viewer_capture_thumbnails(bgi_k);
 
         auto ld = _engine_step_fwd_bwd_only(
-            step, max_steps, primitive, sh_degree, packed, bgi_k, cfg_sub);
+            step, max_steps, primitive, sh_degree, packed, bgi_k, cfg_sub, k);
 
         // Accumulate per-sub-batch accum_weight (per-splat densification
         // score from raster_bwd). engine().fwd.accum_weight points at the
@@ -581,6 +596,9 @@ std::map<std::string, float> engine_train_step_hetero(
             throw std::runtime_error("engine_train_step_hetero: empty sub-batch");
         total_cams += nb;
     }
+    if (engine().observation_blur.enabled)
+        engine_observation_blur_begin_step(step, max_steps, total_cams);
+    engine_pose_begin_step(step, max_steps, total_cams);
 
     if (engine().background.enabled) {
         engine_set_background_step_params(cfg.background.seed,
@@ -612,13 +630,20 @@ std::map<std::string, float> engine_train_step_hetero(
 
     for (const auto& s : subs) {
         const auto& vs = std::get<2>(s.viewmats);
+        TorchTensorView pose_viewmats;
+        const TorchTensorView* installed = &s.viewmats;
+        if (engine().pose.enabled) {
+            pose_viewmats = engine_pose_install(s.viewmats, s.bilagrid_cam_indices);
+            installed = &pose_viewmats;
+        }
+        cfg_sub.observation_blur_downscale = s.observation_blur_downscale;
         int64_t nb = vs[0];
         for (int64_t c = 0; c < nb; ++c) {
             // Zero grads + radii only on the VERY FIRST camera of the step;
             // every subsequent camera (any sub-batch) atomic-adds into them.
             engine().optim.skip_grad_zero = (kcam > 0);
 
-            TorchTensorView vmt_c = _slice_tv_first_dim(s.viewmats,    c);
+            TorchTensorView vmt_c = _slice_tv_first_dim(*installed, c);
             TorchTensorView itr_c = _slice_tv_first_dim(s.intrins,     c);
             TorchTensorView dst_c = _slice_tv_first_dim(s.dist_coeffs, c);
             TorchTensorView rgb_c = _slice_tv_first_dim(s.gt_rgb,      c);
@@ -636,7 +661,7 @@ std::map<std::string, float> engine_train_step_hetero(
             engine_viewer_capture_thumbnails(bgi_c);
 
             auto ld = _engine_step_fwd_bwd_only(
-                step, max_steps, primitive, sh_degree, packed, bgi_c, cfg_sub);
+                step, max_steps, primitive, sh_degree, packed, bgi_c, cfg_sub, kcam);
 
             if (engine().fwd.accum_weight.data_ptr() != nullptr) {
                 _fold_accum_weight(accum_weight_sum, N_splats);
@@ -690,6 +715,8 @@ std::map<std::string, float> engine_train_step(
     TorchTensorView bilagrid_cam_indices,
     const EngineStepConfig& cfg
 ) {
+    if (engine().pose.enabled)
+        viewmats = engine_pose_install(viewmats, bilagrid_cam_indices);
     if (cfg.optim.split_batch) {
         return _engine_train_step_split_one_per_camera(
             step, max_steps, std::move(primitive), sh_degree, packed,
@@ -775,6 +802,9 @@ static std::map<std::string, float> _engine_train_step_split_warped(
             step, max_steps, std::move(primitive), sh_degree, packed,
             bilagrid_cam_indices, cfg);
     }
+    if (engine().observation_blur.enabled)
+        engine_observation_blur_begin_step(step, max_steps, (int64_t)B_in * K);
+    engine_pose_begin_step(step, max_steps, (int64_t)B_in * K);
 
     if (engine().background.enabled) {
         engine_set_background_step_params(cfg.background.seed,
@@ -857,7 +887,7 @@ static std::map<std::string, float> _engine_train_step_split_warped(
             // Reported as they come: the pass weights average to 1, so the
             // mean below is the weighted total the loss actually is.
             auto ld = _engine_step_fwd_bwd_only(
-                step, max_steps, primitive, sh_degree, packed, bgi_k, cfg_pass);
+                step, max_steps, primitive, sh_degree, packed, bgi_k, cfg_pass, row);
 
             if (engine().fwd.accum_weight.data_ptr() != nullptr) {
                 _fold_accum_weight(accum_weight_sum, N_splats);
@@ -927,6 +957,8 @@ std::map<std::string, float> engine_train_step_warped(
     TorchTensorView bilagrid_cam_indices,
     const EngineStepConfig& cfg
 ) {
+    if (engine().pose.enabled)
+        post_viewmats = engine_pose_install(post_viewmats, bilagrid_cam_indices);
     if (cfg.optim.split_batch || face_passes.size() > 1) {
         return _engine_train_step_split_warped(
             step, max_steps, std::move(primitive), sh_degree, packed,

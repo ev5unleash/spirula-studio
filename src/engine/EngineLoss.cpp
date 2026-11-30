@@ -4,11 +4,13 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
+#include "backend/api/Optimizer.h"
 
 #include "kernels/bilagrid/BilagridBindings.h"
 #include "kernels/projection/ProjectionBwd.cuh"
 #include "kernels/projection/ProjectionBwdQuantGrad.cuh"
 #include "kernels/raster/RasterizationBwd.cuh"
+#include "kernels/loss/ObservationBlur.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -189,6 +191,7 @@ static void _engine_raster_proj_backward(
     //     world buffer; the projection contribution is folded in by the
     //     requantize-accumulate projection-bwd kernel below.
     const bool grad_q = engine().grad.quantize_grad;
+    auto* pose_view_grad = engine_pose_view_gradient();
     std::vector<DeviceTensorFloatND> v_splats_w;
     if (!engine().optim.use_fused_proj_bwd_optim && !grad_q) {
         DeviceTensorFloatND v_fnd_opac;
@@ -293,10 +296,14 @@ static void _engine_raster_proj_backward(
             v_dist_rgb_per_depth,
             std::make_optional(v_splats_w),
             std::nullopt,
-            false
+            pose_view_grad != nullptr
         );
         v_splats_w_out = vw;
         v_splats_s_out = vs;
+        if (pose_view_grad && vviewmats.data_ptr())
+            float_add_into(DeviceVector<float>({(uint64_t)pose_view_grad->data_ptr(),4,{engine().camera.num*16,1}}),
+                           DeviceVector<float>({(uint64_t)vviewmats.data_ptr(),4,{engine().camera.num*16,1}}),
+                           engine().camera.num*16);
         if (accum_weight.data_ptr()) {
             engine().fwd.accum_weight = accum_weight;
             engine().fwd.accum_mode = accum_mode;
@@ -368,7 +375,7 @@ static void _engine_raster_proj_backward(
                    engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
                    engine().fwd.camera_ids, engine().fwd.gaussian_ids, engine().fwd.aabb,
-                   v_splats_s_out, v_splats_w_out, gq,
+                   v_splats_s_out, v_splats_w_out, pose_view_grad, gq,
                    vp_opt, vb_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
             };
             if (engine().primitive == "3dgs")       call_qg(projection_3dgs_backward_quantgrad);
@@ -383,7 +390,7 @@ static void _engine_raster_proj_backward(
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
                 engine().fwd.camera_ids, engine().fwd.gaussian_ids,
-                engine().fwd.aabb, v_splats_s_out, v_splats_w_out, nullptr,
+                engine().fwd.aabb, v_splats_s_out, v_splats_w_out, pose_view_grad,
                 vp_opt, vb_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
         } else if (engine().primitive == "mip") {
             projection_mip_backward(
@@ -393,7 +400,7 @@ static void _engine_raster_proj_backward(
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
                 engine().fwd.camera_ids, engine().fwd.gaussian_ids,
-                engine().fwd.aabb, v_splats_s_out, v_splats_w_out, nullptr,
+                engine().fwd.aabb, v_splats_s_out, v_splats_w_out, pose_view_grad,
                 vp_opt, vb_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
         } else if (engine().primitive == "3dgut") {
             projection_3dgut_backward(
@@ -403,9 +410,10 @@ static void _engine_raster_proj_backward(
                 engine().camera.model_str,
         engine().camera.distortion_str, _dt2d_tv(engine().camera.dist_coeffs),
                 engine().fwd.camera_ids, engine().fwd.gaussian_ids,
-                engine().fwd.aabb, v_splats_s_out, v_splats_w_out, nullptr,
+                engine().fwd.aabb, v_splats_s_out, v_splats_w_out, pose_view_grad,
                 vp_opt, vb_opt, num_sh_buffer, sh_value_bits, sh_bounds_stride);
         }
+        engine_pose_chain_gradient();
     }
 }
 
@@ -537,6 +545,21 @@ static std::map<std::string, float> _engine_loss(
     TorchTensorView render_Ts = TorchTensorView(
         (uint64_t)engine().fwd.render_Ts.data_ptr(), 4, {C, H, W, 1});
 
+    auto& blur = engine().observation_blur;
+    const bool blur_active = !map_only && blur.enabled && blur.in_training &&
+                             !engine().panel_forward;
+    TorchTensorView observation_rgb{}, blur_norm{}, blur_scratch{}, blur_mask{};
+    if (blur_active) {
+        observation_rgb = _pool_tv(PoolSlot::EngBlurOutput, C, H, W, 3);
+        blur_mask = engine().gt.has_mask ? _dt3d_tv(engine().gt.alpha) : _tv_null();
+        blur_norm = _pool_tv(PoolSlot::EngBlurNorm, C, H, W, 1);
+        blur_scratch = _pool_tv(PoolSlot::EngBlurScratch, C, H, W, 4);
+        observation_blur_forward(render_rgb, blur_mask, blur.taps,
+                                 observation_rgb, blur_norm, blur_scratch);
+        if (perceptual_loss == (int)PerceptualLoss::SsimBlurTolerant)
+            perceptual_loss = (int)PerceptualLoss::Ssim;
+    }
+
     // Render normal: not yet available from forward (needs a normal-rendering
     // primitive); render_normal/depth_normal stay null / derived below.
     TorchTensorView render_normal = _tv_null();
@@ -642,7 +665,7 @@ static std::map<std::string, float> _engine_loss(
     // Allocate per-pixel gradient outputs. Once the appearance chain has its
     // float16 copy, only a distortion term reads the rasterizer's own colour
     // again, so without one v_rgb takes its buffer.
-    if (engine().fwd.dist_type == DistortionType::None &&
+    if (!blur_active && engine().fwd.dist_type == DistortionType::None &&
         engine().fwd.raw_rgb16.data_ptr() != nullptr) {
         pixel_grads.v_render_rgb =
             _engine_image_view(engine().fwd.raw_rgb, PixelFormat::F32);
@@ -688,7 +711,7 @@ static std::map<std::string, float> _engine_loss(
     // --- Compute per-pixel losses + SSIM, get gradients ---
     LossValues lv = compute_multi_scale_per_pixel_losses(
         num_loss_scales,
-        render_rgb,
+        blur_active ? observation_rgb : render_rgb,
         engine().gt.rgb,
         render_depth,
         _dt3d_tv(engine().gt.depth),
@@ -717,6 +740,28 @@ static std::map<std::string, float> _engine_loss(
         nms_falloff,
         pixel_grads
     );
+
+    if (blur_active) {
+        // Keep the appearance-corrected input intact until du is accumulated.
+        // Its RGB adjoint must precede every regularizer/appearance VJP.
+        auto grad_input = _pool_tv(PoolSlot::EngBlurVInput, C, H, W, 3);
+        if (blur.learning) {
+            auto scratch_du = _pool_tv(PoolSlot::EngBlurScratchDu, C, H, W, 4);
+            observation_blur_backward(render_rgb, blur_mask, blur.taps, blur.dtaps,
+                                      observation_rgb, blur_norm, pixel_grads.v_render_rgb,
+                                      blur.current_rows, grad_input, blur.grad, blur_scratch, scratch_du);
+        } else {
+            observation_blur_adjoint(pixel_grads.v_render_rgb, blur_mask, blur.taps,
+                                     blur_norm, grad_input, blur_scratch);
+        }
+        pixel_grads.v_render_rgb = grad_input;
+        if (compute_loss_map && _tv_valid(loss_map_buf)) {
+            auto map_input = _pool_tv(PoolSlot::EngBlurMapInput, C, H, W, 1);
+            observation_blur_adjoint(loss_map_buf, blur_mask, blur.taps, blur_norm,
+                                     map_input, blur_scratch);
+            loss_map_buf = map_input;
+        }
+    }
 
     // The one place the error map is conditioned, so the preview copy below
     // and the raster backward read the same picture; a learned-score step

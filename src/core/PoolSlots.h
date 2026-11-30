@@ -289,6 +289,39 @@ enum class SaveClass : uint8_t {
   /* ---- color-shift reg ---- */ \
   X(EngColorShiftRegEma            , "eng.color_shift_reg.ema",           Appearance, Always) \
   X(EngColorShiftRegBatchSum       , "eng.color_shift_reg.batch_sum",     Appearance, Never) \
+  /* ---- observation blur ---- */ \
+  X(EngBlurU                      , "eng.blur.u",                        Appearance, Always) \
+  X(EngBlurM                      , "eng.blur.m",                        Appearance, Resume) \
+  X(EngBlurV                      , "eng.blur.v",                        Appearance, Resume) \
+  X(EngBlurCounts                 , "eng.blur.counts",                   Appearance, Resume) \
+  X(EngBlurHorizons               , "eng.blur.horizons",                 Appearance, Resume) \
+  X(EngBlurGrad                   , "eng.blur.grad",                     Appearance, Never) \
+  X(EngBlurIdentityRows           , "eng.blur.identity_rows",            Other    , Never) \
+  X(EngBlurObservedRows           , "eng.blur.observed_rows",            Other    , Never) \
+  X(EngBlurDownscales             , "eng.blur.downscales",               Other    , Never) \
+  X(EngBlurTaps                   , "eng.blur.taps",                     Other    , Never) \
+  X(EngBlurDTaps                  , "eng.blur.dtaps",                    Other    , Never) \
+  X(EngBlurOutput                 , "eng.blur.output",                   Image    , Never) \
+  X(EngBlurNorm                   , "eng.blur.norm",                     Image    , Never) \
+  X(EngBlurScratch                , "eng.blur.scratch",                  Image    , Never) \
+  X(EngBlurScratchDu              , "eng.blur.scratch_du",               Image    , Never) \
+  X(EngBlurVInput                 , "eng.blur.v_input",                  Image    , Never) \
+  X(EngBlurMapInput               , "eng.blur.map_input",                Image    , Never) \
+  /* ---- anchored pose refinement ---- */ \
+  X(EngPoseXi                     , "eng.pose.xi",                       Appearance, Always) \
+  X(EngPoseM                      , "eng.pose.m",                        Appearance, Resume) \
+  X(EngPoseV                      , "eng.pose.v",                        Appearance, Resume) \
+  X(EngPoseCounts                 , "eng.pose.counts",                   Appearance, Resume) \
+  X(EngPoseHorizons               , "eng.pose.horizons",                 Appearance, Resume) \
+  X(EngPoseGrad                   , "eng.pose.grad",                     Appearance, Never) \
+  X(EngPoseBase                   , "eng.pose.base",                     Other    , Never) \
+  X(EngPoseComposed               , "eng.pose.composed",                 Other    , Never) \
+  X(EngPosePostRows               , "eng.pose.post_rows",                Other    , Never) \
+  X(EngPoseIdentity               , "eng.pose.identity",                 Other    , Never) \
+  X(EngPoseObservedRows           , "eng.pose.observed_rows",            Other    , Never) \
+  X(EngPoseBatchIds               , "eng.pose.batch_ids",                Other    , Never) \
+  X(EngPoseBatch                  , "eng.pose.batch",                    Other    , Never) \
+  X(EngPoseViewGrad               , "eng.pose.view_grad",                Other    , Never) \
   /* ---- color space ---- */ \
   X(ColorSpaceSplatMatrix          , "color_space.splat_matrix",          Appearance, Always) \
   X(ColorSpaceImageMatrix          , "color_space.image_matrix",          Appearance, Always) \

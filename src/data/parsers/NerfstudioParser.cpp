@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -607,7 +608,14 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
     // ---- eval_mode train subset ----------------------------------------------
     std::vector<std::string> names(n_all);
     for (int64_t i = 0; i < n_all; i++) names[i] = frames[i].file_path;
-    std::vector<int64_t> subset = dsparse::train_subset(n_all, names, cfg);
+    std::vector<std::string> keys;
+    keys.reserve((size_t)n_all);
+    for (const auto& frame : frames)
+        keys.push_back(dsparse::image_key(frame.abs, (root / cfg.image_dir).string()));
+    if (std::set<std::string>(keys.begin(), keys.end()).size() != keys.size())
+        throw std::runtime_error(spirula::i18n::msg::data::canonical_keys_duplicate.get());
+    std::vector<int64_t> subset = dsparse::train_subset(n_all,
+        cfg.eval_mode == "list" ? keys : names, cfg);
 
     ParsedDataset ds;
     const int64_t N = (int64_t)subset.size();
@@ -763,6 +771,9 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
 
         ds.camera_models.push_back((int32_t)model);
         ds.image_filenames.push_back(F.abs);
+        ds.image_keys.push_back(keys[(size_t)subset[j]]);
+        ds.camera_ids.push_back(-1);
+        ds.source_groups.push_back(dsparse::source_group(ds.image_keys.back()));
         ds.widths.push_back((int32_t)W);
         ds.heights.push_back((int32_t)H);
         ds.intrins[j*4 + 0] = (float)fx;

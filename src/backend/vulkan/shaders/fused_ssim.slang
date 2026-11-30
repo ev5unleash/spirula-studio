@@ -12,6 +12,9 @@
 #include "int8_compat.slang"
 #include "atomic_float.slang"
 #include "rgb_format.slang"
+#define SS_MASKED_BLUR_SHARED_ONLY
+#include "masked_blur.slang"
+#undef SS_MASKED_BLUR_SHARED_ONLY
 
 // The double halo makes the tile edge expensive: 16 loads 36x36 per 256
 // pixels, 24 (the CUDA block) 44x44 per 576. 24 needs 47712 B of groupshared,
@@ -99,17 +102,7 @@ float _fs_pix(uint* img, uint fmt, int b, int y, int x, int ci, int H, int W) {
 [ForceInline]
 bool _fs_mask_at(uint* masks, int Bm, int Hm, int Wm, int H, int W,
                  int b, int y, int x) {
-    if (uint(b) >= uint(Bm)) return true;
-    if (uint(x) >= uint(W) || uint(y) >= uint(H)) return true;
-    int xs = x, ys = y;
-    if (Wm != W || Hm != H) {
-        float u = (float(x) + 0.5f) * float(Wm) / float(W) - 0.5f;
-        float v = (float(y) + 0.5f) * float(Hm) / float(H) - 0.5f;
-        xs = max(0, min(Wm - 1, int(floor(u + 0.5f))));
-        ys = max(0, min(Hm - 1, int(floor(v + 0.5f))));
-    }
-    uint idx = (uint(b) * uint(Hm) + uint(ys)) * uint(Wm) + uint(xs);
-    return u8_load(masks, idx) != 0u;
+    return masked_blur_mask_at(masks, Bm, Hm, Wm, H, W, b, y, x);
 }
 
 // A pixel both images clip above carries no recoverable error, so it drops out
@@ -1251,6 +1244,20 @@ static const int BT_BS = BB_T + 2 * kBtR;
 groupshared float _bt_bt[BT_BS * BT_BS * 4];
 groupshared float _bt_bh[BT_BS * BB_T * 4];
 
+struct BtBlurLine : IMaskedBlurLine {
+    int center, stride;
+    bool horizontal;
+    [ForceInline]
+    float weight(int d) { return _bt_w(d); }
+    [ForceInline]
+    float4 load(int d) {
+        int j = center + d * stride;
+        if (horizontal)
+            return float4(_bt_bt[j], _bt_bt[j+1], _bt_bt[j+2], _bt_bt[j+3]);
+        return float4(_bt_bh[j], _bt_bh[j+1], _bt_bh[j+2], _bt_bh[j+3]);
+    }
+}
+
 // Forward: blurred = B(m img1) / B(m), norm = B(m), m the kept pixels.
 // Adjoint: dL_dimg1 += m B^T g_blur.
 [ForceInline]
@@ -1277,13 +1284,10 @@ void _bt_blur(uint3 wg, uint tid, BtParams p, bool adjoint) {
     GroupMemoryBarrierWithGroupSync();
     for (int i = int(tid); i < S * BB_T; i += 256) {
         int ly = i / BB_T, lx = i % BB_T;
-        float4 a = float4(0.0f);
-        [ForceUnroll]
-        for (int d = -BT_R; d <= BT_R; d++) {
-            if (abs(d) > kBtR) continue;
-            int j = (ly * S + lx + kBtR + d) * 4;
-            a += _bt_w(abs(d)) * float4(_bt_bt[j], _bt_bt[j + 1], _bt_bt[j + 2], _bt_bt[j + 3]);
-        }
+        BtBlurLine line;
+        line.center = (ly * S + lx + kBtR) * 4;
+        line.stride = 4; line.horizontal = true;
+        float4 a = masked_blur_sum<BtBlurLine, BT_R>(line, kBtR);
         _bt_bh[i * 4] = a.x;
         _bt_bh[i * 4 + 1] = a.y;
         _bt_bh[i * 4 + 2] = a.z;
@@ -1293,13 +1297,10 @@ void _bt_blur(uint3 wg, uint tid, BtParams p, bool adjoint) {
     int tx = int(tid) % BB_T, ty = int(tid) / BB_T;
     int x = int(wg.x) * BB_T + tx, y = int(wg.y) * BB_T + ty;
     if (x >= p.W || y >= p.H) return;
-    float4 a = float4(0.0f);
-    [ForceUnroll]
-    for (int d = -BT_R; d <= BT_R; d++) {
-        if (abs(d) > kBtR) continue;
-        int j = ((ty + kBtR + d) * BB_T + tx) * 4;
-        a += _bt_w(abs(d)) * float4(_bt_bh[j], _bt_bh[j + 1], _bt_bh[j + 2], _bt_bh[j + 3]);
-    }
+    BtBlurLine line;
+    line.center = ((ty + kBtR) * BB_T + tx) * 4;
+    line.stride = BB_T * 4; line.horizontal = false;
+    float4 a = masked_blur_sum<BtBlurLine, BT_R>(line, kBtR);
     int pix = (b * p.H + y) * p.W + x;
     if (adjoint) {
         if (_bt_mask(p, b, y, x)) {

@@ -241,4 +241,17 @@ struct SplatStageTimer {
 
 void engine_prepare_projective_depth(const OptimConfig& cfg);
 void engine_observe_projective_depth();
-void engine_clear_projective_depth();
+void engine_clear_projective_depth(bool preserve_centers = false);
+
+// Observation-model lifecycle brackets the full step, not individual face passes.
+void engine_observation_blur_begin_step(int step, int max_steps, int64_t cameras);
+void engine_observation_blur_prepare(float downscale, int64_t identity_offset = 0);
+void engine_observation_blur_optim_step();
+
+void engine_pose_begin_step(int step, int max_steps, int64_t cameras);
+TorchTensorView engine_pose_install(TorchTensorView base, TorchTensorView post_ids);
+void engine_pose_prepare(int64_t identity_offset = 0);
+DeviceTensor2D<float>* engine_pose_view_gradient();
+void engine_pose_chain_gradient();
+void engine_pose_optim_step();
+void engine_pose_refresh();

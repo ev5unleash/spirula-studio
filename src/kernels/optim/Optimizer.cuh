@@ -73,6 +73,16 @@ void fused_adam_riemannian_quat(
 );
 
 
+void sparse_row_adam_step(
+    DeviceTensor2D<float> param, DeviceTensor2D<float> grad,
+    DeviceTensor2D<float> exp_avg, DeviceTensor2D<float> exp_avg_sq,
+    DeviceVector<int32_t> counts, DeviceVector<int32_t> horizons,
+    DeviceVector<int32_t> rows, float linear_grad, float quadratic_grad,
+    float scalar_min, float scalar_max, float rotation_max, float translation_max,
+    float grad_scale, bool zero_grad
+);
+
+
 void fused_newton(
     TorchTensorView param,
     TorchTensorView grad,

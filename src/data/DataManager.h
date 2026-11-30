@@ -58,6 +58,8 @@ enum class CacheMode {
 
 struct DataManagerConfig {
     CacheMode cache_mode = CacheMode::CPU;
+    // Explicit-camera evaluation: only fetch_one(), no cache preload or workers.
+    bool synchronous_only = false;
 
     bool load_masks   = true;
     bool load_depths  = true;

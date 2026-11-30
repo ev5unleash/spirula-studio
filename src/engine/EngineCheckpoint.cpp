@@ -13,9 +13,11 @@
 #include "engine/EngineState.h"
 
 #include "checkpoint/SplatPly.h"
+#include "checkpoint/DatasetIdentity.h"
 #include "core/CheckpointIO.h"
 #include "external/npy.hpp"
 #include "data/Json.h"
+#include "i18n/catalog/Data.h"
 #include <algorithm>
 #include <cstring>
 #include <cmath>
@@ -80,6 +82,9 @@ static std::string _build_state_json(EngineState& s, int step, bool full) {
     j << "{\n";
     j << "  \"format_version\": 1,\n";
     j << "  \"full_resume\": " << b(full) << ",\n";
+    if (!s.dataset_identity_json.empty())
+        j << "  \"dataset_identity\": " << s.dataset_identity_json << ",\n";
+    j << "  \"corrections\": " << s.correction_manifest_json << ",\n";
     j << "  \"quant_codec\": \"joint_u_log_sqrt_g2_v1\",\n";
     j << "  \"quant_block_size\": 256,\n";
     j << "  \"quant_eps\": 1e-15,\n";
@@ -181,6 +186,47 @@ static void _ckpt_restore_payload(std::istream& in, const ckpt::NpyInfo& info,
 
 } // anon namespace
 
+
+void engine_set_dataset_identity(const std::string& identity_json) {
+    const auto identity = json_parse(identity_json);
+    if (!identity.is_object()) throw std::runtime_error("Dataset identity must be an object");
+    engine().dataset_identity_json = ckpt::canonical_json(identity);
+}
+
+void engine_set_correction_manifest(const std::string& manifest_json) {
+    const auto manifest = json_parse(manifest_json);
+    if (!manifest.is_object()) throw std::runtime_error("Correction manifest must be an object");
+    engine().correction_manifest_json = ckpt::canonical_json(manifest);
+}
+
+void engine_save_correction_summary(const std::string& output_dir) {
+    if (!engine().observation_blur.enabled && !engine().pose.enabled) return;
+    const auto summary = engine_correction_summary();
+    if (summary.sigma.empty() && summary.pose_steps.empty()) return;
+    JsonWriter w;
+    w.object().field("indexing", "canonical_post_camera")
+        .field("sigma_units", "loaded_observation_pixels");
+    if (!summary.sigma.empty()) {
+        w.key("sigma").array();
+        for (float x : summary.sigma) w.value(x);
+        w.end().key("blur_steps").array();
+        for (int32_t x : summary.blur_steps) w.value((int)x);
+        w.end();
+    }
+    if (!summary.pose_steps.empty()) {
+        w.key("pose_steps").array();
+        for (int32_t x : summary.pose_steps) w.value((int)x);
+        w.end().key("refined_viewmats").array();
+        for (float x : summary.refined_viewmats) w.value(x);
+        w.end();
+    }
+    w.end();
+    const auto path = fs::path(output_dir) / "correction_summary.json";
+    std::ofstream file(path);
+    if (!(file << w.str()))
+        throw std::runtime_error(spirula::i18n::format(
+            spirula::i18n::msg::data::file_unwritable, {path.string()}));
+}
 
 void engine_save_checkpoint(
     std::string output_dir,
@@ -399,6 +445,7 @@ void engine_save_checkpoint(
                                    sl.ptr, sl.nbytes, sl.dtype_tag, host_stage);
     }
     ckpt::tar_finish(tar);
+    engine_save_correction_summary(output_dir);
 }
 
 
@@ -418,6 +465,22 @@ int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth)
     if (sj.empty())
         throw std::runtime_error("engine_load_checkpoint: state.json missing in "
                                  + tarpath.string());
+    auto state = json_parse(sj);
+    std::set<std::string> member_names;
+    for (const auto& member : members) member_names.insert(member.name);
+    // An empty manifest is a genuine feature-off checkpoint. New corrections
+    // start at their initialized zero state; enabled manifests remain strict.
+    if (const auto* saved = state.find("corrections");
+        saved && saved->is_object() && saved->obj.empty()) {
+        for (const auto& member : members)
+            if (member.name.rfind("eng.blur.", 0) == 0 || member.name.rfind("eng.pose.", 0) == 0)
+                throw std::runtime_error("Feature-off checkpoint contains correction tensors");
+        state.obj.erase(std::remove_if(state.obj.begin(), state.obj.end(),
+            [](const auto& item) { return item.first == "corrections"; }), state.obj.end());
+    }
+    ckpt::validate_dataset_identity(state, s.dataset_identity_json, s.correction_manifest_json,
+                                    member_names);
+    ckpt::validate_correction_payloads(state, member_names);
 
     const int     step          = (int)_json_int(sj, "step", 0);
     const int64_t cur_n         = _json_int(sj, "cur_num_splats", 0);
@@ -503,6 +566,7 @@ int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth)
     }
 
     backend::device_synchronize();
+    engine_pose_refresh();
     return step;
 }
 

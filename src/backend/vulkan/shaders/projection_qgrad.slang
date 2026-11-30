@@ -27,6 +27,8 @@ const int kEval3d = 0;
 const int kGqMask = 0;
 [SpecializationConstant]
 const int kWorldGradAdd = 0;
+[SpecializationConstant]
+const int kViewmatGrad = 0;
 
 struct ProjectionQgradParams {
     // splat world source values
@@ -50,6 +52,7 @@ struct ProjectionQgradParams {
     float* vw_means;
     float* vw_quats;
     float* vw_scales;
+    float* v_viewmats;  // [C,16] (kViewmatGrad; fallback otherwise)
     // quantized grad accumulators (16-bit non-SH, 8-bit SH)
     uint* gq_means_packed;
     float2* gq_means_bounds;
@@ -214,6 +217,11 @@ void _qg_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
             continue;
         PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
                                           p.dist_coeffs, uint(cid));
+        // Per-camera scatter: the loop's v_R / v_t must not mix cameras.
+        if (kViewmatGrad != 0) {
+            g.v_R = float3x3(0.0f);
+            g.v_t = float3(0.0f);
+        }
         if (kEval3d != 0) {
             float* v_row = scrg_row(p.vs_screen, idx);
             float3 v_ss = scrg_scale(v_row);
@@ -232,6 +240,8 @@ void _qg_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
                               v_opac, g);
             pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
         }
+        if (kViewmatGrad != 0)
+            pb_scatter_viewmat(p.v_viewmats, uint(cid), g.v_R, g.v_t);
     }
 }
 

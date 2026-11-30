@@ -1914,6 +1914,160 @@ SS_MSG(downscale_rounding_mode_help,
        "yuvarlanacağı: `floor` asla yukarı yuvarlamaz, `round` en yakını "
        "alır, `ceil` her zaman yukarı yuvarlar."));
 
+SS_MSG(eval_list,
+    EN("Held-out image list"), JA("評価画像リスト"), ZH_HANS("留出图像列表"),
+    ZH_HANT("留出影像清單"), KO("평가 이미지 목록"),
+    DE("Liste zurückgehaltener Bilder"), FR("Liste des images réservées"),
+    ES("Lista de imágenes reservadas"), PT("Lista de imagens reservadas"),
+    IT("Elenco immagini riservate"), NL("Lijst apart gehouden beelden"),
+    RU("Список отложенных изображений"), TR("Ayrılmış görüntü listesi"));
+SS_MSG(eval_list_help,
+    EN("With eval_mode=list, hold out the relative image keys in this file, one per line. The canonical scene frame is unchanged."),
+    JA("eval_mode=list のとき、このファイルの相対画像キーを1行ずつ評価用に取り分けます。シーンの基準座標は変わりません。"),
+    ZH_HANS("eval_mode=list 时，按此文件中每行一个的相对图像键留出评估图像。场景基准坐标不变。"),
+    ZH_HANT("eval_mode=list 時，依此檔案每行一個的相對影像鍵保留評估影像。場景基準座標不變。"),
+    KO("eval_mode=list일 때 이 파일에 한 줄씩 적힌 상대 이미지 키를 평가용으로 남깁니다. 장면 기준 좌표는 유지됩니다."),
+    DE("Bei eval_mode=list die relativen Bildschlüssel dieser Datei zurückhalten, einen pro Zeile. Der kanonische Szenenrahmen bleibt unverändert."),
+    FR("Avec eval_mode=list, réserver les clés relatives de cette liste, une par ligne. Le repère canonique reste inchangé."),
+    ES("Con eval_mode=list, reservar las claves relativas de este archivo, una por línea. El marco canónico no cambia."),
+    PT("Com eval_mode=list, reservar as chaves relativas deste arquivo, uma por linha. O referencial canônico não muda."),
+    IT("Con eval_mode=list, riservare le chiavi relative del file, una per riga. Il riferimento canonico non cambia."),
+    NL("Bij eval_mode=list de relatieve beeldsleutels in dit bestand apart houden, één per regel. Het canonieke referentiekader blijft gelijk."),
+    RU("При eval_mode=list откладывать относительные ключи изображений из файла, по одному на строку. Система координат сцены не меняется."),
+    TR("eval_mode=list iken dosyadaki göreli görüntü anahtarlarını satır başına bir tane ayırır. Sahnenin temel koordinat sistemi değişmez."));
+
+SS_MSG(eval_panel,
+    EN("Fixed evaluation panel"), JA("固定評価パネル"), ZH_HANS("固定评估面板"),
+    ZH_HANT("固定評估面板"), KO("고정 평가 패널"),
+    DE("Festes Auswertungspanel"), FR("Panneau d'évaluation fixe"),
+    ES("Panel de evaluación fijo"), PT("Painel de avaliação fixo"),
+    IT("Pannello di valutazione fisso"), NL("Vast evaluatiepaneel"),
+    RU("Фиксированная панель оценки"), TR("Sabit değerlendirme paneli"));
+SS_MSG(eval_panel_help,
+    EN("File of relative image keys, optionally followed by a region name and x0 y0 x1 y1 in native pixels. Save latent renders and canonical metrics at each checkpoint and at the end."),
+    JA("相対画像キーのファイルです。領域名と元のピクセル座標 x0 y0 x1 y1 を追加できます。各保存時と終了時に、ぼかしなしの描画と基準評価値を出力します。"),
+    ZH_HANS("相对图像键文件，可附区域名及原始像素坐标 x0 y0 x1 y1。每次保存检查点和结束时输出无观测模糊的渲染及基准指标。"),
+    ZH_HANT("相對影像鍵檔案，可附區域名稱及原始像素座標 x0 y0 x1 y1。每次儲存檢查點和結束時輸出無觀測模糊的算繪及基準指標。"),
+    KO("상대 이미지 키 파일입니다. 영역 이름과 원본 픽셀 좌표 x0 y0 x1 y1을 덧붙일 수 있습니다. 체크포인트와 종료 시 관측 흐림 없는 렌더와 기준 지표를 저장합니다."),
+    DE("Datei relativer Bildschlüssel, optional mit Regionsname und x0 y0 x1 y1 in Originalpixeln. Latente Renderbilder und kanonische Metriken bei jedem Checkpoint und am Ende speichern."),
+    FR("Fichier de clés relatives, avec nom de région et x0 y0 x1 y1 en pixels natifs facultatifs. Enregistrer les rendus latents et mesures canoniques à chaque sauvegarde et à la fin."),
+    ES("Archivo de claves relativas, con región y x0 y0 x1 y1 en píxeles nativos opcionales. Guardar renderizados latentes y métricas canónicas en cada punto de control y al finalizar."),
+    PT("Arquivo de chaves relativas, com região e x0 y0 x1 y1 em pixels nativos opcionais. Salvar renderizações latentes e métricas canônicas em cada checkpoint e no final."),
+    IT("File di chiavi relative, con regione e x0 y0 x1 y1 in pixel nativi facoltativi. Salvare render latenti e metriche canoniche a ogni checkpoint e alla fine."),
+    NL("Bestand met relatieve beeldsleutels, optioneel met regionaam en x0 y0 x1 y1 in oorspronkelijke pixels. Sla latente renders en canonieke metingen op bij elk checkpoint en aan het einde."),
+    RU("Файл относительных ключей, необязательно с именем области и x0 y0 x1 y1 в исходных пикселях. Сохранять рендеры без размытия и канонические метрики при каждом сохранении и в конце."),
+    TR("Göreli görüntü anahtarları dosyası; isteğe bağlı bölge adı ve özgün piksel cinsinden x0 y0 x1 y1 eklenebilir. Her kontrol noktasında ve sonda bulanıklaştırılmamış görüntüleri ve temel ölçümleri kaydeder."));
+
+SS_MSG(eval_camera_frame,
+    EN("Evaluation camera frame"), JA("評価カメラ座標"), ZH_HANS("评估相机坐标"),
+    ZH_HANT("評估相機座標"), KO("평가 카메라 좌표"),
+    DE("Kamerarahmen der Auswertung"), FR("Repère caméra d'évaluation"),
+    ES("Marco de cámara de evaluación"), PT("Referencial da câmera de avaliação"),
+    IT("Riferimento camera di valutazione"), NL("Camerakader voor evaluatie"),
+    RU("Камеры для оценки"), TR("Değerlendirme kamera çerçevesi"));
+SS_MSG(eval_camera_frame_help,
+    EN("Panel cameras: original, refined, or both. Refined requires pose refinement; held-out and anchored images use original cameras. Observation blur is never applied."),
+    JA("パネルのカメラは original、refined、both から選びます。refined には姿勢補正が必要です。評価用と固定画像は元のカメラを使い、観測ぼかしは適用しません。"),
+    ZH_HANS("面板相机：original、refined 或 both。refined 需要姿态优化；留出和锚定图像使用原始相机。始终不应用观测模糊。"),
+    ZH_HANT("面板相機：original、refined 或 both。refined 需要姿態最佳化；保留和錨定影像使用原始相機。始終不套用觀測模糊。"),
+    KO("패널 카메라: original, refined 또는 both. refined는 자세 보정이 필요합니다. 평가용 및 고정 이미지는 원본 카메라를 사용하며 관측 흐림은 적용하지 않습니다."),
+    DE("Panelkameras: original, refined oder both. Refined erfordert Poseverfeinerung; zurückgehaltene und verankerte Bilder verwenden Originalkameras. Keine Beobachtungsunschärfe."),
+    FR("Caméras du panneau : original, refined ou both. Refined exige l'ajustement de pose ; les images réservées et ancrées utilisent les caméras d'origine. Aucun flou d'observation."),
+    ES("Cámaras del panel: original, refined o both. Refined requiere ajuste de pose; las imágenes reservadas y ancladas usan las originales. Sin desenfoque de observación."),
+    PT("Câmeras do painel: original, refined ou both. Refined exige ajuste de pose; imagens reservadas e ancoradas usam as originais. Sem desfoque de observação."),
+    IT("Camere del pannello: original, refined o both. Refined richiede la correzione della posa; immagini riservate e ancorate usano le originali. Nessuna sfocatura di osservazione."),
+    NL("Paneelcamera's: original, refined of both. Refined vereist poseverfijning; apart gehouden en verankerde beelden gebruiken oorspronkelijke camera's. Geen observatievervaging."),
+    RU("Камеры панели: original, refined или both. Refined требует уточнения поз; отложенные и опорные изображения используют исходные камеры. Размытие наблюдения не применяется."),
+    TR("Panel kameraları: original, refined veya both. Refined poz iyileştirmesi gerektirir; ayrılmış ve sabit görüntüler özgün kameraları kullanır. Gözlem bulanıklığı uygulanmaz."));
+
+SS_MSG(observation_blur,
+    EN("Observation blur"), JA("観測ぼかし"), ZH_HANS("观测模糊"),
+    ZH_HANT("觀測模糊"), KO("관측 흐림"), DE("Beobachtungsunschärfe"),
+    FR("Flou d'observation"), ES("Desenfoque de observación"),
+    PT("Desfoque de observação"), IT("Sfocatura di osservazione"),
+    NL("Observatievervaging"), RU("Размытие наблюдения"), TR("Gözlem bulanıklığı"));
+SS_MSG(observation_blur_help,
+    EN("off disables correction. gaussian learns bounded masked observation blur after appearance correction for RGB and perceptual losses. Evaluation and exported scenes stay sharp."),
+    JA("off は無効です。gaussian は外観補正後の観測ぼかしをマスク付きで学習し、RGB と知覚損失に使います。評価と出力シーンはぼかしません。"),
+    ZH_HANS("off 关闭校正。gaussian 在外观校正后学习有界、掩码归一化的观测模糊，用于 RGB 和感知损失。评估和导出场景不模糊。"),
+    ZH_HANT("off 關閉校正。gaussian 在外觀校正後學習有界、遮罩正規化的觀測模糊，用於 RGB 和感知損失。評估和匯出場景不模糊。"),
+    KO("off는 보정을 끕니다. gaussian은 외관 보정 후 RGB 및 지각 손실에 쓸 제한된 마스크 정규화 관측 흐림을 학습합니다. 평가와 내보낸 장면은 흐리지 않습니다."),
+    DE("off deaktiviert die Korrektur. gaussian lernt begrenzte, maskennormierte Unschärfe nach der Erscheinungskorrektur für RGB- und Wahrnehmungsverluste. Auswertung und Export bleiben scharf."),
+    FR("off désactive la correction. gaussian apprend un flou borné normalisé par masque après la correction d'apparence pour les pertes RGB et perceptuelles. Évaluation et export restent nets."),
+    ES("off desactiva la corrección. gaussian aprende desenfoque acotado normalizado por máscara tras corregir la apariencia para pérdidas RGB y perceptuales. Evaluación y exportación permanecen nítidas."),
+    PT("off desativa a correção. gaussian aprende desfoque limitado normalizado pela máscara após corrigir a aparência para perdas RGB e perceptuais. Avaliação e exportação permanecem nítidas."),
+    IT("off disattiva la correzione. gaussian apprende sfocatura limitata normalizzata con maschera dopo la correzione dell'aspetto per perdite RGB e percettive. Valutazione ed esportazione restano nitide."),
+    NL("off schakelt correctie uit. gaussian leert begrensde maskergenormaliseerde vervaging na uiterlijkcorrectie voor RGB- en perceptuele verliezen. Evaluatie en export blijven scherp."),
+    RU("off отключает коррекцию. gaussian обучает ограниченное размытие с нормализацией по маске после коррекции внешнего вида для RGB и перцептивных потерь. Оценка и экспорт остаются резкими."),
+    TR("off düzeltmeyi kapatır. gaussian görünüm düzeltmesinden sonra RGB ve algısal kayıplar için maskeyle normalize edilmiş sınırlı bulanıklığı öğrenir. Değerlendirme ve dışa aktarma keskin kalır."));
+
+SS_MSG(observation_blur_max_sigma,
+    EN("Maximum observation sigma"), JA("観測ぼかしの最大シグマ"),
+    ZH_HANS("观测模糊最大标准差"), ZH_HANT("觀測模糊最大標準差"),
+    KO("관측 흐림 최대 시그마"), DE("Maximales Beobachtungs-Sigma"),
+    FR("Sigma maximal d'observation"), ES("Sigma máximo de observación"),
+    PT("Sigma máximo de observação"), IT("Sigma massimo di osservazione"),
+    NL("Maximale observatiesigma"), RU("Максимальная сигма наблюдения"),
+    TR("En büyük gözlem sigması"));
+SS_MSG(observation_blur_max_sigma_help,
+    EN("Maximum Gaussian sigma in effective observation pixels, scaled with render downsampling. Default: 8. Learned variance starts at zero."),
+    JA("有効な観測ピクセル単位のガウスぼかし上限です。描画の縮小率に合わせて変わります。既定値は8で、学習する分散は0から始まります。"),
+    ZH_HANS("有效观测像素单位的高斯标准差上限，随渲染降采样缩放。默认 8，学习方差从零开始。"),
+    ZH_HANT("有效觀測像素單位的高斯標準差上限，隨算繪降採樣縮放。預設 8，學習變異數從零開始。"),
+    KO("유효 관측 픽셀 단위의 최대 가우스 시그마로 렌더 축소에 맞춰 조정됩니다. 기본값은 8이며 학습 분산은 0에서 시작합니다."),
+    DE("Maximales Gauß-Sigma in effektiven Beobachtungspixeln, mit der Renderverkleinerung skaliert. Standard: 8. Gelernte Varianz beginnt bei null."),
+    FR("Sigma gaussien maximal en pixels d'observation effectifs, adapté au sous-échantillonnage. Défaut : 8. La variance apprise démarre à zéro."),
+    ES("Sigma gaussiano máximo en píxeles efectivos de observación, escalado con la reducción del render. Predeterminado: 8. La varianza empieza en cero."),
+    PT("Sigma gaussiano máximo em pixels efetivos de observação, ajustado à redução da renderização. Padrão: 8. A variância começa em zero."),
+    IT("Sigma gaussiano massimo in pixel effettivi di osservazione, scalato con il ridimensionamento del render. Predefinito: 8. La varianza parte da zero."),
+    NL("Maximale Gauss-sigma in effectieve observatiepixels, geschaald met renderverkleining. Standaard: 8. Geleerde variantie begint bij nul."),
+    RU("Максимальная сигма Гаусса в эффективных пикселях наблюдения с учётом уменьшения рендера. По умолчанию: 8. Дисперсия начинается с нуля."),
+    TR("Etkin gözlem piksellerinde, render küçültmesiyle ölçeklenen en büyük Gauss sigması. Varsayılan: 8. Öğrenilen varyans sıfırdan başlar."));
+
+SS_MSG(pose_refinement,
+    EN("Camera pose refinement"), JA("カメラ姿勢の補正"), ZH_HANS("相机姿态优化"),
+    ZH_HANT("相機姿態最佳化"), KO("카메라 자세 보정"),
+    DE("Verfeinerung der Kamerapose"), FR("Ajustement des poses caméra"),
+    ES("Ajuste de poses de cámara"), PT("Ajuste de poses da câmera"),
+    IT("Correzione delle pose camera"), NL("Verfijning van cameraposes"),
+    RU("Уточнение поз камер"), TR("Kamera pozu iyileştirmesi"));
+SS_MSG(pose_refinement_help,
+    EN("off disables correction; image learns one bounded SE(3) correction per physical image; source_rigid shares one correction per folder group. Virtual faces share their image's transform. Intrinsics stay fixed."),
+    JA("off は無効、image は物理画像ごと、source_rigid はフォルダー群ごとに有界な SE(3) 補正を学習します。仮想面は元画像の変換を共有し、内部パラメータは固定です。"),
+    ZH_HANS("off 关闭校正；image 为每张物理图像学习有界 SE(3) 校正；source_rigid 按文件夹组共享校正。虚拟面共享原图变换，内参固定。"),
+    ZH_HANT("off 關閉校正；image 為每張實體影像學習有界 SE(3) 校正；source_rigid 依資料夾群組共享校正。虛擬面共享原圖變換，內參固定。"),
+    KO("off는 보정을 끕니다. image는 실제 이미지마다, source_rigid는 폴더 그룹마다 제한된 SE(3) 보정을 학습합니다. 가상 면은 원본 이미지 변환을 공유하며 내부 파라미터는 고정됩니다."),
+    DE("off deaktiviert die Korrektur; image lernt eine begrenzte SE(3)-Korrektur pro Bild, source_rigid eine pro Ordnergruppe. Virtuelle Flächen teilen die Bildtransformation. Intrinsik bleibt fest."),
+    FR("off désactive la correction ; image apprend une correction SE(3) bornée par image, source_rigid par groupe de dossiers. Les faces virtuelles partagent la transformation de leur image. Intrinsèques fixes."),
+    ES("off desactiva la corrección; image aprende una corrección SE(3) acotada por imagen física, source_rigid por grupo de carpetas. Las caras virtuales comparten la transformación. Intrínsecos fijos."),
+    PT("off desativa a correção; image aprende uma correção SE(3) limitada por imagem física, source_rigid por grupo de pastas. Faces virtuais compartilham a transformação. Intrínsecos fixos."),
+    IT("off disattiva la correzione; image apprende una correzione SE(3) limitata per immagine, source_rigid per gruppo di cartelle. Le facce virtuali condividono la trasformazione. Intrinseci fissi."),
+    NL("off schakelt correctie uit; image leert één begrensde SE(3)-correctie per fysiek beeld, source_rigid per mapgroep. Virtuele vlakken delen de beeldtransformatie. Intrinsieke parameters blijven vast."),
+    RU("off отключает коррекцию; image обучает ограниченную SE(3)-поправку на физическое изображение, source_rigid — на группу папок. Виртуальные грани делят преобразование изображения. Внутренние параметры фиксированы."),
+    TR("off düzeltmeyi kapatır; image fiziksel görüntü başına, source_rigid klasör grubu başına sınırlı SE(3) düzeltmesi öğrenir. Sanal yüzler görüntünün dönüşümünü paylaşır. İç parametreler sabittir."));
+
+SS_MSG(pose_anchor_groups,
+    EN("Anchored source groups"), JA("固定するソース群"), ZH_HANS("锚定来源组"),
+    ZH_HANT("錨定來源群組"), KO("고정 소스 그룹"),
+    DE("Verankerte Quellgruppen"), FR("Groupes sources ancrés"),
+    ES("Grupos de origen anclados"), PT("Grupos de origem ancorados"),
+    IT("Gruppi sorgente ancorati"), NL("Verankerde brongroepen"),
+    RU("Опорные группы источников"), TR("Sabit kaynak grupları"));
+SS_MSG(pose_anchor_groups_help,
+    EN("Source-group names to keep fixed. Groups are the first relative image-path component. Empty selects the deterministic automatic gauge; unknown or empty named groups are rejected."),
+    JA("固定するソース群名です。群は相対画像パスの最初の要素です。空欄は決定的な自動基準を選びます。存在しない群や画像のない群は拒否します。"),
+    ZH_HANS("保持固定的来源组名。组为相对图像路径的首个分量。留空使用确定性自动基准；未知或无图像的指定组会被拒绝。"),
+    ZH_HANT("保持固定的來源群組名稱。群組為相對影像路徑的首個部分。留空使用確定性自動基準；未知或無影像的指定群組會被拒絕。"),
+    KO("고정할 소스 그룹 이름입니다. 그룹은 상대 이미지 경로의 첫 요소입니다. 비우면 결정적 자동 기준을 선택하며 없거나 이미지가 없는 지정 그룹은 거부합니다."),
+    DE("Festzuhaltende Quellgruppen. Eine Gruppe ist die erste Komponente des relativen Bildpfads. Leer wählt die deterministische automatische Verankerung; unbekannte oder leere Gruppen werden abgelehnt."),
+    FR("Noms des groupes à fixer, définis par le premier composant du chemin relatif. Vide sélectionne l'ancrage automatique déterministe ; les groupes inconnus ou vides sont refusés."),
+    ES("Grupos que mantener fijos, definidos por el primer componente de la ruta relativa. Vacío elige el anclaje automático determinista; se rechazan grupos desconocidos o vacíos."),
+    PT("Grupos a manter fixos, definidos pelo primeiro componente do caminho relativo. Vazio escolhe a ancoragem automática determinística; grupos desconhecidos ou vazios são rejeitados."),
+    IT("Gruppi da mantenere fissi, definiti dal primo componente del percorso relativo. Vuoto seleziona il riferimento automatico deterministico; gruppi sconosciuti o vuoti sono rifiutati."),
+    NL("Vast te zetten brongroepen, bepaald door het eerste deel van het relatieve beeldpad. Leeg kiest de deterministische automatische verankering; onbekende of lege groepen worden geweigerd."),
+    RU("Группы для фиксации — первый компонент относительного пути изображения. Пустое значение выбирает детерминированные опоры автоматически; неизвестные или пустые группы отклоняются."),
+    TR("Sabit tutulacak gruplar, göreli görüntü yolunun ilk bileşenidir. Boş değer belirlenimci otomatik referansı seçer; bilinmeyen veya boş gruplar reddedilir."));
+
 SS_MSG(eval_mode,
     EN("Evaluation split"), JA("評価用の分け方"), ZH_HANS("评估集划分方式"),
     ZH_HANT("評估集劃分方式"), KO("평가용 분할 방식"),
@@ -1922,73 +2076,19 @@ SS_MSG(eval_mode,
     IT("Suddivisione per la valutazione"), NL("Verdeling voor de evaluatie"),
     RU("Разделение для оценки"), TR("Değerlendirme ayrımı"));
 SS_MSG(eval_mode_help,
-    EN("How images are split between training and held-out evaluation. `all` "
-       "trains on every image and reports numbers on views it has already seen. "
-       "`interval` holds out every Nth image, `fraction` holds out a share of "
-       "them, and `filename` looks for train or eval in the file names. Holding "
-       "images out gives honest quality numbers at the cost of a few training "
-       "views."),
-    JA("画像を学習用と評価用にどう分けるかです。`all` はすべての画像で学習し、"
-       "すでに見た視点で数値を出します。`interval` は N 枚ごとに 1 枚を取り分"
-       "け、`fraction` は一定の割合を取り分け、`filename` はファイル名に train "
-       "や eval が含まれるかを見ます。画像を取り分けると、学習用の視点が数枚減"
-       "る代わりに正直な品質の数値が得られます。"),
-    ZH_HANS("图像如何在训练和留出的评估之间划分。`all` 用全部图像训练，并在已"
-            "经见过的视角上报告数值；`interval` 每隔 N 张留出一张；`fraction` "
-            "留出一定比例；`filename` 则查看文件名中是否含有 train 或 eval。留"
-            "出图像会牺牲几个训练视角，但能得到诚实的质量数值。"),
-    ZH_HANT("影像如何在訓練和留出的評估之間劃分。`all` 用全部影像訓練，並在已"
-            "經見過的視角上報告數值；`interval` 每隔 N 張留出一張；`fraction` "
-            "留出一定比例；`filename` 則查看檔名中是否含有 train 或 eval。留出"
-            "影像會犧牲幾個訓練視角，但能得到誠實的品質數值。"),
-    KO("이미지를 학습용과 평가용으로 어떻게 나눌지입니다. `all`은 모든 이미지"
-       "를 학습에 쓰고 이미 본 시점에서 수치를 보고합니다. `interval`은 N장마"
-       "다 한 장을, `fraction`은 일정 비율을 떼어 두고, `filename`은 파일 이름"
-       "에 train이나 eval이 있는지 봅니다. 이미지를 떼어 두면 학습 시점 몇 개"
-       "를 잃는 대신 정직한 품질 수치를 얻습니다."),
-    DE("Wie Bilder zwischen Training und zurückgehaltener Auswertung aufgeteilt "
-       "werden. `all` trainiert auf jedem Bild und meldet Zahlen zu bereits gesehenen "
-       "Ansichten. `interval` hält jedes N-te Bild zurück, `fraction` einen Anteil "
-       "davon, und `filename` sucht train oder eval in den Dateinamen. Zurückgehaltene "
-       "Bilder liefern ehrliche Qualitätszahlen zum Preis einiger Trainingsansichten."),
-    FR("Comment les images sont réparties entre entraînement et évaluation mise "
-       "de côté. `all` entraîne sur toutes les images et rapporte des chiffres "
-       "sur des vues déjà vues. `interval` met de côté une image sur N, `fraction` "
-       "une part d'entre elles, et `filename` cherche train ou eval dans les "
-       "noms de fichiers. Mettre des images de côté donne des chiffres honnêtes "
-       "au prix de quelques vues d'entraînement."),
-    ES("Cómo se reparten las imágenes entre entrenamiento y evaluación apartada. "
-       "`all` entrena con todas las imágenes e informa de cifras sobre vistas "
-       "ya vistas. `interval` aparta una de cada N, `fraction` una proporción "
-       "de ellas, y `filename` busca train o eval en los nombres de archivo. "
-       "Apartar imágenes da cifras de calidad honestas a costa de unas pocas "
-       "vistas de entrenamiento."),
-    PT("Como as imagens são repartidas entre treinamento e avaliação reservada. "
-       "`all` treina com todas as imagens e informa números sobre vistas já vistas. "
-       "`interval` reserva uma a cada N, `fraction` uma proporção delas, e `filename` "
-       "procura train ou eval nos nomes dos arquivos. Reservar imagens dá números "
-       "de qualidade honestos ao custo de algumas vistas de treinamento."),
-    IT("Come le immagini vengono divise tra addestramento e valutazione messa "
-       "da parte. `all` addestra su tutte le immagini e riporta numeri su viste "
-       "già viste. `interval` mette da parte una immagine ogni N, `fraction` "
-       "una quota di esse, e `filename` cerca train o eval nei nomi dei file. "
-       "Mettere da parte immagini dà numeri di qualità onesti al costo di qualche "
-       "vista di addestramento."),
-    NL("Hoe beelden worden verdeeld tussen training en apart gehouden evaluatie. "
-       "`all` traint op elk beeld en rapporteert cijfers over al geziene weergaven. "
-       "`interval` houdt elk N-de beeld apart, `fraction` een aandeel ervan, "
-       "en `filename` zoekt train of eval in de bestandsnamen. Beelden apart "
-       "houden geeft eerlijke kwaliteitscijfers ten koste van een paar trainingsbeelden."),
-    RU("Как изображения делятся между обучением и отложенной оценкой. `all` обучается "
-       "на всех снимках и сообщает цифры по уже виденным видам. `interval` откладывает "
-       "каждый N-й снимок, `fraction` — их долю, а `filename` ищет train или "
-       "eval в именах файлов. Отложенные снимки дают честные цифры качества ценой "
-       "нескольких обучающих видов."),
-    TR("Görüntülerin eğitim ile ayrılmış değerlendirme arasında nasıl bölüneceği. "
-       "`all` her görüntüyle eğitir ve zaten görülmüş görünümler üzerinden sayı "
-       "bildirir. `interval` her N görüntüde birini, `fraction` belirli bir oranını "
-       "ayırır, `filename` ise dosya adlarında train ya da eval arar. Görüntü "
-       "ayırmak, birkaç eğitim görünümü karşılığında dürüst kalite sayıları verir."));
+    EN("Training/evaluation split: `all` trains on every image; `interval` holds out every Nth image; `fraction` holds out a share; `filename` uses train/eval names; `list` holds out keys from eval_list without changing the scene frame."),
+    JA("学習と評価の分割です。`all` は全画像、`interval` は N 枚ごと、`fraction` は一定割合、`filename` は train/eval の名前で分けます。`list` は座標を変えずに eval_list のキーを評価用に取り分けます。"),
+    ZH_HANS("训练/评估划分：`all` 使用全部图像；`interval` 每隔 N 张留出；`fraction` 按比例留出；`filename` 根据 train/eval 名称；`list` 留出 eval_list 中的键且不改变场景坐标。"),
+    ZH_HANT("訓練/評估劃分：`all` 使用全部影像；`interval` 每隔 N 張保留；`fraction` 按比例保留；`filename` 根據 train/eval 名稱；`list` 保留 eval_list 中的鍵且不改變場景座標。"),
+    KO("학습/평가 분할: `all`은 전체, `interval`은 N장마다, `fraction`은 비율로, `filename`은 train/eval 이름으로 나눕니다. `list`는 장면 좌표를 유지하며 eval_list의 키를 평가용으로 남깁니다."),
+    DE("Training/Auswertung: `all` nutzt alle Bilder, `interval` hält jedes N-te zurück, `fraction` einen Anteil, `filename` nutzt train/eval-Namen. `list` hält Schlüssel aus eval_list ohne Änderung des Szenenrahmens zurück."),
+    FR("Répartition : `all` utilise tout, `interval` réserve une image sur N, `fraction` une part, `filename` les noms train/eval. `list` réserve les clés de eval_list sans changer le repère."),
+    ES("División: `all` usa todo; `interval` reserva cada N imágenes; `fraction` una proporción; `filename` usa nombres train/eval. `list` reserva claves de eval_list sin cambiar el marco de la escena."),
+    PT("Divisão: `all` usa tudo; `interval` reserva a cada N imagens; `fraction` uma proporção; `filename` usa nomes train/eval. `list` reserva chaves de eval_list sem mudar o referencial da cena."),
+    IT("Divisione: `all` usa tutto; `interval` riserva ogni N immagini; `fraction` una quota; `filename` usa nomi train/eval. `list` riserva chiavi da eval_list senza cambiare il riferimento della scena."),
+    NL("Verdeling: `all` gebruikt alles; `interval` houdt elk N-de beeld apart; `fraction` een aandeel; `filename` gebruikt train/eval-namen. `list` houdt sleutels uit eval_list apart zonder het scenekader te wijzigen."),
+    RU("Разделение: `all` использует всё; `interval` откладывает каждый N-й снимок; `fraction` — долю; `filename` использует имена train/eval. `list` откладывает ключи из eval_list без изменения координат сцены."),
+    TR("Bölme: `all` tümünü kullanır; `interval` her N görüntüde birini, `fraction` bir oranını ayırır; `filename` train/eval adlarını kullanır. `list` sahne koordinatlarını değiştirmeden eval_list anahtarlarını ayırır."));
 
 SS_MSG(eval_interval,
     EN("Evaluation interval"), JA("評価画像の間隔"), ZH_HANS("评估图像间隔"),
@@ -13510,6 +13610,29 @@ SS_MSG(choice_world_origin,
     RU("начало координат"),
     TR("koordinat başlangıcı"));
 
+SS_MSG(choice_image,
+    EN("per image"), JA("画像ごと"), ZH_HANS("每张图像"), ZH_HANT("每張影像"),
+    KO("이미지별"), DE("pro Bild"), FR("par image"), ES("por imagen"),
+    PT("por imagem"), IT("per immagine"), NL("per beeld"), RU("на изображение"), TR("görüntü başına"));
+SS_MSG(choice_source_rigid,
+    EN("rigid source group"), JA("ソース群の剛体変換"), ZH_HANS("来源组刚体变换"),
+    ZH_HANT("來源群組剛體變換"), KO("소스 그룹 강체 변환"),
+    DE("starre Quellgruppe"), FR("groupe source rigide"), ES("grupo de origen rígido"),
+    PT("grupo de origem rígido"), IT("gruppo sorgente rigido"), NL("starre brongroep"),
+    RU("жёсткая группа источника"), TR("rijit kaynak grubu"));
+SS_MSG(choice_original,
+    EN("original"), JA("元のカメラ"), ZH_HANS("原始"), ZH_HANT("原始"),
+    KO("원본"), DE("ursprünglich"), FR("d'origine"), ES("original"),
+    PT("original"), IT("originale"), NL("oorspronkelijk"), RU("исходные"), TR("özgün"));
+SS_MSG(choice_refined,
+    EN("refined"), JA("補正後"), ZH_HANS("优化后"), ZH_HANT("最佳化後"),
+    KO("보정됨"), DE("verfeinert"), FR("ajusté"), ES("ajustado"),
+    PT("ajustado"), IT("corretto"), NL("verfijnd"), RU("уточнённые"), TR("iyileştirilmiş"));
+SS_MSG(choice_both,
+    EN("both"), JA("両方"), ZH_HANS("两者"), ZH_HANT("兩者"),
+    KO("둘 다"), DE("beide"), FR("les deux"), ES("ambos"),
+    PT("ambos"), IT("entrambi"), NL("beide"), RU("оба"), TR("ikisi"));
+
 // ---------------------------------------------------------------------------
 // flag + value -> label. Null for anything not listed, which is most of them.
 // ---------------------------------------------------------------------------
@@ -13538,6 +13661,15 @@ inline constexpr ChoiceText kChoiceText[] = {
     {"eval_mode", "interval", &choice_interval},
     {"eval_mode", "fraction", &choice_fraction},
     {"eval_mode", "filename", &choice_filename},
+    {"eval_mode", "list", &eval_list},
+    {"observation_blur", "off", &choice_off},
+    {"observation_blur", "gaussian", &choice_isotropic_gaussian},
+    {"pose_refinement", "off", &choice_off},
+    {"pose_refinement", "image", &choice_image},
+    {"pose_refinement", "source_rigid", &choice_source_rigid},
+    {"eval_camera_frame", "original", &choice_original},
+    {"eval_camera_frame", "refined", &choice_refined},
+    {"eval_camera_frame", "both", &choice_both},
 
     {"downscale_rounding_mode", "floor", &choice_floor},
     {"downscale_rounding_mode", "ceil",  &choice_ceil},

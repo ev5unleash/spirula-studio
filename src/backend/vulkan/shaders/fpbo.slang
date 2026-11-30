@@ -40,6 +40,8 @@ const int kLevel = 0;
 const int kNonShQuant = 0;
 [SpecializationConstant]
 const int kVwMask = 0;
+[SpecializationConstant]
+const int kViewmatGrad = 0;
 
 static const float kFpboEps = 1e-15f;
 static const float kFpboBeta1 = 0.9f;
@@ -70,6 +72,7 @@ struct FpboParams {
     float* vw_scales;
     float* vw_opacities;
     float* vw_dc;
+    float* v_viewmats;  // [C,16] (kViewmatGrad; fallback otherwise)
     // fp32 Adam state (g1/g2 world buffers; SH slots also used at kLevel 0)
     float* g1_means;
     float* g1_quats;
@@ -193,6 +196,11 @@ void _fpbo_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
             continue;
         PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
                                           p.dist_coeffs, uint(cid));
+        // Per-camera scatter: the loop's v_R / v_t must not mix cameras.
+        if (kViewmatGrad != 0) {
+            g.v_R = float3x3(0.0f);
+            g.v_t = float3(0.0f);
+        }
         if (kEval3d != 0) {
             float* v_row = scrg_row(p.vs_screen, idx);
             pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, scrg_scale(v_row),
@@ -203,6 +211,8 @@ void _fpbo_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
                               scr2_depth(v_row), scr2_conic(v_row),
                               scr2_opac(v_row), g);
         }
+        if (kViewmatGrad != 0)
+            pb_scatter_viewmat(p.v_viewmats, uint(cid), g.v_R, g.v_t);
     }
     for (int cid_t = cid_0; cid_t < cid_1; ++cid_t) {
         int idx = (kPacked != 0) ? cid_t : cid_t * int(p.N) + int(gid);
@@ -211,9 +221,15 @@ void _fpbo_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
             continue;
         PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
                                           p.dist_coeffs, uint(cid));
+        if (kViewmatGrad != 0) {
+            g.v_R = float3x3(0.0f);
+            g.v_t = float3(0.0f);
+        }
         float3 v_rgb = kEval3d != 0 ? scrg_rgb(scrg_row(p.vs_screen, idx))
                                     : scr2_rgb(scr2_row(p.vs_screen, idx));
         pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+        if (kViewmatGrad != 0)
+            pb_scatter_viewmat(p.v_viewmats, uint(cid), g.v_R, g.v_t);
     }
 }
 

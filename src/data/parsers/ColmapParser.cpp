@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -857,7 +858,14 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
     float train_frame_scale = (float)(scale_factor != 0.0 ? 1.0 / scale_factor : 1.0);
 
     // ---- eval_mode train subset --------------------------------------------
-    std::vector<int64_t> subset = dsparse::train_subset(n_all, all_paths, cfg);
+    std::vector<std::string> keys;
+    keys.reserve((size_t)n_all);
+    for (const auto& frame : frames)
+        keys.push_back(dsparse::image_key(frame.path, image_dir));
+    if (std::set<std::string>(keys.begin(), keys.end()).size() != keys.size())
+        throw std::runtime_error(spirula::i18n::msg::data::canonical_keys_duplicate.get());
+    std::vector<int64_t> subset = dsparse::train_subset(n_all,
+        cfg.eval_mode == "list" ? keys : all_paths, cfg);
 
     ParsedDataset ds;
     const int64_t N = (int64_t)subset.size();
@@ -912,6 +920,9 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
         const ColmapCamera& cam = cam_it->second;
 
         ds.image_filenames.push_back(frames[i].path);
+        ds.image_keys.push_back(keys[(size_t)i]);
+        ds.camera_ids.push_back(im.camera_id);
+        ds.source_groups.push_back(dsparse::source_group(keys[(size_t)i]));
 
         const int turns =
             exif_turn ? sfm::exifTransform(exif_o[i]).turns_cw : 0;

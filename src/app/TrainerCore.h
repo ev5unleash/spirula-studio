@@ -5,6 +5,7 @@
 // setup_engine() resets it before starting another run.
 
 #include "app/SystemRecorder.h"
+#include "app/EvalMetrics.h"
 #include "app/TrainPerfLog.h"
 #include "app/TrainForecast.h"
 #include "engine/Engine.h"
@@ -302,6 +303,8 @@ public:
     std::map<std::string, float> train_step(int step);
 
     void save_checkpoint(int step, bool full);
+    // Caller holds engine_mutex; also used at end when checkpoint saves are disabled.
+    void eval_panel(int step);
 
     // Scores the held-out views into metrics.json: l1/psnr/ssim, LPIPS when its
     // hooks are installed, and cc_ variants on the colour-corrected render.
@@ -340,6 +343,10 @@ private:
     void seed_at_random();
     void set_alpha_config(DataManagerConfig& dm,
                           const std::vector<uint8_t>& alpha) const;
+    ParsedDataset _panel_catalog;
+    PostSplitCameras _panel_post;
+    std::vector<EvalPanelImage> _panel_images;
+    int _last_panel_step = -1;
 
     // Bracket the train loop's pause gate so paused time stays out of
     // elapsed_seconds().
