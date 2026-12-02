@@ -123,3 +123,4 @@ inline __device__ void sv_site_grad(float4  site_1, float shift_1, float inv_nor
     *v_raw_0 = make_float3 (tau_2 * inv_norm_1) * (sum_vl_d_0 - s_hat_0 * make_float3 (dot_0(s_hat_0, sum_vl_d_0)));
     return;
 }
+

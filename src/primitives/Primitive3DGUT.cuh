@@ -423,3 +423,4 @@ using Vanilla3DGUT = Eval3DPrimitive<sh_degree, false>;
 
 template<int sh_degree>
 using Vanilla3DGUTNormal = Eval3DPrimitive<sh_degree, false, true>;
+

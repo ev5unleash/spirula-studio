@@ -306,6 +306,25 @@ if(SS_BUILD_GUI)
         ${CMAKE_BINARY_DIR}/app_generated/app_banner.h
         AppBanner)
 
+    # The other designs Settings > Icon & Banner offers beside those two,
+    # rendered by tools/make_icon.py --theme. Comment a line out to leave
+    # that design out of the build.
+    ss_embed_artwork(${CMAKE_BINARY_DIR}/app_generated/app_artwork.h
+        pearls
+        quilling
+        stairwell
+        specimen
+        paperweight
+        abyss
+        galaxy
+        beach
+        armillary
+        ribbon
+        neon
+        engraving
+        jetty
+    )
+
     ss_embed_file(${SS_ROOT}/viewer/js/shaders.js
         ${CMAKE_BINARY_DIR}/app_generated/splat_shaders.h SplatShaders)
 
@@ -544,6 +563,15 @@ endif()
 add_test(NAME subprocess_lifecycle_test COMMAND subprocess_lifecycle_test)
 set_tests_properties(subprocess_lifecycle_test PROPERTIES
     LABELS "cpu;headless" TIMEOUT 600)
+
+add_executable(early_stopping_test ${SS_SRC}/app/tests/early_stopping_test.cpp)
+target_include_directories(early_stopping_test PRIVATE ${SS_SRC})
+set_property(TARGET early_stopping_test PROPERTY CXX_STANDARD 17)
+target_compile_options(early_stopping_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
+add_test(NAME early_stopping_test COMMAND early_stopping_test)
+set_tests_properties(early_stopping_test PROPERTIES
+    LABELS "cpu;headless" TIMEOUT 15)
 
 if(NOT WIN32)
     add_executable(http_server_test
