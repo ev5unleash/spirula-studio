@@ -79,9 +79,9 @@ portable dataset presets do not carry it.
 
 `SS_WORKERS_PER_GPU` opts into multiple isolated inference processes per
 selected GPU. It must be an integer >= 1 and defaults to 1.
-The GUI's **Workers per GPU** control offers 1–4 and saves the choice locally
-in `gui.conf`, not in portable dataset presets. A saved GUI choice takes
-precedence over the environment; without one, the GUI inherits the variable.
+The GUI's **Workers per GPU** control offers 1–4. The GUI stores the value in
+`gui.conf` with its other settings, not in portable dataset presets; once
+stored, it takes precedence over the environment variable.
 For example, `SS_WORKERS_PER_GPU=2` runs two mask workers and two geometry workers per
 selected GPU, in their respective stages. With **None** or no extra GPU
 available, it instead runs two workers on the primary GPU. Each process
@@ -96,8 +96,8 @@ the same 200-frame workload took 340 s with one worker and 270 s with two
 host commit rising from 3.02 GB to 5.87 GB. These gains are workload-specific;
 the default stays 1 because nothing checks that a second model fits in VRAM.
 
-Workers share a host-memory admission budget of half the available RAM
-(respecting Linux cgroup limits), with a minimum of 4 GiB. This is not a
+Workers share a host-memory admission budget of half the RAM available to the
+process (respecting Linux cgroup limits), with a minimum of 4 GiB. This is not a
 per-process allowance, a strict runtime RAM cap or a VRAM limit. Model
 residency, tasks and geometry warp plans are charged against it. Geometry
 sizes its worker pool from images still needing outputs. If the default budget
