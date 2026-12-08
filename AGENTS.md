@@ -754,12 +754,12 @@ small default buffer is not enough for these bulk paths.
   `SS_POOL_ALIAS_POISON=1` fills the arena at every phase switch so a read
   that outlives its phase becomes NaNs a parity test catches, and
   `SS_POOL_ALIAS=0` turns the whole thing off. Read
-  `docs/notes/vram-splat-x-img.md` before adding a row.
+  `docs/notes/vram-splat-x-pixel.md` before adding a row.
 - **`SS_PROFILE=1`** enables the per-stage backend timing breakdown
   (H2D / D2H / D2D / memset / device / host), header-only, both backends, plus
   a per-category VRAM breakdown after any run that trained. What the biggest
   category costs per element, and what has already been tried against it, is
-  `docs/notes/vram-splat-x-img.md`.
+  `docs/notes/vram-splat-x-pixel.md`.
 - **A kernel that fills the gaps between sorted keys is a scaling trap.** One
   thread per INPUT walking `[ids[i-1]+1, ids[i]]` is fine while the ids are
   dense and quadratic when they are not: `qgrad_camera_id_bounds` measured
