@@ -939,7 +939,8 @@ void SfmRunner::run(SfmJob job) {
             log(fmt(lmsg::sfm_resuming, {ws.string()}), /*detail=*/false);
 
         std::string identity_error;
-        if (!snapshot_frame_sources(job.prep, identity_error)) return fail(identity_error);
+        if (!snapshot_frame_sources(job.prep, identity_error, &_prog, &_cancel))
+            return fail(identity_error);
         // Each step asks the plan again when it is reached, with the settings
         // the screen holds by then; what already ran stays as it went.
         const DatasetRecord rec = read_plan_record(ws.string(), job.prep);
@@ -1071,7 +1072,8 @@ void SfmRunner::run(SfmJob job) {
 
         // ---- 2. reconstruction --------------------------------------------
         take_reconstruction(job);
-        if (prep.per_folder_cameras && job.camera_mode == 0) {
+        // Other folders stay shared: the run splits them by what each row says.
+        if (prep.lens_folders && job.camera_mode == 0) {
             log(lmsg::one_camera_per_folder.get());
             job.camera_mode = 1;
         }

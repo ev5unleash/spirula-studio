@@ -146,6 +146,10 @@ list(APPEND SS_TOOL_DEFS SS_TOOL_E57=1)
 list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/marker_main.cpp)
 list(APPEND SS_TOOL_DEFS SS_TOOL_MARKER=1)
 
+# ---- model export to other splat formats: host only ----
+list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/export_main.cpp)
+list(APPEND SS_TOOL_DEFS SS_TOOL_EXPORT=1)
+
 if(SS_BUILD_SFM)
     # ---- structure from motion ----
     # The SfM module carries its own Vulkan context and SPIR-V and shares
@@ -472,13 +476,16 @@ foreach(test_src ${SS_CORE_TESTS})
     ss_configure_app(${test_name})
 endforeach()
 
-# Optional independent decoder for tests; the application has no WebP dependency.
+# Optional independent codec for tests; the application has no WebP dependency.
 find_path(SS_TEST_WEBP_INCLUDE_DIR webp/decode.h)
 find_library(SS_TEST_WEBP_LIBRARY NAMES webp)
 if(SS_TEST_WEBP_INCLUDE_DIR AND SS_TEST_WEBP_LIBRARY)
     target_include_directories(webp_writer_test PRIVATE ${SS_TEST_WEBP_INCLUDE_DIR})
     target_link_libraries(webp_writer_test PRIVATE ${SS_TEST_WEBP_LIBRARY})
     target_compile_definitions(webp_writer_test PRIVATE SS_TEST_WEBP_DECODER=1)
+    target_include_directories(webp_reader_test PRIVATE ${SS_TEST_WEBP_INCLUDE_DIR})
+    target_link_libraries(webp_reader_test PRIVATE ${SS_TEST_WEBP_LIBRARY})
+    target_compile_definitions(webp_reader_test PRIVATE SS_TEST_WEBP_ENCODER=1)
 endif()
 
 if(SS_BUILD_SAM)
@@ -525,6 +532,11 @@ ss_configure_app(frame_pick_test)
 add_executable(frame_clock_test ${SS_SRC}/app/tests/frame_clock_test.cpp)
 ss_configure_app(frame_clock_test)
 add_test(NAME frame_clock_test COMMAND frame_clock_test)
+
+# "Run name" wildcards against the folder names they expand to.
+add_executable(run_name_test ${SS_SRC}/app/tests/run_name_test.cpp)
+ss_configure_app(run_name_test)
+add_test(NAME run_name_test COMMAND run_name_test)
 
 add_executable(model_download_test
     ${SS_SRC}/app/tests/model_download_test.cpp
@@ -750,6 +762,7 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/render/FlightFit.cpp
         ${SS_SRC}/app/gui/render/GifWriter.cpp
         ${SS_SRC}/app/gui/render/LensPresets.cpp
+        ${SS_SRC}/app/gui/render/Panorama.cpp
         ${SS_SRC}/app/gui/render/RenderProject.cpp
         ${SS_SRC}/app/gui/render/Trajectory.cpp)
     ss_configure_app(render_project_test)

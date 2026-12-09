@@ -23,6 +23,7 @@
 
 #include "core/BufferedFile.h"
 #include "core/HardwareThreads.h"
+#include "core/HostMemory.h"
 #include "core/ImageFile.h"
 #include "core/ImageOrient.h"
 #include "core/Sha256.h"
@@ -996,12 +997,22 @@ std::vector<std::vector<std::string>> input_sequences(const PrepJob& job,
     bool nested = false;
     for (const SubCamera& sc : in.subcameras)
         nested = nested || sc.rel.find('/') != std::string::npos;
-    std::vector<std::string> tops;
+    // Only lenses share positions -- a rig's, or the cam0, cam1, ... a file's
+    // lenses went to (lens_dirs). Flights numbered from 00000 each must not.
+    auto lens_folder = [](const std::string& rel) {
+        const std::string leaf = rel.substr(rel.find_last_of('/') + 1);
+        return leaf.size() > 3 && leaf.compare(0, 3, "cam") == 0 &&
+               leaf.find_first_not_of("0123456789", 3) == std::string::npos;
+    };
+    std::vector<std::string> keys;
     for (const SubCamera& sc : in.subcameras) {
         const std::string top = nested ? sc.rel.substr(0, sc.rel.find('/')) : std::string();
-        const size_t at = (size_t)(std::find(tops.begin(), tops.end(), top) - tops.begin());
-        if (at == tops.size()) {
-            tops.push_back(top);
+        const std::string key = sc.rig != kRigNone    ? top + '/' + std::to_string(sc.rig)
+                                : lens_folder(sc.rel) ? top + '/'
+                                                      : '\n' + sc.rel;
+        const size_t at = (size_t)(std::find(keys.begin(), keys.end(), key) - keys.begin());
+        if (at == keys.size()) {
+            keys.push_back(key);
             out.emplace_back();
         }
         out[at].push_back(join(in.subdir, sc.rel));
@@ -1357,14 +1368,61 @@ int DatasetPrep::count_images(const std::string& dir, const std::string& skip) {
     return (int)walk_images(dir, skip).size();
 }
 
-using SourceHashScratch = std::unique_ptr<uint8_t[]>;
+// What an input's identity covers: each file under the name it is recorded
+// by and the path it is read from, which a Move transfer can have changed.
+struct SourceFiles {
+    std::string fixed;  // the identity itself when no file is read
+    fs::path root;
+    std::vector<std::pair<fs::path, fs::path>> files;
+};
+
+// One content check over frame sources: all their bytes as one Frames bar,
+// stopped by `cancel` or by a file that cannot be read.
+class SourceHashRun {
+public:
+    explicit SourceHashRun(RunProgress* prog = nullptr, const std::atomic<bool>* cancel = nullptr)
+        : _prog(prog), _cancel(cancel) {}
+
+    bool cancelled() const { return _cancel && _cancel->load(); }
+    bool stopped() const { return _failed.load() || cancelled(); }
+    void fail() { _failed = true; }
+
+    void show(uintmax_t bytes) {
+        _total = bytes;
+        if (!_prog || bytes == 0) return;
+        _was_running = _prog->stage(Stage::Frames).status == StageStatus::Running;
+        _prog->enter(Stage::Frames, lmsg::stage_check_sources.get());
+        _shown = true;
+    }
+
+    // Called from every worker.
+    void advance(size_t bytes) {
+        if (!_shown) return;
+        std::lock_guard lock(_mutex);
+        _done += bytes;
+        _prog->fraction(Stage::Frames, (float)std::min(1.0, (double)_done / (double)_total));
+    }
+
+    // A check before the step is not the step: Frames is entered when it runs.
+    void hide() {
+        if (_shown && !_was_running) _prog->clear(Stage::Frames);
+    }
+
+private:
+    RunProgress* _prog;
+    const std::atomic<bool>* _cancel;
+    std::atomic<bool> _failed{false};
+    std::mutex _mutex;
+    uintmax_t _done = 0, _total = 0;
+    bool _shown = false, _was_running = false;
+};
 
 #ifdef SS_SOURCE_HASH_TEST_HOOKS
 void source_hash_before_read(const fs::path& file, uintmax_t offset);
 #endif
 
-static std::string hash_frame_source(const fs::path& file, uintmax_t size,
-                                     SourceHashScratch& scratch) {
+static std::string hash_frame_source(const fs::path& file, uintmax_t size, SourceHashRun& run,
+                                     std::unique_ptr<uint8_t[]>& scratch) {
     constexpr size_t chunk = spirula::kFileBufferBytes;
     if (!scratch) scratch.reset(new uint8_t[2 * chunk]);
     uint8_t* const chunks[] = {scratch.get(), scratch.get() + chunk};
@@ -1394,6 +1452,7 @@ static std::string hash_frame_source(const fs::path& file, uintmax_t size,
                 changed.wait(lock, [&] { return pending < 2 || finished; });
                 if (finished) return false;
             }
+            if (run.stopped()) return false;
             const size_t count = (size_t)std::min<uintmax_t>(left, chunk);
 #ifdef SS_SOURCE_HASH_TEST_HOOKS
             if (left != size) source_hash_before_read(file, size - left);
@@ -1434,6 +1493,7 @@ static std::string hash_frame_source(const fs::path& file, uintmax_t size,
             const size_t count = lengths[slot];
             lock.unlock();
             hash.update(chunks[slot], count);
+            run.advance(count);
             lock.lock();
             // The slot stays pending until SHA no longer reads it.
             --pending;
@@ -1455,80 +1515,196 @@ static std::string hash_frame_source(const fs::path& file, uintmax_t size,
     return hash.hex();
 }
 
-static std::string frame_source_identity_impl(
-    const PrepJob& job, const PrepInput& in, bool content, SourceHashScratch& scratch,
+static bool list_frame_sources(
+    const PrepJob& job, const PrepInput& in, SourceFiles& out,
     const std::vector<std::pair<fs::path, fs::path>>* transferred = nullptr) {
     std::error_code ec;
-    const fs::path root = fs::absolute(in.path, ec).lexically_normal();
-    if (ec) return {};
+    out.root = fs::absolute(in.path, ec).lexically_normal();
+    if (ec) return false;
     if (!in.is_video &&
         (reads_photos_in_place(job.inputs, job.photo_import) ||
-         fs::equivalent(root, fs::path(job.workspace) / "images", ec)))
-        return "in-dataset";
+         fs::equivalent(out.root, fs::path(job.workspace) / "images", ec))) {
+        out.fixed = "in-dataset";
+        return true;
+    }
     ec.clear();
-    std::vector<fs::path> files;
-    if (transferred) {
-        for (const auto& file : *transferred) files.push_back(file.first);
-    } else if (in.is_video) files.push_back(root);
+    if (transferred) out.files = *transferred;
+    else if (in.is_video) out.files.emplace_back(out.root, out.root);
     else {
         const fs::path workspace = fs::absolute(job.workspace, ec).lexically_normal();
-        if (ec) return {};
-        for (fs::recursive_directory_iterator it(root, fs::directory_options::follow_directory_symlink, ec),
+        if (ec) return false;
+        std::vector<fs::path> found;
+        for (fs::recursive_directory_iterator it(out.root, fs::directory_options::follow_directory_symlink, ec),
              end; !ec && it != end; it.increment(ec)) {
             if (image_discovery::skip_cache(it)) continue;
             if (it->is_directory(ec) && it->path().lexically_normal() == workspace) {
                 it.disable_recursion_pending();
                 continue;
             }
-            if (it->is_regular_file(ec) && is_image_file(it->path())) files.push_back(it->path());
+            if (it->is_regular_file(ec) && is_image_file(it->path())) found.push_back(it->path());
         }
-        if (ec || files.empty()) return {};
-        std::sort(files.begin(), files.end());
+        if (ec || found.empty()) return false;
+        std::sort(found.begin(), found.end());
+        for (const fs::path& file : found) out.files.emplace_back(file, file);
     }
     const std::string lut = input_lut(job, in);
-    if (in.is_video && !lut.empty() && !app::is_builtin_lut(lut)) files.emplace_back(lut);
+    if (in.is_video && !lut.empty() && !app::is_builtin_lut(lut)) out.files.emplace_back(lut, lut);
+    return true;
+}
+
+// Each file's size, then its digest or modification time.
+using SourceRecord = std::pair<uintmax_t, std::string>;
+
+static std::string compose_identity(const SourceFiles& src,
+                                    const std::vector<SourceRecord>& records) {
     spirula::Sha256 identity;
     const auto append = [&](const std::string& value) {
         identity.update(reinterpret_cast<const uint8_t*>(value.data()), value.size());
         const uint8_t zero = 0;
         identity.update(&zero, 1);
     };
-    for (size_t i = 0; i < files.size(); ++i) {
-        const fs::path& name = files[i];
-        const fs::path& file = transferred ? (*transferred)[i].second : name;
-        const auto size = fs::file_size(file, ec);
-        if (ec) return {};
-        const auto stamp = fs::last_write_time(file, ec);
-        if (ec) return {};
-        append(name.lexically_relative(root).generic_string());
-        append(std::to_string(size));
-        if (content) {
-            const std::string digest = hash_frame_source(file, size, scratch);
-            if (digest.empty()) return {};
-            append(digest);
-            if (fs::file_size(file, ec) != size || ec) return {};
-            if (fs::last_write_time(file, ec) != stamp || ec) return {};
-        } else append(std::to_string((long long)stamp.time_since_epoch().count()));
+    for (size_t i = 0; i < src.files.size(); ++i) {
+        append(src.files[i].first.lexically_relative(src.root).generic_string());
+        append(std::to_string(records[i].first));
+        append(records[i].second);
     }
     return identity.hex();
 }
 
-std::string frame_source_identity(const PrepJob& job, const PrepInput& in, bool content) {
-    SourceHashScratch scratch;
-    return frame_source_identity_impl(job, in, content, scratch);
+// One SHA stream is one core, so files go to up to eight workers, whose read
+// chunks take at most an eighth of free memory. 16 MiB reads keep seeks rare
+// on a disk the workers share.
+static size_t source_hash_workers(size_t files) {
+    constexpr uint64_t per_worker = 2 * spirula::kFileBufferBytes;
+    const spirula::HostMemory mem = spirula::hostMemory();
+    const uint64_t room = std::min(mem.available, mem.commit);
+    size_t workers = std::clamp(spirula::hardware_threads(), 1u, 8u);
+    if (room) workers = std::min<size_t>(workers, room / (8 * per_worker));
+    return std::clamp<size_t>(workers, 1, std::max<size_t>(files, 1));
 }
 
-bool snapshot_frame_sources(PrepJob& job, std::string& error) {
-    SourceHashScratch scratch;
-    std::vector<std::string> identities;
-    for (const PrepInput& in : job.inputs) {
-        std::string identity = frame_source_identity_impl(job, in, true, scratch);
-        if (identity.empty()) {
-            error = "Cannot identify frame source: " + in.path;
+// Content identities in `sources` order, largest files first. Empty where a
+// file could not be read or changed while read; `broken` is then the first
+// such source, unless the check was cancelled.
+static std::vector<std::string> hash_sources(const std::vector<SourceFiles>& sources,
+                                             SourceHashRun& run, size_t& broken) {
+    struct Item {
+        size_t source, file;
+        uintmax_t bytes;
+    };
+    std::vector<Item> items;
+    std::vector<std::vector<SourceRecord>> records(sources.size());
+    uintmax_t total = 0;
+    for (size_t s = 0; s < sources.size(); ++s) {
+        records[s].resize(sources[s].files.size());
+        for (size_t f = 0; f < sources[s].files.size(); ++f) {
+            std::error_code ec;
+            const uintmax_t bytes = fs::file_size(sources[s].files[f].second, ec);
+            items.push_back({s, f, ec ? 0 : bytes});
+            total += ec ? 0 : bytes;
+        }
+    }
+    std::stable_sort(items.begin(), items.end(),
+                     [](const Item& a, const Item& b) { return a.bytes > b.bytes; });
+    run.show(total);
+
+    broken = std::string::npos;
+    std::atomic<size_t> next{0};
+    std::mutex mutex;
+    std::exception_ptr thrown;
+    const auto hash_one = [&](const Item& item, std::unique_ptr<uint8_t[]>& scratch) {
+        const fs::path& file = sources[item.source].files[item.file].second;
+        std::error_code ec;
+        const uintmax_t size = fs::file_size(file, ec);
+        if (ec) return false;
+        const auto stamp = fs::last_write_time(file, ec);
+        if (ec) return false;
+        std::string digest = hash_frame_source(file, size, run, scratch);
+        if (digest.empty()) return false;
+        if (fs::file_size(file, ec) != size || ec) return false;
+        if (fs::last_write_time(file, ec) != stamp || ec) return false;
+        records[item.source][item.file] = {size, std::move(digest)};
+        return true;
+    };
+    const auto worker = [&] {
+        std::unique_ptr<uint8_t[]> scratch;
+        try {
+            for (size_t i = 0; !run.stopped() && (i = next++) < items.size();) {
+                if (hash_one(items[i], scratch)) continue;
+                // A file cut short by a cancel or another's failure is not broken.
+                std::lock_guard lock(mutex);
+                if (!run.stopped()) broken = std::min(broken, items[i].source);
+                run.fail();
+            }
+        } catch (...) {
+            std::lock_guard lock(mutex);
+            if (!thrown) thrown = std::current_exception();
+            run.fail();
+        }
+    };
+    std::vector<std::thread> pool;
+    for (size_t t = 1, n = source_hash_workers(items.size()); t < n; ++t) {
+        try {
+            pool.emplace_back(worker);
+        } catch (const std::system_error&) {
+            break;
+        }
+    }
+    worker();
+    for (std::thread& t : pool) t.join();
+    if (thrown) std::rethrow_exception(thrown);
+
+    std::vector<std::string> identities(sources.size());
+    for (size_t s = 0; s < sources.size(); ++s) {
+        if (!sources[s].fixed.empty()) identities[s] = sources[s].fixed;
+        else if (std::all_of(records[s].begin(), records[s].end(),
+                             [](const SourceRecord& r) { return !r.second.empty(); }))
+            identities[s] = compose_identity(sources[s], records[s]);
+    }
+    if (!run.stopped()) run.hide();
+    return identities;
+}
+
+std::string frame_source_identity(const PrepJob& job, const PrepInput& in, bool content) {
+    std::vector<SourceFiles> src(1);
+    if (!list_frame_sources(job, in, src[0])) return {};
+    if (content) {
+        SourceHashRun run;
+        size_t broken;
+        return hash_sources(src, run, broken)[0];
+    }
+    if (!src[0].fixed.empty()) return src[0].fixed;
+    std::vector<SourceRecord> records;
+    for (const auto& file : src[0].files) {
+        std::error_code ec;
+        const auto size = fs::file_size(file.second, ec);
+        if (ec) return {};
+        const auto stamp = fs::last_write_time(file.second, ec);
+        if (ec) return {};
+        records.emplace_back(size, std::to_string((long long)stamp.time_since_epoch().count()));
+    }
+    return compose_identity(src[0], records);
+}
+
+bool snapshot_frame_sources(PrepJob& job, std::string& error, RunProgress* prog,
+                            const std::atomic<bool>* cancel) {
+    std::vector<SourceFiles> sources(job.inputs.size());
+    for (size_t i = 0; i < job.inputs.size(); ++i)
+        if (!list_frame_sources(job, job.inputs[i], sources[i])) {
+            error = "Cannot identify frame source: " + job.inputs[i].path;
             return false;
         }
-        identities.push_back(std::move(identity));
-    }
+    SourceHashRun run(prog, cancel);
+    size_t broken;
+    std::vector<std::string> identities = hash_sources(sources, run, broken);
+    for (size_t i = 0; i < identities.size(); ++i)
+        if (identities[i].empty()) {
+            error = run.cancelled()
+                        ? lmsg::err_cancelled.get()
+                        : "Cannot identify frame source: " +
+                              job.inputs[broken < identities.size() ? broken : i].path;
+            return false;
+        }
     job.source_content = std::move(identities);
     return true;
 }
@@ -1689,7 +1865,8 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
     // it was added would otherwise be read in place.
     for (PrepInput& in : job.inputs)
         if (!in.is_video) in.heif = folder_has_heif(in.path);
-    if (job.source_content.empty() && !snapshot_frame_sources(job, error)) return false;
+    if (job.source_content.empty() && !snapshot_frame_sources(job, error, _prog, &_cancel))
+        return false;
     if (job.resume && !job.redo_frames) {
         const DatasetRecord record = read_dataset_record(job.workspace);
         const StepRecord& frames = record.step(Step::Frames);
@@ -1985,6 +2162,7 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
                     extracted[i + k] = true;
                     _streamed[i + k] = results[k].streamed;
                     out.per_folder_cameras |= results[k].output.per_folder_cameras;
+                    out.lens_folders |= results[k].output.lens_folders;
                     for (auto& capture : results[k].output.captures)
                         out.captures.push_back(std::move(capture));
                 }
@@ -2122,14 +2300,25 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
     // Only once the images are there, so an interrupted extraction is not
     // recorded as having produced what it was asked for.
     {
-        SourceHashScratch scratch;
+        const std::string changed =
+            "Frame source changed during preparation; run frame extraction again.";
+        std::vector<SourceFiles> sources(job.inputs.size());
         for (size_t i = 0; i < job.inputs.size(); ++i) {
             // Move imports were checked at the ownership transfer, before sorting
             // can relocate their only remaining copies into images_skipped/.
             if (!job.inputs[i].is_video && job.photo_import == PhotoImport::Move) continue;
-            if (i >= job.source_content.size() ||
-                frame_source_identity_impl(job, job.inputs[i], true, scratch) != job.source_content[i]) {
-                error = "Frame source changed during preparation; run frame extraction again.";
+            if (i >= job.source_content.size() || !list_frame_sources(job, job.inputs[i], sources[i])) {
+                error = changed;
+                return false;
+            }
+        }
+        SourceHashRun run(_prog, &_cancel);
+        size_t broken;
+        const std::vector<std::string> now = hash_sources(sources, run, broken);
+        for (size_t i = 0; i < job.inputs.size(); ++i) {
+            if (!job.inputs[i].is_video && job.photo_import == PhotoImport::Move) continue;
+            if (now[i] != job.source_content[i]) {
+                error = run.cancelled() ? lmsg::err_cancelled.get() : changed;
                 return false;
             }
         }
@@ -2327,8 +2516,10 @@ bool DatasetPrep::extract_video(const PrepJob& job, const PrepInput& in,
             log(fmt(lmsg::resume_keep_frames, {(long long)have, images}),
                 /*detail=*/false);
             std::error_code ec;
-            if (in.active_lens < 0 && fs::is_directory(fs::path(images) / "cam1", ec))
+            if (in.active_lens < 0 && fs::is_directory(fs::path(images) / "cam1", ec)) {
                 out.per_folder_cameras = true;
+                if (!in.pano360.valid()) out.lens_folders = true;
+            }
             auto capture = std::find_if(
                 job.recorded_captures.begin(), job.recorded_captures.end(),
                 [&](const PrepCapture& c) {
@@ -2383,7 +2574,9 @@ static bool streaming_job(const PrepJob& job, const PrepInput& in,
     fx.keep = window > 1 ? (fx.slam ? window : std::min(window, fx.skip)) : 0;
     fx.slam_overlap = job.track_overlap;
     fx.slam_lens.focal = in.focal_factor;
-    fx.slam_lens.fisheye = stated_fisheye(in.camera_model.empty() ? job.lens_model : in.camera_model);
+    const std::string& lens = in.camera_model.empty() ? job.lens_model : in.camera_model;
+    fx.slam_lens.fisheye = stated_fisheye(lens);
+    fx.slam_lens.equirect = lens == "equirectangular" && !in.pano360.valid();
     fx.slam_lens.exact = in.lens_exact && in.focal_factor > 0;
     if (!(in.focal_factor > 0) && in.track_focal_px > 0) {
         fx.slam_lens.focal_px = in.track_focal_px;
@@ -2528,7 +2721,8 @@ bool DatasetPrep::extract_video_streaming(const PrepJob& job, const PrepInput& i
     if (_frame_threads > 0) fx.threads = std::max(1, _frame_threads - 1);
     const std::vector<app::Pano360View>& views = fx.views;
     if (!views.empty()) out.per_folder_cameras = out.per_folder_cameras || views.size() > 1;
-    else if (source.tracks > 1 && in.active_lens < 0) out.per_folder_cameras = true;
+    else if (source.tracks > 1 && in.active_lens < 0)
+        out.per_folder_cameras = out.lens_folders = true;
     const size_t row = input_index(job, in);
     if (row < _plans.size()) fx.plan = _plans[row];
     if (!views.empty())
@@ -2698,7 +2892,7 @@ bool DatasetPrep::extract_video_ffmpeg(const PrepJob& job, const PrepInput& in,
     const int kept = kept_track(in);
     size_t streams = 1;
     if (lens_tracks && kept < 0) streams = facts.tracks.size();
-    if (streams > 1) out.per_folder_cameras = true;
+    if (streams > 1) out.per_folder_cameras = out.lens_folders = true;
     // A packed frame's lenses are one picture, so only separate tracks drift.
     if (streams > 1 && job.sync_tracks) log(lmsg::sync_needs_builtin.get(), /*detail=*/false);
 
@@ -3924,10 +4118,14 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
                 transferred.emplace_back(m.from, fs::exists(m.from, exists_ec) ? m.from : m.to);
             }
             const size_t row = input_index(job, in);
-            SourceHashScratch scratch;
+            std::vector<SourceFiles> sources(1);
+            SourceHashRun run(_prog, &_cancel);
+            size_t broken;
             if (row >= job.source_content.size() ||
-                frame_source_identity_impl(job, in, true, scratch, &transferred) != job.source_content[row]) {
-                error = "Frame source changed during photo transfer; run preparation again.";
+                !list_frame_sources(job, in, sources[0], &transferred) ||
+                hash_sources(sources, run, broken)[0] != job.source_content[row]) {
+                error = run.cancelled() ? lmsg::err_cancelled.get()
+                                        : "Frame source changed during photo transfer; run preparation again.";
                 return false;
             }
             for (const fs::path& file : walk_images(t.from, inside(t.to, t.from) ? t.to : fs::path())) {
@@ -3969,7 +4167,7 @@ bool DatasetPrep::split_packed_frames(const PrepInput& in,
                                       const std::string& images,
                                       PrepResult& out, std::string& error) {
     if (cut_lenses(in) < 2) return true;
-    if (in.active_lens < 0) out.per_folder_cameras = true;
+    if (in.active_lens < 0) out.per_folder_cameras = out.lens_folders = true;
     // A review moves whole frames between images/ and images_skipped/, so
     // the lenses are cut apart only once it is over (run() calls again).
     if (_split_later) return true;

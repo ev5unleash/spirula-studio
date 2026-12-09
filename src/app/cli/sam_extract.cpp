@@ -178,6 +178,7 @@ void usage() {
     help_row("    --slam-overlap <f>", H::xh_slam_overlap);
     help_row("    --slam-focal <px>", H::xh_slam_focal);
     help_row("    --slam-fisheye", H::xh_slam_fisheye);
+    help_row("    --slam-equirect", H::xh_slam_equirect);
     help_row("    --slam-lens-exact", H::xh_slam_lens_exact);
     help_row("    --slam-mask <shapes|svg>", H::xh_slam_mask);
     help_row("    --track-file <file>", H::xh_track_file);
@@ -209,7 +210,7 @@ void usage() {
     help_row("    --mask-out <dir>", H::xh_mask_out);
     help_row("    --detect-every <n>", H::xh_detect_every);
     help_row("    --memory-frames <n>", H::xh_memory_frames);
-    help_row("    --max-size <n>", H::xh_max_size);
+    help_row("    --max-size <n>", H::mask_max_size);
     help_row("    --threshold <f>", H::xh_threshold);
     help_row("    --nms <f>", H::xh_nms);
     help_row("    --dilate-ratio <f>", H::mask_dilate);
@@ -328,6 +329,7 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--slam-focal")
             o.slam_lens.focal_px = std::strtod(next("--slam-focal"), nullptr);
         else if (a == "--slam-fisheye") o.slam_lens.fisheye = true;
+        else if (a == "--slam-equirect") o.slam_lens.equirect = true;
         else if (a == "--slam-lens-exact") o.slam_lens.exact = true;
         else if (a == "--slam-mask") o.slam_mask = next("--slam-mask");
         else if (a == "--track-file") o.track_file = next("--track-file");

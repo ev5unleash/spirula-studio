@@ -93,7 +93,7 @@ async function boot() {
   const bgFrame = params.get('bgframe');
   try {
     if (bgUrl) await fetchBackground(bgUrl, bgFrame, 'user', false);
-    else if (url && model) await fetchBackground(url.slice(0, url.lastIndexOf('/') + 1) + MODEL_SKY, 'model', 'model', true);
+    else if (url && model) await fetchBackground(url.slice(0, url.lastIndexOf('/') + 1) + MODEL_SKY, null, 'model', true);
   } catch (e) { showToast('Background image: ' + e.message); }
 }
 
@@ -118,6 +118,12 @@ async function fetchModelFiles(url) {
     const g = JSON.parse(await files[0].text());
     for (const b of g.buffers||[]) if (b.uri && !b.uri.startsWith('data:')) await add(b.uri.split('/').pop());
     for (const im of g.images||[]) if (im.uri && !im.uri.startsWith('data:')) await add(im.uri.split('/').pop());
+  } else if (lname.endsWith('meta.json')) {   // a loose SOG: the WebPs it names
+    const names = new Set();
+    const walk = (v) => { if (typeof v === 'string') { if (/\.webp$/i.test(v)) names.add(v.split('/').pop()); }
+                          else if (v && typeof v === 'object') Object.values(v).forEach(walk); };
+    walk(JSON.parse(await files[0].text()));
+    for (const n of names) await add(n);
   } else if (lname.endsWith('.obj')) {
     const t = await files[0].slice(0, 1 << 18).text();   // mtllib is in the header
     const mtl = t.match(/^mtllib\s+(.+)$/m);
@@ -397,7 +403,9 @@ async function loadSingleModel(entries) {
   // external resources (.bin/.mtl/images) when a .gltf/.obj needs siblings —
   // never thousands of unrelated dataset images.
   const needsSiblings = entries.some(e => /\.(gltf|obj)$/i.test(e.path));
-  let wanted = entries.filter(e => /\.(ply|obj|gltf|glb|stl)$/i.test(e.path) ||
+  const looseSog = entries.some(e => /(^|\/)meta\.json$/i.test(e.path));   // its images are WebPs
+  let wanted = entries.filter(e => /\.(ply|obj|gltf|glb|stl|spz|sog)$/i.test(e.path) ||
+    (looseSog && /(^|\/)meta\.json$|\.webp$/i.test(e.path)) ||
     (needsSiblings && /\.(bin|mtl|png|jpg|jpeg|webp)$/i.test(e.path)));
   if (!wanted.length) wanted = entries;
   const files = await Promise.all(wanted.map(e => e.getFile()));
@@ -416,8 +424,9 @@ async function loadSingleModel(entries) {
       showToast(`Out of GPU memory — SH degree reduced to ${deg}`, false);
     }
     freeSplatSh();   // SH lives on the GPU now; drop the WASM copy (+ quats)
+    if (data.linear) { opts.isLinear = true; $('linear').checked = true; }   // a GLB can say so
     sortWorkerInitModel(data);
-    model = { type:'splat', count: data.count, shDegree: data.shDegree, sbLobes: data.sbLobes, mip: data.mip };
+    model = { type:'splat', count: data.count, shDegree: data.shDegree, sbLobes: data.sbLobes, primitive: data.primitive };
     syncPrimitive();
     showSplatUI(data);
   } else {
@@ -437,7 +446,7 @@ async function loadSingleModel(entries) {
   histCache.clear();
   updateHistParams();
   $('drop-hint').style.display = 'none';
-  const name = files.find(f=>/\.(ply|obj|gltf|glb|stl)$/i.test(f.name))?.name || '';
+  const name = files.find(f=>/\.(ply|obj|gltf|glb|stl|spz|sog)$|(^|\/)meta\.json$/i.test(f.name))?.name || '';
   $('st-file').textContent = name.length>22 ? '…'+name.slice(-21) : name;
   setStatus(model.type==='splat' ? 'Splat model loaded' : 'Mesh loaded', 'ok');
   await modelBackground(entries);
@@ -452,7 +461,7 @@ async function modelBackground(entries) {
   const dir = m ? m.path.slice(0, m.path.lastIndexOf('/') + 1).toLowerCase() : '';
   const sky = entries.find(e => e.path.toLowerCase() === dir + MODEL_SKY);
   try {
-    if (sky) await setBackgroundFile(await sky.getFile(), 'model', 'model');
+    if (sky) await setBackgroundFile(await sky.getFile(), null, 'model');
     else if (sphereSource === 'model') clearBackground();
   } catch (e) { showToast('Background image: ' + e.message); }
 }
@@ -537,7 +546,7 @@ function showSplatUI(data) {
 
 function syncPrimitive() {
   const mode = $('primitive').value;
-  opts.primitive = mode === 'auto' ? Number(model?.mip === true) : Number(mode);
+  opts.primitive = mode === 'auto' ? (model?.primitive ?? 0) : Number(mode);
   dirty = true;
 }
 
@@ -1011,17 +1020,38 @@ function pinchState(pointers) {
 }
 
 const MODEL_SKY = 'background.webp';
+const SKY_FRAMES = ['model', 'supersplat', 'upright'];
 let sphereSource = null;   // 'user' | 'model' | null
 
-// Spirula's own sky is in the model's axes; any other panorama is upright.
-function sphereFrame(name, frame) {
-  if (frame === 'model' || frame === 'upright') return frame;
-  return name.toLowerCase() === MODEL_SKY ? 'model' : 'upright';
+// The payload of a WebP's 'SPRL' chunk (checkpoint/BackgroundExport.h), or ''.
+async function webpSkyTag(file) {
+  const bytes = async (at, n) => new Uint8Array(await file.slice(at, at + n).arrayBuffer());
+  const fourcc = (b) => String.fromCharCode(...b.subarray(0, 4));
+  const head = await bytes(0, 12);
+  if (head.length < 12 || fourcc(head) !== 'RIFF' || fourcc(head.subarray(8)) !== 'WEBP') return '';
+  for (let at = 12; at + 8 <= file.size;) {
+    const h = await bytes(at, 8);
+    const size = new DataView(h.buffer).getUint32(4, true);
+    if (fourcc(h) === 'SPRL') return new TextDecoder().decode(await bytes(at + 8, Math.min(size, 256)));
+    at += 8 + size + (size & 1);
+  }
+  return '';
+}
+
+// A frame the caller names, else the one Spirula's sky tags itself with. An
+// older untagged background.webp is in the model's axes; any other panorama is upright.
+async function sphereFrame(file, frame) {
+  if (SKY_FRAMES.includes(frame)) return frame;
+  const tag = await webpSkyTag(file);
+  if (tag === 'sky_frame supersplat_y_up') return 'supersplat';
+  if (tag === 'sky_frame training_axes') return 'model';
+  return file.name.toLowerCase() === MODEL_SKY ? 'model' : 'upright';
 }
 
 async function setBackgroundFile(file, frame, source) {
+  const sky = await sphereFrame(file, frame);
   const bitmap = await loadEquiBitmap(file, renderer.maxTex);
-  try { renderer.setSphereImage(bitmap, sphereFrame(file.name, frame)); } finally { bitmap.close(); }
+  try { renderer.setSphereImage(bitmap, sky); } finally { bitmap.close(); }
   sphereSource = source;
   setBGFileSilently(file);
   showSphere(true);

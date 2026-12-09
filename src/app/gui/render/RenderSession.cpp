@@ -157,6 +157,21 @@ void RenderSession::set_sources(std::vector<SourceInfo> sources) {
         _preview_key.clear();
     }
     if (!_have_project) return;
+
+    // Every model the project names is closed (Home): it belongs to nobody.
+    if (!_sync_models && !_sources.empty() && !_project.sources.empty()) {
+        bool orphaned = true;
+        for (size_t i = 0; orphaned && i < _project.sources.size(); i++)
+            for (const SourceInfo& o : _sources)
+                if (o.path == _project.sources[i].path ||
+                    (i < _src_uid.size() && _src_uid[i] && o.uid == _src_uid[i]))
+                    orphaned = false;
+        if (orphaned) {
+            _have_project = false;
+            return;
+        }
+    }
+
     follow_placement();
     follow_scene_up();
     reconcile_sources();
@@ -357,7 +372,8 @@ const Msg* RenderSession::change_label(const std::string& before, const std::str
     if (a.fade_in.colour != b.fade_in.colour || a.fade_in.seconds != b.fade_in.seconds ||
         a.fade_out.colour != b.fade_out.colour || a.fade_out.seconds != b.fade_out.seconds ||
         std::memcmp(a.background, b.background, sizeof a.background) != 0 ||
-        a.backdrop != b.backdrop || a.background_image != b.background_image)
+        a.backdrop != b.backdrop || a.background_image != b.background_image ||
+        a.background_axes != b.background_axes || a.background_heading != b.background_heading)
         return &msg::hist_fades;
     const Output& oa = a.output;
     const Output& ob = b.output;
@@ -541,6 +557,7 @@ void RenderSession::picked(Pick kind, const std::string& path) {
             break;
         case Pick::Background:
             _project.background_image = path;
+            _project.background_axes = -1;
             _project.backdrop = (int)Backdrop::Sky;
             _frames.reload_image();
             project_changed();

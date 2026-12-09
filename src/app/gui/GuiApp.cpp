@@ -21,6 +21,7 @@
 #include "i18n/catalog/Dataset.h"
 #include "i18n/catalog/Edit.h"
 #include "i18n/catalog/Gui.h"
+#include "i18n/catalog/ModelExport.h"
 #include "i18n/catalog/Log.h"
 #include "i18n/catalog/Render.h"
 #include "i18n/catalog/Train.h"
@@ -38,6 +39,7 @@
 namespace fs = std::filesystem;
 namespace i18n = spirula::i18n;
 namespace msg = spirula::i18n::msg::gui;
+namespace xmsg = spirula::i18n::msg::model_export;
 namespace emsg = spirula::i18n::msg::edit;
 namespace dmsg = spirula::i18n::msg::dataset;
 namespace tmsg = spirula::i18n::msg::train;
@@ -81,6 +83,7 @@ GuiApp::GuiApp() {
             }
         } catch (const std::exception&) {}
     });
+    _compare.set_on_export([this](const std::string& path) { open_export(path); });
     _compare.set_siblings_of([this](const std::string& path) {
         std::vector<std::string> outs = _mesh.output_paths();
         for (const std::string& o : outs)
@@ -141,7 +144,8 @@ GuiApp::GuiApp() {
                         if (it != _dialog_dirs.end()) dir = it->second;
                     }
                     open_pick(PickAction::RenderBackground, rmsg::pick_background.get(),
-                              FileDialog::Mode::File, {".png", ".jpg", ".jpeg", ".hdr", ".exr"}, dir);
+                              FileDialog::Mode::File,
+                              {".png", ".jpg", ".jpeg", ".webp", ".hdr", ".exr"}, dir);
                     break;
                 }
             }
@@ -190,6 +194,7 @@ void GuiApp::shutdown() {
         std::fflush(stderr);
     }
     _batch_active = false;
+    _export.stop();
     detach_session_views();
     _mesh_monitor.clear();
     _viewport.destroy_gl();
@@ -764,8 +769,12 @@ void GuiApp::frame() {
     draw_leave_modal();
     draw_quit_modal();
     draw_resume_error();
+    draw_run_dir_exists();
     draw_data_error_modal();
     draw_shortcuts_help();
+    _export.draw(_dialog.is_open(), [this](const std::string& ext, const std::string& dir, const std::string& name) {
+        open_pick(PickAction::ExportOutput, xmsg::pick_title.get(), FileDialog::Mode::Save, {ext}, dir, false, name);
+    });
     draw_settings_window();
     if (_palette.active()) _palette.draw(palette_entries());
     ImGui::EndChild();

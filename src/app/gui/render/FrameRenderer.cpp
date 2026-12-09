@@ -1,18 +1,16 @@
 // FrameRenderer.cpp -- see FrameRenderer.h.
 
 #include "app/gui/render/FrameRenderer.h"
+#include "app/gui/render/Panorama.h"
 
 #include "app/gui/render/TransitionFx.h"
 
 #include "app/gui/GlLoader.h"
 #include "checkpoint/BackgroundExport.h"
-#include "checkpoint/SplatPly.h"
+#include "checkpoint/SplatFormats.h"
 #include "core/ColorSpace.h"
-#include "core/ExrImage.h"
 #include "data/CameraMath.h"
 #include "engine/Engine.h"
-#include "external/stb_image.h"
-#include "i18n/catalog/Render.h"
 
 #include <cstddef>
 #include <algorithm>
@@ -20,12 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <climits>
 #include <filesystem>
-#include <fstream>
-
-namespace msg = spirula::i18n::msg::render;
-using spirula::i18n::format;
 
 namespace gui::render {
 
@@ -66,123 +59,24 @@ void camera_in(const CameraState& c, const spirula::Sim3& norm_to_world,
     }
 }
 
-// The camera's rays in a panorama's frame, rows as camera_in's: `up` at its
-// top and the world's +X (+Y when up is near X) at its centre, longitude
-// growing to the right -- Blender's and three.js's layout.
-void camera_in_panorama(const CameraState& c, const double up[3], float out[12]) {
-    double u[3] = {up[0], up[1], up[2]};
-    double n = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-    if (!(n > 1e-12)) { u[0] = 0; u[1] = 0; u[2] = 1; n = 1; }
-    for (double& v : u) v /= n;
-    double f[3] = {1, 0, 0};
-    if (std::fabs(u[0]) > 0.9) { f[0] = 0; f[1] = 1; }
-    const double fu = f[0] * u[0] + f[1] * u[1] + f[2] * u[2];
-    for (int k = 0; k < 3; k++) f[k] -= fu * u[k];
-    n = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-    for (double& v : f) v /= n;
-    const double x[3] = {f[1] * u[2] - f[2] * u[1], f[2] * u[0] - f[0] * u[2],
-                         f[0] * u[1] - f[1] * u[0]};
-    const double* B[3] = {x, u, f};
-    double R[9];
+// The camera's rays in a panorama's frame, rows as camera_in's: `to_world`
+// places the model whose axes the picture lies against.
+void camera_in_panorama(const CameraState& c, const spirula::Sim3& to_world, PanoramaAxes axes,
+                        const double up[3], double heading, float out[12]) {
+    double up_model[3], rows[9], R[9];
+    for (int k = 0; k < 3; k++)
+        up_model[k] = to_world.R[k] * up[0] + to_world.R[3 + k] * up[1] + to_world.R[6 + k] * up[2];
+    panorama_rows(axes, up_model, heading, rows);
     quat_to_matrix3(c.rot, R);
     for (int r = 0; r < 3; r++) {
         for (int k = 0; k < 3; k++) {
             double v = 0.0;
-            for (int m = 0; m < 3; m++) v += B[r][m] * R[m * 3 + k];
+            for (int m = 0; m < 3; m++)
+                for (int j = 0; j < 3; j++) v += rows[r * 3 + m] * to_world.R[j * 3 + m] * R[j * 3 + k];
             out[r * 4 + k] = (float)v;
         }
         out[r * 4 + 3] = 0.0f;
     }
-}
-
-// A 2x2 box down, for a panorama past the GPU's texture size.
-void halve(std::vector<uint8_t>& rgb, int& w, int& h) {
-    const int nw = std::max(w / 2, 1), nh = std::max(h / 2, 1);
-    std::vector<uint8_t> out((size_t)nw * (size_t)nh * 3);
-    for (int y = 0; y < nh; y++)
-        for (int x = 0; x < nw; x++)
-            for (int c = 0; c < 3; c++) {
-                int sum = 0;
-                for (int d = 0; d < 4; d++) {
-                    const int sx = std::min(2 * x + (d & 1), w - 1);
-                    const int sy = std::min(2 * y + (d >> 1), h - 1);
-                    sum += rgb[((size_t)sy * (size_t)w + (size_t)sx) * 3 + (size_t)c];
-                }
-                out[((size_t)y * (size_t)nw + (size_t)x) * 3 + (size_t)c] = (uint8_t)((sum + 2) / 4);
-            }
-    rgb.swap(out);
-    w = nw;
-    h = nh;
-}
-
-// A panorama as 8-bit RGB through `transfer`'s tone curve from linear Rec.709,
-// as a model's sky is made: HDR and EXR as stored, the rest decoded from sRGB.
-// "" on success, else why not, for the user.
-std::string load_panorama(const std::string& path, int transfer, std::vector<uint8_t>& rgb,
-                          int& w, int& h) {
-    const std::filesystem::path file = std::filesystem::u8path(path);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(file, ec))
-        return format(msg::background_image_missing, {path});
-    auto unreadable = [&](const char* why) {
-        return format(msg::background_image_unreadable, {path, std::string(why ? why : "")});
-    };
-    const auto t = (colorspace::Transfer)transfer;
-    auto encode = [t](float linear) {
-        const float v = colorspace::tone_encode(linear, t);
-        if (!std::isfinite(v)) return (uint8_t)(v > 0.0f ? 255 : 0);
-        return (uint8_t)(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
-    };
-    if (exr::is_exr(path)) {
-        exr::Options opt;
-        exr::Info info;
-        std::vector<float> px;
-        if (const std::string e = exr::decode(path, opt, info, px); !e.empty())
-            return unreadable(e.c_str());
-        w = info.width;
-        h = info.height;
-        const int64_t n = (int64_t)w * h;
-        if (w <= 0 || h <= 0 || px.size() < (size_t)n * 3) return unreadable("no pixels");
-        const colorspace::Srgb8Encoder to709(info.gamut, info.is_linear);
-        rgb.resize((size_t)n * 3);
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n; i++) {
-            float v[3];
-            to709.to_linear(&px[(size_t)i * 3], 3, v);
-            for (int c = 0; c < 3; c++) rgb[(size_t)i * 3 + (size_t)c] = encode(v[c]);
-        }
-        return "";
-    }
-    std::vector<unsigned char> bytes;
-    {
-        std::ifstream in(file, std::ios::binary | std::ios::ate);
-        const std::streamoff n = in ? (std::streamoff)in.tellg() : -1;
-        if (n <= 0) return unreadable("empty");
-        if (n > INT_MAX) return unreadable("over 2 GB");
-        bytes.resize((size_t)n);
-        in.seekg(0);
-        if (!in.read((char*)bytes.data(), n)) return unreadable("read failed");
-    }
-    const int len = (int)bytes.size();
-    int comp = 0;
-    if (stbi_is_hdr_from_memory(bytes.data(), len)) {
-        float* fp = stbi_loadf_from_memory(bytes.data(), len, &w, &h, &comp, 3);
-        if (!fp) return unreadable(stbi_failure_reason());
-        rgb.resize((size_t)w * (size_t)h * 3);
-        const int64_t n = (int64_t)rgb.size();
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n; i++) rgb[(size_t)i] = encode(fp[i]);
-        stbi_image_free(fp);
-        return "";
-    }
-    unsigned char* px = stbi_load_from_memory(bytes.data(), len, &w, &h, &comp, 3);
-    if (!px) return unreadable(stbi_failure_reason());
-    uint8_t lut[256];
-    for (int c = 0; c < 256; c++) lut[c] = encode(colorspace::srgb_to_linear((float)c / 255.0f));
-    rgb.resize((size_t)w * (size_t)h * 3);
-    for (size_t i = 0; i < rgb.size(); i++) rgb[i] = lut[px[i]];
-    stbi_image_free(px);
-    return "";
 }
 
 // The world plane up.P = level, in a frame whose points reach the world
@@ -535,7 +429,7 @@ bool FrameRenderer::effects_ready(int source) {
         Slot* sp = &s;
         s.loader = std::thread([sp, file] {
             try {
-                spirula::SplatCloud c = spirula::read_splat_ply(file, false);
+                spirula::SplatCloud c = spirula::read_splat(file, false);
                 auto h = std::make_shared<SplatHost>();
                 h->n = c.num;
                 h->means = std::move(c.means);
@@ -1105,12 +999,15 @@ unsigned FrameRenderer::sky_of(int source) {
 }
 
 // The two layers share one texture when their tone curves agree.
-unsigned FrameRenderer::image_of(int layer, int transfer) {
+unsigned FrameRenderer::image_of(int layer, int transfer, ckpt::SkyImageFrame& frame) {
     const std::string key = _spec.image + "|" + std::to_string(transfer);
     Panorama& mine = _pano[layer];
     const Panorama& other = _pano[1 - layer];
-    if (mine.key == key) return mine.tex;
-    if (other.key == key) return other.tex;
+    if (mine.key == key || other.key == key) {
+        const Panorama& p = mine.key == key ? mine : other;
+        frame = p.frame;
+        return p.tex;
+    }
     if (mine.tex) {
         GLuint t = mine.tex;
         glDeleteTextures(1, &t);
@@ -1120,7 +1017,8 @@ unsigned FrameRenderer::image_of(int layer, int transfer) {
     std::vector<uint8_t> rgb;
     int w = 0, h = 0;
     _image_for = _spec.image;
-    _image_error = load_panorama(_spec.image, transfer, rgb, w, h);
+    _image_error = load_panorama(_spec.image, transfer, rgb, w, h, &mine.frame);
+    frame = mine.frame;
     if (!_image_error.empty()) return 0;
     GLint max_side = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_side);
@@ -1150,6 +1048,16 @@ void FrameRenderer::reload_image() {
     }
     _image_for.clear();
     _image_error.clear();
+}
+
+bool FrameRenderer::image_axes(const std::string& path, PanoramaAxes& out) const {
+    for (const Panorama& p : _pano)
+        if (p.tex && p.key.size() > path.size() && p.key.compare(0, path.size(), path) == 0 &&
+            p.key[path.size()] == '|') {
+            out = detected_axes(p.frame);
+            return true;
+        }
+    return false;
 }
 
 std::string FrameRenderer::image_error(const std::string& path) const {
@@ -1246,11 +1154,12 @@ void FrameRenderer::composite() {
     };
     unsigned sky[2] = {0u, 0u};
     bool pano[2] = {false, false};
+    ckpt::SkyImageFrame frame[2] = {};
     for (int i = 0; _spec.backdrop == (int)Backdrop::Sky && i < 2; i++) {
         const LayerSpec& l = i ? _spec.b : _spec.a;
         const LayerSpec& o = i ? _spec.a : _spec.b;
         if (!_spec.image.empty()) {
-            sky[i] = image_of(i, transfer_of(l.source >= 0 ? l.source : o.source));
+            sky[i] = image_of(i, transfer_of(l.source >= 0 ? l.source : o.source), frame[i]);
             pano[i] = sky[i] != 0;
         }
         if (!sky[i]) sky[i] = sky_of(l.source);
@@ -1265,10 +1174,18 @@ void FrameRenderer::composite() {
         glx::Uniform1i(_u[22 + i], 2 + i);
         glx::Uniform1i(_u[24 + i], sky[i] ? 1 : 0);
         float q[12] = {};
-        if (pano[i])
-            camera_in_panorama(_spec.cam, _spec.up, q);
-        else if (sky[i])
+        if (pano[i]) {
+            // Against the primary model's axes, as its own sky is.
+            const spirula::Sim3 file_to_world =
+                _slots.empty() ? spirula::Sim3()
+                               : _slots[0]->view.norm_to_world * _slots[0]->view.file_to_norm;
+            const PanoramaAxes axes = _spec.image_axes >= 0 && _spec.image_axes < kNumPanoramaAxes
+                                          ? (PanoramaAxes)_spec.image_axes
+                                          : detected_axes(frame[i]);
+            camera_in_panorama(_spec.cam, file_to_world, axes, _spec.up, _spec.image_heading, q);
+        } else if (sky[i]) {
             camera_in(_spec.cam, _slots[(size_t)(i ? _spec.b : _spec.a).source]->view.norm_to_world, q);
+        }
         for (int r = 0; r < 3; r++)
             glx::Uniform3f(_u[26 + 3 * i + r], q[r * 4], q[r * 4 + 1], q[r * 4 + 2]);
     }

@@ -221,6 +221,10 @@ struct RenderProject {
     float background[3] = {0, 0, 0};
     int backdrop = (int)Backdrop::Sky;
     std::string background_image;       // equirectangular; empty: the models' skies
+    // How the image's axes meet the primary model's (PanoramaAxes, Panorama.h);
+    // -1 takes what the file names. `heading` turns it about up.
+    int background_axes = -1;
+    float background_heading = 0.0f;    // degrees
     // Which way is up, for an aimed key: +Z of the frame the model was
     // opened in, as the viewport shows it.
     double up[3] = {0, 0, 1};

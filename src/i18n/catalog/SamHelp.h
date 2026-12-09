@@ -684,22 +684,20 @@ SS_MSG(common_image_exposure,
     RU("осветлить в линейном свете то, что видит модель: auto или ступени"),
     TR("modelin gördüğünü doğrusal ışıkta aydınlat: auto ya da durak sayısı"));
 
-SS_MSG(common_max_size,
-    EN("downscale inputs to fit (default 1600, 0 = off)"),
-    JA("入力をこの大きさに収まるよう縮小します（既定 1600、0 で無効）"),
-    ZH_HANS("把输入缩小到不超过该尺寸（默认 1600，0 表示关闭）"),
-    ZH_HANT("把輸入縮小到不超過該尺寸（預設 1600，0 表示關閉）"),
-    KO("입력을 이 크기에 맞도록 줄입니다(기본 1600, 0 이면 끔)"),
-    DE("Eingaben passend verkleinern (Vorgabe 1600, 0 = aus)"),
-    FR("réduire les entrées pour tenir dans cette taille (défaut 1600, 0 = "
-       "désactivé)"),
-    ES("reducir las entradas para que quepan (por defecto 1600, 0 = desactivado)"),
-    PT("reduzir as entradas para caberem (padrão 1600, 0 = desligado)"),
-    IT("ridurre gli ingressi perché ci stiano (predefinito 1600, 0 = disattivo)"),
-    NL("invoer verkleinen zodat die past (standaard 1600, 0 = uit)"),
-    RU("уменьшать входные изображения до этого размера (по умолчанию 1600, "
-       "0 -- выключено)"),
-    TR("girdileri sığacak şekilde küçült (varsayılan 1600, 0 = kapalı)"));
+SS_MSG(mask_max_size,
+    EN("longest side of the working mask (default 1600, 0 = off)"),
+    JA("処理用マスクの長辺の上限（既定 1600、0 で無効）"),
+    ZH_HANS("处理时蒙版的最长边上限（默认 1600，0 表示不限）"),
+    ZH_HANT("處理時遮罩的最長邊上限（預設 1600，0 表示不限）"),
+    KO("처리용 마스크의 긴 변 제한(기본 1600, 0이면 제한 없음)"),
+    DE("Längste Seite der Arbeitsmaske (Vorgabe 1600, 0 = aus)"),
+    FR("côté long maximal du masque de travail (défaut 1600, 0 = désactivé)"),
+    ES("límite del lado largo de la máscara de trabajo (por defecto 1600, 0 = sin límite)"),
+    PT("limite do lado maior da máscara de trabalho (padrão 1600, 0 = sem limite)"),
+    IT("lato lungo massimo della maschera di lavoro (predefinito 1600, 0 = nessun limite)"),
+    NL("maximale lange zijde van het werkmasker (standaard 1600, 0 = uit)"),
+    RU("предел длинной стороны рабочей маски (по умолчанию 1600, 0 — без предела)"),
+    TR("işleme maskesinin uzun kenar sınırı (varsayılan 1600, 0 = sınırsız)"));
 
 // ===========================================================================
 // `spirula sam extract --help`
@@ -1124,6 +1122,21 @@ SS_MSG(xh_slam_fisheye,
     NL("met --slam-focal: de lens is een fisheye, geen rechtlijnige"),
     RU("с --slam-focal: объектив «рыбий глаз», а не прямолинейный"),
     TR("--slam-focal ile, mercek doğrusal değil balık gözüdür"));
+
+SS_MSG(xh_slam_equirect,
+    EN("with --slam, each frame is a whole 2:1 equirectangular panorama: the track follows it as the sphere"),
+    JA("--slam と併用: 各フレームは 2:1 の正距円筒パノラマ全体で、カメラ軌跡は球として追跡します"),
+    ZH_HANS("与 --slam 同用：每帧都是完整的 2:1 等距柱状全景，相机轨迹按球面跟踪"),
+    ZH_HANT("與 --slam 同用：每幀都是完整的 2:1 等距柱狀全景，相機軌跡按球面追蹤"),
+    KO("--slam과 함께: 각 프레임이 2:1 등장방형 파노라마 전체이며, 카메라 궤적은 구로 추적합니다"),
+    DE("mit --slam: jedes Bild ist ein ganzes 2:1-Equirectangular-Panorama, die Spur folgt ihm als Kugel"),
+    FR("avec --slam, chaque image est un panorama équirectangulaire 2:1 complet : la trajectoire le suit comme une sphère"),
+    ES("con --slam, cada fotograma es un panorama equirrectangular 2:1 completo: la trayectoria lo sigue como esfera"),
+    PT("com --slam, cada quadro é um panorama equirretangular 2:1 completo: a trajetória o segue como esfera"),
+    IT("con --slam, ogni fotogramma è un panorama equirettangolare 2:1 intero: la traccia lo segue come sfera"),
+    NL("met --slam: elk beeld is een heel 2:1-equirectangulair panorama, het spoor volgt het als bol"),
+    RU("с --slam: каждый кадр — целая равнопромежуточная панорама 2:1, трек ведёт её как сферу"),
+    TR("--slam ile, her kare 2:1 eşdikdörtgen panoramanın tamamıdır: iz onu küre olarak izler"));
 
 SS_MSG(xh_slam_lens_exact,
     EN("with --slam-focal, the focal is measured, not a guess: the camera track holds it as given"),
@@ -1559,32 +1572,6 @@ SS_MSG(xh_memory_frames,
        "по памяти линейно по этому числу и определяет основную стоимость"),
     TR("örnek başına uzamsal bellek karesini sınırla; bellek dikkati bunda "
        "doğrusaldır ve maliyete egemendir"));
-
-SS_MSG(xh_max_size,
-    EN("longest side handed to the model (default 1600, 0 = off); masks come "
-       "back at frame resolution"),
-    JA("モデルに渡す長辺（既定 1600、0 で無効）。マスクはフレームの解像度で"
-       "返ってきます"),
-    ZH_HANS("交给模型的最长边（默认 1600，0 表示关闭）；掩码仍按帧的分辨率返回"),
-    ZH_HANT("交給模型的最長邊（預設 1600，0 表示關閉）；遮罩仍按影格的解析度回傳"),
-    KO("모델에 넘기는 가장 긴 변(기본 1600, 0 이면 끔). 마스크는 프레임 해상도로 "
-       "돌아옵니다"),
-    DE("längste Seite, die dem Modell gereicht wird (Vorgabe 1600, 0 = aus); die "
-       "Masken kommen in Bildauflösung zurück"),
-    FR("plus grand côté remis au modèle (défaut 1600, 0 = désactivé) ; les "
-       "masques reviennent à la résolution de l'image"),
-    ES("lado más largo que se entrega al modelo (por defecto 1600, 0 = "
-       "desactivado); las máscaras vuelven a la resolución del fotograma"),
-    PT("maior lado entregue ao modelo (padrão 1600, 0 = desligado); as máscaras "
-       "voltam na resolução do quadro"),
-    IT("lato più lungo consegnato al modello (predefinito 1600, 0 = disattivo); "
-       "le maschere tornano alla risoluzione del fotogramma"),
-    NL("langste zijde die aan het model gegeven wordt (standaard 1600, 0 = uit); "
-       "de maskers komen terug op beeldresolutie"),
-    RU("наибольшая сторона, передаваемая модели (по умолчанию 1600, "
-       "0 -- выключено); маски возвращаются в разрешении кадра"),
-    TR("modele verilen en uzun kenar (varsayılan 1600, 0 = kapalı); maskeler "
-       "kare çözünürlüğünde geri gelir"));
 
 SS_MSG(xh_threshold,
     EN("detection score threshold (default 0.5)"),

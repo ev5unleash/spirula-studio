@@ -140,7 +140,13 @@ photo folder; file metadata for a video and its file-backed LUT). Before
 planning a run, the runners also hash the source bytes with SHA-256. This
 detects a video, photo or LUT replaced in place even when its size and
 timestamp were preserved, as well as photographs added, removed or renamed.
-These identities are stored with the frames step.
+These identities are stored with the frames step. Each hashing pass shows
+as **Checking source files** on the Frames bar and stops on Cancel. It reads
+every byte. Files go to up to eight workers, largest first. The identity
+format makes each file one SHA-256 stream, so one long video still hashes on a
+single core. With the x86 SHA extensions, one stream ran at 0.7–2.4 GB/s on
+the machines measured, so the disk usually sets the pace. The scalar fallback
+ran at 75–440 MB/s.
 
 A changed source inventory or content requires frame extraction again:
 **Keep them, run the rest** cannot override it. An older record without the
@@ -284,8 +290,9 @@ Dropping `<dataset>/images` gives the panel one photo folder with a
 sub-folder per camera. `restore_record_inputs()` gives each sub-folder the
 lens, focal, rig and order the reconstruction's fields recorded for that
 folder, so the reconstruction's fields come out the same and it is reused.
-A folder marked Sequential whose camera folders nest (`a/cam0`, `a/cam1`, `b`)
-is one sequence per top-level folder (`input_sequences()`), which is what a
+A folder marked Sequential is one sequence per camera folder
+(`input_sequences()`), except that a rig's lenses, and the `cam0`, `cam1`, ...
+under one top-level folder (`a/cam0`, `a/cam1`, `b`), are one: that is what a
 dataset made from several videos is. A video row restored from a record made
 before its Sequential switch existed comes back on when the model's fields
 hold a sequence under its folder: every video went in order then. What cannot be carried over is noted

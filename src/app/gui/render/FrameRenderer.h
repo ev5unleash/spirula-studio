@@ -9,9 +9,11 @@
 // RenderWorker threads under the engine lock the viewer panes share.
 
 #include "app/gui/PreviewRenderer.h"
+#include "app/gui/render/Panorama.h"
 #include "app/gui/render/TransitionFx.h"
 #include "app/gui/render/Trajectory.h"
 #include "app/webviewer/RenderWorker.h"
+#include "checkpoint/BackgroundExport.h"
 #include "core/Similarity.h"
 
 #include <atomic>
@@ -128,6 +130,8 @@ struct FrameSpec {
     float background[3] = {0, 0, 0};
     int backdrop = 0;                   // Backdrop (RenderProject.h)
     std::string image;                  // Sky: a panorama in place of the skies
+    float image_heading = 0.0f;         // degrees about up
+    int image_axes = -1;                // PanoramaAxes; -1: what the file names
     bool transparent = false;
 };
 
@@ -173,6 +177,8 @@ public:
     // Why `path` could not be the panorama, once a frame has tried it; the
     // frame shows what is behind it instead.
     std::string image_error(const std::string& path) const;
+    // The axes `path` names for itself, once a frame has read it.
+    bool image_axes(const std::string& path, PanoramaAxes& out) const;
     // Read the panorama again: the same path may hold a new file.
     void reload_image();
     void destroy_gl();
@@ -201,7 +207,7 @@ private:
     unsigned target(int index);
     unsigned sky_of(int source);
     // The panorama as `layer` draws it, through its model's tone curve.
-    unsigned image_of(int layer, int transfer);
+    unsigned image_of(int layer, int transfer, ckpt::SkyImageFrame& frame);
     void ensure_sky_rays();
     void composite();
 
@@ -219,6 +225,7 @@ private:
     struct Panorama {
         std::string key;
         unsigned tex = 0;
+        ckpt::SkyImageFrame frame = ckpt::SkyImageFrame::Other;
     } _pano[2];
     std::string _image_for, _image_error;
     int _out_w = 0, _out_h = 0;

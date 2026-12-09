@@ -9,6 +9,7 @@
 #define SS_KERNEL_TIMING_TABLE(X) \
   X("appearance_chain.appearance_bwd",               Appearance,  Pixels) \
   X("appearance_chain.appearance_fwd",               Appearance,  Pixels) \
+  X("background_image.background_image_fwd",         Background,  Pixels) \
   X("background_sh.background_sh_bwd",               Background,  Pixels) \
   X("background_sh.background_sh_bwd_reduce",        Background,  Pixels) \
   X("background_sh.background_sh_fwd",               Background,  Pixels) \
@@ -220,6 +221,7 @@
   X("sort_scan.sort_spine_global",                   Scope,       Scope) \
   X("sort_scan.sort_spine_local",                    Scope,       Scope) \
   X("surfel_test.surfel_eval",                       Other,       Fixed) \
+  X("test_kernels.add_f32",                          Other,       Fixed) \
   X("test_kernels.dispatch_grid",                    Other,       Fixed) \
   X("test_kernels.dispatch_group_only",              Other,       Fixed) \
   X("test_kernels.iota_u32",                         Other,       Fixed) \

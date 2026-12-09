@@ -362,7 +362,9 @@ void applyTrackLenses(CameraSetupOptions& cam, const std::vector<TrackFile>& tra
             given = given || o.has_focal || !o.params.empty();
             if (o.prefix == tf.prefix) exact = &o;
         }
-        if (given || lens.width <= 0) continue;
+        // A panorama has no lens to find, whatever an older track fitted to it.
+        const CamModel folder_model = exact && exact->has_model ? exact->model : cam.model;
+        if (given || lens.width <= 0 || folder_model == CamModel::Equirect) continue;
         int w = 0, h = 0;
         std::error_code ec;
         std::vector<fs::path> files;
@@ -598,7 +600,10 @@ MetricGpsEvidence metricGpsEvidence(const SfmConfig& cfg, const SensorCaptures& 
     for (const auto& lc : sensors.loaded) {
         if (!lc->timeline.hasGps()) continue;
         e.telemetry_gps++;
-        e.telemetry_dji += lc->cap.carrier == TelemetryCarrier::DjiDvtm;
+        const std::vector<TelemetryGps>& fixes = lc->timeline.gpsFixes();
+        const bool dji = lc->cap.carrier == TelemetryCarrier::DjiDvtm || lc->cap.carrier == TelemetryCarrier::DjiSrt;
+        e.telemetry_dji += dji && std::all_of(fixes.begin(), fixes.end(),
+                                              [](const TelemetryGps& g) { return g.has_alt; });
     }
     if (imagedir.empty() || e.positions_file || e.telemetry_gps) return e;
     std::error_code walk, ec;
