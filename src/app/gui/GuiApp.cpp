@@ -6,6 +6,7 @@
 #include "app/gui/Artwork.h"
 
 #include "app/AppPaths.h"
+#include "app/CpuThreads.h"
 #ifdef SS_BUILD_SAM
 #include "app/InferenceWorkerDevices.h"
 #endif
@@ -329,6 +330,7 @@ void GuiApp::load_settings() {
         // default, which is ON: the files are what makes a run resumable.
         else if (k == "keep_intermediate") _sfm_job.keep_intermediate = v != "0";
         else if (k == "save_full_checkpoint") _keep_full_ckpt = v != "0";
+        else if (k == "cpu_threads") _cpu_threads = app::parse_cpu_threads(v.c_str()).value_or(0);
         else if (k.rfind(kDirPrefix, 0) == 0 && !v.empty())
             _dialog_dirs[k.substr(sizeof kDirPrefix - 1)] = v;
         else if (read_screenshot_setting(_shot, k, v)) {}
@@ -396,6 +398,7 @@ void GuiApp::save_settings() {
     std::fprintf(f, "banner=%s\n", artwork(appearance().banner).id);
     std::fprintf(f, "keep_intermediate=%d\n", _sfm_job.keep_intermediate ? 1 : 0);
     std::fprintf(f, "save_full_checkpoint=%d\n", _keep_full_ckpt ? 1 : 0);
+    std::fprintf(f, "cpu_threads=%u\n", _cpu_threads);
     for (const auto& [key, dir] : _dialog_dirs)
         std::fprintf(f, "%s%s=%s\n", kDirPrefix, key.c_str(), dir.c_str());
     write_screenshot_settings(f, _shot);
@@ -915,17 +918,14 @@ void GuiApp::draw_render_exit_modal() {
 void GuiApp::open_resume(const std::string& path) {
     if (path.empty() || native_work_busy() || training_busy()) return;
     TrainConfig cfg;
-    std::string preset = _preset;
+    std::string preset;
     try {
         TrainConfig request;
         request.resume = path;
         request.finish_command = _cfg.finish_command;
-        cfg = ckpt::build_resume_config(request, "", {});
+        cfg = ckpt::build_resume_config(request, "", {}, &preset);
         if (!fs::is_directory(fs::u8path(cfg.data)))
             throw std::runtime_error("the run's dataset folder no longer exists: " + cfg.data);
-        const auto run = ckpt::resolve_checkpoint(path).run_dir;
-        if (const auto* name = json_parse_file((run / "config.json").string()).find("preset"))
-            if (!name->as_string().empty()) preset = name->as_string();
     } catch (const std::exception& e) {
         _resume_error = i18n::format(msg::resume_failed, {e.what()});
         _open_resume_error = true;

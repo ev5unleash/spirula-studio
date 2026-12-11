@@ -707,6 +707,9 @@ small default buffer is not enough for these bulk paths.
   call it from `__device__` code; gcc's `<cmath>` leaves nothing in the global
   namespace for an unqualified call inside a template to find. `q_finite`
   (`core/Tensor.h`) is the exponent test that does. Same for `isnan`/`isinf`.
+- Size CPU worker pools with `spirula::hardware_threads()` and give OpenMP
+  regions `num_threads(spirula::omp_threads())` so they follow the
+  [CPU thread limit](docs/architecture.md#cpu-threads).
 - **Never name a `thread_local` inside an `omp parallel` region.** The team
   threads are different threads, so each one resolves it to its *own* copy —
   which the calling thread never sized. Keep the storage `thread_local` if you
