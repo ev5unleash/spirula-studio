@@ -65,6 +65,7 @@ struct VramForecast : ResourceForecast {
     double unpooled = 0.0;
     double grow_peak_mean = 0.0;
     double grow_peak_pixels = 0.0;
+    double pixel_peak = 0.0;     // the Pixel category at the finest stage still to come
     double growth_power = 1.0;   // the rest of it ~ msplats^p, the fits' mixture
     double sh_bytes = 0.0;       // of `category[Splat]`, the SH rows
 };
@@ -81,6 +82,9 @@ struct ForecastSetup {
     // A per-splat regularizer that runs from this step on (-1: none): its
     // time is measured apart (add_regularizer) and forecast on its schedule.
     int reg_start_step = -1;
+    // Held-out views are scored after each step that ends on a multiple of
+    // this (0: never), and once more after the last (add_validation).
+    int validation_every = 0;
 };
 
 struct MemorySample {
@@ -115,8 +119,9 @@ struct MemorySample {
 struct StepSample {
     int step = 0;
     int resolution_divisor = 0;
-    double wall_s = 0.0;       // the save included
+    double wall_s = 0.0;       // the save and the validation included
     double save_s = 0.0;
+    double val_s = 0.0;
     double data_wait_s = 0.0;
     bool densify = false;      // densify steps are sampled as their own stratum
     bool timed = false;
@@ -124,7 +129,7 @@ struct StepSample {
 };
 
 // Where time goes, in seconds over `steps` steps. The host spans are the
-// Loading and Saving rows; `unaccounted` is the wall time nothing above
+// Loading, Saving and Validation rows; `unaccounted` is the wall time nothing above
 // explains: host work between kernels and an idle GPU.
 struct TimeBreakdown {
     bool known = false;
@@ -152,6 +157,8 @@ public:
     void add_step(int step, double wall_s, int64_t splats, double splat_gpu_s,
                   int resolution_divisor = 0);
     void add_save(double seconds, int64_t splats);
+    // One validation check, with `splats` rendered for each held-out view.
+    void add_validation(double seconds, int64_t splats);
     // One pass of the regularizer over `splats`: its GPU seconds, measured on
     // a step that ran it or scaled up from a probe before it starts.
     void add_regularizer(double seconds, int64_t splats, bool probed);
@@ -210,6 +217,7 @@ private:
     struct Remaining {
         double seconds = -1.0, sigma = -1.0;
         double saves = 0.0;      // of `seconds`, the checkpoint saves
+        double validation = 0.0; // and the validation checks
         double reg = 0.0;        // and the regularizer, when it is measured
         double steps = 0.0;
         // Steps left in units of the next step's cost, for the cells that
@@ -218,7 +226,7 @@ private:
     };
     struct StepRec {
         int step;
-        double wall, save, data, pixels;
+        double wall, save, val, data, pixels;
         bool densify;
     };
     struct TimedRec {
@@ -239,6 +247,10 @@ private:
         return _sp_share * std::pow(r, kSplatPixelTimeExp) + 1.0 - _sp_share;
     }
     double memory_x(const MemModel& m, double msplats, int step) const;
+    // The Pixel category at `step`: its buffers grow with the pixels, never shrink.
+    double pixel_bytes_at(int step) const {
+        return _pixel_bytes * std::max(1.0, pixel_ratio(step) / _image_ratio);
+    }
     double sample_ratio(int step, int divisor) const;
     // f(first, end, coeffs, r) over [from, to) in pieces of constant SH
     // coefficients and pixel ratio.
@@ -269,6 +281,8 @@ private:
     int _fallback_n = 0;
     double _save_per_msplat = 0.0;
     int _saves = 0;
+    // A check's seconds = a + b * msplats, least squares over these sums.
+    double _val_n = 0.0, _val_m = 0.0, _val_s = 0.0, _val_mm = 0.0, _val_ms = 0.0;
     double _reg_per_msplat = 0.0;        // seconds a step per million splats
     std::deque<double> _reg_recent;      // its last measurements: it is their median
     int _reg_n = 0;
@@ -293,7 +307,7 @@ private:
     int _history_skip = 0;
     double _others_mean = 0.0, _others_sq = 0.0;
     int _others_n = 0;
-    double _image_bytes = 0.0;           // the Image category at _image_ratio
+    double _pixel_bytes = 0.0;           // the Pixel category at _image_ratio
     double _image_ratio = 1.0;
     VramForecast _vram;
 

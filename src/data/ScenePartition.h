@@ -54,6 +54,9 @@ struct PartitionOptions {
     float projection_depth_slack = 0.0f;
     // Proximity covisibility: neighbours per camera.
     int proximity_neighbours = 8;
+    // The region of interest split, as --roi-region spells it; a split records the one it read,
+    // "off" for none, so the parts' runs train in it. "" in a file from before regions.
+    std::string roi_region;
 };
 
 // Projection rows are shared by nearby file-order points to bound observer storage.
@@ -64,6 +67,9 @@ struct Covisibility {
     graph::WeightedGraph cameras;
     bool camera_graph_built = true;
     CovisibilitySource source = CovisibilitySource::Proximity;
+    // [n_frames,3] where each frame stands when space is shared out; empty: its centre. A
+    // region crop moves a frame outside the region to where it looks into it.
+    std::vector<float> anchors;
     int64_t num_points() const { return point_row.empty() ? (beg.empty() ? 0 : (int64_t)beg.size() - 1) : (int64_t)point_row.size(); }
     int64_t begin(int64_t i) const { return beg[point_row.empty() ? (size_t)i : (size_t)point_row[(size_t)i]]; }
     int64_t end(int64_t i) const { return beg[(point_row.empty() ? (size_t)i : (size_t)point_row[(size_t)i]) + 1]; }
@@ -94,7 +100,7 @@ struct ScenePartition {
     PartitionOptions options;
     // Per frame of the dataset it was made from: the leaf of the image name,
     // which is how a trainer that parsed the folder itself finds them again,
-    // and the part whose core the frame is in.
+    // and the part whose core the frame is in (-1 none: outside the region of interest).
     std::vector<std::string> frame_names;
     std::vector<int32_t> frame_label;
     // Per part: frame indices of its ring, sorted.
@@ -129,6 +135,25 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
                                const PartitionOptions& opt, const PartitionLog& log = {},
                                const std::atomic<bool>* cancel = nullptr);
 
+// What a region of interest leaves to split: the seed points inside `roi` (the dataset's frame)
+// and the frames that observe at least `ring_min_points` of them, or with no observations, those
+// with a ray through it. `ds` and `cov` hold that subset; `frames` and `points` index the whole.
+struct RegionCrop {
+    ParsedDataset ds;
+    Covisibility cov;
+    std::vector<int32_t> frames;
+    std::vector<int64_t> points;
+};
+
+// Throws when nothing lies inside or no frame sees it, and PartitionCancelled once `cancel` is set.
+RegionCrop crop_to_region(const ParsedDataset& ds, const SparseStats* tracks, const Region& roi,
+                          const PartitionOptions& opt, const PartitionLog& log = {},
+                          const std::atomic<bool>* cancel = nullptr);
+
+// `sub`, the partition of `crop.ds`, over all of `ds`: frames the crop left out are in no part
+// (-1), and the ownership field labels every point.
+ScenePartition uncrop_partition(ScenePartition sub, const ParsedDataset& ds, const RegionCrop& crop);
+
 // partition.json beside a `.bin` of the same stem holding the volume and the
 // point tables. `dataset` is recorded as given.
 void write_partition(const ScenePartition& p, const std::string& json_path,
@@ -143,10 +168,21 @@ struct PartitionApplied {
     int64_t missing = 0;
 };
 
+// The frames `keep` marks ([src.num_cameras]) into `dst`, which may be `src`:
+// their per-frame fields in order, the train/val indices renumbered. Nothing
+// else of `dst` changes, its points included.
+void keep_frames(const ParsedDataset& src, const std::vector<uint8_t>& keep, ParsedDataset& dst);
+
 // Keeps only part `part`'s frames and seed points in `ds`, matched by image
 // leaf; train/val indices follow. False when `part` is out of range.
 bool apply_partition(ParsedDataset& ds, const ScenePartition& p, int part,
                      PartitionApplied& out);
+
+// What a set of region masks leaves out.
+struct RegionMaskStats {
+    double masked_share = 0;   // of all pixels
+    int64_t empty_frames = 0;  // frames that keep no pixel
+};
 
 // Per frame of `ds`, a quarter-size PNG under `dir`: pixels whose nearest of
 // the `n` points (`xyz`, ds's frame) is inside or none and whose ray meets
@@ -154,7 +190,7 @@ bool apply_partition(ParsedDataset& ds, const ScenePartition& p, int part,
 std::vector<std::string> write_region_masks(const ParsedDataset& ds, const double* xyz, int64_t n,
                                             const uint8_t* point_inside,
                                             const std::string& dir, bool flip_existing,
-                                            double* masked_share = nullptr,
+                                            RegionMaskStats* stats = nullptr,
                                             const Region* region = nullptr, const Sim3& to_region = {});
 
 // write_region_masks, or the masks an earlier call kept under `cache_root` for the same cameras,
@@ -163,7 +199,7 @@ std::vector<std::string> write_region_masks(const ParsedDataset& ds, const doubl
 std::vector<std::string> cached_region_masks(const ParsedDataset& ds, const double* xyz, int64_t n,
                                              const uint8_t* point_inside, const std::string& dir,
                                              bool flip_existing, const std::string& cache_root,
-                                             double* masked_share = nullptr, const Region* region = nullptr,
+                                             RegionMaskStats* stats = nullptr, const Region* region = nullptr,
                                              const Sim3& to_region = {}, bool* reused = nullptr);
 
 // A distinct colour per part for displays, 0..1 RGB, stable across runs.

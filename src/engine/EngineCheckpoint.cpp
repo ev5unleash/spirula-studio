@@ -1,5 +1,6 @@
 // Streamed PLY export and native training-state archives; docs/training-resume.md.
 
+#include "core/HardwareThreads.h"
 #include "engine/Engine.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
@@ -378,7 +379,7 @@ static void write_ply(std::ostream& ply, const CheckpointData& d,
                 std::max({scales[i].x, scales[i].y, scales[i].z}) > -40.0f)
                 indices[rows++] = i;
         }
-#pragma omp parallel num_threads(8) if(rows >= 4096)
+#pragma omp parallel num_threads(spirula::limit_threads(8)) if(rows >= 4096)
         {
             std::vector<float> rest(3*K);
 #pragma omp for schedule(static)
@@ -429,12 +430,14 @@ static void write_ply(std::ostream& ply, const CheckpointData& d,
 }
 
 static void write_checkpoint(const CheckpointData& d, const std::vector<const void*>* device,
-                             const fs::path& root, int height, const std::string& basename,
-                             bool y_up, const std::string& camera_hash) {
+                             const fs::path& root, const CheckpointExport& files) {
+    const std::string& basename = files.basename;
+    const int height = files.background_height;
     fs::create_directories(root);
     ckpt::StagedFiles staged;
-    staged.write(root / (basename.empty() ? "splat.ply" : basename + ".ply"),
-                 [&](std::ostream& ply) { write_ply(ply, d, device, y_up, camera_hash); });
+    staged.write(root / (basename.empty() ? "splat.ply" : basename + ".ply"), [&](std::ostream& ply) {
+        write_ply(ply, d, device, files.y_up, files.region_camera_hash);
+    });
     if (d.bg != kNoRange) {
         staged.write(root / "background.webp", [&](std::ostream& webp) {
             ckpt::Skybox sky;
@@ -447,8 +450,8 @@ static void write_checkpoint(const CheckpointData& d, const std::vector<const vo
             sky.data.assign(data, data + floats);
             const auto* transform = d.matrix == kNoRange ? nullptr :
                 checkpoint_view(d, device, matrix, d.matrix, 0, 9);
-            if (!ckpt::export_skybox_webp(webp, sky, 2 * height, height,
-                                          d.bg_transfer, d.bg_linear, transform))
+            if (!ckpt::export_skybox_webp(webp, sky, 2 * height, height, d.bg_transfer,
+                                          d.bg_linear, transform, files.background_y_up))
                 throw std::runtime_error("failed to write checkpoint background.webp");
         });
     }
@@ -469,21 +472,19 @@ static void write_checkpoint(const CheckpointData& d, const std::vector<const vo
 }  // namespace
 
 void engine_save_checkpoint(std::string output_dir, bool full_dump, int step,
-                            int background_export_height, std::string basename,
-                            bool y_up, std::string region_camera_hash) {
-    validate_height(background_export_height);
+                            const CheckpointExport& files) {
+    validate_height(files.background_height);
     backend::device_synchronize();
     check_device_copy();
     auto c = describe_checkpoint(full_dump);
     c.data.state_json = _build_state_json(engine(), step, full_dump);
-    write_checkpoint(c.data, &c.device, output_dir, background_export_height,
-                     basename, y_up, region_camera_hash);
+    write_checkpoint(c.data, &c.device, output_dir, files);
 }
 
 CheckpointSubmission engine_try_save_checkpoint_async(
     std::mutex& engine_mutex, double projected_device_peak,
-    const std::string& output_dir, bool full_dump, int step, int background_export_height,
-    const std::string& basename, bool y_up, const std::string& region_camera_hash) try {
+    const std::string& output_dir, bool full_dump, int step, const CheckpointExport& files) try {
+    const int background_export_height = files.background_height;
     validate_height(background_export_height);
     std::unique_lock<std::mutex> lock(engine_mutex);
     const auto sizing = [&] {
@@ -524,12 +525,10 @@ CheckpointSubmission engine_try_save_checkpoint_async(
     c.data.host = std::move(host);
     try {
         auto pending = std::async(std::launch::async, [snapshot = std::move(c.data), root = fs::absolute(output_dir),
-                          background_export_height, basename, y_up, region_camera_hash,
-                          writer_gate = g_checkpoint_writer_gate]() mutable {
+                          files, writer_gate = g_checkpoint_writer_gate]() mutable {
             const auto data = std::move(snapshot);
             if (writer_gate) writer_gate();
-            write_checkpoint(data, nullptr, root, background_export_height,
-                             basename, y_up, region_camera_hash);
+            write_checkpoint(data, nullptr, root, files);
         });
         return {std::move(pending), "snapshot"};
     } catch (const std::system_error& e) {
@@ -658,4 +657,116 @@ int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth)
 
     backend::device_synchronize();
     return step;
+}
+
+void engine_capture_model(EngineModelSnapshot& snap, int step, const std::string& spill_path,
+                          double projected_device_peak) {
+    backend::device_synchronize();
+    check_device_copy();
+    const Capture c = describe_checkpoint(false);
+    const auto& ranges = c.data.ranges;
+    const size_t bytes = c.data.bytes;
+    snap.step = -1;
+    snap.splats = engine().cur_num_splats;
+    snap.ranges.clear();
+    for (const auto& r : ranges) snap.ranges.push_back(r.bytes);
+
+    bool in_host = bytes <= snap.host_bytes ||
+        !snapshot_rejection(projected_device_peak, bytes - snap.host_bytes, 0);
+    if (in_host && bytes > snap.host_bytes) {
+        snap.host.reset();
+        snap.host_bytes = 0;
+        try {
+            snap.host.reset(new char[bytes]);
+            snap.host_bytes = bytes;
+        } catch (const std::bad_alloc&) {
+            in_host = false;
+        }
+    }
+    std::error_code ec;
+    if (in_host) {
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            backend::memcpy_sync(snap.host.get() + ranges[i].offset, c.device[i], ranges[i].bytes,
+                                 backend::MemcpyKind::DeviceToHost);
+            check_device_copy();
+        }
+        if (!snap.file.empty()) fs::remove(snap.file, ec);
+        snap.file.clear();
+    } else {
+        snap.host.reset();
+        snap.host_bytes = 0;
+        if (spill_path.empty()) throw std::runtime_error("model snapshot: no room in host memory");
+        const std::string tmp = spill_path + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            std::unique_ptr<char[]> stage(new char[spirula::kFileBufferBytes]);
+            for (size_t i = 0; i < ranges.size() && out; ++i)
+                for (size_t off = 0; off < ranges[i].bytes && out; off += spirula::kFileBufferBytes) {
+                    const size_t n = std::min(spirula::kFileBufferBytes, ranges[i].bytes - off);
+                    backend::memcpy_sync(stage.get(), static_cast<const char*>(c.device[i]) + off, n,
+                                         backend::MemcpyKind::DeviceToHost);
+                    check_device_copy();
+                    out.write(stage.get(), (std::streamsize)n);
+                }
+            out.close();
+            if (!out) {
+                fs::remove(tmp, ec);
+                throw std::runtime_error("model snapshot: cannot write " + tmp);
+            }
+        }
+        fs::rename(tmp, spill_path);
+        snap.file = spill_path;
+    }
+    snap.step = step;
+}
+
+void engine_restore_model(const EngineModelSnapshot& snap) {
+    if (snap.step < 0) throw std::runtime_error("model snapshot: nothing captured");
+    EngineState& s = engine();
+    backend::device_synchronize();
+    const int64_t live = s.cur_num_splats;
+    s.cur_num_splats = snap.splats;
+    Capture c;
+    try {
+        c = describe_checkpoint(false);
+    } catch (...) {
+        s.cur_num_splats = live;
+        throw;
+    }
+    bool same = c.data.ranges.size() == snap.ranges.size();
+    size_t total = 0;
+    for (size_t i = 0; same && i < snap.ranges.size(); ++i) {
+        same = c.data.ranges[i].bytes == snap.ranges[i];
+        total += snap.ranges[i];
+    }
+    std::ifstream in;
+    if (same && !snap.file.empty()) {
+        std::error_code ec;
+        in.open(snap.file, std::ios::binary);
+        same = in && fs::file_size(snap.file, ec) == total && !ec;
+    }
+    if (!same) {
+        s.cur_num_splats = live;
+        throw std::runtime_error("model snapshot: the engine's buffers changed since it was taken");
+    }
+    DevicePool::global().set_splat_counts(s.cur_num_splats, s.max_num_splats);
+    std::unique_ptr<char[]> stage(snap.file.empty() ? nullptr : new char[spirula::kFileBufferBytes]);
+    for (size_t i = 0; i < c.device.size(); ++i) {
+        char* dst = static_cast<char*>(const_cast<void*>(c.device[i]));
+        const size_t bytes = c.data.ranges[i].bytes;
+        if (snap.file.empty()) {
+            backend::memcpy_sync(dst, snap.host.get() + c.data.ranges[i].offset, bytes,
+                                 backend::MemcpyKind::HostToDevice);
+            check_device_copy();
+            continue;
+        }
+        for (size_t off = 0; off < bytes; off += spirula::kFileBufferBytes) {
+            const size_t n = std::min(spirula::kFileBufferBytes, bytes - off);
+            if (!in.read(stage.get(), (std::streamsize)n))
+                throw std::runtime_error("model snapshot: cannot read " + snap.file);
+            backend::memcpy_sync(dst + off, stage.get(), n, backend::MemcpyKind::HostToDevice);
+            check_device_copy();
+        }
+    }
+    backend::device_synchronize();
 }

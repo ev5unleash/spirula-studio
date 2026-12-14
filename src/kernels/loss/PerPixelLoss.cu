@@ -37,7 +37,7 @@ static inline bool _has(const TorchTensorView& tv) { return std::get<0>(tv) != 0
 // it dies inside the loss, so it lives in the Loss phase of the alias arena.
 static inline TorchTensorView _pool_alloc_f(const std::string& key, long B, long H, long W, long C) {
     float* p = (float*)DevicePool::global().acquire_dynamic(
-        VramCategory::Image, key, (size_t)(B * H * W * C) * sizeof(float),
+        VramCategory::Pixel, key, (size_t)(B * H * W * C) * sizeof(float),
         PoolPhase::Loss);
     return TorchTensorView((uint64_t)p, 4, {B, H, W, C});
 }
@@ -45,12 +45,12 @@ static inline TorchTensorView _pool_alloc_f(const std::string& key, long B, long
 static inline TorchTensorView _pool_alloc_rgb(const std::string& key, long B, long H,
                                               long W, PixelFormat f) {
     void* p = DevicePool::global().acquire_dynamic(
-        VramCategory::Image, key, pixel_buffer_bytes(f, B * H * W, 3), PoolPhase::Loss);
+        VramCategory::Pixel, key, pixel_buffer_bytes(f, B * H * W, 3), PoolPhase::Loss);
     return TorchTensorView((uint64_t)p, pixel_format_bytes(f), {B, H, W, 3});
 }
 static inline TorchTensorView _pool_alloc_b(const std::string& key, long B, long H, long W) {
     bool* p = (bool*)DevicePool::global().acquire_dynamic(
-        VramCategory::Image, key, (size_t)(B * H * W) * sizeof(bool),
+        VramCategory::Pixel, key, (size_t)(B * H * W) * sizeof(bool),
         PoolPhase::Loss);
     return TorchTensorView((uint64_t)p, 1, {B, H, W, 1});
 }
@@ -128,6 +128,7 @@ __global__ void per_pixel_losses_forward_kernel(
     bool has_mask,                          // gt_alpha buffer present (per-pixel mask)
     bool segment_and_ignore_mask,           // 0=ignore, 1=keep, 2=segment
     float saturation_threshold,
+    const float* __restrict__ clip_keep,    // ssim_keep_coverage of the photo, or null
     FixedArray<float, (uint)LossWeightIndex::length> loss_weights,
     float* __restrict__ out_loss_map,  // non differentiable
     float* __restrict__ out_losses
@@ -190,6 +191,7 @@ __global__ void per_pixel_losses_forward_kernel(
             has_mask,
             alpha_mask_v,
             saturation_threshold,
+            clip_keep ? 1.f - clip_keep[idx] : 0.f,
             loss_weights,
             &losses
         );
@@ -269,6 +271,7 @@ __global__ void per_pixel_losses_backward_kernel(
     bool has_mask,                          // gt_alpha buffer present
     bool segment_and_ignore_mask,
     float saturation_threshold,
+    const float* __restrict__ clip_keep,
     FixedArray<float, (uint)LossWeightIndex::length> loss_weights,
     const float* __restrict__ v_out_losses,
     float3* __restrict__ v_render_rgb,
@@ -368,6 +371,7 @@ __global__ void per_pixel_losses_backward_kernel(
         has_mask,
         alpha_mask_v,
         saturation_threshold,
+        clip_keep ? 1.f - clip_keep[idx] : 0.f,
         loss_weights,
         v_losses,
         &temp_v_render_rgb,
@@ -508,6 +512,7 @@ static void _compute_per_pixel_losses_forward(
     bool has_mask,
     bool segment_and_ignore_mask,
     float saturation_threshold,
+    const float* clip_keep,
     FixedArray<float, (uint)LossWeightIndex::length> loss_weights,
     long num_train_images,
     TorchTensorView camera_indices,
@@ -540,6 +545,7 @@ static void _compute_per_pixel_losses_forward(
         has_mask,
         segment_and_ignore_mask,
         saturation_threshold,
+        clip_keep,
         loss_weights,
         loss_map_ptr,
         raw_losses_ptr
@@ -577,6 +583,7 @@ static void _compute_per_pixel_losses_backward(
     bool has_mask,
     bool segment_and_ignore_mask,
     float saturation_threshold,
+    const float* clip_keep,
     float* raw_losses_ptr,
     FixedArray<float, (uint)LossWeightIndex::length> loss_weights,
     float* v_losses_ptr,
@@ -621,6 +628,7 @@ static void _compute_per_pixel_losses_backward(
         has_mask,
         segment_and_ignore_mask,
         saturation_threshold,
+        clip_keep,
         loss_weights,
         v_raw_losses,
         _f3ptr(grads.v_render_rgb),
@@ -1011,7 +1019,7 @@ static void _loss_map_nms_inplace(const TorchTensorView& img,
         return;
     falloff = fmaxf(falloff, 0.0f);
     uint8_t* fails = (uint8_t*)DevicePool::global().acquire_dynamic(
-        VramCategory::Image, key, (size_t)(B * H * W), PoolPhase::Loss);
+        VramCategory::Pixel, key, (size_t)(B * H * W), PoolPhase::Loss);
     auto view = _tv_view4(img);
     loss_map_nms_mask_kernel<<<_LAUNCH_ARGS_3D(W, H, B, 32, 32, 1)>>>(view, fails);
     CHECK_DEVICE_ERROR(cudaGetLastError());
@@ -1266,6 +1274,12 @@ LossValues compute_multi_scale_per_pixel_losses(
         // the per-pixel kernel still runs to compute raw_losses (used for
         // grad / display) but doesn't write into the loss map.
         float* per_pixel_loss_map_ptr = _per_pixel_write ? loss_map_ptr : nullptr;
+        // The per-pixel terms' blown-highlight ring, and SSIM's coverage.
+        const float* clip_keep =
+            saturation_threshold > 0.0f && _has(ref_rgb_s[scale])
+                ? ssim_keep_coverage(render_rgb_s[scale], ref_rgb_s[scale],
+                                     TorchTensorView{}, saturation_threshold)
+                : nullptr;
         _compute_per_pixel_losses_forward(
             B, ppi, (int)Ws, (int)Hs,
             render_rgb_s[scale], ref_rgb_s[scale], render_depth_s[scale], ref_depth_s[scale],
@@ -1273,7 +1287,7 @@ LossValues compute_multi_scale_per_pixel_losses(
             rgb_dist_s[scale], depth_dist_s[scale], normal_dist_s[scale],
             median_depth_s[scale], median_normal_s[scale],
             ref_alpha_s[scale], has_mask, segment_and_ignore_mask, saturation_threshold,
-            loss_weights, num_train_images, camera_indices,
+            clip_keep, loss_weights, num_train_images, camera_indices,
             per_pixel_loss_map_ptr, raw_losses_ptr, losses_ptr
         );
 
@@ -1341,7 +1355,7 @@ LossValues compute_multi_scale_per_pixel_losses(
             rgb_dist_s[scale], depth_dist_s[scale], normal_dist_s[scale],
             median_depth_s[scale], median_normal_s[scale],
             ref_alpha_s[scale], has_mask, segment_and_ignore_mask, saturation_threshold,
-            raw_losses_ptr, loss_weights, _fptr(v_losses),
+            clip_keep, raw_losses_ptr, loss_weights, _fptr(v_losses),
             num_train_images, camera_indices, scale_grads
         );
 
@@ -1357,14 +1371,15 @@ LossValues compute_multi_scale_per_pixel_losses(
             ssim_val = fused_ssim_inplace_async(
                 render_rgb_s[scale], ref_rgb_s[scale], ref_alpha_s[scale],
                 -w_ssim, scale_grads.v_render_rgb, loss_map_scale, _map_w,
-                _ssim_mode, saturation_threshold, ssim_blur, ssim_readout);
+                _ssim_mode, saturation_threshold, ssim_blur, ssim_readout,
+                clip_keep);
         } else if (_ssim || _ssim_mode != (int)SsimLossMapMode::SsimNone) {
             fused_ssim_inplace(
                 render_rgb_s[scale], ref_rgb_s[scale], ref_alpha_s[scale],
                 _ssim ? -w_ssim : 0.0f,
                 _ssim ? scale_grads.v_render_rgb : TorchTensorView{},
                 /*return_ssim_val=*/false, loss_map_scale, _map_w,
-                _ssim_mode, saturation_threshold, ssim_blur);
+                _ssim_mode, saturation_threshold, ssim_blur, clip_keep);
         }
         TorchTensorView scielab_map = _scielab_map ? loss_map_scale : TorchTensorView{};
         if (_scielab && scale == 0) {

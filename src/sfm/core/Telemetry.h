@@ -1,8 +1,9 @@
 #pragma once
 // The IMU and GPS a video file carries alongside its pictures, recognised by
 // content rather than by extension: a GoPro `gpmd` track (GPMF), the Insta360
-// trailer after the MP4, a DJI `djmd` track (protobuf: Osmo 360 and Avata
-// 360, field numbers per proto), a CAMM track, or a Kandao `kvar` box.
+// trailer after the MP4, a DJI `djmd` track (protobuf, field numbers per
+// proto; an Xtra 360 names it `xtmd`), a CAMM track, a Kandao `kvar` box, or
+// a DJI drone's .SRT subtitles (core/DjiSrt.h), also read beside a video.
 //
 // map/SensorGauge.h consumes it through core/SensorTimeline.h;
 // `sfm_telemetry_test FILE` prints what a file carries. Only the sample
@@ -17,8 +18,8 @@
 namespace sfm {
 
 // What a camera says its pictures ARE, rather than what their shape suggests:
-// a GoPro's PRJT ("EACO" on a MAX, "FSFB" on a MAX 2) and the PMOD beside it,
-// which for FSFB is the rows cut off a panorama and the padding at its sides.
+// a GoPro's PRJT ("EACO" on a MAX and a MAX 2 alike) and the PMOD beside it,
+// kept for the telemetry dump; app/Pano360.h needs only the projection.
 struct VideoProjection {
     std::string name;
     std::vector<uint32_t> mode;
@@ -56,7 +57,7 @@ struct TelemetryExposure {
     bool has_ev = false;
 };
 
-enum class TelemetryCarrier { None, Gpmf, Insta360, DjiDvtm, Camm, Kandao };
+enum class TelemetryCarrier { None, Gpmf, Insta360, DjiDvtm, Camm, Kandao, DjiSrt };
 const char* telemetry_carrier_name(TelemetryCarrier c);
 // The same as one lowercase word, for files a program reads: "gpmf", "dji", ...
 const char* telemetry_carrier_token(TelemetryCarrier c);
@@ -108,9 +109,9 @@ inline double telemetry_frame_time(const std::vector<double>& stamps, double fps
     return stamps.back() + (double)(index - (int64_t)stamps.size() + 1) / fps;
 }
 
-// False with `error` set when the file cannot be opened or is not a container
-// this reads. A container carrying no telemetry is not an error: `carrier`
-// stays None and `out.empty()`.
+// False with `error` when the file cannot be opened or is not a container this
+// reads; one carrying no telemetry reads as empty, carrier None. By path, a
+// video with no GPS takes GPS and exposure from `<stem>.SRT` beside it.
 bool telemetry_read(const std::string& path, Telemetry& out, std::string& error);
 
 bool telemetry_read(const uint8_t* data, size_t size, Telemetry& out, std::string& error);
@@ -142,10 +143,10 @@ struct VideoLogProfile {
 };
 VideoLogProfile video_log_profile(const std::string& path);
 
-// A factory calibration's projection: DJI's theta polynomial with k1..k5, or
-// an Insta360 offset string's unified sphere with a 13-term distortion block.
-// sfm/core/LensCalibration.h evaluates both; imu-gps-for-sfm.md §2.1, §2.3.
-enum class LensForm { ThetaPoly, Mei };
+// A factory calibration's projection: DJI's theta polynomial with k1..k5, an
+// Insta360 offset string's unified sphere, or a DJI photo's OpenCV pinhole with
+// `den` k4..k6. LensCalibration.h evaluates all three; imu-gps-for-sfm.md §2.1.
+enum class LensForm { ThetaPoly, Mei, OpenCV };
 
 struct LensCalibration {
     int track = -1;        // the video track, i.e. the camN folder
@@ -157,6 +158,7 @@ struct LensCalibration {
     double p1 = 0, p2 = 0;
     double xi = 0;
     double mei[13] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    double den[3] = {0, 0, 0};   // OpenCV: the rational model's denominator
     bool mirror = false;   // the picture is flipped left to right about cx
     // Half the field the maker reads the picture to, radians; 0 unknown.
     double fov_limit = 0;
@@ -165,14 +167,24 @@ struct LensCalibration {
     bool has_pose = false;
     double rig_from_cam[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     double rig_from_cam_t[3] = {0, 0, 0};
+    // Up in the rig frame when the body stands as its maker means it to (a
+    // drone in level flight); zero where that is the first lens's picture's up.
+    double rig_up[3] = {0, 0, 0};
+    // Where the camera's own body hides the picture: a closed outline, x y
+    // pairs in calibration pixels; empty when the file draws none.
+    std::vector<double> occlusion;
 };
 std::vector<LensCalibration> djmd_lenses(const uint8_t* sample, size_t n);
 // One Insta360 offset string's lenses, in its own calibration frame (both
 // lenses side by side, `width` the whole of it) and lens order; empty for a
 // string that is not one or a generation that states no lens model.
 std::vector<LensCalibration> insta360_lenses(const std::string& offset);
-// From the first djmd sample that holds a calibration, or an Insta360
-// trailer's newest offset string scaled to the tracks; empty when neither.
+// A QooCam's kvar LENS string: its lenses in their own square frames, the
+// rig the first's; empty for a string that is not one.
+std::vector<LensCalibration> kandao_lenses(const std::string& hex);
+// From the first djmd sample that holds a calibration, an Insta360 trailer's
+// newest offset string or a QooCam's kvar box, scaled to the tracks (or the
+// halves of a proxy, an .insp photo or a stacked QooCam frame); empty for none.
 std::vector<LensCalibration> video_lenses(const std::string& path);
 std::vector<LensCalibration> video_lenses(const uint8_t* data, size_t size);
 

@@ -199,12 +199,15 @@ changes leave camera reconstruction reusable. Rebuilding cameras, frames,
 or applicable masks invalidates the cloud. To force matching again, use
 **Dense cloud again** under **Re-do one step**: that one run ignores saved
 pair predictions (`--rebuild true` on the command line).
-The planner checks output presence and input metadata to offer reuse promptly.
-Before reusing a cloud, the background runner verifies input contents. Changes
-to source inputs that preserve sizes and timestamps still invalidate reuse.
-Edits to the output PLY remain usable without updating the manifest. Processing hashes inputs freshly in every run and verifies
-them again before publication. The fingerprint ledger avoids repeated hashing
-within a run; earlier size/timestamp entries do not establish content validity.
+Reuse is decided by the size and modification time of every input, recorded
+in the manifest as `input_stamp`. The runner checks them again when it reaches
+the dense step. Input contents are not reread for this, so a source replaced
+with an exact-size, exact-timestamp copy goes unnoticed. Use **Dense cloud
+again** after such a replacement. Edits to the output PLY remain usable without
+updating the manifest. Cached pair predictions are named by each input's
+SHA-256. The fingerprint ledger (`fingerprints.txt`) keeps these hashes by size
+and timestamp, so a file is hashed again only when one of them changes. Before
+publication, processing checks the inputs' sizes and timestamps again.
 
 While the step runs, the dataset screen's model view shows the complete growing
 cloud. The child starts with `--progress-dir dense/.work/progress` and appends every
@@ -272,6 +275,12 @@ point cleanup, but blocks placement edits. Use **Edit Reconstruction** to move
 sparse points and cameras together. Selecting a saved sparse model under
 **Starting points** loads that model's cameras, including camera deletions,
 along with its points. Dense saves preserve double-precision coordinates.
+Saving a moved COLMAP or Nerfstudio reconstruction over the dataset asks
+whether the clouds in `dense/` move with it. The first move keeps each one as
+`<name>.original.ply`; backups and dot folders never move. The save writes
+every file beside its target first, then renames the sparse files and then
+the clouds, and refuses while a dense run holds the dataset. `spirula marker`
+alignment always moves them.
 
 ### Time and memory strip
 

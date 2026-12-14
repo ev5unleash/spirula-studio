@@ -93,7 +93,7 @@ from one checkout and neither reconfigures the other.
 | option | default | effect |
 |---|---|---|
 | `SS_BACKEND` | `cuda` | `cuda` \| `vulkan`. `vulkan` builds the portable engine layer + `backend/vulkan/` **without the CUDA toolkit**. |
-| `SS_BUILD_GUI` | `ON` | the graphical application (`spirula` with no arguments); FetchContent's GLFW 3.4 + Dear ImGui v1.92.8 (needs network once). `OFF` builds only the command-line tools, which need neither a display nor GL and fetch nothing. |
+| `SS_BUILD_GUI` | `ON` | the graphical application (`spirula` with no arguments); FetchContent's GLFW 3.5.1 + Dear ImGui v1.92.8 (needs network once). `OFF` builds only the command-line tools, which need neither a display nor GL and fetch nothing. |
 | `SS_SEPARATE_TOOLS` | `OFF` | *also* build `spirula-sfm` and `spirula-sam` standalone — same code, but neither links the engine (24 MB vs the combined 61 MB) |
 | `SS_BUILD_BACKEND_TESTS` | `OFF` | build `backend/tests/*` (CUDA branch; Vulkan always builds them) |
 | `SS_DEBUG_SYMBOLS` | `OFF` | host `-g`, CUDA cubin lineinfo, `slangc -g2`. Bloats binaries substantially — profiling/debugging only. |
@@ -153,7 +153,7 @@ of issue.
 
 ## Lints
 
-Seven checks guard the source. Each fails the build, and each skips itself when
+Eight checks guard the source. Each fails the build, and each skips itself when
 its interpreter is missing — none of them is a dependency of a fresh checkout.
 
 | check | what it refuses |
@@ -163,10 +163,11 @@ its interpreter is missing — none of them is a dependency of a fresh checkout.
 | `tools/check_font_coverage.py` | a translation that outgrew the embedded font subsets |
 | `tools/check_comments.sh` | a comment citing a file that is not in the tree |
 | `tools/check_file_macro.sh` | a bare `__FILE__` where [`SS_FILE`](../src/core/SourcePath.h) belongs |
+| `tools/check_omp_threads.sh` | an OpenMP parallel region without `num_threads()`, which the [CPU thread limit](architecture.md#cpu-threads) needs |
 | `tools/check_comment_length.py` | a comment block over the [budget](../AGENTS.md#budget) |
 | `tools/check_winmacro.py` | an identifier `<windows.h>` defines as a macro ([`tools/windows_macros.txt`](../tools/windows_macros.txt)) |
 
-The first five run from `build_develop.bash` only. The last two also run from
+The first six run from `build_develop.bash` only. The last two also run from
 CMake (`cmake/SsChecks.cmake`) as the `ss_check_comment_length` and
 `ss_check_winmacro` targets, which every other target is made to depend on — so
 a bare `ninja`, a `make`, or `cmake --build build --target spirula` fails on
@@ -281,7 +282,15 @@ and point `-DSS_SLANGC=` at it.
 as on Linux. Dependencies: `brew install cmake ninja libomp`. The last is
 keg-only, so nothing finds it on its own — `build_develop.bash` passes
 `-DOpenMP_ROOT` at the keg, and a build without OpenMP runs meshing, UV unwrap
-and metrics serial. Five things are macOS-only in the build:
+and metrics serial. The binary targets macOS 13 (`CMAKE_OSX_DEPLOYMENT_TARGET`,
+set in `CMakeLists.txt` before `project()`), not the build machine's own
+version: libc++ and the SDK headers choose code paths by the target, so a
+binary built for macOS 15 imports libc++ symbols that macOS 14 lacks. 13 is
+the floor because MoltenVK reports `bufferDeviceAddress` (and float atomics)
+only from macOS 13 on, and the training, SfM and inference contexts all
+require it. Pass
+`-DCMAKE_OSX_DEPLOYMENT_TARGET=<version>` or set `MACOSX_DEPLOYMENT_TARGET`
+to change it. Five things are macOS-only in the build:
 `cmake/SsVulkan.cmake` fetches a pinned universal MoltenVK and links it
 *statically* (`SS_MACOS_VULKAN=static`, the default) so the binary carries its
 own driver and copies to any Mac — the release tarball supplies the Vulkan
@@ -366,7 +375,7 @@ different form:
 |---|---|
 | `icon.png` | 1024², macOS canvas (824 of artwork, rounded). `package_macos.sh` resamples it into the bundle's `.icns` |
 | `icon.ico` | compiled into the `.exe` by `src/app/app.rc`. The resource is named `GLFW_ICON`, which is what GLFW's Win32 backend looks up for the window class — so Explorer, the taskbar and the window all get it from this one line |
-| `icon_128.png` | embedded and handed to `glfwSetWindowIcon` on X11 (`GuiMain.cpp`). Not called on Windows, which already has the resource, nor on macOS, where GLFW answers `GLFW_FEATURE_UNAVAILABLE` — a window there has no icon of its own |
+| `icon_128.png` | embedded and handed to `glfwSetWindowIcon` on X11 (`Artwork.cpp`). Not called on Windows, which already has the resource, nor on macOS, where GLFW answers `GLFW_FEATURE_UNAVAILABLE` — a window there has no icon of its own |
 | `banner.png` | embedded, and drawn across the top of the GUI's home screen (`GuiApp::draw_home_banner`). Same shape and camera as the icon, framed wide and close |
 
 The derived forms are committed rather than generated, because a Windows build
@@ -375,6 +384,15 @@ which would otherwise leave them a tenth smaller than every neighbour in a
 taskbar. The banner carries no text — the product name and tagline are drawn
 over it by ImGui, so they stay translatable.
 
+Those files are the default design, *rainbow*. Settings > Icon & Banner
+offers others, picked separately for the icon and the banner and kept in
+`gui.conf`. They change the menu bar, About, the home banner, the window
+icon on X11 and Windows, and the Linux launcher's icon; the macOS bundle
+and the web viewers keep rainbow. `tools/make_icon.py --theme all` renders
+them into `assets/artwork/`: a 256² PNG icon and a 1600×480 JPEG banner
+each. `ss_embed_artwork()` in `cmake/SsApps.cmake` lists the ones the build
+embeds; comment a name out there to leave that design out.
+
 The bundle carries **one binary**. That is only honest because a default
 macOS build links MoltenVK statically (`cmake/SsVulkan.cmake`) and swaps every
 other dependency found as a dylib for the archive beside it
@@ -382,8 +400,12 @@ other dependency found as a dylib for the archive beside it
 script checks rather than trusts it: `otool -L` output naming anything outside
 `/usr/lib` or `/System/Library` fails the packaging, since a bundle missing a
 dylib works on the build machine and nowhere else. Homebrew builds its archives
-for the host alone, so a bundle linking one is arm64-only and inherits that
-keg's minimum macOS version.
+for the host alone, so a bundle linking one is arm64-only, and the archive is
+compiled for the host's macOS rather than the deployment target (`ld` warns
+that the object was built for a newer macOS). CI therefore builds libomp from
+LLVM source for the target (`.github/workflows/ci.yml`). The bundle's
+`LSMinimumSystemVersion` is the binary's own minimum, read with `otool -l`,
+so an older Mac's launch error names the version the app needs.
 
 Signing is ad-hoc (`--sign -`) by default. That is not optional decoration:
 Apple silicon kills an unsigned arm64 binary on exec, and copying the

@@ -94,6 +94,11 @@ The checkpoint saves still to come, at the seconds per million splats the
 saves so far took; a save is excluded from its step's wall time for that
 reason.
 
+The validation checks still to come (`validation_every`, and one after the
+last step), each at `a + b * msplats` seconds fitted by least squares to the
+checks so far: rendering the held-out views follows the splats, scoring them
+does not. A check is also left out of its step's wall time.
+
 On a 6,000-step bicycle replay (3M cap, SH3, loaded at half size, progressive
 switches at steps 1,014 and 2,535), mean absolute ETA error over the five
 1,000-step checkpoints fell from 9.4% to 6.8% of whole-run time. At step 2,000
@@ -260,9 +265,10 @@ per window, starting at `g0 = 0`, the exponents weighted like the ETA's by how
 well each predicted the next window, from a prior of 0.2 / 0.3 / 0.5 that
 leans linear: under-reading a peak is the costly mistake. `r^0.35` is the
 category's measured exponent in the pixel ratio (docs/notes/step-timing.md);
-under progressive resolution the Image category and the arena's per-pixel
-slices are projected in proportion to `r`. The projection splits at resolution
-boundaries even while the splat count is held constant. Pool high-water sizes
+under progressive resolution the Pixel category and the arena's per-pixel
+slices are projected in proportion to `r`; the VRAM card's Pixels row shows
+that growth faded until the finest stage has run. The projection splits at
+resolution boundaries even while the splat count is held constant. Pool high-water sizes
 are normalized by the finest batch resolution seen, so a late coarse batch
 from disk prefetch does not make retained finer buffers look larger per pixel. The peak is the larger of the
 high-water measured so far and the demand at the count that asks most, taken

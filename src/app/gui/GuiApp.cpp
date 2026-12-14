@@ -3,7 +3,10 @@
 
 #include "app/gui/GuiApp.h"
 
+#include "app/gui/Artwork.h"
+
 #include "app/AppPaths.h"
+#include "app/CpuThreads.h"
 #ifdef SS_BUILD_SAM
 #include "app/InferenceWorkerDevices.h"
 #endif
@@ -19,6 +22,7 @@
 #include "i18n/catalog/Dataset.h"
 #include "i18n/catalog/Edit.h"
 #include "i18n/catalog/Gui.h"
+#include "i18n/catalog/ModelExport.h"
 #include "i18n/catalog/Log.h"
 #include "i18n/catalog/Render.h"
 #include "i18n/catalog/Train.h"
@@ -36,6 +40,7 @@
 namespace fs = std::filesystem;
 namespace i18n = spirula::i18n;
 namespace msg = spirula::i18n::msg::gui;
+namespace xmsg = spirula::i18n::msg::model_export;
 namespace emsg = spirula::i18n::msg::edit;
 namespace dmsg = spirula::i18n::msg::dataset;
 namespace tmsg = spirula::i18n::msg::train;
@@ -58,6 +63,7 @@ GuiApp::GuiApp() {
     // Before the first frame, so an entry that is gone is never drawn.
     _recent.start_probe(classify_recent_model);
     _recent_probed_at = 0.0;
+    _source_probe.set_gate(_source_view.gate());
     _batch = load_batch_list();
     apply_preset("3dgs");
     // Built-in when it is there, COLMAP when it is not; effective_engine()
@@ -78,6 +84,7 @@ GuiApp::GuiApp() {
             }
         } catch (const std::exception&) {}
     });
+    _compare.set_on_export([this](const std::string& path) { open_export(path); });
     _compare.set_siblings_of([this](const std::string& path) {
         std::vector<std::string> outs = _mesh.output_paths();
         for (const std::string& o : outs)
@@ -129,6 +136,19 @@ GuiApp::GuiApp() {
                     open_pick(PickAction::RenderAddModel, msg::viewer_pick_file.get(),
                               FileDialog::Mode::FileOrFolder, kOpenableExtensions);
                     break;
+                case RPick::Background: {
+                    // The image's folder, else the last one an image came
+                    // from, else where models are opened from.
+                    std::string dir = start;
+                    if (dir.empty() && !_dialog_dirs.count("backdrop")) {
+                        const auto it = _dialog_dirs.find("model");
+                        if (it != _dialog_dirs.end()) dir = it->second;
+                    }
+                    open_pick(PickAction::RenderBackground, rmsg::pick_background.get(),
+                              FileDialog::Mode::File,
+                              {".png", ".jpg", ".jpeg", ".webp", ".hdr", ".exr"}, dir);
+                    break;
+                }
             }
         });
 }
@@ -175,6 +195,7 @@ void GuiApp::shutdown() {
         std::fflush(stderr);
     }
     _batch_active = false;
+    _export.stop();
     detach_session_views();
     _mesh_monitor.clear();
     _viewport.destroy_gl();
@@ -303,10 +324,13 @@ void GuiApp::load_settings() {
         else if (k == "density") appearance().compact = v != "comfortable";
         else if (k == "text_size") appearance().text = std::clamp((float)atof(v.c_str()), 0.8f, 1.3f);
         else if (k == "corners") appearance().corners = std::clamp((float)atof(v.c_str()), 0.0f, 1.0f);
+        else if (k == "icon") appearance().icon = artwork_index(v);
+        else if (k == "banner") appearance().banner = artwork_index(v);
         // Absent -- an upgrade from a build that did not write it -- leaves the
         // default, which is ON: the files are what makes a run resumable.
         else if (k == "keep_intermediate") _sfm_job.keep_intermediate = v != "0";
         else if (k == "save_full_checkpoint") _keep_full_ckpt = v != "0";
+        else if (k == "cpu_threads") _cpu_threads = app::parse_cpu_threads(v.c_str()).value_or(0);
         else if (k.rfind(kDirPrefix, 0) == 0 && !v.empty())
             _dialog_dirs[k.substr(sizeof kDirPrefix - 1)] = v;
         else if (read_screenshot_setting(_shot, k, v)) {}
@@ -370,8 +394,11 @@ void GuiApp::save_settings() {
     std::fprintf(f, "density=%s\n", appearance().compact ? "compact" : "comfortable");
     std::fprintf(f, "text_size=%.2f\n", appearance().text);
     std::fprintf(f, "corners=%.2f\n", appearance().corners);
+    std::fprintf(f, "icon=%s\n", artwork(appearance().icon).id);
+    std::fprintf(f, "banner=%s\n", artwork(appearance().banner).id);
     std::fprintf(f, "keep_intermediate=%d\n", _sfm_job.keep_intermediate ? 1 : 0);
     std::fprintf(f, "save_full_checkpoint=%d\n", _keep_full_ckpt ? 1 : 0);
+    std::fprintf(f, "cpu_threads=%u\n", _cpu_threads);
     for (const auto& [key, dir] : _dialog_dirs)
         std::fprintf(f, "%s%s=%s\n", kDirPrefix, key.c_str(), dir.c_str());
     write_screenshot_settings(f, _shot);
@@ -745,8 +772,12 @@ void GuiApp::frame() {
     draw_leave_modal();
     draw_quit_modal();
     draw_resume_error();
+    draw_run_dir_exists();
     draw_data_error_modal();
     draw_shortcuts_help();
+    _export.draw(_dialog.is_open(), [this](const std::string& ext, const std::string& dir, const std::string& name) {
+        open_pick(PickAction::ExportOutput, xmsg::pick_title.get(), FileDialog::Mode::Save, {ext}, dir, false, name);
+    });
     draw_settings_window();
     if (_palette.active()) _palette.draw(palette_entries());
     ImGui::EndChild();
@@ -815,6 +846,7 @@ void GuiApp::draw_edit_exit_modal() {
     ui::TextWrapped(emsg::exit_body,
                     {doc ? fs::path(doc->source_path()).filename().string()
                          : std::string()});
+    e.draw_dense_choice();
     ImGui::BeginDisabled(!e.can_save_in_place());
     if (ui::Button(emsg::save_over)) {
         e.save_in_place();
@@ -886,17 +918,14 @@ void GuiApp::draw_render_exit_modal() {
 void GuiApp::open_resume(const std::string& path) {
     if (path.empty() || native_work_busy() || training_busy()) return;
     TrainConfig cfg;
-    std::string preset = _preset;
+    std::string preset;
     try {
         TrainConfig request;
         request.resume = path;
         request.finish_command = _cfg.finish_command;
-        cfg = ckpt::build_resume_config(request, "", {});
+        cfg = ckpt::build_resume_config(request, "", {}, &preset);
         if (!fs::is_directory(fs::u8path(cfg.data)))
             throw std::runtime_error("the run's dataset folder no longer exists: " + cfg.data);
-        const auto run = ckpt::resolve_checkpoint(path).run_dir;
-        if (const auto* name = json_parse_file((run / "config.json").string()).find("preset"))
-            if (!name->as_string().empty()) preset = name->as_string();
     } catch (const std::exception& e) {
         _resume_error = i18n::format(msg::resume_failed, {e.what()});
         _open_resume_error = true;

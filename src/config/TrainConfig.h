@@ -116,6 +116,7 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(bool, save_eval_images, false, "run", "advanced", "")                  \
     X(bool, eval_lpips, true, "run", "advanced", "")                         \
     X(std::optional<bool>, eval_align, std::nullopt, "run", "advanced", "")  \
+    X(bool, eval_on_faces, false, "run", "advanced", "")                     \
     X(std::string, lpips_checkpoints, "", "run", "advanced", "<folder>")     \
     X(bool, log_performance, false, "run", "advanced", "")                   \
     X(int, viewer_port, 7007, "run", "advanced", "")                         \
@@ -157,8 +158,9 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(float, train_resolution_divisor, 0.0f, "dataset", "basic", "")         \
     X(std::string, downscale_rounding_mode, "floor", "dataset", "advanced", "floor|ceil|round") \
     X(bool, cache_downscaled_images, true, "dataset", "advanced", "")        \
-    X(bool, progressive_resolution, false, "dataset", "basic", "")           \
+    X(std::optional<bool>, progressive_resolution, std::nullopt, "dataset", "basic", "") \
     X(int, progressive_resolution_start, 4, "dataset", "advanced", "")       \
+    X(int, progressive_resolution_min_pixels, 1920, "dataset", "advanced", "") \
     X(float, progressive_resolution_full_at, 0.3f, "dataset", "advanced", "") \
     X(std::string, progressive_resolution_schedule, "", "dataset", "advanced", "none") \
     X(bool, progressive_splat_budget, true, "dataset", "advanced", "")       \
@@ -167,6 +169,14 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(int, eval_interval, 8, "dataset", "advanced", "")                      \
     X(float, train_split_fraction, 0.9f, "dataset", "advanced", "")          \
     X(float, validation_fraction, 0.0f, "dataset", "expert", "")             \
+    X(int, validation_every, 500, "dataset", "expert", "")                   \
+    X(std::optional<bool>, validation_color_correct, std::nullopt, "dataset", "expert", "") \
+    X(std::optional<bool>, validation_align, std::nullopt, "dataset", "expert", "") \
+    X(int, early_stop_patience, 5, "dataset", "expert", "")                  \
+    X(std::string, early_stop_metric, "psnr", "dataset", "expert", "psnr|ssim|both|either") \
+    X(float, early_stop_min_delta, 0.01f, "dataset", "expert", "")           \
+    X(float, early_stop_min_delta_ssim, 0.0003f, "dataset", "expert", "")    \
+    X(bool, early_stop_restore_best, true, "dataset", "expert", "")          \
     X(bool, warp_to_pinhole, false, "dataset", "advanced", "")               \
     X(bool, warp_spherical_to_pinhole, true, "dataset", "advanced", "")      \
     X(std::string, warp_face_fit, "uniform", "dataset", "advanced", "uniform|per-face") \
@@ -194,6 +204,7 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(std::string, background_skybox_format, "sv_1", "splats", "advanced", "sh|sv|sv_1") \
     X(int, background_sv_cells, 256, "splats", "advanced", "")               \
     X(int, background_export_height, 512, "splats", "basic", "")          \
+    X(bool, background_export_y_up, true, "splats", "basic", "")          \
     X(int, background_noise_warmup, 2000, "splats", "expert", "")            \
     X(float, background_noise_pre_warmup, 0.25f, "splats", "expert", "")     \
     X(bool, background_match_luminance, false, "splats", "advanced", "")     \
@@ -410,6 +421,7 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(float, opacities_lr, 0.025f, "rates", "basic", "")                     \
     X(float, features_dc_lr, 0.005f, "rates", "basic", "")                   \
     X(float, features_sh_lr, 0.00025f, "rates", "basic", "")                 \
+    X(bool, sh_relative_step, true, "rates", "advanced", "")                 \
     X(float, features_sb_lr, 0.0025f, "rates", "basic", "")                  \
     X(float, background_dc_lr, 0.0025f, "rates", "advanced", "")             \
     X(float, background_sh_lr, 0.0005f, "rates", "advanced", "")             \
@@ -532,7 +544,7 @@ inline bool train_apply_preset(TrainConfig& c, const std::string& name) {
         c.dc_reg = 0.0f;
         c.max_screen_size = 0.15f;
         // c.features_dc_lr = 0.0015f;
-        c.features_sh_lr = 0.0001f;
+        c.features_sh_lr = 0.001f;  // for sh_relative_step; off takes 1e-4
         c.ssim_lambda = 0.1f;
         c.min_weight = 0.005f;
         return true;
@@ -667,6 +679,12 @@ inline void train_resolve_macros(TrainConfig& c,
     // resumed run keeps its checkpoint's bands: --sb-lobes there adds lobes.
     if (c.sb_lobes > 0 && c.resume.empty()) put("sh_degree", c.sh_degree, 0);
 
+    // Linear colour without relative SH steps: SH outruns the DC on dark
+    // splats, so it takes the low rate (docs/notes/color-transfer.md).
+    restore("sh_relative_step", "features_sh_lr", &TrainConfig::features_sh_lr);
+    if (!c.sh_relative_step && c.splat_color_is_linear.value_or(false))
+        put("features_sh_lr", c.features_sh_lr, 0.0001f);
+
     // Make each pixel commit to one surface, and stop view-dependent colour
     // from papering over what is left.
     restore("floater_suppression", "depth_distortion_reg",
@@ -736,6 +754,15 @@ inline bool train_mask_preserves_background(const TrainConfig& c) {
         return c.preserve_background.value_or(skybox);
     default: return false;
     }
+}
+
+// What validation scores, by metrics.json's prefix. Unset, colour correction
+// follows an RGB bilateral grid or PPISP, whose per-image colours a held-out
+// view cannot have, and alignment follows the calibration warp.
+inline std::string validation_variant(const TrainConfig& c) {
+    const bool cc = c.validation_color_correct.value_or(c.use_bilateral_grid || c.use_ppisp);
+    const bool al = c.validation_align.value_or(c.use_calib_warp);
+    return al ? (cc ? "alcc_" : "al_") : (cc ? "cc_" : "");
 }
 
 // background_mode once also held the suppression draws, and `sh` for skybox.

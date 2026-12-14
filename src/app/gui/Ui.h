@@ -373,6 +373,12 @@ inline void TextRaw(const char* s)        { ImGui::TextUnformatted(s); }
 inline void TextRaw(const std::string& s) { ImGui::TextUnformatted(s.c_str()); }
 inline void TextDisabledRaw(const char* s)        { ImGui::TextDisabled("%s", s); }
 inline void TextDisabledRaw(const std::string& s) { ImGui::TextDisabled("%s", s.c_str()); }
+inline void TextDisabledWrappedRaw(const char* s) {
+    ImGui::PushTextWrapPos();
+    ImGui::TextDisabled("%s", s);
+    ImGui::PopTextWrapPos();
+}
+inline void TextDisabledWrappedRaw(const std::string& s) { TextDisabledWrappedRaw(s.c_str()); }
 inline void TextColoredRaw(const ImVec4& c, const char* s) {
     ImGui::TextColored(c, "%s", s);
 }
@@ -1295,6 +1301,8 @@ inline bool BeginPopupModalRaw(const char* title, bool* open = nullptr,
 namespace detail {
 
 
+inline float combo_chevron() { return std::round(ImGui::GetFrameHeight() * 0.46f); }
+
 // Every dropdown's box: ImGui's frame with a thin outline and a chevron in
 // place of its square arrow button, the choice cut short of the chevron.
 inline bool begin_combo(const char* label, const char* preview, ImGuiComboFlags flags) {
@@ -1302,7 +1310,7 @@ inline bool begin_combo(const char* label, const char* preview, ImGuiComboFlags 
     if (flags & ImGuiComboFlags_NoPreview) return ImGui::BeginCombo(label, preview, flags);
     const ImGuiStyle& st = ImGui::GetStyle();
     const float h = ImGui::GetFrameHeight(), w = ImGui::CalcItemWidth();
-    const float chev = std::round(h * 0.46f);
+    const float chev = combo_chevron();
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();   // before an open popup becomes current
     std::string cut;
@@ -1447,6 +1455,17 @@ inline bool ComboWithHelpRaw(const char* widget, int* value, const Msg& help,
     return changed;
 }
 
+// The narrowest box that shows every choice whole, at most `cap` wide.
+inline float combo_fit_width(std::initializer_list<ComboChoice> choices, float cap) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    float text = 0.0f;
+    for (const ComboChoice& c : choices) text = std::max(text, ImGui::CalcTextSize(c.label.get()).x);
+    // A pixel spare, so begin_combo's rounding never cuts the widest.
+    const float fit = std::ceil(text + 2.0f * st.FramePadding.x + detail::combo_chevron() +
+                                st.ItemInnerSpacing.x) + 1.0f;
+    return std::min(fit, cap);
+}
+
 inline bool ComboWithHelp(const Msg& label, int* value, const Msg& help,
                           std::initializer_list<ComboChoice> choices,
                           const char* automatic_preview = nullptr) {
@@ -1550,9 +1569,9 @@ inline bool InputInt(const Msg& m, int* v, int step = 0, int step_fast = 0) {
     ::gui::form_label(m.get());
     return detail::input_int(detail::label("", m.id), v, step, step_fast);
 }
-inline bool InputIntRaw(const char* id, int* v) {
+inline bool InputIntRaw(const char* id, int* v, int step = 0, int step_fast = 0) {
     id = detail::field_id(id);
-    return detail::input_int(id, v, 0, 0);
+    return detail::input_int(id, v, step, step_fast);
 }
 inline bool InputFloat(const Msg& m, float* v, float step = 0.0f,
                        float step_fast = 0.0f, const char* fmt = "%.3f") {
@@ -1770,11 +1789,25 @@ inline void StrokeCurve(ImDrawList* dl, const ImVec2* pts, int count, ImU32 col,
     for (int i = 1; i < count; i++) dl->AddPolyline(&pts[i - 1], 2, col, th);
     for (int i = 1; i + 1 < count; i++) dl->AddCircleFilled(pts[i], th * 0.5f, col);
 }
+// A second series on the same axes, drawn as dots in `col`; `marked` as a cross.
+struct PlotOverlay {
+    const float* xs = nullptr;
+    const float* ys = nullptr;
+    int count = 0;
+    ImU32 col = 0;
+    int marked = -1;
+};
+
+inline void DrawCross(ImDrawList* dl, ImVec2 c, float r, ImU32 col, float th) {
+    dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), col, th);
+    dl->AddLine(ImVec2(c.x - r, c.y + r), ImVec2(c.x + r, c.y - r), col, th);
+}
+
 // ImGui's PlotLines tooltips BOTH ends of the hovered segment and offers no way
 // to change that, and it spaces points by index. `xs` carries the x of each
 // sample -- the training step -- so the axis means elapsed training, not order.
 inline void PlotLinesRaw(const float* xs, const float* ys, int count,
-                         const ImVec2& size, bool log_y) {
+                         const ImVec2& size, bool log_y, const PlotOverlay& over = {}) {
     const ImGuiStyle& st = ImGui::GetStyle();
     ImVec2 frame = size;
     if (frame.x <= 0.0f) frame.x = ImGui::GetContentRegionAvail().x + frame.x;
@@ -1795,12 +1828,16 @@ inline void PlotLinesRaw(const float* xs, const float* ys, int count,
     if (count < 2) return;
 
     float y_lo = FLT_MAX, y_hi = -FLT_MAX;
-    for (int i = 0; i < count; i++) {
-        float yi = log_y ? std::log(ys[i]) : ys[i];
-        if (yi != yi) continue;   // NaN, as PlotEx does
-        if (yi < y_lo) y_lo = yi;
-        if (yi > y_hi) y_hi = yi;
-    }
+    auto extend = [&](const float* v, int n) {
+        for (int i = 0; i < n; i++) {
+            float yi = log_y ? std::log(v[i]) : v[i];
+            if (yi != yi || std::isinf(yi)) continue;   // NaN, as PlotEx does
+            if (yi < y_lo) y_lo = yi;
+            if (yi > y_hi) y_hi = yi;
+        }
+    };
+    extend(ys, count);
+    extend(over.ys, over.count);
     if (y_lo > y_hi) return;
     // A run that has not moved off its first step yet has no x extent to
     // spread over; index spacing is the only thing left to draw it by.
@@ -1812,32 +1849,49 @@ inline void PlotLinesRaw(const float* xs, const float* ys, int count,
     if (in_hi.x <= in_lo.x || in_hi.y <= in_lo.y) return;
     const float inv_y = (y_hi > y_lo) ? 1.0f / (y_hi - y_lo) : 0.0f;
     const float inv_x = by_x ? 1.0f / (x_hi - x_lo) : 0.0f;
-    auto point_at = [&](int i) {
-        float yi = log_y ? std::log(ys[i]) : ys[i];
-        const float v = (yi == yi) ? yi : y_lo;
-        const float tx = by_x ? (xs[i] - x_lo) * inv_x
+    auto point_at = [&](float x, float y, int i) {
+        float yi = log_y ? std::log(y) : y;
+        const float v = (yi == yi && !std::isinf(yi)) ? yi : y_lo;
+        const float tx = by_x ? std::clamp((x - x_lo) * inv_x, 0.0f, 1.0f)
                               : (float)i / (float)(count - 1);
         const float ty = 1.0f - (v - y_lo) * inv_y;
         return ImVec2(in_lo.x + tx * (in_hi.x - in_lo.x),
                       in_lo.y + ty * (in_hi.y - in_lo.y));
     };
 
-    static thread_local std::vector<ImVec2> pts;
+    static thread_local std::vector<ImVec2> pts, over_pts;
     pts.clear();
     pts.reserve((size_t)count);
-    for (int i = 0; i < count; i++) pts.push_back(point_at(i));
+    for (int i = 0; i < count; i++) pts.push_back(point_at(xs[i], ys[i], i));
     const ImU32 col = ImGui::GetColorU32(ImGuiCol_PlotLines);
     const float th = gui::px(1.5f);
     StrokeCurve(dl, pts.data(), count, col, th);
+    over_pts.clear();
+    for (int i = 0; i < over.count; i++)
+        over_pts.push_back(point_at(over.xs[i], over.ys[i], count - 1));
+    for (int i = 0; i < over.count; i++)
+        if (i == over.marked) DrawCross(dl, over_pts[(size_t)i], th * 2.6f, over.col, th * 1.2f);
+        else dl->AddCircleFilled(over_pts[(size_t)i], th * 1.4f, over.col);
 
     if (!ImGui::IsItemHovered()) return;
     const float mx = ImGui::GetIO().MousePos.x;
     if (mx < in_lo.x || mx > in_hi.x) return;
-    int hit = 0;
+    auto nearest = [mx](const std::vector<ImVec2>& p, float& best) {
+        int hit = -1;
+        for (int i = 0; i < (int)p.size(); i++) {
+            const float d = (p[(size_t)i].x - mx) * (p[(size_t)i].x - mx);
+            if (d < best) { best = d; hit = i; }
+        }
+        return hit;
+    };
     float best = FLT_MAX;
-    for (int i = 0; i < count; i++) {
-        const float d = pts[(size_t)i].x - mx;
-        if (d * d < best) { best = d * d; hit = i; }
+    const int hit = nearest(pts, best);
+    // An overlay dot wins within a few pixels: it is sparse, the curve is not.
+    float best_over = gui::px(4.0f) * gui::px(4.0f);
+    if (const int o = nearest(over_pts, best_over); o >= 0) {
+        dl->AddCircleFilled(over_pts[(size_t)o], th * 2.2f, over.col);
+        ImGui::SetTooltip("%d: %.4g", (int)over.xs[o], (double)over.ys[o]);
+        return;
     }
     dl->AddCircleFilled(pts[(size_t)hit], th * 1.4f,
                         ImGui::GetColorU32(ImGuiCol_PlotLinesHovered));

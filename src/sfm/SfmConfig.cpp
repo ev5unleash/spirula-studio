@@ -3,6 +3,7 @@
 // macro expansion over the table in SfmConfig.h, so a new knob is one row.
 #include "sfm/SfmConfig.h"
 
+#include "core/HardwareThreads.h"
 #include "core/RelativePath.h"
 #include "sfm/core/Log.h"
 #include "sfm/vk/VkContext.h"
@@ -399,6 +400,14 @@ std::string SfmConfig::finalize(uint32_t cmd) {
     camera.focal = focal;
     if (!distortion.empty() && !parseDistortion(distortion, camera.extra))
         return "bad --distortion '" + distortion + "' (k1,k2,... or PREFIX=k1,k2,...)";
+    if (!principal_point.empty()) {
+        std::vector<double> pp;
+        if (!parseDistortion(principal_point, pp) || pp.size() != 2)
+            return "bad --principal-point '" + principal_point + "' (CX,CY or PREFIX=CX,CY)";
+        camera.has_pp = true;
+        camera.cx = pp[0];
+        camera.cy = pp[1];
+    }
     // The free intrinsics are a prefix of (focal, distortion, principal point):
     // holding the middle holds the tail (D50, D72). Two explicit flags saying
     // otherwise is an error; the finishing pass's default gives way instead.
@@ -484,6 +493,8 @@ std::string SfmConfig::finalize(uint32_t cmd) {
 
     sift.device = match.device = prefilter.device = mapper.device = device;
     aliked.device = device;
+    threads = spirula::limit_threads(threads);
+    decode_threads = spirula::limit_threads(decode_threads);
     // UUID crosses stage and worker boundaries; the int remains legacy input spelling.
     mapper.threads = threads;
     const bool v = !quiet;
@@ -702,7 +713,7 @@ bool signatureRelevant(const char* name) {
 // Left out while unset, so features extracted before the flag existed still
 // match a run that does not use it.
 bool signatureOmitsUnset(const char* name) {
-    return std::strcmp(name, "image-exposure") == 0;
+    return std::strcmp(name, "image-exposure") == 0 || std::strcmp(name, "principal-point") == 0;
 }
 
 // The camera-track rows say nothing about a run that has no track.
@@ -754,6 +765,12 @@ std::string stageSignature(const SfmConfig& cfg, uint32_t cmd,
             if (o.has_model) out += camInfo(o.model).cli_name;
             if (o.has_focal) out += "," + valueString(o.focal);
             for (double e : o.extra) out += "," + valueString(e);
+            if (o.has_pp) out += ";pp=" + valueString(o.cx) + "," + valueString(o.cy);
+            if (o.exact) out += ";exact";
+            if (o.has_size) out += ";size=" + std::to_string(o.width) + "x" + std::to_string(o.height);
+            if (o.has_exif_camera) out += ";exif=" + o.exif_camera;
+            if (o.has_exif_focal)
+                out += ";exif-focal=" + valueString(o.exif_focal_lo) + "," + valueString(o.exif_focal_hi);
             if (!o.params.empty()) {
                 out += ";params=";
                 appendParams(o.params);

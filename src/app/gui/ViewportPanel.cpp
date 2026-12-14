@@ -13,14 +13,18 @@
 #include "i18n/catalog/Gui.h"
 #include "i18n/catalog/TrainFields.h"
 #include "app/gui/GlLoader.h"   // GL types + 1.1 entry points
+#include "app/gui/render/Panorama.h"
+#include "checkpoint/BackgroundExport.h"
 
 #include "imgui.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include "core/Env.h"
 
 namespace msg = spirula::i18n::msg::gui;
@@ -628,6 +632,52 @@ void ViewportPanel::build_request(ViewRequest& q, int W, int H) const {
     q.grid_dist = nav_dist() / _m2s_scale;
     model_point(_cam.target, q.grid_target);
     q.cam_size_scale = _frustum_scale;
+    if (background_options()) background_request(q);
+}
+
+// Rows from the model (the request's frame) into the picture's: the shared
+// axes and heading, then the kernel's frame (+Z up, the middle column +X).
+void ViewportPanel::background_request(ViewRequest& q) const {
+    q.bg_mode = _bg_mode;
+    for (int k = 0; k < 3; k++) q.bg_color[k] = _bg_color[k];
+    if (_bg_mode != 2) return;
+    q.bg_picture = _bg_picture;
+    double up[3], rows[9];
+    for (int k = 0; k < 3; k++)
+        up[k] = (_m2s[k] * _cam.world_up[0] + _m2s[4 + k] * _cam.world_up[1] +
+                 _m2s[8 + k] * _cam.world_up[2]) / _m2s_scale;
+    const int axes = _bg_axes >= 0 ? _bg_axes : _bg_named_axes;
+    gui::render::panorama_rows((gui::render::PanoramaAxes)axes, up, _bg_heading, rows);
+    for (int k = 0; k < 3; k++) {
+        q.bg_rot[k] = (float)rows[6 + k];
+        q.bg_rot[3 + k] = (float)-rows[k];
+        q.bg_rot[6 + k] = (float)rows[3 + k];
+    }
+}
+
+void ViewportPanel::load_background_picture() {
+    _bg_picture = nullptr;
+    _bg_error.clear();
+    if (_bg_image.empty()) return;
+    std::vector<uint8_t> rgb;
+    int w = 0, h = 0;
+    ckpt::SkyImageFrame frame = ckpt::SkyImageFrame::Other;
+    _bg_error = gui::render::load_panorama(_bg_image, (int)colorspace::Transfer::Srgb, rgb, w, h,
+                                           &frame);
+    _bg_named_axes = (int)gui::render::detected_axes(frame);
+    if (!_bg_error.empty()) return;
+    // Past 16384 wide the viewport cannot show the detail; 4 bytes a texel of VRAM.
+    while (w > 16384) gui::render::halve(rgb, w, h);
+    auto pic = std::make_shared<ViewerBackgroundPicture>();
+    pic->w = w;
+    pic->h = h;
+    pic->rgba.resize((size_t)w * h);
+    for (size_t i = 0; i < pic->rgba.size(); i++)
+        pic->rgba[i] = (uint32_t)rgb[3 * i] | (uint32_t)rgb[3 * i + 1] << 8 |
+                       (uint32_t)rgb[3 * i + 2] << 16 | 0xff000000u;
+    static std::atomic<uint64_t> next_key{0};
+    pic->key = ++next_key;
+    _bg_picture = std::move(pic);
 }
 
 // The grid's cell size, as the control row shows it; "" with the grid off.
@@ -1087,14 +1137,9 @@ void ViewportPanel::handle_input(float /*item_h*/) {
         } else {
             float dx = io.MouseDelta.x, dy = io.MouseDelta.y;
             if (dx != 0 || dy != 0) {
-                // The middle button orbits in every viewport: a hand that
-                // learned it in the editor drags with it everywhere. Shift is
-                // a tool's modifier while one owns the left button.
                 const bool modal = _interactor &&
                                    _interactor->owns_left_button();
-                bool is_pan = _drag_button == ImGuiMouseButton_Right ||
-                              (io.KeyShift &&
-                               (_drag_button == ImGuiMouseButton_Middle || !modal));
+                const bool is_pan = drag_pans(_drag_button, io.KeyShift, modal);
                 if (spirula::env("NAV_DEBUG"))
                     std::fprintf(stderr,
                         "[nav] btn=%d pan=%d shift=%d d=(%.0f,%.0f) tgt=(%.3f,%.3f,%.3f) pos=(%.3f,%.3f,%.3f)\n",
@@ -1105,11 +1150,7 @@ void ViewportPanel::handle_input(float /*item_h*/) {
                 if (is_pan) {
                     _cam.pan(dx, dy);
                 } else {
-                    if (_cam.mode == NavCamera::Turntable ||
-                        _cam.mode == NavCamera::Trackball)
-                        _cam.orbit(dx, dy);
-                    else
-                        _cam.look(dx, dy);
+                    _cam.turn(dx, dy);
                     // An axis view is orthographic because it is an axis
                     // view; turned away from the axis it is a view again.
                     if (_ortho_auto) set_ortho(false);
@@ -1136,56 +1177,39 @@ void ViewportPanel::handle_input(float /*item_h*/) {
         }
     }
 
+    // Keyboard: while the pointer is over the viewport or dragging. A tool
+    // owns the letter keys -- they are its grammar -- so with one active the
+    // camera keeps only what nothing competes for.
+    const NavCamera::Keys keys = held_nav_keys(
+        hovered || _dragging, !(_interactor && _interactor->blocks_fly_keys()));
+
     // Scroll = dolly (browser wheel deltaY is ~+-100 per notch, ImGui is
-    // +-1 with the opposite sign convention).
+    // +-1 with the opposite sign convention). With a movement key held it is
+    // the speed instead, the way a fly-through camera learns its pace.
     if (hovered && io.MouseWheel != 0.0f) {
-        _frame_anim = false;
-        if (_ortho) {
-            // Moving forward changes nothing about an orthographic image, so
-            // every mode zooms the way the orbiting ones do.
-            const float k = std::exp(-io.MouseWheel * 100.0f * 0.004f *
-                                     _cam.speed() * 0.2f);
-            for (int i = 0; i < 3; i++)
-                _cam.pos[i] = _cam.target[i] + (_cam.pos[i] - _cam.target[i]) * k;
+        if (keys.any()) {
+            _cam.step_speed(io.MouseWheel);
+            _nav_edits++;
         } else {
-            _cam.dolly(-io.MouseWheel * 100.0f);
+            _frame_anim = false;
+            if (_ortho) {
+                // Moving forward changes nothing about an orthographic image, so
+                // every mode zooms the way the orbiting ones do.
+                const float k = std::exp(-io.MouseWheel * 100.0f * 0.004f *
+                                         _cam.speed() * 0.2f);
+                for (int i = 0; i < 3; i++)
+                    _cam.pos[i] = _cam.target[i] + (_cam.pos[i] - _cam.target[i]) * k;
+            } else {
+                _cam.dolly(-io.MouseWheel * 100.0f);
+            }
+            _dirty = true;
         }
-        _dirty = true;
     }
 
-    // Keyboard: while the pointer is over the viewport or dragging, no text
-    // field wants input, and no modifier is down -- Ctrl+D is "deselect", and
-    // a viewport that also reads the D moves unasked.
-    const bool plain = !io.KeyCtrl && !io.KeyAlt && !io.KeyShift && !io.KeySuper;
-    if ((hovered || _dragging) && !io.WantTextInput && plain) {
-        // A tool owns the letter keys -- they are its grammar -- so with one
-        // active the camera keeps only what nothing competes for.
-        const bool letters = !(_interactor && _interactor->blocks_fly_keys());
-        NavCamera::Keys k;
-        auto fly = [&](char c) {
-            return letters && ImGui::IsKeyDown((ImGuiKey)fly_key(c));
-        };
-        k.w = fly('w');
-        k.a = fly('a');
-        k.s = fly('s');
-        k.d = fly('d');
-        k.e = fly('e');
-        k.q = fly('q');
-        // The claim is what the Shortcut() calls are for: an unclaimed arrow is
-        // ALSO read by imgui's nav, which walks the focus along the toolbar.
-        // IsKeyDown still reads it -- ownership only filters the owner-aware.
-        const ImGuiInputFlags route = ImGuiInputFlags_RouteFocused |
-                                      ImGuiInputFlags_RouteFromRootWindow;
-        const ImGuiKey arrows[] = {ImGuiKey_UpArrow, ImGuiKey_DownArrow,
-                                   ImGuiKey_LeftArrow, ImGuiKey_RightArrow};
-        for (ImGuiKey key : arrows) ImGui::Shortcut(key, route);
-        k.up = ImGui::IsKeyDown(ImGuiKey_UpArrow);
-        k.down = ImGui::IsKeyDown(ImGuiKey_DownArrow);
-        k.left = ImGui::IsKeyDown(ImGuiKey_LeftArrow);
-        k.right = ImGui::IsKeyDown(ImGuiKey_RightArrow);
-        float dt = std::min(io.DeltaTime, 0.1f);
-        if (_cam.keyboard_tick(dt, k)) _dirty = true, _frame_anim = false;
-    }
+    if (keys.any() && _cam.keyboard_tick(std::min(io.DeltaTime, 0.1f), keys))
+        _dirty = true, _frame_anim = false;
+    // Alt+1..4 pick a navigation mode, on every screen that shows this view.
+    if (const int m = pressed_nav_mode(hovered || _dragging); m >= 0) set_nav_mode(m);
     // The numeric-pad views every 3D package shares: 1 front, 3 right, 7 top,
     // Ctrl for the far side, 5 for perspective / orthographic.
     if (hovered && !io.WantTextInput && !io.KeyAlt && !io.KeyShift) {
@@ -1206,11 +1230,11 @@ void ViewportPanel::handle_input(float /*item_h*/) {
         handle_view_keys();
     }
 
-    // Gamepad: always active, like the browser's gamepadTick loop.
-    {
-        float dt = std::min(io.DeltaTime, 0.1f);
-        if (_cam.gamepad_tick(dt)) _dirty = true, _frame_anim = false;
-    }
+    // Gamepad: always active, like the browser's gamepadTick loop, unless a
+    // tool has handed it to another view.
+    if (!(_interactor && _interactor->owns_gamepad()) &&
+        _cam.gamepad_tick(std::min(io.DeltaTime, 0.1f)))
+        _dirty = true, _frame_anim = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1689,6 +1713,14 @@ void ViewportPanel::draw_controls(bool engine, const ImVec2& avail) {
     ImGui::SetCursorScreenPos(origin);
 }
 
+void ViewportPanel::set_nav_mode(int mode) {
+    const int m = std::clamp(mode, 0, 3);
+    if ((int)_cam.mode == m) return;
+    _cam.mode = (NavCamera::Mode)m;
+    _auto_nav_mode = false;
+    _nav_edits++;
+}
+
 void ViewportPanel::draw_options(bool engine) {
     const float w = px(kOptionW);
     auto field = [&] { ImGui::SetNextItemWidth(w); };
@@ -1713,7 +1745,8 @@ void ViewportPanel::draw_options(bool engine) {
                            kNavModes[2]->get(), kNavModes[3]->get()});
         ImGui::SameLine();
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-        if (ui::SliderFloatRaw("##speed", &_cam.speed_exp, -2.0f, 2.0f, "spd 10^%.1f"))
+        if (ui::SliderFloatRaw("##speed", &_cam.speed_exp, NavCamera::kSpeedExpMin,
+                               NavCamera::kSpeedExpMax, "spd 10^%.1f"))
             _nav_edits++;
         ui::help_on_hover(msg::viewport_speed_help);
         if (_centers_known) {
@@ -1845,6 +1878,72 @@ void ViewportPanel::draw_options(bool engine) {
         ImGui::TreePop();
     }
 
+    // ---- what shows behind the model ----
+    if (background_options() &&
+        ui::TreeNodeEx(msg::viewport_sec_background, ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SetNextItemWidth(px(120.0f));
+        const int was = _bg_mode;
+        if (ui::ComboWithHelpRaw("##bgmode", &_bg_mode, msg::viewport_bg_help,
+                                 {{msg::viewport_bg_sky, msg::viewport_bg_sky_help},
+                                  {msg::viewport_bg_solid, msg::viewport_bg_solid_help},
+                                  {msg::viewport_bg_image, msg::viewport_bg_image_help}})) {
+            // The picture is held only while it shows; back on, it is read again.
+            if (was == 2) _bg_picture = nullptr;
+            if (_bg_mode == 2) load_background_picture();
+            _dirty = true;
+        }
+        if (_bg_mode == 1) {
+            ImGui::SameLine();
+            if (ui::ColorEdit3Raw("##bgcol", _bg_color, ImGuiColorEditFlags_NoInputs))
+                _dirty = true;
+        } else if (_bg_mode == 2) {
+            ImGui::SameLine();
+            if (ui::IconButtonRaw("##bgimage_pick", Icon::Folder)) {
+                std::string dir;
+                if (!_bg_image.empty()) {
+                    std::error_code ec;
+                    dir = std::filesystem::u8path(_bg_image).parent_path().u8string();
+                    if (!std::filesystem::is_directory(std::filesystem::u8path(dir), ec))
+                        dir.clear();
+                }
+                _bg_dialog.open(msg::viewport_bg_image.get(), FileDialog::Mode::File,
+                                {".png", ".jpg", ".jpeg", ".webp", ".hdr", ".exr"}, dir);
+            }
+            ui::help_on_hover(msg::viewport_bg_image_help);
+            // The name alone, red when it did not load; the path or why on hover.
+            std::string name = "-";
+            if (!_bg_image.empty())
+                name = std::filesystem::u8path(_bg_image).filename().u8string();
+            const std::string shown = ui::detail::elide_end(name.c_str(), px(150.0f));
+            ImGui::SameLine();
+            if (!_bg_error.empty()) ui::TextColoredRaw(kErr, shown);
+            else ui::TextRaw(shown);
+            if (!_bg_image.empty() && ImGui::IsItemHovered())
+                ui::SetTooltipRaw(_bg_error.empty() ? _bg_image : _bg_error);
+            if (_bg_picture) {
+                int axes = _bg_axes >= 0 ? _bg_axes : _bg_named_axes;
+                const std::initializer_list<ui::ComboChoice> choices = {
+                    {msg::panorama_axes_y_to_z, msg::panorama_axes_y_to_z_help},
+                    {msg::panorama_axes_z_to_y, msg::panorama_axes_z_to_y_help},
+                    {msg::panorama_axes_unchanged, msg::panorama_axes_unchanged_help}};
+                ImGui::SetNextItemWidth(
+                    ui::combo_fit_width(choices, 0.5f * ImGui::GetContentRegionAvail().x));
+                if (ui::ComboWithHelpRaw("##bgaxes", &axes, msg::panorama_axes_help, choices)) {
+                    _bg_axes = axes;
+                    _dirty = true;
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                const std::string fmt =
+                    spirula::i18n::format(msg::panorama_azimuth, {"%.0f\xc2\xb0"});
+                if (ui::SliderFloatRaw("##bgheading", &_bg_heading, 0.0f, 360.0f, fmt.c_str()))
+                    _dirty = true;
+                ui::help_on_hover(msg::viewport_bg_heading_help);
+            }
+        }
+        ImGui::TreePop();
+    }
+
     // ---- how the model is rendered ----
     if (!engine || (_mode == Mode::Hardware && !_scene_options)) return;
     if (!ui::TreeNodeEx(msg::viewport_sec_rendering, ImGuiTreeNodeFlags_DefaultOpen)) return;
@@ -1914,6 +2013,13 @@ void ViewportPanel::draw_scene_options() {
 void ViewportPanel::draw(bool training, int step) {
     const double now = ImGui::GetTime();
     note_motion(now);
+    // Every frame, not in the options: a pick outlives the overlay closing.
+    if (_bg_dialog.draw()) {
+        _bg_image = _bg_dialog.result();
+        _bg_axes = -1;
+        load_background_picture();
+        _dirty = true;
+    }
     // Seconds per training step, from the steps the caller reports. Measured
     // here rather than taken from the trainer's own timing because what the
     // refresh has to be paced against is how fast the number it displays is

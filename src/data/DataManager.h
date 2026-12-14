@@ -4,8 +4,8 @@
 // each engine_train_step sees uniform [B,H,W,C] inputs. Formats are stb_image's:
 // 8/16-bit PNG (1 channel for depth/masks, 3-4 for RGB/normals), JPEG, BMP, TGA.
 //
-//   CPU    every image is decoded up front (peak RAM ~ the decoded dataset);
-//          next_train_step() gathers rows.
+//   CPU    every image is decoded up front (peak RAM ~ the decoded dataset plus
+//          two batches); a thread gathers the next step's rows during this one.
 //   DISK   nothing is pre-decoded. One bounded worker pool per modality
 //          (RGB+MASK / DEPTH / NORMAL) keeps `prefetch_batches` in flight;
 //          depth and normal decode cost would starve RGB in a shared pool.
@@ -47,6 +47,9 @@ enum class CacheMode {
 
 struct DataManagerConfig {
     CacheMode cache_mode = CacheMode::CPU;
+    // fetch_one only: nothing preloaded or prefetched, each image decoded when
+    // asked for. Eval and validation views, which a pass reads once each.
+    bool fetch_only = false;
 
     // Decoded mask bytes are flags: bit 0 = RGB supervised, bit 1 = segment
     // (alpha target 0, background_mode drawn there). 0 ignore, 1 keep.
@@ -371,6 +374,9 @@ public:
     // and resize training would apply. Synchronous; leaves the sampling cursors
     // and prefetch queues alone. Final eval and the GUI's ground-truth view.
     void fetch_one(int32_t index, DecodedBatch& out);
+    // Starts decoding `index` on a thread of its own, for the fetch_one of it
+    // that follows: an eval decodes the next view while this one renders.
+    void prefetch_one(int32_t index);
 
     // ---- Decode faults ----------------------------------------------------
 
@@ -383,6 +389,13 @@ public:
     // once the file is back. false abandons the pipeline: the ready queue
     // closes, so the next fetch throws instead of blocking forever.
     void resolve_data_error(bool retry);
+
+    // ---- Masks ------------------------------------------------------------
+
+    // Training images whose mask, as decoded, keeps no pixel, so they have
+    // nothing to train on. Each one is returned by the first call after a
+    // decode finds it, and never again.
+    std::vector<int32_t> take_empty_masks();
 
     // ---- View stats -------------------------------------------------------
 

@@ -1,7 +1,7 @@
 #include "app/gui/HardwareSplatRenderer.h"
 #include "app/gui/HardwareSplatSort.h"
 #include "app/gui/GlLoader.h"
-#include "checkpoint/SplatPly.h"
+#include "checkpoint/SplatFormats.h"
 #include "core/Env.h"
 #include "core/HostMemory.h"
 #include "core/SphericalBeta.h"
@@ -241,7 +241,8 @@ unsigned link_program(const char* vs, const char* fs, int camera = 0, int primit
                       const char* defines = "") {
     unsigned program = glx::CreateProgram();
     try {
-        for (auto stage : {std::make_pair(vs, GL_VERTEX_SHADER), std::make_pair(fs, GL_FRAGMENT_SHADER)}) {
+        const std::pair<const char*, int> stages[] = {{vs, GL_VERTEX_SHADER}, {fs, GL_FRAGMENT_SHADER}};
+        for (const auto& stage : stages) {
             std::string s = std::strncmp(stage.first, "#version", 8) ? shader(stage.first) : expand(stage.first);
             const bool mask = stochastic && samples > 1 && stage.second == GL_FRAGMENT_SHADER;
             s.replace(0, s.find('\n') + 1, "#version 150\n" +
@@ -486,7 +487,7 @@ void HardwareSplatRenderer::load(const std::string& path, const float center[3],
             }
         };
         if (sample) upload_rows(*sample, 0, sample->num);
-        else spirula::read_splat_ply_chunks(path, 65536, upload_rows);
+        else spirula::read_splat_chunks(path, 65536, upload_rows);
         glx::GenVertexArrays(1, &_vao); glx::BindVertexArray(_vao);
         glx::GenBuffers(1, &_indices); glx::BindBuffer(GL_ARRAY_BUFFER, _indices);
         _stochastic = engine_stochastic_enabled();
@@ -783,12 +784,16 @@ unsigned HardwareSplatRenderer::render(int W, int H, const float view[16], int c
     glx::BindFramebuffer(GL_FRAMEBUFFER, _fbo[1]);
     glx::ActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, _color[0]);
     if (buffer == Buffer::Rgb) {
+        // TONEMAP_FS leaves the backdrop to the blend, as renderer.js draws it:
+        // colour + T*backdrop, kept opaque since ImGui blends by alpha.
+        const float bg = _light ? 1.0f : 0.0f;
+        glClearColor(bg, bg, bg, 1); glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_BLEND); blend_separate(GL_ONE, GL_SRC_ALPHA, GL_ZERO, GL_ONE);
         glx::UseProgram(_tone);
         auto t = [this](const char* name) { return glx::GetUniformLocation(_tone, name); };
         glx::Uniform1i(t("uHdr"), 0); glx::Uniform1i(t("uTransfer"), transfer);
         glx::Uniform1i(t("uIsLinear"), linear); glx::Uniform1f(t("uExposure"), 1);
-        const float bg = _light ? 1.0f : 0.0f;
-        glx::Uniform3f(t("uBackground"), bg,bg,bg); matrix3(t("uGamut"), 1, GL_TRUE, gamut);
+        matrix3(t("uGamut"), 1, GL_TRUE, gamut);
     } else {
         const unsigned shown = _buffers[camera];
         glx::UseProgram(shown);
@@ -798,7 +803,7 @@ unsigned HardwareSplatRenderer::render(int W, int H, const float view[16], int c
         glx::Uniform2f(t("uFocal"), fx, fy); glx::Uniform2f(t("uCenter"), W*.5f, H*.5f);
         glx::ActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, range);
     }
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDrawArrays(GL_TRIANGLES, 0, 3); glDisable(GL_BLEND);
     glx::BindVertexArray(0); glx::UseProgram(0); glx::BindFramebuffer(GL_FRAMEBUFFER, 0);
     check_gl(); _last_render = std::move(state); return _color[1];
 }

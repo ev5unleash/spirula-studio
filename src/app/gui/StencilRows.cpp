@@ -1,6 +1,7 @@
 #include "app/gui/StencilRows.h"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -21,18 +22,29 @@ bool same_shapes(const std::vector<app::MaskShape>& a, const std::vector<app::Ma
     return true;
 }
 
+// A drawn list against a saved set's, which keeps 6 significant digits.
+bool saved_as(const std::vector<app::MaskShape>& saved, const std::vector<app::MaskShape>& drawn) {
+    auto within = [](float a, float b) {
+        return std::fabs(a - b) <= 1e-5f * std::max({1.0f, std::fabs(a), std::fabs(b)});
+    };
+    if (saved.size() != drawn.size()) return false;
+    for (size_t i = 0; i < saved.size(); i++) {
+        const app::MaskShape& a = saved[i];
+        const app::MaskShape& b = drawn[i];
+        if (a.kind != b.kind || a.remove != b.remove || a.pts.size() != b.pts.size() ||
+            !within(a.cx, b.cx) || !within(a.cy, b.cy) || !within(a.rx, b.rx) ||
+            !within(a.ry, b.ry))
+            return false;
+        for (size_t k = 0; k < a.pts.size(); k++)
+            if (!within(a.pts[k], b.pts[k])) return false;
+    }
+    return true;
+}
+
 // What app::apply_mask_set puts on `camera`.
 const std::vector<app::MaskShape>& list_for(const app::MaskSet& set, const std::string& camera) {
     const auto it = set.cameras.find(camera);
     return it == set.cameras.end() ? set.shapes : it->second;
-}
-
-// What a row of the table gets: a lens a per-camera set does not name takes
-// its first camera's list, since the lenses of one camera usually share theirs.
-const std::vector<app::MaskShape>& row_list(const app::MaskSet& set, const std::string& camera) {
-    if (set.cameras.count(camera) || !set.shapes.empty() || set.cameras.empty())
-        return list_for(set, camera);
-    return set.cameras.begin()->second;
 }
 
 // Whether a row seen for the first time follows the areas of `above`. Not on
@@ -117,6 +129,31 @@ int next_share(const StencilOwners& in) {
     return top + 1;
 }
 
+// The circle row `j` shares by default: the nearest row above of another input
+// of its setup whose same lens cuts too. -1 for none.
+int alike_above(const StencilOwners& in, const std::vector<StencilRow>& rows,
+                const std::vector<app::CameraStencil>& vals, size_t j) {
+    const size_t i = rows[j].input;
+    const std::string& camera = rows[j].camera;
+    if (in[i].setup.empty() || camera.empty() || !vals[j].detect_border) return -1;
+    for (size_t k = j; k-- > 0;) {
+        const size_t ki = rows[k].input;
+        if (ki != i && in[ki].setup == in[i].setup && rows[k].camera == camera &&
+            vals[k].detect_border)
+            return (int)k;
+    }
+    return -1;
+}
+
+// Row `j`, as `f`, joins row `k`'s circle and takes its shrink.
+void join_circle(const StencilOwners& in, const std::vector<StencilRow>& rows,
+                 std::vector<app::CameraStencil>& want, size_t j, size_t k, StencilFollow& f) {
+    StencilFollow& above = (*in[rows[k].input].follow)[rows[k].camera];
+    if (!above.share) above.share = next_share(in);
+    f.share = above.share;
+    want[j].shrink = want[k].shrink;
+}
+
 // The row's choice, or before settle_follow has given it one, whether its
 // areas match the row above in `vals`.
 bool follows_in(const StencilOwners& in, const std::vector<StencilRow>& rows,
@@ -172,6 +209,12 @@ bool border_edited(const app::CameraStencil& before, const app::CameraStencil& a
 }
 
 }  // namespace
+
+const std::vector<app::MaskShape>& row_list(const app::MaskSet& set, const std::string& camera) {
+    if (set.cameras.count(camera) || !set.shapes.empty() || set.cameras.empty())
+        return list_for(set, camera);
+    return set.cameras.begin()->second;
+}
 
 std::vector<StencilRow> stencil_rows(const std::vector<std::vector<std::string>>& keys) {
     std::vector<StencilRow> out;
@@ -238,18 +281,10 @@ void settle_follow(const StencilOwners& in, const std::vector<StencilRow>& rows)
         StencilFollow f;
         f.areas = a >= 0 && starts_following(vals[j], vals[(size_t)a]);
         // Rows above were settled first, so each has its entry.
-        const bool shares = !in[i].setup.empty() && !camera.empty() && vals[j].detect_border;
-        for (size_t k = j; shares && k-- > 0;) {
-            const size_t ki = rows[k].input;
-            if (ki == i || in[ki].setup != in[i].setup || rows[k].camera != camera ||
-                !vals[k].detect_border)
-                continue;
-            StencilFollow& above = (*in[ki].follow)[camera];
-            if (!above.share) above.share = next_share(in);
-            f.share = above.share;
-            want[j].shrink = want[k].shrink;
+        const int k = alike_above(in, rows, vals, j);
+        if (k >= 0) {
+            join_circle(in, rows, want, j, (size_t)k, f);
             joined[i] = true;
-            break;
         }
         (*in[i].follow)[camera] = f;
     }
@@ -323,6 +358,38 @@ std::vector<size_t> border_sharers(const StencilOwners& in, const std::vector<St
     for (size_t j = 0; share && j < rows.size(); j++)
         if (share_of(in, rows[j]) == share) out.push_back(j);
     return out;
+}
+
+void all_borders_off(const StencilOwners& in, const std::vector<StencilRow>& rows) {
+    settle_follow(in, rows);
+    std::vector<size_t> all(rows.size());
+    for (size_t j = 0; j < rows.size(); j++) all[j] = j;
+    write_rows(in, rows, all, [](app::CameraStencil& cs) { cs.detect_border = false; });
+    settle_follow(in, rows);
+}
+
+void unshare_borders(const StencilOwners& in, const std::vector<StencilRow>& rows) {
+    settle_follow(in, rows);
+    for (size_t j = 0; j < rows.size(); j++)
+        if (row_stencil(in, rows[j]).detect_border) own_entry(in, rows, j).share = 0;
+    settle_follow(in, rows);
+}
+
+void reset_borders(const StencilOwners& in, const std::vector<StencilRow>& rows,
+                   const std::vector<bool>& cut) {
+    settle_follow(in, rows);
+    std::vector<app::CameraStencil> want = row_stencils(in, rows);
+    for (size_t j = 0; j < rows.size(); j++) {
+        want[j].detect_border = cut[rows[j].input];
+        want[j].shrink = app::CameraStencil{}.shrink;
+        own_entry(in, rows, j).share = 0;
+    }
+    for (size_t j = 0; j < rows.size(); j++) {
+        const int k = alike_above(in, rows, want, j);
+        if (k >= 0) join_circle(in, rows, want, j, (size_t)k, own_entry(in, rows, j));
+    }
+    store(in, rows, want, std::vector<bool>(in.size(), true));
+    settle_follow(in, rows);
 }
 
 void set_row_areas(const StencilOwners& in, const std::vector<StencilRow>& rows, size_t r,
@@ -408,7 +475,7 @@ int row_set(const std::vector<app::MaskSet>& sets, const StencilRow& row,
             const app::CameraStencil& cs) {
     if (cs.mask.shapes.empty()) return -1;
     for (size_t s = 0; s < sets.size(); s++)
-        if (same_shapes(row_list(sets[s], row.camera), cs.mask.shapes)) return (int)s;
+        if (saved_as(row_list(sets[s], row.camera), cs.mask.shapes)) return (int)s;
     return -1;
 }
 
@@ -420,7 +487,7 @@ int common_set(const std::vector<app::MaskSet>& sets, const StencilOwners& in,
     for (size_t s = 0; s < sets.size(); s++) {
         bool all = true;
         for (const StencilRow& r : rows)
-            all = all && same_shapes(list_for(sets[s], r.camera), row_stencil(in, r).mask.shapes);
+            all = all && saved_as(list_for(sets[s], r.camera), row_stencil(in, r).mask.shapes);
         if (all) return (int)s;
     }
     return -1;

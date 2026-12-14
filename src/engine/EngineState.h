@@ -462,7 +462,7 @@ struct BilagridNormal {
 // skyboxes of the world ray direction, and carry the only persistent state here.
 struct EngineBackground {
     // The base fill; `suppress` draws over it outside a bound mask's segments.
-    enum class Mode { None = 0, Color = 1, Sh = 2, Sv = 3 };
+    enum class Mode { None = 0, Color = 1, Sh = 2, Sv = 3, Image = 4 };
     Mode mode    = Mode::None;
     BackgroundSuppression suppress = BackgroundSuppression::None;
     bool enabled = false;               // mode != None || suppress != None
@@ -482,6 +482,13 @@ struct EngineBackground {
 
     // Color mode: the user's colour in the working space the blend wants.
     float3 color         = {0.0f, 0.0f, 0.0f};
+
+    // Image mode, a viewer's picture (engine_scene_bind_fill): RGBA8 code
+    // values, the table into the working space, and world -> its frame.
+    int image_w = 0, image_h = 0;
+    float image_rot[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    DeviceVector<uint32_t> image;
+    DeviceVector<float> image_lut;
 
     // SH mode config
     int  sh_degree       = 0;            // 0..4
@@ -871,6 +878,9 @@ struct EngineState {
     // batching). Set by engine_setup_data_manager(); when present, the new
     // engine_train_step_managed() entrypoint pulls per-step inputs from it.
     std::unique_ptr<DataManager> dm;
+    // The validation views alone, unsplit (engine_set_val_data_manager); null
+    // when engine_val_forward reads them from `dm`.
+    std::unique_ptr<DataManager> val_dm;
     // Seconds managed steps spent blocked on dm->next_train_step(), since last taken.
     double data_wait_seconds = 0.0;
 

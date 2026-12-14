@@ -62,7 +62,7 @@ cmake -G Ninja -B build   # composes with -DSS_NO_TORCH=ON
 cmake --build build --target spirula
 ```
 
-GLFW 3.4 and imgui v1.92.8 are pinned and fetched at configure time via
+GLFW 3.5.1 and imgui v1.92.8 are pinned and fetched at configure time via
 FetchContent (network needed once; on WSL drvfs mounts git may need
 `safe.directory` entries for the build tree's `_deps/{glfw,imgui}-src`). Only system dep
 is OpenGL + X11/Wayland dev packages on Linux; Windows (MSVC) and macOS
@@ -103,6 +103,7 @@ GUI (Basic Options) for remote monitoring.
 | `gui/ColmapRunner.h/.cpp` | images/video → COLMAP dataset. Requires **COLMAP >= 4.x** (version probed from `colmap help`; 3.x-era `use_gpu` flags are gone — flags follow `reference/scripts/run_colmap.bash`): feature_extractor (**SIFT or ALIKED** via `FeatureExtraction.type`; camera model = any the parser supports; single camera / per-folder / per-image; optional **initial focal length** — `init_focal_factor` × width probed via `stbi_info`, composed into `ImageReader.camera_params` with centered principal point + zero distortion, or a raw `camera_params` string) → **explicitly chosen** exhaustive / sequential / vocab-tree matcher (no "auto"; the GUI presets sequential for video, exhaustive for photos). Sequential supports overlap + **quadratic overlap** (on by default) + **loop closure** (`SequentialMatching.loop_detection` via the vocab tree — SIFT only; the tree is auto-found near the workspace/cache or downloaded via curl into `~/.cache/spirula-studio`). **LightGlue** matching (`FeatureMatching.type` `SIFT_LIGHTGLUE`/`ALIKED_LIGHTGLUE`, default for ALIKED) → mapper (`ba_use_gpu` — **forced OFF for fisheye models**, COLMAP's GPU BA doesn't support them; `Mapper.ba_refine_extra_params 0` for perspective models by default — distortion held fixed for stability and recovered in the final BA, per run_colmap.bash's advice; `min_num_matches`) → best-effort **model_merger** when the mapper splits (kept only if the merged model registers more images; written as the next `sparse/<N>` — on a real X5 capture this fused 86+39 partials into 116/118 frames) → optional bundle_adjuster refinement **on the largest/merged model** (was hardcoded `sparse/0`), with a **verify-and-revert guard**: mean reprojection error before/after via `model_analyzer`, refinement discarded when worse/non-finite (releasing pp + 8 thin-prism coefficients on a ~200° fisheye reliably diverges to ~1e150 px — pp additionally stays fixed for fisheye). `.insv` preset: THIN_PRISM_FISHEYE, per-folder cameras, focal factor 0.269 (Insta360 X5: fx=fy≈0.269·width), **exhaustive** matcher (the two lens tracks are concatenated, so sequential misses cross-lens pairs: 116/118 exhaustive vs 68/118 sequential+loop on the same capture). **Resume** (`ColmapJob::resume`, GUI checkbox appears when the workspace holds a previous run): extracted frames are kept per track, masks already written are kept, COLMAP skips features/matches already in database.db, and existing `sparse/<N>` models skip the mapper (the mapper only writes models on completion, so partials are never trusted); with resume off a non-empty workspace is refused rather than mixed into. A measured resume replay of a full .insv run took 39 s vs 246 s. **Repetitive-scene knobs** (Advanced → "Repetitive scenes", with an Off/Low/Medium/High preset combo; all 0 = default): `SiftMatching.max_ratio`, `TwoViewGeometry.min_num_inliers`, `Mapper.abs_pose_min_num_inliers` / `abs_pose_min_inlier_ratio` / `abs_pose_max_error` — stricter matching + registration so similar-looking rooms don't weld together. The GUI's default workspace auto-suffixes `_2`, `_3`, ... instead of pointing at an existing non-empty folder. Optional **AI masking** (the shared `DatasetPrep` stage; in-process SAM 2 / SAM 3, `src/sam/`): masks feed `ImageReader.mask_path` + the trainer's masks dir. Photo-folder inputs are indexed **in place**, recursively (no copy) — the absolute image dir is handed to the GUI in-memory for the immediate open; no marker file is written, so on later re-opens set `data.image_dir` in the dataparser options (video datasets use the default `images/`). Multi-track `.insv` videos split into `images/cam<N>/` + per-folder cameras. The prep stage is shared, so a COLMAP run can take several inputs too — but `feature_extractor` fits ONE camera model to the whole run, so the per-input lens models only mean anything on the built-in path (the panel says so). The mapper may emit several partial models — the trainers auto-pick the largest (below). |
 | `gui/FrameSelect.h/.cpp` | Blur-aware video frame selection (multithreaded C++ port of `reference/scripts/extract_frames.py`): ffmpeg extracts candidates at (target fps x sharpness window) with `-nostdin` (**without it ffmpeg can hang reading stdin** — the "stuck at ffmpeg" bug), then the sharpest per window is kept (`FrameSharpness`, scored across all cores). With the adaptive rate on it extracts at (target fps x max(window, spread)) instead and hands the candidates to `FrameMotion`, which decides which of them to keep -- so the fallback adapts without a second decode. |
 | `gui/FileDialog.h/.cpp` | Built-in ImGui file/folder browser (no native-dialog dep; works over WSLg/remote X). File mode takes an optional **multi-select** (`open(..., multi_select=true)`, `results()`): clicking a file toggles it, so a dataset can be built from several clips in one pick. |
+| `gui/ExportDialog.h/.cpp` | The Export dialog (File menu, a splat pane's Export button, a finished run, a recent model's menu): a splat model written as PLY, compressed PLY, SPZ, GLB or SOG through `app/ModelExport.h` on a worker thread. A refusal (a format that cannot hold the model) disables Export; warnings (a primitive changed, skybox left out, SPZ without a Y-up tag) show above it. The output name follows the format until the user names it. A success closes it and `poll_toasts` posts a note with a folder button; closed while running, the export carries on under Activity. |
 | `gui/DatasetPrep.h/.cpp` | Everything between "the user picked an input" and "there is an image directory ready for SfM", shared by both reconstruction paths: frame extraction (in-process VK video decode → ffmpeg fallback), sharpest-frame selection, `.insv` track split, AI masking, and the resume rules. A job takes a **list of inputs** (`PrepInput`: path, video-or-folder, the `images/<subdir>` its frames go to, the masks that came with it, and the lens + focal factor that belong to it). **A picked photo folder is resolved by the project's own layout conventions** (`resolve_photo_folder`, matching `spirula sfm auto`'s probing and the dataparsers' `mask_dir = "masks"`): `<picked>/images` is the folder to index when it exists, and the `masks/` beside it holds masks that are **already made** -- those are used as they are and that input is never AI-masked (generating over them would write into a folder we were only asked to read). A folder named `masks` is never an input of its own: picked or dropped, it attaches to the input whose images it sits beside. **Every image walk follows directory symlinks** -- a prepared capture whose `images/`+`masks/` are links into the raw one is an ordinary layout, and the default iterator returns nothing for it -- and never descends into a `masks/` nested under the images, which would otherwise double the dataset with PNGs that are not views. One folder of photos is still read where it is; anything else is gathered into the dataset's own `images/`, one sub-folder per input (a multi-track video adds `cam0/`, `cam1/` under that), which is what makes the inputs separate cameras. `camera_subfolders` reports the folders that hold images **directly**, at any depth and including the root, so a capture handed over as `1/cam0`, `1/cam1`, `2/cam0` ... is as many camera groups as `--camera-mode folder` will make of it; it is depth- and count-bounded because each one becomes a row in the dataset panel. Photo folders in a multi-input job are **hard-linked** into place (masks too, so the two trees keep mirroring), copied when the filesystem refuses. `probe_workspace` reports what the output folder already holds, split into what a run can **reuse** (extracted frames / features / matches / masks -> the resume checkbox) and what it would **replace** (`sparse/` -> a warning): an existing reconstruction is never treated as resumable, since a folder holding one opens in the trainer when dropped, so anything that gets to this screen with a `sparse/` in it is someone else's dataset or a finished one. The input's own images and masks never count as leftovers -- which matters because the output folder for a capture that already has `images/` **is that folder**: `sparse/` belongs beside `images/` and `masks/`, which is exactly where every parser looks. Masks mirror the image tree and are generated **per input**, so the tracker's memory bank never crosses from one capture into the next; a clicked object prompts only the input it was drawn on (`MaskClick::source`), and a clicks-only job whose inputs are not all prompted is **refused** rather than run -- a dataset where three of four camera folders kept the subject reads as a masking run that worked. |
 | `gui/SfmRunner.h/.cpp` | images/video → dataset with the built-in SfM, by re-running this executable as `spirula sfm auto` (see SfmRunner.h for why it is a child process). Runs `DatasetPrep` first, then maps the panel onto flags. Per-input lenses become **`--camera-model DIR=MODEL` / `--focal DIR=PX`** overrides, `DIR` being the group's path under `images/` — the input's sub-folder, or a camera folder inside it at any depth (`1/cam0`), which is exactly how `--camera-mode folder` groups. A video input keeps one row: a dual-lens file's `cam0/`+`cam1/` sit under its prefix and are still two camera groups. The rows are built once (`camera_groups` in DatasetPrep), so what the panel draws and what the child is handed cannot drift, and an **empty model on a row means "same as above"** — a dozen clips off one camera are one choice, and the overrides come out fully resolved. The focal is carried as a fraction of the image width and resolved to pixels once the frames exist (`first_image_dims`); an explicit focal typed into Advanced wins for a lone input. Masks reach the run as `--masks <dir>` (or `--no-masks`, so a stale `masks/` beside the images is never picked up silently); `PrepResult::mask_dir_cfg` and `image_dir_cfg` are handed to `GuiApp::open_dataset` in memory, so photos read where they are keep both their image and mask folders when the dataset opens in the trainer. Camera sharing switches to per-folder on its own when `images/` came out with sub-folders. Exit code 3 = reconstructed but partial (reported, not failed). |
 | `gui/Subprocess.h/.cpp` | Cross-platform subprocess with merged stdout/stderr line streaming + kill-on-cancel (fork/execvp + process group on POSIX, CreateProcess + pipe on Windows). Bare `\r` ends a log line (ffmpeg/curl progress). `split_args()` splits a typed-in argument string the way a shell would for the simple cases -- a line break separates like any other space and a backslash before one continues the line, so a multi-line command pasted out of a terminal splits into what its author meant -- and `command_argv()` builds an argv from a typed-in command line with a token replaced by `safe_arg(value)` -- the value lands in ONE argument whether or not the user quoted the token, and `safe_arg` leaves nothing in it that a JSON payload or a command line would have to escape (quotes curl to `”` / `’`, a backslash becomes `/`, control characters become spaces). Guarded by `command_argv_test`. `ProcessReader` is the other direction: a child's stdout read as bytes (stderr still line by line), which is how `FfmpegVideo` takes decoded pictures out of ffmpeg. GUI-free, and linked into the CLI for that. |
@@ -171,13 +172,14 @@ extraction (see below).
 | `FrameDecode.h`, `FrameClock.h`, `FrameDecodeVulkan.cpp`, `FrameDecodeFfmpeg.cpp` | The two decoders under `FrameExtract`, one `SelectClock` between them. Vulkan Video is patent-gated (`SS_ENABLE_PATENTED`); ffmpeg is one child per track writing PPM to a pipe, read in lockstep, every frame but the clock's candidates dropped by ffmpeg's `select` before the colour conversion (an adaptive plan's windows go in a filter script file; `frame_clock_test` holds that expression to the clock). `--decoder auto` takes the first when the build and device have it (MoltenVK has no video queue) and falls back to the second. Both name files by source frame index, and the ffmpeg motion pass reproduces `video.slang`'s grey thumbnail from the Y plane on the host, so the two make the same adaptive plan -- see `docs/datasets.md` "Frames out of a video". |
 | `FfmpegVideo.h/.cpp` | ffmpeg as a decoder for any tool without the in-process one: `ffmpeg_probe_video` (what `ffmpeg -i` says: tracks, their sizes and stream indices, rate, duration) and `FfmpegFrames`, pictures over a pipe. |
 | `FrameSharpness.h/.cpp` | The variance of the 3x3 Laplacian of the mean-subtracted 512^2 grey image, which both ffmpeg paths rank frames by; `video.slang` holds the GPU copy. The streaming decoder shares the grey reduction's rows across cores, since it scores each candidate before reading the next; each cell is still summed in one order, so the score is the same bits on any number of threads (`frame_pick_test`). |
-| `Pano360.h/.cpp` | A 360 camera's own frame layout and the views a dataset wants out of it. Two packings, and the camera's own `PRJT`/`PMOD` is what tells them apart because the frame sizes do not: a **GoPro MAX** `.360` is one 3x2 EAC cubemap across both tracks with a 32 px lens-seam overlap at the centre of each track's side faces, unwrapped into ten seam-free perspective views (five per lens, so that no view spans both) or one 2:1 panorama; a **MAX 2** writes a whole stitched equirectangular panorama per track, side-padded to 5952x1920, and gets a six-face cube stood on a corner (no face centred on a pole, where a panorama is a starburst) or the panorama itself. The resampler that applies either is the same. **Both decode paths go through this one implementation** -- the in-process decoder hands it two decoded tracks, and the ffmpeg fallback runs a filter graph generated from the same layout that only crops and stacks. ffmpeg is never asked to warp: its own `v360=eac` insets every face by 2 px, which puts a 4 px step across the seam between the two tracks. The canvases the two paths build are bit-identical. `docs/datasets.md` records where the layout numbers were measured. |
+| `Pano360.h/.cpp` | A 360 camera's own frame layout and the views a dataset wants out of it. Two packings: a **GoPro MAX** `.360`, and a **MAX 2** on some firmware, is one 3x2 EAC cubemap across both tracks with a lens-seam overlap strip at the centre of each track's side faces (32 px; 64 or 96 at a MAX 2's 8K), unwrapped into ten seam-free perspective views (five per lens, so that no view spans both) or one 2:1 panorama; other MAX 2 firmware writes a whole stitched equirectangular panorama per track, side-padded to the same frame size, which gets a six-face cube stood on a corner (no face centred on a pole, where a panorama is a starburst) or the panorama itself. The resampler that applies either is the same. **Both decode paths go through this one implementation** -- the in-process decoder hands it two decoded tracks, and the ffmpeg fallback runs a filter graph generated from the same layout that only crops and stacks. ffmpeg is never asked to warp: its own `v360=eac` insets every face by 2 px, which puts a 4 px step across the seam between the two tracks. The canvases the two paths build are bit-identical. `docs/datasets.md` records where the layout numbers were measured. A MAX 2 at 8K fits both packings with the same tags, so `Pano360Probe.h/.cpp` -- the one probe the CLI and the GUI ask -- places both on any .360's tracks (`pano360_place`) and decodes a few early frames to read them both ways (`pano360_evidence`); `Pano360Fit` keeps both, so `Pano360Options::read` (`--360-layout`, the GUI's "Unwrap into") can overrule the frames and the tags. |
 | `WriterPool.h` | Bounded-queue worker threads that JPEG/PNG-encode and write frames and masks off the calling thread. Used by `FrameExtract` and `MaskFrames`. Encoding a 1080p mask through stb's deflate is ~75 ms — a third of a SAM 2.1 Tiny frame — and none of it needs the GPU, so a caller that writes inline sets the frame rate with zlib. The queue bound is what keeps a slow disk applying back-pressure instead of growing until memory runs out. |
 | `MaskFrames.h/.cpp`, `MaskWorker.h/.cpp` | The one folder-masking loop, run by `spirula sam track` and the dataset screen: frames in, mask PNGs out, through one `sam::Masker` in process or one `sam --mask-worker` child per worker GPU (`SS_WORKERS_PER_GPU` per GPU), with byte-identical results. Feature phrases (the sky) fold into the same mask as 128. The GUI adds its stencil, resume and frames reel through callbacks. |
 | `HttpServer.h/.cpp` | Minimal HTTP/1.0 GET server (POSIX sockets; winsock shim compiles but untested). Serial request handling — parity with Python's non-threading `HTTPServer`. |
 | `Viewer.h/.cpp` | Web-viewer server: latest-wins render worker, the viewer buffer subset, `engine_blit_view` GPU annotation/colormap, stb JPEG encode. Serves the **unchanged** `viewer.html` (embedded at configure time via CMake hex; `SS_VIEWER_HTML=<path>` env overrides for dev). `/pick?px=&py=&<camera params>` returns the 3D point under a pixel as JSON for viewer.html's double-click centering (the client treats non-OK responses as a no-op). |
+| `ModelExport.h/.cpp` | `spirula export` and the GUI's Export dialog: a run, checkpoint, TAR or splat file in, one of the [splat formats](../../docs/notes/splat-formats.md) out. Reads the run's config for what a PLY cannot say (3DGUT, colour space), writes a primitive the format cannot tag as the nearest one it can (thickening 2DGS discs for SPZ and GLB), refuses what the format would lose, warns about both and about a skybox. |
 | `../config/TrainConfig.h` | Hand-written, the training config's single source of truth: the `SS_CONFIG_FIELDS(X)` X-macro flag table (184 rows), `struct TrainConfig` expanded from it, `SS_DATASET_PARSE_FIELDS`, `kTrainPresets` + `train_apply_preset()`, and `train_resolve_macros()`. |
-| `../external/` | All vendored third-party code (marked `linguist-vendored` in `.gitattributes` along with the generated dirs): `stb_image.h`/`stb_image_write.h` (images), `npy.hpp` (checkpoints), `miniz.c/.h` (zip reading for the Metashape `.psx` camera table; compiled into `spirula` only). |
+| `../external/` | All vendored third-party code (marked `linguist-vendored` in `.gitattributes` along with the generated dirs): `stb_image.h`/`stb_image_write.h` (images), `npy.hpp` (checkpoints), `miniz.c/.h` (zip reading for the Metashape `.psx` camera table and SOG; gzip for SPZ), `zstd/` (Zstandard 1.6.0, SPZ v4; also in the web viewer). |
 
 Debug: `SS_DUMP_CAMERAS=<path> spirula train ...` dumps parsed + post-split
 camera arrays as JSON and exits before engine setup — used to diff against
@@ -322,8 +324,11 @@ agree. Only the C++ exists now, so the table said nothing the code does not.
 
 ## TODOs (rough priority)
 
-1. **Validation during training** — decode held-out views on demand with
-   `fetch_one` and compute PSNR/SSIM for early stopping.
+1. ~~Validation during training~~ DONE — periodic `fetch_one` validation
+   (`validation_every`), PSNR/SSIM tracking, patience-based early stopping
+   (`early_stop_patience`, `early_stop_metric`), and optional best-model
+   restoration from a host copy (`early_stop_restore_best`) via
+   `ValidationTracker`, `engine_val_forward` and `engine_capture_model`.
 2. **Resume** — `engine_load_checkpoint` after skeleton setup; config.json
    round-trip.
 3. ~~ImGui native viewport (Phase 2)~~ DONE 2026-07-12 (the GUI, see
@@ -402,10 +407,32 @@ Runs after training when `eval_mode != "all"` and the eval split is non-empty.
 The dataset is re-parsed with `split = "eval"` (the parser computes the split
 over all frames, so this is the exact complement of what training saw) and the
 engine's DataManager is replaced with one over it — which is why eval is last
-and nothing may train afterwards. Each view goes through `engine_eval_forward`:
-the same decode, mask and fisheye/equirect warp path training uses, then a
-forward with no loss or backward. Eval GT is therefore the warped GT, not a
-host-side reconstruction of it.
+and nothing may train afterwards. That manager is `fetch_only`: nothing is
+preloaded or prefetched, each view is decoded once when it is rendered. Each
+view goes through `engine_eval_forward`: the same decode, mask and warp path
+training uses, then a forward with no loss or backward, in the state
+validation renders in too (`_score_forward`): the base background fill, no
+suppression draw and no depth. A run that draws a random background therefore
+scores the same view the same way in and out of the training process.
+
+**Validation** scores one variant, by `validation_variant`: `alcc_` with
+alignment and colour correction, `al_` or `cc_` with one, plain without.
+`validation_color_correct` unset follows an RGB bilateral grid or PPISP, whose
+per-image colours a held-out view cannot have, and `validation_align` the
+calibration warp; L1, PSNR and SSIM only, masked where the view has a mask.
+
+**What is scored.** A fisheye or panorama the run splits into pinhole faces is
+rendered and scored as its original image, so scores compare across split
+settings and against unsplit runs; `--eval-on-faces 1` scores the faces
+(uniform ones, one pass per image) as before. Validation follows the same
+setting: `setup_val_views` gives split validation views a `fetch_only` manager
+of their own over the unsplit cameras. A view's mask is bit 0 of the decoded
+byte — the pixels whose colour trains — in every mask mode, so a `segment`
+run's `masked_*` leave segments out unless `preserve_background` trains them
+(and a split face's out-of-lens corners, which `segment` used to score). A run
+with `--roi-region` masks its eval views to the region the way it masked its
+training images (`apply_region_masks`, `roi_masks_eval/` in the run folder).
+A mask that keeps every pixel writes `masked_*` equal to the unmasked values.
 
 `src/app/EvalMetrics.{h,cpp}` scores each view: `l1`, `psnr`, `ssim`, and the
 `cc_` variants on the colour-corrected render. Results go to `metrics.json` as
@@ -419,17 +446,48 @@ averages over the **full** H×W, cropping the border back off only on its
 `return_contrast_sensitivity` path. A valid-interior SSIM is ~0.5% different,
 which is enough to change a benchmark comparison.
 
-Rendering is serial (one process-global engine), but scoring a view is pure
-host work, so it runs on a small pool while the GPU gets on with the next view
-— results land in a slot indexed by view, so `metrics.json` does not depend on
-who finished first. The pool is capped by cores *and* by a memory budget: at
-4K each worker holds ~725 MB of image and SSIM scratch. Reusing that scratch
-across views avoids page faults that cost more than the arithmetic at 4K.
+**How.** Rendering is serial (one process-global engine), and a view is
+scored where VRAM allows on the GPU, right after its forward
+(`engine_score_views`, engine/EngineEvalScore.cpp): the colour fits, the
+alignment and L1 / PSNR / SSIM all run on the device, so only scalars come
+back, and the data manager decodes the next view meanwhile (`prefetch_one`).
+The fits sum their normal equations on the device in float, with rows
+centred on 0.5, and solve the 10x10 systems on the host in double; a solve
+too ill-conditioned for float sums (`kFloatConditioning`), or a view of fewer
+than 16384 pixels, sums that iteration on the host instead. Against the host
+path, the raw metrics agree to the digits `metrics.json` prints and the `cc_`,
+`al_` and `alcc_` ones to 2e-3 dB / 1e-3 SSIM a view, 1e-4 dB on average
+(`eval_score_parity` checks the kernels). The scratch, ~70 bytes a pixel, is
+the arena's `Loss` phase; `scores_on_device` falls back to the host when what
+it would add to the arena does not fit beside the process and, mid-run,
+beside the forecast peak. `SS_EVAL_ON_HOST=1` forces the fallback.
 
-The metrics themselves are memory-bandwidth-bound at 4K, so the pool mostly
-buys overlap with PNG encoding rather than raw metric throughput — 30 views of
-a 3115×2076 scene take ~90 s of scoring however the threads are arranged, and
-`--save-eval-images` adds ~35 s on top instead of ~115 s.
+On the host, a small pool of workers fits, aligns (taking the engine lock for
+the GPU half, `engine_calib_warp_align`) and scores, with each score in a slot
+indexed by view, so `metrics.json` does not depend on who finished first. SSIM
+scores every variant in one pass over row bands (`image_ssim` with several
+predictions); the colour fit shares one normal matrix between the channels
+wherever all three are live. The pool is capped by cores and by half the
+memory `HostMemory.h` reports available. On the device path the workers only
+take the views LPIPS or `--save-eval-images` needs copies of.
+
+Eval wall time and the process's peak RSS, `gardenspheres`, 3000 steps (19
+views of 988×742) and 600 steps at full size (7 views of 3950×2968), RTX 5070,
+8 CPU threads, LPIPS off, each binary warmed up first:
+
+| | 0.73 MP | 0.73 MP, align | 11.7 MP | 11.7 MP, align |
+|---|---|---|---|---|
+| before | 1.56 s, 0.75 GB | 3.87 s, 0.79 GB | 9.6 s, 5.9 GB | 22.7 s, 7.0 GB |
+| host path | 0.57 s, 0.52 GB | 1.05 s, 0.56 GB | 3.2 s, 1.9 GB | 6.7 s, 2.4 GB |
+| GPU | 0.33 s, 0.46 GB | 0.33 s, 0.46 GB | 0.76 s, 0.59 GB | 0.81 s, 0.67 GB |
+
+On the GPU a 0.73 MP colour fit takes 0.8 ms and L1 / PSNR / SSIM 0.3 ms;
+11.7 MP 14 ms and 5 ms. A pinhole and fisheye capture trained split (67 eval
+images, 215 faces), align on: 22.6 s on faces before, 0.6 s on whole images
+now. A validation check of 18 views of 988×742 went from 0.42 s (raw) to 0.26
+s, or 0.26 s with `alcc_` (0.64 s on the host). LPIPS is now nearly all of an
+eval that has it: ~9 s of 9.6 at 0.73 MP with align, the network forwards of
+four predictions and their reference per view.
 
 LPIPS (`lpips_alex`, `lpips_vgg` and their `cc_` variants) is native where the
 build has the inference layer: `src/lpips/`, reached through `LpipsHooks`,

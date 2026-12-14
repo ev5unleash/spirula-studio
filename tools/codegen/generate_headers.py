@@ -96,6 +96,7 @@ HEADER_SOURCES = dict([
          "BackgroundSphericalHarmonics.cu"),
     _fam("kernels/background", "BackgroundSphericalVoronoi",
          "BackgroundSphericalVoronoi.cu"),
+    _fam("kernels/background", "BackgroundImage", "BackgroundImage.cu"),
     _fam("kernels/loss", "PerSplatLoss", "PerSplatLoss.cu"),
     _fam("kernels/loss", "PerPixelLoss", "PerPixelLoss.cu"),
     _fam("kernels/loss", "FusedSSIM", "FusedSSIM.cu"),
@@ -156,6 +157,7 @@ HEADER_SOURCES["kernels/pixelwise/PixelWise"] = [
     "kernels/ppisp/Ppisp.cu",                 # per-pixel image signal processing
 ]
 HEADER_SOURCES["kernels/pixelwise/CalibWarp"] = ["kernels/pixelwise/CalibWarp.cu"]
+HEADER_SOURCES["kernels/pixelwise/EvalScore"] = ["kernels/pixelwise/EvalScore.cu"]
 
 
 def generate_headers():

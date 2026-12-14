@@ -35,8 +35,18 @@ plain C++17 with no CUDA dependency (see `csrc/CameraModel.h`).
   buffering, so multi-GB hosted models load). If the GPU runs out of memory
   on the SH textures, the viewer drops one SH degree at a time and retries
   instead of failing.
-  - Primitive select: **Auto** uses Mip for PLY files tagged as antialiased and
-    3DGS for untagged files. Override it with **3DGS**, **Mip** (antialiased), or **3DGUT** (unscented
+  - **Compressed formats**: PlayCanvas's compressed PLY, SPZ (v1-v4), GLB
+    with `KHR_gaussian_splatting`, and SOG (a `.sog`, or a `meta.json` dropped
+    or linked with its WebPs). The desktop app's decoders
+    (`src/checkpoint/Splat*.cpp`) are compiled in place and fed from MEMFS by
+    `src/splat_bridge.cpp`, so these files load whole rather than streamed;
+    they are a tenth of a PLY's size or less, except GLB. Gaussian GLB imports
+    use Rec.709 and set **Linear Color** from the file. Other splat formats use
+    the last manually selected gamut and linear setting. See
+    [splat formats](../docs/notes/splat-formats.md).
+  - Primitive select: **Auto** follows the model's tag: Mip for antialiased,
+    2DGS for surfels, 3DGS when untagged. Override it with **3DGS**, **Mip**
+    (antialiased), **2DGS**, or **3DGUT** (unscented
     transform projection; fragments evaluate the 3D Gaussian along per-pixel
     rays, "eval3d"). 3DGS/Mip use analytic projection Jacobians with the
     conventional out-of-bounds Jacobian clipping.
@@ -56,6 +66,14 @@ plain C++17 with no CUDA dependency (see `csrc/CameraModel.h`).
   - GPU-friendly: attributes live in `TEXTURE_2D_ARRAY`s laid out so arbitrarily
     large models render **even under a small `MAX_TEXTURE_SIZE`** (tiles into
     array layers).
+
+  - Supports a spherical background image (proposed mod): 
+    a spherical image provides the 'color of last resort' for splat or
+    mesh renders. It can be loaded from a file, filled with a fixed color or 
+    generated from spherical harmonics. User background control can select
+    the source or fill color. Model loader can recognize and load fill
+    colors and background images in certain contexts.
+
 - **Meshes** (`.ply`, `.obj`, `.gltf`, `.glb`, `.stl`) as produced by the meshing code:
   vertex colors or a base-color texture atlas, shading toggles (shaded /
   unshaded, flat / interpolated normals, color on/off) with a view-following
@@ -136,7 +154,9 @@ the browser sees exactly what the reconstruction pipeline sees —
 
 - **Detection is by content, not extension.** A GoPro `gpmd` track (GPMF), the
   Insta360 trailer that follows the MP4, a DJI `djmd` protobuf track, a Google
-  **CAMM** track, a Kandao `kvar` box, or **EXIF GPS or exposure** in a JPEG.
+  **CAMM** track, a Kandao `kvar` box, a DJI drone's **`.SRT`** flight log, or
+  **EXIF GPS or exposure** in a JPEG. Each file is read on its own: drop the
+  `.SRT` to see a drone's track, not just its MP4.
   Anything else is skipped silently, so a folder of a few thousand mixed files
   is a reasonable thing to drop.
 - **Files stay on the machine and are never buffered whole.** The scan worker
@@ -225,6 +245,18 @@ picker takes multiple files; folder drops walk the directory tree). You can
 also deep-link a hosted model: `index.html?model=<url>` (external
 `.bin`/`.mtl`/image siblings are fetched automatically).
 
+A `background.webp` beside the model (the sky Spirula trained with it) is
+loaded as the background sphere, from a `?model=` URL's folder or from a
+dropped folder or file set. `&background=<url>` names an equirectangular
+image instead; `&bgframe=upright|model|supersplat` overrides its orientation.
+By default a WebP carrying Spirula's `SPRL` sky tag is upright as SuperSplat
+shows the Y-up PLY (`supersplat`), an untagged `background.webp` is in the
+model's training axes (`model`), and anything else is upright with +X at the
+centre. The two Spirula frames follow a Y-up PLY's turned axes, so the sky
+lines up with either export. The Show Image switch flips between the image and
+the background colour without unloading either; loading an image turns it
+on, picking a colour turns it off.
+
 `telemetry.html` is the IMU/GPS page. Its basemap fetches tiles from a public
 provider at view time, so that page needs network access and the provider's
 usage policy applies (the built-ins are fine for interactive use; for anything
@@ -244,7 +276,7 @@ test/run.sh metashape  # one case; see test/test_ds.html for the list
 ```
 
 The telemetry page's parser is covered by the trainer's `sfm_telemetry_test`
-(synthetic GPMF / Insta360 / DJI / CAMM fixtures). `test/telemetry_probe.mjs`
+(synthetic GPMF / Insta360 / DJI / CAMM / SRT fixtures). `test/telemetry_probe.mjs`
 checks the page itself — WASM boot, the worker's `File` reads, the clip
 model — against captures of your own, which is the only way to exercise the
 multi-GB path:
@@ -282,10 +314,12 @@ js/
     geo.js           Mercator frame, per-clip model, derived series
   ssv_telemetry.{js,wasm}  built telemetry WASM module
 src/viewer.cpp       parsers (PLY/OBJ), depth sort, histograms
+src/splat_bridge.cpp  compressed splat formats over MEMFS (the trainer's decoders)
+src/splat_store.h    how the bridge fills viewer.cpp's splat store
 src/dataset_bridge.cpp  dataset C ABI over MEMFS (drives the trainer's parsers)
 src/telemetry_bridge.cpp  telemetry C ABI (drives the trainer's Telemetry.cpp)
 test/                end-to-end harness (headless Chrome) + data generators
-CMakeLists.txt       Emscripten build (also compiles ../src/data/ parsers)
+CMakeLists.txt       Emscripten build (also compiles ../src/data/ parsers and splat decoders)
 ```
 
 Frustum lines use the same seam handling as meshes: fragments whose

@@ -39,16 +39,10 @@ for A/B testing):
   `atomic_add_f32` is compiled twice by `shaders/spirv_tool.cpp`: the base
   blob uses a CAS-loop emulation (Intel ANV), and a
   `.atomicadd`-suffixed blob uses native `OpAtomicFAddEXT`; the pipeline
-  layer picks per device at module load (no in-shader branch). Unlike
-  VkSplat, both variants are always built. In Windows builds the CAS-loop
-  blob has a second shape behind the spec constant `kXchgFloatAdd` (ID 1000,
-  clear of every kernel's own 0..n-1): an add built from two float atomic
-  exchanges. Its float atomics are in the module whether the constant takes
-  them or not, so every device loading a CAS-loop blob there enables
-  `shaderBufferFloat32Atomics` where it has it; elsewhere the path is not
-  compiled, since SPIRV-Cross emits it as `atomic_float`, which MSL lacks
-  before 3.0. The pipeline layer sets the constant only on AMD's Windows
-  driver without native fp32 add (`amd_windows_emulated_fadd`,
+  layer picks a blob at pipeline creation. Windows builds add a separate
+  `.xchg` blob that implements add with two float atomic exchanges. The
+  device enables `shaderBufferFloat32Atomics` for that variant on AMD's
+  Windows driver without native fp32 add (`amd_windows_emulated_fadd`,
   `VulkanContext.cpp`); such a device without the exchange either is what
   still reports `backend::DeviceIssue::AmdWindowsFloatAtomics`. That driver drops the
   index of an indexed float pointer once it is reinterpreted as `uint*`
@@ -62,6 +56,8 @@ for A/B testing):
   compiler in amdvlk64.dll, and the gindex_t loads index before they cast,
   the shape the float CAS was miscompiled in.
   On an RDNA4 R9700 (driver 26.10.44) the plain CAS blobs run correctly.
+  Where native add exists, the entries in `FloatAddChoice.cpp` keep both
+  blobs and choose per launch from measured GPU time (docs/backends.md).
 - `shaderInt64` — 64-bit sort keys, morton codes, large-buffer indexing.
   Entries in an int64_compat-including source get a `.noint64` variant
   compiled with `-DSS_EMULATE_INT64` (`backend/vulkan/shaders/int64_compat.slang`),
@@ -100,6 +96,17 @@ for A/B testing):
   forces one width on every kernel: A/B timing, and on RDNA a stand-in for
   wave64-only GCN (docs/testing.md). A device whose narrowest compute
   subgroup is over 64 is refused in `probe_device`.
+- Pipeline cache: compute pipelines are created through one `VkPipelineCache`,
+  loaded from `vk-pipeline-cache-<vendorID>-<deviceID>.bin` in the app cache
+  directory (`app::cache_dir()`) and written back at exit when its serialized
+  size changed, merged with what another process saved meanwhile (a process
+  that finds the save lock taken skips its save). On MoltenVK it holds the
+  SPIR-V -> MSL translation: on an M3 the first training step took 4.1 s
+  without it and 0.06 s with it, nearly all of the difference in SPIRV-Cross.
+  The header carries a build key from the blobs' names, sizes and ends, so a
+  rebuild usually starts afresh (stale entries never match), and a payload hash
+  (a damaged file is dropped; MoltenVK throws on some bad payloads).
+  `SS_VK_PIPELINE_CACHE=<file>` moves it, `=0` turns it off.
 
 ## Memory model
 
@@ -124,7 +131,11 @@ grows.
   staging hop, mirroring CUDA's pinned fast path.
 - Pageable-host copies go through a persistently-mapped staging ring with
   timeline-based reclamation; sync copies wait, async-to-pageable degrades
-  to sync (same as CUDA).
+  to sync (same as CUDA). A sync copy into the device from pageable or
+  device memory submits every stream and then the copy, without a host
+  wait: one queue keeps it in order. Draining the queue for each one idled
+  the GPU 3 ms of a 27 ms step on a full-body rig (camera, ground truth and
+  scalar uploads), 28 s of a 237 s run.
 - `memset` = `vkCmdFillBuffer` with the byte replicated to a 32-bit word.
   Allocation sizes are rounded up to 4 so whole-tensor fills (the only
   pattern in the engine) never need a byte tail; non-4-aligned fills are
@@ -202,7 +213,7 @@ Variant axes follow the CUDA instantiation structure
   constants on ONE SPIR-V module, folded at pipeline creation. Pipelines are
   created lazily and cached by (entry point, spec-constant tuple, device
   capability set). So is **kSbLobes**, the spherical-beta lobe count, which
-  only this backend has (below).
+  CUDA reads at run time instead (below).
 
 ### The lens-distortion tier (`kDistortion`)
 
@@ -240,13 +251,13 @@ accumulator, densify's copies -- treats the row as opaque cells, so the lobes
 ride through them unchanged. What knows the split:
 `backend/vulkan/shaders/view_color.slang` (the colour and its VJP, shared by
 the whole projection family through `ColorRow`), the per-cell optimizers
-(`sb_cells.slang`: their own rate, the regularizer on the amplitude only, no
-colour trust region), and FPBO, whose writeback walks the row's cells in
-order across the active bands, the warmup's zero bands and the lobes.
-Launchers resolve the lobes' first coefficient once (`vkk::color_spec`) and
-pass it as `sb_base`; `kShDegree` is the warmup's degree, so the stored bands
-cannot be inferred from it. The CUDA kernels carry no lobes and refuse a
-launch that asks for any.
+(`sb_cells.slang`: their own rate, no regularizer, no colour trust region),
+and FPBO, whose writeback walks the row's cells in order across the active
+bands, the warmup's zero bands and the lobes. Launchers resolve the lobes'
+first coefficient once (`color_spec`, core/ColorBasis.h) and pass it as
+`sb_base`; `kShDegree` is the warmup's degree, so the stored bands cannot be
+inferred from it. CUDA evaluates the same row through one run-time-basis
+instantiation per primitive (`kDynamicColor`) rather than a spec constant.
 
 ## Shaders: build and shipping
 
@@ -271,6 +282,33 @@ CMake locates slangc in PATH / `-DSS_SLANGC=`, checks
 `slangc -v` against the pinned `SS_SLANG_VERSION`, and on miss or
 mismatch downloads + extracts the pinned GitHub release into the build tree
 (platform-detected archive; verified again after extraction).
+
+### spirv_tool modes
+
+- `discover -I <dir>... <source.slang>...` scans the compute shaders and
+  prints one blob per line: `<name>\t<source>\t<entry>\t<defines>\t<dep>...`.
+  `<defines>` is space-separated (`-` when empty). The deps, the source's
+  transitive `#include` closure, are one tab-separated field each, so source
+  paths may contain spaces. `SpirvShaders.cmake` turns each line into its own
+  slangc custom command.
+- `embed <out.cpp> --list <listfile>` reads the compiled blobs named in
+  `<listfile>`, drops the `.noint64` variants whose base does not declare the
+  Int64 capability, verifies no capability leaks, and emits the TU consumed by
+  `VulkanPipelines.cpp`.
+- `embed --nn <tag> ...` does the same for a library of the inference layer
+  (`cmake/SsNn.cmake`). It emits a blob table named after `<tag>`, which the
+  owning library hands to the registry `nn/vk/EmbeddedSpirv.h` declares, so
+  `src/nn/`, `src/sam/` and `src/video/` share one pipeline cache with
+  distinct symbols.
+- `embed --sfm ...` does the same for the SfM module (`cmake/SsSfm.cmake`).
+  Its blobs are whole-module compiles with no feature variants, so the variant
+  gate and the capability audit are skipped; the TU is the one
+  `sfm/vk/EmbeddedSpirv.h` declares.
+- `nocontract <in.spv> <out.spv>` decorates every float arithmetic result with
+  NoContraction. slangc does not emit it, and drivers that contract or reorder
+  float expressions break the error-free transforms of the SfM bundle
+  adjuster's emulated double-float type. Used only by the SfM `df` blobs; see
+  `src/sfm/ba/README.md`.
 
 ## Slang compiler notes (2026-07: pinned 2026.12.0.1 for SPIR-V)
 
@@ -359,7 +397,10 @@ every pipeline in it fails to create. So `(int*)(float* addr)` is out
 `(float3*)(float* p)`. `float3*` is worse than the cast: `packed_float3`
 pointer arithmetic hits the same bug with the pointer's own `ulong`, so
 `background_sh.slang` addresses SH coefficients as flat `float*` and calls
-the `float*` overloads.
+the `float*` overloads. The cast is kept on the address when the pointer is a
+function parameter, so macOS builds compile `atomic_add_f32`'s CAS loop
+`[noinline]` (`SS_CAS_FLOAT_ADD_CALL`; SPIRV-Cross still inlines it in MSL).
+The float-add selector loads those CAS blobs on Apple GPUs too.
 
 Beyond those, MoltenVK compiles every shader with Metal fast-math unless
 told not to. `VulkanContext::init()` turns it off through
@@ -845,6 +886,14 @@ the engine level.
     chunks. Garden at 2594x1681, 2.5M splats: grid + rgb 4.65 ms ->
     1.31 ms a step. Reducing per subgroup instead cost more than v1 did:
     a tile's pixels spread over most of the levels.
+  - **Uniform depth and normal backward**: the same tile reduction
+    (`bilagrid_depth_bwd_tile`, `bilagrid_normal_bwd_tile`, shared
+    `bg_tile_reduce`) replaces v1 under the same condition when the input
+    gradient is discarded, as the engine always does. CUDA has a port in
+    `kernels/bilagrid/BilagridTileBwd.cuh`. Grid gradients match v1 to 2e-6
+    relative. A full-body capture rig at 300k splats with 8x8x4 geometry
+    grids: depth and normals 3.70 -> 1.59 ms a step, the run 260 s -> 237 s
+    (CUDA 252 s -> 233 s).
 - **Multi-scale per-pixel loss stack (phase 5, seventh slice)**:
   `kernels/PerPixelLoss.cpp` mirrors `compute_multi_scale_per_pixel_losses`
   (PerPixelLoss.cu) end to end — pyramid construction, per-scale grad

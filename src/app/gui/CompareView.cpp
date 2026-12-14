@@ -9,7 +9,7 @@
 #include "app/gui/edit/PointsDoc.h"
 #include "app/gui/edit/SplatDoc.h"
 #include "app/gui/render/ModelSource.h"
-#include "checkpoint/SplatPly.h"
+#include "checkpoint/SplatFormats.h"
 #include "core/Camera.h"
 #include "core/HostMemory.h"
 #include "backend/api/BackendRuntime.h"
@@ -17,6 +17,7 @@
 #include "engine/Engine.h"
 #include "i18n/catalog/Edit.h"
 #include "i18n/catalog/Gui.h"
+#include "i18n/catalog/ModelExport.h"
 #include "i18n/catalog/Render.h"
 
 #include "imgui.h"
@@ -30,6 +31,7 @@ namespace fs = std::filesystem;
 namespace msg = spirula::i18n::msg::gui;
 namespace emsg = spirula::i18n::msg::edit;
 namespace rmsg = spirula::i18n::msg::render;
+namespace xmsg = spirula::i18n::msg::model_export;
 
 namespace gui {
 
@@ -276,6 +278,8 @@ void CompareView::attach(Model& m) {
             break;
     }
     bind_file_views(m.panel, m.path, m.src.file(), file_to_norm_of(m));
+    const auto moved = _saved_moves.find(m.src.file());
+    m.moved = moved == _saved_moves.end() ? spirula::Sim3() : moved->second;
     m.attached = true;
     // Land on whatever the panes already showing are looking at, so a model
     // added to a view in progress does not arrive facing somewhere else.
@@ -544,6 +548,11 @@ void CompareView::begin_edit(int index) {
                               const spirula::Sim3& placement) {
         std::string dir;
         _render.note_saved(saved, placement);
+        if (_edit_index >= 0 && _edit_index < count()) {
+            const spirula::Sim3 move = placement * _models[(size_t)_edit_index]->moved;
+            if (move.is_identity(1e-9)) _saved_moves.erase(saved);
+            else _saved_moves[saved] = move;
+        }
         const int n = render::copy_moved_projects(source, saved, placement, dir);
         if (n > 0) _log.push_back(spirula::i18n::format(rmsg::projects_moved, {(long long)n, dir}));
         if (_on_model_saved) _on_model_saved(saved);
@@ -602,7 +611,7 @@ void CompareView::begin_edit(int index) {
             _edit_loading = true;
             _edit_worker = std::thread([this, file, slot, mu, t2v, linear] {
                 try {
-                    spirula::SplatCloud c = spirula::read_splat_ply(file);
+                    spirula::SplatCloud c = spirula::read_splat(file);
                     auto doc = std::make_unique<SplatDoc>(std::move(c), file,
                                                           t2v, slot, mu);
                     doc->set_linear_colour(linear);
@@ -783,9 +792,11 @@ void CompareView::feed_render() {
             }
             case render::SourceView::Mesh:
                 si.dataset = run_dataset(m.src.file());
+                si.dataset_to_file = m.moved;
                 break;
             default:
                 si.dataset = run_dataset(v.file);
+                si.dataset_to_file = m.moved;
                 // Splats deleted in the editor stay deleted in the render,
                 // even while an effect rewrites the others.
                 if (_edit_index == i && _edit.active() &&
@@ -923,6 +934,7 @@ void CompareView::draw_toolbar() {
         EditDoc* d = _edit.doc();
         const int linked = d ? d->linked_count() : 0;
         if (linked > 0) ui::TextDisabledWrapped(emsg::mesh_link_edits_help);
+        _edit.draw_dense_choice();
         // Waited for, so the pane reads back what was written; a save that
         // failed keeps the editor open with its error.
         auto save = [this, d, &finish] {
@@ -1109,6 +1121,16 @@ void CompareView::draw_pane(int index, const ImVec2& size, const std::function<v
         }
         ImGui::EndDisabled();
         ui::help_on_hover(rmsg::enter_render_help);
+        if (m.src.kind() == SplatViewer::Kind::Splats && _on_export) {
+            // It writes the file on disk, which unsaved edits are not in yet.
+            ImGui::SameLine();
+            const bool unsaved = index == _edit_index && edit_dirty();
+            ImGui::BeginDisabled(unsaved);
+            if (ui::IconTextButton(xmsg::export_button, Icon::Upload))
+                _on_export(m.path.empty() ? m.src.file() : m.path);
+            ImGui::EndDisabled();
+            ui::help_on_hover_disabled(unsaved ? xmsg::export_save_first : xmsg::menu_export_help);
+        }
     }
     if (m.src.ready()) {
         ImGui::SameLine();
@@ -1143,10 +1165,11 @@ void CompareView::draw_pane(int index, const ImVec2& size, const std::function<v
             ui::TextDisabledRaw(m.src.error());
             break;
         case SplatViewer::State::Ready:
-            if (_render_index == index) _render.draw_status();
-            else if (_edit_index == index && _edit.active()) _edit.draw_status();
-            else if (_edit_index == index && _edit_loading.load())
-                ui::TextDisabled(emsg::edit_preparing);
+            // Render mode's hints sit over the view, where their length moves nothing.
+            if (_render_index != index && _edit_index == index) {
+                if (_edit.active()) _edit.draw_status();
+                else if (_edit_loading.load()) ui::TextDisabled(emsg::edit_preparing);
+            }
             // Nothing is training, so nothing changes between frames unless
             // the camera does: the viewport renders on demand.
             m.panel.draw(/*training=*/false);

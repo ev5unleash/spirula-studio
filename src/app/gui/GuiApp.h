@@ -11,6 +11,7 @@
 #include "app/gui/CommandPalette.h"
 #include "app/gui/CommandRunner.h"
 #include "app/gui/CompareView.h"
+#include "app/gui/ExportDialog.h"
 #include "app/gui/Fonts.h"
 #include "app/gui/ConfigUI.h"
 #include "app/gui/FileDialog.h"
@@ -43,6 +44,7 @@
 #include "app/gui/SourceProbe.h"
 #include "app/gui/SourcePreview.h"
 #include "app/gui/StencilRows.h"
+#include "app/gui/LensTable.h"
 #include "app/gui/TelemetryProbe.h"
 #include "app/gui/Toasts.h"
 #include "app/gui/TrackView.h"
@@ -62,6 +64,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <thread>
@@ -138,8 +141,8 @@ private:
         BatchMeshPresetFile, BatchSourceImages, BatchSourceVideo, BatchModel,
         MeshSource, MeshPhotos, MeshOutput, AddSplatFile, SplatFolder,
         EditSaveFile, EditSaveFolder, RenderProjectSave, RenderProjectOpen,
-        RenderOutput, RenderAddModel, StencilFile, SeedPointcloud,
-        ConfigPath, LidarSource, ResumeRun, SourceLut
+        RenderOutput, RenderAddModel, RenderBackground, StencilFile, SeedPointcloud,
+        ConfigPath, LidarSource, ResumeRun, SourceLut, ExportOutput
     };
     // Which reconstruction back end the New Dataset screen runs.
     enum class Engine { BuiltIn, Colmap };
@@ -311,6 +314,8 @@ private:
     // Arm the shared save dialog for `kind`, seeded from what is on screen.
     void open_preset_save(PresetKind kind);
     void start_training();
+    // The run's folder name from the Run name field, as the trainer builds it.
+    std::string run_folder_name(const std::string& time);
     // ---- screenshots (defined in Screenshot.cpp) ----
     // The button and its settings popup, ending `right` px from the row's end.
     void draw_screenshot_controls(float right);
@@ -329,7 +334,8 @@ private:
     // the splat viewer holding the engine, the viewport's render worker --
     // is released here, so both the Start button and the batch queue go
     // through it.
-    void launch_training(const TrainConfig& cfg, const std::string& preset);
+    void launch_training(const TrainConfig& cfg, const std::string& preset,
+                         const std::string& out_dir = "");
     bool training_busy() const;   // Preparing or Training
 
     // ---- batch ----
@@ -380,7 +386,10 @@ private:
     bool colmap_available() const;
     Engine effective_engine() const;
     void draw_pano360_options();
-    void draw_pano360_size();
+    void draw_frames_advanced();
+    void draw_pano360_rows(const std::vector<size_t>& rows, float& combo_w,
+                           const std::function<void(const char*, size_t, bool, bool)>& combo,
+                           const std::function<void(size_t, bool)>& size_box);
     bool dataset_busy() const;
     bool native_work_busy() const;
     // Which step a running job is on, or nullptr when none is. Both runners
@@ -473,8 +482,11 @@ private:
     // The Settings window (SettingsWindow.cpp): the View, language and GPU
     // menus' choices, and the interface's look.
     void draw_settings_window();
+    void draw_cpu_threads();
     int _settings_section = 0;
     bool _settings_shown = false;
+    // gui.conf's cpu_threads=; --cpu-threads or SS_CPU_THREADS can override it until changed here.
+    unsigned _cpu_threads = 0;
     // What is running and how far it has got, the GPU, and the log switch.
     void draw_status_bar();
     float status_bar_height() const;
@@ -542,11 +554,10 @@ private:
     void draw_source_cameras();       // one lens per input, when there are several
     void draw_rig_kinds(const std::vector<CameraGroup>& groups,
                         const std::vector<std::string>& names);
-    // The line under a lens picker when the input contradicts the model --
-    // a panorama model on frames that are not 2:1, an ordinary lens on a
-    // dual-fisheye capture. Silent unless it is sure: an input whose size
-    // could not be measured is not a complaint.
-    void draw_lens_warning(const std::string& path, bool is_video,
+    // The line under a lens picker when the input contradicts the model, a
+    // panorama model on frames that are not 2:1 or an ordinary lens on dual
+    // fisheye; silent unless it is sure. True when it drew one.
+    bool draw_lens_warning(const std::string& path, bool is_video,
                            const std::string& model, bool builtin);
     // First photograph in a folder, or one frame of a video. Probed once per
     // path (an image header, or one `ffmpeg -i`) and remembered.
@@ -662,10 +673,14 @@ private:
     // input whose clicks and stencil it edits.
     void open_mask_preview();
     void draw_color_space_options(bool with_point_color);
-    void draw_sfm_advanced();
+    void draw_sfm_advanced(bool locked);
+    void draw_lens_table();
+    std::vector<LensResolved> resolve_lens_table(const std::vector<LensRow>& rows);
+    // The table's rows, a photo folder split as the run will split it.
+    std::vector<LensRow> lens_table_rows();
     void draw_dataset_finish_command();
     void draw_feature_download();
-    void draw_colmap_options();
+    void draw_colmap_options(bool locked);
     void draw_tool_locations();
     void draw_license_modal();
     void draw_language_menu();       // the picker, and the CJK font prompt
@@ -807,6 +822,10 @@ private:
     // A stopped run, continued: its own config.json, as `spirula train --resume` builds it.
     void open_resume(const std::string& path);
     void draw_resume_error();
+    // Start pressed with a run name whose folder exists: overwrite, _2, or back.
+    void draw_run_dir_exists();
+    std::string _run_dir_taken, _run_dir_free;
+    bool _open_run_dir_exists = false;
     void draw_data_error_modal();
     void handle_dialog_result(const std::vector<std::string>& paths);
     // Take paths onto the input list; `replace` clears a fresh pick's inputs.
@@ -998,6 +1017,12 @@ private:
     // viewer screen. It owns the engine while it is open, and the engine is a
     // singleton.
     CompareView _compare;
+    ExportDialog _export;
+    // What the File menu's Export writes: the viewer's splat model while its
+    // edits are saved, or a finished training run. "" when there is none.
+    std::string export_source();
+    // The Export dialog for `path`, or for export_source() when it is "".
+    void open_export(const std::string& path = {});
 
     // ---- meshing ----
     // The extraction runs as a child process (MeshRunner); the viewer shows
@@ -1154,6 +1179,12 @@ private:
     // What each input's IMU / GPS holds, read on its own thread and keyed by
     // path, so re-choosing a file already read costs nothing.
     mutable TelemetryProbe _telemetry;   // a cache: asking queues the read
+    FactoryLensProbe _factory_lenses;   // factory calibrations fitted per lens model
+    PhotoGroupProbe _photo_groups;      // each photo folder's camera groups
+    std::map<std::string, std::string> _packed_first;   // an .insp folder's first photo
+    std::set<std::string> _lens_groups_open;   // folders whose many groups are shown
+    // The lens table's first focal while it is typed and not yet a number.
+    std::string _lens_focal_typed;
     // The input the right-hand column previews: a row of _sources, or of
     // _lidar when `_source_sel_scan`. Kept by path, so a row removed or moved
     // above it does not move the selection onto another file.
@@ -1249,6 +1280,8 @@ private:
     int panel_owner(const StencilTable& t) const;
     void refresh_frame_shapes(const std::vector<PrepInput>& inputs, std::string& frame_shapes);
     void draw_stencil_rows(const MaskingPanel& p);
+    // The border column's header: a menu changing every row.
+    void draw_border_header_menu(const StencilTable& t);
     // Try the mask on a scan's photographs, extracted first on a worker.
     void open_scan_mask_preview(size_t scan, std::optional<std::string> camera = std::nullopt);
     void pump_scan_photos();
@@ -1289,7 +1322,7 @@ private:
     // decides it, so a frame redraw does not decode them again.
     std::string _bg_segment_probe_key;
     bool _bg_segment_probe_found = true;
-    void draw_seed_cloud(TrainRunner::Phase ph);
+    void draw_seed_cloud();
     void edit_dense_cloud(const DatasetFolders& folders);
     void refresh_dense_versions(const std::string& dataset, bool force = false);
     void draw_dense_versions();
@@ -1309,6 +1342,8 @@ private:
     double _seed_files_time = -1.0;
     void draw_dataset_aux(float width);
     bool dense_cloud_present();
+    // The loaded dataset has no points, so random_init=auto draws random ones.
+    bool seeds_at_random();
     std::string _dense_probe_data;     // dense_cloud_present()'s cache
     double _dense_probe_time = -1.0;
     bool _dense_probe_found = false;
@@ -1344,7 +1379,7 @@ private:
     int add_batch_partition_rows(const DatasetFolders& f, const std::string& partition,
                                  int num_parts);
     void open_partition_queue(const DatasetFolders& f, const std::string& partition,
-                              int num_parts);
+                              int num_parts, const std::string& roi_region);
     void draw_partition_queue_modal();
     int queue_partition_rows(bool clear_pending);
     // A Merge task runs on its own thread: the parts' models found beside

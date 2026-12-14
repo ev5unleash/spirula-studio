@@ -1,13 +1,15 @@
 // FrameRenderer.cpp -- see FrameRenderer.h.
 
 #include "app/gui/render/FrameRenderer.h"
+#include "app/gui/render/Panorama.h"
 
 #include "app/gui/render/TransitionFx.h"
 
 #include "app/gui/GlLoader.h"
 #include "checkpoint/BackgroundExport.h"
-#include "checkpoint/SplatPly.h"
+#include "checkpoint/SplatFormats.h"
 #include "core/ColorSpace.h"
+#include "core/HardwareThreads.h"
 #include "data/CameraMath.h"
 #include "engine/Engine.h"
 
@@ -55,6 +57,26 @@ void camera_in(const CameraState& c, const spirula::Sim3& norm_to_world,
             out[r*4+k] = (float)v;
         }
         out[r*4+3] = (float)p[r];
+    }
+}
+
+// The camera's rays in a panorama's frame, rows as camera_in's: `to_world`
+// places the model whose axes the picture lies against.
+void camera_in_panorama(const CameraState& c, const spirula::Sim3& to_world, PanoramaAxes axes,
+                        const double up[3], double heading, float out[12]) {
+    double up_model[3], rows[9], R[9];
+    for (int k = 0; k < 3; k++)
+        up_model[k] = to_world.R[k] * up[0] + to_world.R[3 + k] * up[1] + to_world.R[6 + k] * up[2];
+    panorama_rows(axes, up_model, heading, rows);
+    quat_to_matrix3(c.rot, R);
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 3; k++) {
+            double v = 0.0;
+            for (int m = 0; m < 3; m++)
+                for (int j = 0; j < 3; j++) v += rows[r * 3 + m] * to_world.R[j * 3 + m] * R[j * 3 + k];
+            out[r * 4 + k] = (float)v;
+        }
+        out[r * 4 + 3] = 0.0f;
     }
 }
 
@@ -108,6 +130,8 @@ uniform vec3 u_skb2;
 // the lens has a ray.
 uniform sampler2D u_rays;
 uniform vec2 u_rays_n;
+// The project's panorama, in both skies: it stays under a layer that fades.
+uniform int u_pano;
 vec4 ray_here() {
     vec2 g = vec2(v_uv.x, 1.0 - v_uv.y) * (u_rays_n - 1.0);
     return texture(u_rays, (g + 0.5) / u_rays_n);
@@ -187,8 +211,9 @@ void main() {
     if (u_mode == 1) {
         c = over(over(b, a), mix(bga, bgb, u_mix));
     } else if (u_mode == 3) {
+        vec4 base = u_pano == 1 ? over(sa, u_bg) : u_bg;
         c = over(layer(u_b, u_has_b, u_flip_b, u_la1, u_lb1, u_lo1, sb),
-                 over(layer(u_a, u_has_a, u_flip_a, u_la0, u_lb0, u_lo0, sa), u_bg));
+                 over(layer(u_a, u_has_a, u_flip_a, u_la0, u_lb0, u_lo0, sa), base));
     } else if (u_mode == 2) {
         // The old picture rushes past the camera, the new one arrives from far.
         float m = u_mix;
@@ -346,6 +371,7 @@ void FrameRenderer::destroy_gl() {
         drop_sky(s->sky_tex, s->sky_for);
     }
     if (_ray_tex) { GLuint g = _ray_tex; glDeleteTextures(1, &g); _ray_tex = 0; }
+    reload_image();
     for (unsigned& t : _tex_pool)
         if (t) { GLuint g = t; glDeleteTextures(1, &g); t = 0; }
     _pool_w = _pool_h = 0;
@@ -404,7 +430,7 @@ bool FrameRenderer::effects_ready(int source) {
         Slot* sp = &s;
         s.loader = std::thread([sp, file] {
             try {
-                spirula::SplatCloud c = spirula::read_splat_ply(file, false);
+                spirula::SplatCloud c = spirula::read_splat(file, false);
                 auto h = std::make_shared<SplatHost>();
                 h->n = c.num;
                 h->means = std::move(c.means);
@@ -640,7 +666,7 @@ void FrameRenderer::submit(Pass& p) {
             h->base_op.resize((size_t)N);
             if (fx.kind) h->mn.resize((size_t)N * 3);
             const uint8_t* live = alive && (int64_t)alive->size() == N ? alive->data() : nullptr;
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) num_threads(spirula::omp_threads())
             for (int64_t i = 0; i < N; i++) {
                 const bool dead = live && !live[i];
                 const float o = dead ? kDeadOpacity : h->opacities[(size_t)i];
@@ -912,8 +938,8 @@ bool FrameRenderer::ensure_compositor() {
                            "u_la0", "u_lb0", "u_lo0", "u_la1", "u_lb1", "u_lo1",
                            "u_sky_a", "u_sky_b", "u_has_sky_a", "u_has_sky_b",
                            "u_ska0", "u_ska1", "u_ska2", "u_skb0", "u_skb1", "u_skb2",
-                           "u_rays", "u_rays_n"};
-    for (int i = 0; i < 34; i++) _u[i] = glx::GetUniformLocation(_prog, names[i]);
+                           "u_rays", "u_rays_n", "u_pano"};
+    for (int i = 0; i < 35; i++) _u[i] = glx::GetUniformLocation(_prog, names[i]);
     GLuint vao = 0;
     glx::GenVertexArrays(1, &vao);
     _vao = vao;
@@ -973,6 +999,72 @@ unsigned FrameRenderer::sky_of(int source) {
     return s.sky_tex;
 }
 
+// The two layers share one texture when their tone curves agree.
+unsigned FrameRenderer::image_of(int layer, int transfer, ckpt::SkyImageFrame& frame) {
+    const std::string key = _spec.image + "|" + std::to_string(transfer);
+    Panorama& mine = _pano[layer];
+    const Panorama& other = _pano[1 - layer];
+    if (mine.key == key || other.key == key) {
+        const Panorama& p = mine.key == key ? mine : other;
+        frame = p.frame;
+        return p.tex;
+    }
+    if (mine.tex) {
+        GLuint t = mine.tex;
+        glDeleteTextures(1, &t);
+        mine.tex = 0;
+    }
+    mine.key = key;
+    std::vector<uint8_t> rgb;
+    int w = 0, h = 0;
+    _image_for = _spec.image;
+    _image_error = load_panorama(_spec.image, transfer, rgb, w, h, &mine.frame);
+    frame = mine.frame;
+    if (!_image_error.empty()) return 0;
+    GLint max_side = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_side);
+    while (max_side > 0 && (w > max_side || h > max_side)) halve(rgb, w, h);
+    GLuint t = 0;
+    glGenTextures(1, &t);
+    mine.tex = t;
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return mine.tex;
+}
+
+void FrameRenderer::reload_image() {
+    for (Panorama& p : _pano) {
+        if (p.tex) {
+            GLuint t = p.tex;
+            glDeleteTextures(1, &t);
+        }
+        p = Panorama();
+    }
+    _image_for.clear();
+    _image_error.clear();
+}
+
+bool FrameRenderer::image_axes(const std::string& path, PanoramaAxes& out) const {
+    for (const Panorama& p : _pano)
+        if (p.tex && p.key.size() > path.size() && p.key.compare(0, path.size(), path) == 0 &&
+            p.key[path.size()] == '|') {
+            out = detected_axes(p.frame);
+            return true;
+        }
+    return false;
+}
+
+std::string FrameRenderer::image_error(const std::string& path) const {
+    return path == _image_for ? _image_error : std::string();
+}
+
 void FrameRenderer::ensure_sky_rays() {
     const Lens& lens = _spec.cam.lens;
     const int W = _spec.width, H = _spec.height;
@@ -985,7 +1077,7 @@ void FrameRenderer::ensure_sky_rays() {
     const int tier = proj >= 3 ? 0 : std::clamp(lens.tier, 0, 2);
     const bool ortho = lens.projection == Projection::Orthographic;
     std::vector<float> g((size_t)gw * gh * 4);
-#pragma omp parallel for schedule(dynamic, 4)
+#pragma omp parallel for schedule(dynamic, 4) num_threads(spirula::omp_threads())
     for (int j = 0; j < gh; j++)
         for (int i = 0; i < gw; i++) {
             double r[3] = {0.0, 0.0, 1.0};
@@ -1053,12 +1145,27 @@ void FrameRenderer::composite() {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glx::UseProgram(_prog);
-    // A model's sky stands in for a black background.
-    const bool black = _spec.background[0] == 0.0f && _spec.background[1] == 0.0f &&
-                       _spec.background[2] == 0.0f;
+    // The backdrop: the project's panorama, upright in the world, else each
+    // model's own sky; with neither, or a colour backdrop, the flat colour.
+    // A layer with no model tones the panorama like the other layer's.
+    auto transfer_of = [&](int source) {
+        if (source < 0 || source >= (int)_slots.size()) return 0;
+        const SourceView& v = _slots[(size_t)source]->view;
+        return v.kind == SourceView::Splats ? v.transfer : 0;
+    };
+    unsigned sky[2] = {0u, 0u};
+    bool pano[2] = {false, false};
+    ckpt::SkyImageFrame frame[2] = {};
+    for (int i = 0; _spec.backdrop == (int)Backdrop::Sky && i < 2; i++) {
+        const LayerSpec& l = i ? _spec.b : _spec.a;
+        const LayerSpec& o = i ? _spec.a : _spec.b;
+        if (!_spec.image.empty()) {
+            sky[i] = image_of(i, transfer_of(l.source >= 0 ? l.source : o.source), frame[i]);
+            pano[i] = sky[i] != 0;
+        }
+        if (!sky[i]) sky[i] = sky_of(l.source);
+    }
     glx::ActiveTexture(GL_TEXTURE0);
-    const unsigned sky[2] = {black ? sky_of(_spec.a.source) : 0u,
-                             black ? sky_of(_spec.b.source) : 0u};
     if (sky[0] || sky[1]) ensure_sky_rays();
     for (int i = 0; i < 2; i++) {
         glx::ActiveTexture(GL_TEXTURE0 + i);
@@ -1068,9 +1175,17 @@ void FrameRenderer::composite() {
         glx::Uniform1i(_u[22 + i], 2 + i);
         glx::Uniform1i(_u[24 + i], sky[i] ? 1 : 0);
         float q[12] = {};
-        if (sky[i]) {
-            const LayerSpec& l = i ? _spec.b : _spec.a;
-            camera_in(_spec.cam, _slots[(size_t)l.source]->view.norm_to_world, q);
+        if (pano[i]) {
+            // Against the primary model's axes, as its own sky is.
+            const spirula::Sim3 file_to_world =
+                _slots.empty() ? spirula::Sim3()
+                               : _slots[0]->view.norm_to_world * _slots[0]->view.file_to_norm;
+            const PanoramaAxes axes = _spec.image_axes >= 0 && _spec.image_axes < kNumPanoramaAxes
+                                          ? (PanoramaAxes)_spec.image_axes
+                                          : detected_axes(frame[i]);
+            camera_in_panorama(_spec.cam, file_to_world, axes, _spec.up, _spec.image_heading, q);
+        } else if (sky[i]) {
+            camera_in(_spec.cam, _slots[(size_t)(i ? _spec.b : _spec.a).source]->view.norm_to_world, q);
         }
         for (int r = 0; r < 3; r++)
             glx::Uniform3f(_u[26 + 3 * i + r], q[r * 4], q[r * 4 + 1], q[r * 4 + 2]);
@@ -1079,6 +1194,7 @@ void FrameRenderer::composite() {
     glBindTexture(GL_TEXTURE_2D, sky[0] || sky[1] ? _ray_tex : 0);
     glx::Uniform1i(_u[32], 4);
     glx::Uniform2f(_u[33], (float)std::max(_ray_n[0], 2), (float)std::max(_ray_n[1], 2));
+    glx::Uniform1i(_u[34], pano[0] ? 1 : 0);
     glx::Uniform1i(_u[0], 0);
     glx::Uniform1i(_u[1], 1);
     glx::Uniform1i(_u[2], _layer_tex[0] ? 1 : 0);
@@ -1125,7 +1241,7 @@ void FrameRenderer::read(std::vector<uint8_t>& out, bool alpha) {
     glx::BindFramebuffer(GL_FRAMEBUFFER, 0);
     const int C = alpha ? 4 : 3;
     out.resize((size_t)W * H * C);
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) num_threads(spirula::omp_threads())
     for (int y = 0; y < H; y++) {
         const uint8_t* src = &rgba[(size_t)(H - 1 - y) * W * 4];
         uint8_t* dst = &out[(size_t)y * W * C];

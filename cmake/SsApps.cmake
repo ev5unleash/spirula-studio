@@ -90,12 +90,14 @@ list(APPEND SS_TOOL_SOURCES
      ${SS_SRC}/app/CubeLut.cpp
      ${SS_SRC}/app/LogLuts.cpp
      ${SS_SRC}/app/FrameMask.cpp
+     ${SS_SRC}/app/SphereLenses.cpp
      ${SS_SRC}/app/FrameMaskSvg.cpp
      ${SS_SRC}/app/FrameLook.cpp
      ${SS_SRC}/app/FrameMotion.cpp
      ${SS_SRC}/app/FrameSharpness.cpp
      ${SS_SRC}/app/Pano360.cpp
      ${SS_SRC}/app/AppPaths.cpp
+     ${SS_SRC}/app/CpuThreads.cpp
      ${SS_SRC}/app/RunLog.cpp
      ${SS_SRC}/app/CrashLog.cpp
      ${SS_SRC}/app/VulkanLayers.cpp)
@@ -145,6 +147,10 @@ list(APPEND SS_TOOL_DEFS SS_TOOL_E57=1)
 list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/marker_main.cpp)
 list(APPEND SS_TOOL_DEFS SS_TOOL_MARKER=1)
 
+# ---- model export to other splat formats: host only ----
+list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/export_main.cpp)
+list(APPEND SS_TOOL_DEFS SS_TOOL_EXPORT=1)
+
 if(SS_BUILD_SFM)
     # ---- structure from motion ----
     # The SfM module carries its own Vulkan context and SPIR-V and shares
@@ -180,7 +186,8 @@ if(SS_BUILD_SAM)
          ${SS_SRC}/app/cli/sam_extract.cpp
          ${SS_SRC}/app/FrameExtract.cpp
          ${SS_SRC}/app/FrameDecodeFfmpeg.cpp
-         ${SS_SRC}/app/FfmpegVideo.cpp)
+         ${SS_SRC}/app/FfmpegVideo.cpp
+         ${SS_SRC}/app/Pano360Probe.cpp)
     list(APPEND SS_TOOL_DEFS SS_TOOL_SAM=1 SS_HAVE_BLUR_GPU=1)
     if(SS_BUILD_SFM)
         list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/FrameTrack.cpp)
@@ -231,7 +238,7 @@ if(SS_BUILD_GUI)
     set(GLFW_INSTALL        OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(glfw
         GIT_REPOSITORY https://github.com/glfw/glfw.git
-        GIT_TAG        3.4
+        GIT_TAG        3.5.1
         GIT_SHALLOW    TRUE)
     FetchContent_Declare(imgui
         GIT_REPOSITORY https://github.com/ocornut/imgui.git
@@ -306,6 +313,25 @@ if(SS_BUILD_GUI)
         ${CMAKE_BINARY_DIR}/app_generated/app_banner.h
         AppBanner)
 
+    # The other designs Settings > Icon & Banner offers beside those two,
+    # rendered by tools/make_icon.py --theme. Comment a line out to leave
+    # that design out of the build.
+    ss_embed_artwork(${CMAKE_BINARY_DIR}/app_generated/app_artwork.h
+        pearls
+        quilling
+        stairwell
+        specimen
+        paperweight
+        abyss
+        galaxy
+        beach
+        armillary
+        ribbon
+        neon
+        engraving
+        jetty
+    )
+
     ss_embed_file(${SS_ROOT}/viewer/js/shaders.js
         ${CMAKE_BINARY_DIR}/app_generated/splat_shaders.h SplatShaders)
 
@@ -313,7 +339,8 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/*.cpp ${SS_SRC}/app/gui/edit/*.cpp
         ${SS_SRC}/app/gui/render/*.cpp ${SS_SRC}/app/gui/mask/*.cpp)
     list(REMOVE_ITEM SS_GUI_SOURCES ${SS_SRC}/app/gui/Subprocess.cpp)
-    list(APPEND SS_TOOL_SOURCES ${SS_GUI_SOURCES} ${SS_SRC}/app/FfmpegVideo.cpp)
+    list(APPEND SS_TOOL_SOURCES ${SS_GUI_SOURCES} ${SS_SRC}/app/FfmpegVideo.cpp
+         ${SS_SRC}/app/Pano360Probe.cpp)
     list(APPEND SS_TOOL_DEFS SS_TOOL_GUI=1)
     list(APPEND SS_TOOL_LIBS imgui_glfw OpenGL::GL)
 
@@ -399,6 +426,7 @@ if(SS_SEPARATE_TOOLS)
         # link the engine library, and Main.cpp's `--lang` handling needs
         # it. It is a leaf (cmake/SsI18n.cmake), so this costs nothing.
         add_executable(${name} ${SS_SRC}/app/Main.cpp ${SS_SRC}/app/AppPaths.cpp
+                       ${SS_SRC}/app/CpuThreads.cpp
                        ${SS_SRC}/app/CrashLog.cpp ${SS_SRC}/app/VulkanLayers.cpp
                        ${sources})
         target_include_directories(${name} PRIVATE ${SS_SRC} ${CMAKE_BINARY_DIR})
@@ -419,12 +447,13 @@ if(SS_SEPARATE_TOOLS)
         set(_sam_src ${SS_SRC}/app/cli/sam_main.cpp ${SS_SRC}/app/CubeLut.cpp
                      ${SS_SRC}/app/LogLuts.cpp
                      ${SS_SRC}/app/FrameMask.cpp
+                     ${SS_SRC}/app/SphereLenses.cpp
                      ${SS_SRC}/app/FrameMaskSvg.cpp
                      ${SS_SRC}/app/FrameLook.cpp ${SS_SRC}/app/FrameMotion.cpp
                      ${SS_SRC}/app/FrameSharpness.cpp ${SS_SRC}/app/Pano360.cpp
                      ${SS_SRC}/app/cli/sam_extract.cpp ${SS_SRC}/app/FrameExtract.cpp
                      ${SS_SRC}/app/FrameDecodeFfmpeg.cpp ${SS_SRC}/app/FfmpegVideo.cpp
-                     ${SS_SRC}/app/cli/LicenseCli.cpp)
+                     ${SS_SRC}/app/Pano360Probe.cpp ${SS_SRC}/app/cli/LicenseCli.cpp)
         set(_sam_lib ss_mask_worker ss_sam ss_blur ss_license)
         if(SS_ENABLE_PATENTED)
             list(APPEND _sam_src ${SS_SRC}/app/FrameDecodeVulkan.cpp)
@@ -449,13 +478,25 @@ foreach(test_src ${SS_CORE_TESTS})
     ss_configure_app(${test_name})
 endforeach()
 
-# Optional independent decoder for tests; the application has no WebP dependency.
+add_test(NAME security_colmap_binary_extent COMMAND security_colmap_binary_extent)
+set_tests_properties(security_colmap_binary_extent PROPERTIES LABELS "cpu;headless" TIMEOUT 15)
+
+# Optional independent codec for tests; the application has no WebP dependency.
 find_path(SS_TEST_WEBP_INCLUDE_DIR webp/decode.h)
 find_library(SS_TEST_WEBP_LIBRARY NAMES webp)
 if(SS_TEST_WEBP_INCLUDE_DIR AND SS_TEST_WEBP_LIBRARY)
     target_include_directories(webp_writer_test PRIVATE ${SS_TEST_WEBP_INCLUDE_DIR})
     target_link_libraries(webp_writer_test PRIVATE ${SS_TEST_WEBP_LIBRARY})
     target_compile_definitions(webp_writer_test PRIVATE SS_TEST_WEBP_DECODER=1)
+    target_include_directories(webp_reader_test PRIVATE ${SS_TEST_WEBP_INCLUDE_DIR})
+    target_link_libraries(webp_reader_test PRIVATE ${SS_TEST_WEBP_LIBRARY})
+    target_compile_definitions(webp_reader_test PRIVATE SS_TEST_WEBP_ENCODER=1)
+endif()
+
+option(SS_SOG_TEST_HOOKS "Count SOG texture decodes in splat_formats_test" OFF)
+if(SS_SOG_TEST_HOOKS)
+    set_property(SOURCE ${SS_SRC}/checkpoint/SplatSog.cpp APPEND PROPERTY COMPILE_DEFINITIONS SS_SOG_TEST_HOOKS=1)
+    target_compile_definitions(splat_formats_test PRIVATE SS_SOG_TEST_HOOKS=1)
 endif()
 
 if(SS_BUILD_SAM)
@@ -503,6 +544,32 @@ add_executable(frame_clock_test ${SS_SRC}/app/tests/frame_clock_test.cpp)
 ss_configure_app(frame_clock_test)
 add_test(NAME frame_clock_test COMMAND frame_clock_test)
 
+add_executable(render_worker_stop_test ${SS_SRC}/app/tests/render_worker_stop_test.cpp)
+ss_configure_app(render_worker_stop_test)
+add_test(NAME render_worker_stop_test COMMAND render_worker_stop_test)
+set_tests_properties(render_worker_stop_test PROPERTIES TIMEOUT 15)
+
+add_executable(frame_sink_cancel_test
+    ${SS_SRC}/app/tests/frame_sink_cancel_test.cpp
+    ${SS_SRC}/app/gui/render/FrameSink.cpp
+    ${SS_SRC}/app/gui/render/GifWriter.cpp)
+ss_configure_app(frame_sink_cancel_test)
+add_test(NAME frame_sink_cancel_test COMMAND frame_sink_cancel_test)
+set_tests_properties(frame_sink_cancel_test PROPERTIES TIMEOUT 40)
+
+# "Run name" wildcards against the folder names they expand to.
+add_executable(run_name_test ${SS_SRC}/app/tests/run_name_test.cpp)
+ss_configure_app(run_name_test)
+add_test(NAME run_name_test COMMAND run_name_test)
+
+# Where the CPU thread limit comes from, and the counts it holds.
+add_executable(cpu_threads_test
+    ${SS_SRC}/app/tests/cpu_threads_test.cpp
+    ${SS_SRC}/app/CpuThreads.cpp)
+ss_configure_app(cpu_threads_test)
+target_link_libraries(cpu_threads_test PRIVATE ss_license ss_i18n)
+add_test(NAME cpu_threads_test COMMAND cpu_threads_test)
+
 add_executable(model_download_test
     ${SS_SRC}/app/tests/model_download_test.cpp
     ${SS_SRC}/app/gui/ModelCache.cpp
@@ -520,6 +587,9 @@ set_property(TARGET subprocess_lifecycle_test PROPERTY CXX_STANDARD 17)
 target_compile_options(subprocess_lifecycle_test PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
 enable_testing()
+add_test(NAME security_exr_offset_table_budget COMMAND security_exr_offset_table_budget)
+set_tests_properties(security_exr_offset_table_budget PROPERTIES LABELS "cpu;headless" TIMEOUT 15)
+
 add_test(NAME data_manager_validation_test COMMAND data_manager_validation_test)
 set_tests_properties(data_manager_validation_test PROPERTIES
     LABELS "cpu;headless" TIMEOUT 15)
@@ -544,6 +614,15 @@ endif()
 add_test(NAME subprocess_lifecycle_test COMMAND subprocess_lifecycle_test)
 set_tests_properties(subprocess_lifecycle_test PROPERTIES
     LABELS "cpu;headless" TIMEOUT 600)
+
+add_executable(early_stopping_test ${SS_SRC}/app/tests/early_stopping_test.cpp)
+target_include_directories(early_stopping_test PRIVATE ${SS_SRC})
+set_property(TARGET early_stopping_test PROPERTY CXX_STANDARD 17)
+target_compile_options(early_stopping_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
+add_test(NAME early_stopping_test COMMAND early_stopping_test)
+set_tests_properties(early_stopping_test PROPERTIES
+    LABELS "cpu;headless" TIMEOUT 15)
 
 if(NOT WIN32)
     add_executable(http_server_test
@@ -578,6 +657,13 @@ add_executable(packed_lens_test
     ${SS_SRC}/app/Pano360.cpp)
 ss_configure_app(packed_lens_test)
 
+# A GoPro .360's packing: shapes, tags, and the frames that settle a MAX 2.
+add_executable(pano360_test ${SS_SRC}/app/tests/pano360_test.cpp ${SS_SRC}/app/Pano360.cpp
+               ${SS_SRC}/app/SphereLenses.cpp)
+ss_configure_app(pano360_test)
+add_test(NAME pano360_test COMMAND pano360_test)
+set_tests_properties(pano360_test PROPERTIES LABELS "cpu;headless" TIMEOUT 60)
+
 # A scan written out as a dataset, then read back by the trainer's parser.
 add_executable(e57_dataset_test
     ${SS_SRC}/app/tests/e57_dataset_test.cpp
@@ -608,6 +694,7 @@ ss_configure_app(system_recorder_test)
 add_executable(frame_mask_test
     ${SS_SRC}/app/tests/frame_mask_test.cpp
     ${SS_SRC}/app/FrameMask.cpp
+    ${SS_SRC}/app/SphereLenses.cpp
     ${SS_SRC}/app/FrameMaskSvg.cpp
     ${SS_SRC}/app/FrameLook.cpp)
 ss_configure_app(frame_mask_test)
@@ -710,6 +797,7 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/render/FlightFit.cpp
         ${SS_SRC}/app/gui/render/GifWriter.cpp
         ${SS_SRC}/app/gui/render/LensPresets.cpp
+        ${SS_SRC}/app/gui/render/Panorama.cpp
         ${SS_SRC}/app/gui/render/RenderProject.cpp
         ${SS_SRC}/app/gui/render/Trajectory.cpp)
     ss_configure_app(render_project_test)
@@ -737,6 +825,7 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/Automation.cpp
         ${SS_SRC}/app/AppPaths.cpp
         ${SS_SRC}/app/FrameMask.cpp
+        ${SS_SRC}/app/SphereLenses.cpp
         ${SS_SRC}/app/FrameMaskSvg.cpp
         ${SS_SRC}/app/FrameLook.cpp
         ${SS_SRC}/app/gui/HeifPhoto.cpp)
@@ -751,6 +840,7 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/PresetFile.cpp
         ${SS_SRC}/app/AppPaths.cpp
         ${SS_SRC}/app/FrameMask.cpp
+        ${SS_SRC}/app/SphereLenses.cpp
         ${SS_SRC}/app/FrameMaskSvg.cpp
         ${SS_SRC}/app/FrameLook.cpp)
     ss_configure_app(stencil_edit_test)
@@ -759,6 +849,7 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/tests/stencil_rows_test.cpp
         ${SS_SRC}/app/gui/StencilRows.cpp
         ${SS_SRC}/app/FrameMask.cpp
+        ${SS_SRC}/app/SphereLenses.cpp
         ${SS_SRC}/app/FrameMaskSvg.cpp
         ${SS_SRC}/app/FrameLook.cpp)
     ss_configure_app(stencil_rows_test)
@@ -776,6 +867,7 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/edit/SelectShape.cpp
         ${SS_SRC}/app/gui/edit/Selection.cpp
         ${SS_SRC}/app/FrameMask.cpp
+        ${SS_SRC}/app/SphereLenses.cpp
         ${SS_SRC}/app/FrameMaskSvg.cpp
         ${SS_SRC}/app/FrameLook.cpp
         ${SS_SRC}/app/gui/mask/Livewire.cpp
@@ -801,11 +893,13 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/PickSheet.cpp
         ${SS_SRC}/app/FrameSharpness.cpp
         ${SS_SRC}/app/FfmpegVideo.cpp
+        ${SS_SRC}/app/Pano360Probe.cpp
         ${SS_SRC}/app/gui/PrepProgress.cpp
         ${SS_SRC}/app/gui/ProgressClock.cpp
         ${SS_SRC}/app/gui/DatasetRecord.cpp
         ${SS_SRC}/app/gui/mask/MaskLayer.cpp
         ${SS_SRC}/app/FrameMask.cpp
+        ${SS_SRC}/app/SphereLenses.cpp
         ${SS_SRC}/app/FrameMaskSvg.cpp
         ${SS_SRC}/app/FrameLook.cpp
         ${SS_SRC}/app/FrameMotion.cpp
@@ -814,7 +908,6 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/Pano360.cpp
         ${SS_FILM_REEL_SOURCES})
     ss_configure_app(dataset_prep_test)
-    target_compile_definitions(dataset_prep_test PRIVATE SS_SOURCE_HASH_TEST_HOOKS=1)
 
     if(SS_BUILD_SAM)
         get_target_property(SS_DATASET_PREP_TEST_SOURCES dataset_prep_test SOURCES)
@@ -844,6 +937,7 @@ if(SS_BUILD_GUI)
     add_executable(dataset_plan_test
         ${SS_SRC}/app/gui/tests/dataset_plan_test.cpp
         ${SS_SRC}/app/gui/DatasetPlan.cpp
+        ${SS_SRC}/app/gui/LensTable.cpp
         ${SS_SRC}/app/gui/SfmOptions.cpp
         ${SS_SRC}/app/gui/DatasetRecord.cpp
         ${SS_SRC}/app/gui/DatasetPrep.cpp
@@ -852,10 +946,12 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/PickSheet.cpp
         ${SS_SRC}/app/FrameSharpness.cpp
         ${SS_SRC}/app/FfmpegVideo.cpp
+        ${SS_SRC}/app/Pano360Probe.cpp
         ${SS_SRC}/app/gui/PrepProgress.cpp
         ${SS_SRC}/app/gui/ProgressClock.cpp
         ${SS_SRC}/app/gui/mask/MaskLayer.cpp
         ${SS_SRC}/app/FrameMask.cpp
+        ${SS_SRC}/app/SphereLenses.cpp
         ${SS_SRC}/app/FrameMaskSvg.cpp
         ${SS_SRC}/app/FrameLook.cpp
         ${SS_SRC}/app/FrameMotion.cpp

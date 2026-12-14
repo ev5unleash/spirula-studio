@@ -4,6 +4,7 @@
 
 #include "app/CrashLog.h"
 #include "app/RunLog.h"
+#include "app/RunName.h"
 #include "app/gui/GuiAppShared.h"
 #include "app/gui/ProgressView.h"
 #include "app/gui/Ui.h"
@@ -13,8 +14,11 @@
 #include "data/RegionMesh.h"
 #include "data/ScenePartition.h"
 #include "dense/Artifact.h"
+#include "dense/Clouds.h"
 #include "external/stb_image.h"
 #include "i18n/catalog/Gui.h"
+#include "i18n/catalog/Log.h"
+#include "i18n/catalog/ModelExport.h"
 #include "i18n/catalog/Render.h"
 #include "i18n/catalog/TrainFields.h"
 
@@ -28,8 +32,10 @@
 namespace fs = std::filesystem;
 namespace msg = spirula::i18n::msg::gui;
 namespace fld = spirula::i18n::msg::field;
+namespace lmsg = spirula::i18n::msg::log;
 namespace runlog = spirula::runlog;
 namespace rmsg = spirula::i18n::msg::render;
+namespace xmsg = spirula::i18n::msg::model_export;
 using spirula::i18n::Msg;
 
 namespace gui {
@@ -60,7 +66,8 @@ bool parse_settings_equal(const TrainConfig& a, const TrainConfig& b) {
     return eq;
 }
 
-void GuiApp::launch_training(const TrainConfig& cfg, const std::string& preset) {
+void GuiApp::launch_training(const TrainConfig& cfg, const std::string& preset,
+                             const std::string& out_dir) {
     if (cfg.data.empty() || native_work_busy()) return;
     stop_inference_users();
     close_splat();
@@ -77,11 +84,51 @@ void GuiApp::launch_training(const TrainConfig& cfg, const std::string& preset) 
     set_ss_env("UNREG_LOG", "");
     write_run_settings(_train_log);
     _train_clock = ProgressClock{};
-    _runner.start_training(cfg, preset, log_file.string());
+    _runner.start_training(cfg, preset, log_file.string(), out_dir);
 }
 
+std::string GuiApp::run_folder_name(const std::string& time) {
+    // As TrainerSession::load_dataset() picks the dense cloud by itself.
+    const bool dense = _cfg.seed_pointcloud.empty()
+        ? _cfg.resume.empty() && (_cfg.init_ply.empty() || _cfg.init_ply_add_points) &&
+              _cfg.random_init != "always" && dense_cloud_present()
+        : spirula::dense::is_dense_seed(_cfg.data, _cfg.seed_pointcloud);
+    return spirula::expand_run_name(
+        _cfg, {time, spirula::run_seed_label(_cfg, dense, seeds_at_random())});
+}
+
+// The folder is fixed here, as the preview shows it; a resume goes back to its own.
 void GuiApp::start_training() {
-    launch_training(_cfg, _preset);
+    if (!_cfg.resume.empty()) { launch_training(_cfg, _preset); return; }
+    const fs::path dir = fs::path(_cfg.output_dir_prefix) /
+                         run_folder_name(spirula::run_time_stamp());
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) { launch_training(_cfg, _preset, dir.string()); return; }
+    _run_dir_taken = dir.string();
+    _run_dir_free = spirula::next_free_run_dir(dir).string();
+    _open_run_dir_exists = true;
+}
+
+void GuiApp::draw_run_dir_exists() {
+    if (_open_run_dir_exists) { ui::OpenPopup(msg::run_dir_exists_title); _open_run_dir_exists = false; }
+    if (!ui::BeginPopupModal(msg::run_dir_exists_title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+    ImGui::PushTextWrapPos(px(520.0f));
+    ui::Text(msg::run_dir_exists_body, {_run_dir_taken, fs::path(_run_dir_free).filename().string()});
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    const ImVec2 size(px(kModalButtonW), 0);
+    std::string dir;
+    if (ui::ToneButton(msg::run_dir_save_new, ui::Tone::Primary, size)) dir = _run_dir_free;
+    ImGui::SameLine();
+    if (ui::ToneButton(msg::run_dir_overwrite, ui::Tone::Danger, size)) dir = _run_dir_taken;
+    ImGui::SameLine();
+    if (ui::Button(msg::run_dir_go_back, size)) ImGui::CloseCurrentPopup();
+    if (!dir.empty()) {
+        ImGui::CloseCurrentPopup();
+        launch_training(_cfg, _preset, dir);
+    }
+    ImGui::EndPopup();
 }
 
 void GuiApp::draw_train() {
@@ -333,7 +380,7 @@ void GuiApp::draw_train_settings() {
     // so the section stays out of the way; Advanced still has the flag.
     if (dense_cloud_present() ||
         (!_cfg.seed_pointcloud.empty() && _cfg.seed_pointcloud != spirula::dense::kSparseSeed))
-        draw_seed_cloud(ph);
+        draw_seed_cloud();
     draw_roi_row(px(170.0f));
     ui::EndCard();
 
@@ -552,12 +599,14 @@ void GuiApp::draw_basic_options() {
                               &_cfg.output_dir_name))
         _cfg_ui.touched.insert("output_dir_name");
     ui::help_on_hover_disabled(msg::opt_run_name_help);
-    {
-        std::string run = _cfg.output_dir_name.empty()
-            ? fs::path(_cfg.data).stem().string() + "_<time>"
-            : _cfg.output_dir_name;
-        ui::TextColoredWrappedRaw(
-            kDim, "-> " + (fs::path(_cfg.output_dir_prefix) / run).string());
+    ui::TextColoredWrappedRaw(
+        kDim, "-> " + (fs::path(_cfg.output_dir_prefix) / run_folder_name("<time>")).string());
+    if (const std::string word = spirula::unknown_run_wildcard(_cfg); !word.empty()) {
+#ifdef _WIN32
+        ui::TextColoredWrapped(kWarn, lmsg::run_name_not_wildcard_windows, {word});
+#else
+        ui::TextColoredWrapped(kWarn, lmsg::run_name_not_wildcard, {word});
+#endif
     }
     ImGui::Spacing();
 
@@ -619,10 +668,13 @@ void GuiApp::draw_basic_options() {
 #endif
 
 #if 0
-    if (ui::Checkbox(fld::progressive_resolution, &_cfg.progressive_resolution))
+    bool progressive = _cfg.progressive_resolution.value_or(false);
+    if (ui::Checkbox(fld::progressive_resolution, &progressive)) {
+        _cfg.progressive_resolution = progressive;
         _cfg_ui.touched.insert("progressive_resolution");
+    }
     ui::help_on_hover_disabled(fld::progressive_resolution_help);
-    if (_cfg.progressive_resolution) {
+    if (progressive) {
         ImGui::Indent();
         // A manual schedule replaces the automatic stages these two shape.
         ImGui::BeginDisabled(!_cfg.progressive_resolution_schedule.empty());
@@ -657,7 +709,6 @@ void GuiApp::draw_basic_options() {
         _cfg_ui.touched.insert("sh_degree");
     ui::help_on_hover_disabled(msg::opt_sh_degree_help);
 
-// #ifdef SS_BACKEND_VULKAN
 #if 0
     // Shows the SH degree the lobes leave (train_resolve_macros), rather
     // than the one the run would quietly replace.
@@ -755,36 +806,39 @@ void GuiApp::draw_train_controls() {
                                    Icon::Play, ui::Tone::Primary, ImVec2(-1.0f, px(38.0f))))
                 start_training();
             ImGui::EndDisabled();
-            // What a finished run is for: a picture of it, a cleaned copy, or a
-            // surface. Three to a row, each label wrapping onto more lines
-            // rather than any of them being cut.
+            // What a finished run is for: a picture of it, a cleaned copy, a
+            // surface, or another format. Two to a row, each label wrapping
+            // onto more lines rather than any of them being cut.
             if (ph == TrainRunner::Phase::Done && _runner.saved_on_stop() &&
                 _runner.session() && !_batch_active) {
                 const std::string out = _runner.session()->out_dir.string();
-                const float third = (ImGui::GetContentRegionAvail().x - px(8.0f) -
-                                     2.0f * ImGui::GetStyle().ItemSpacing.x) / 3.0f;
-                const float h = std::max({px(30.0f), ui::WrappedButtonHeight(rmsg::train_render, third),
-                                          ui::WrappedButtonHeight(rmsg::train_edit, third),
-                                          ui::WrappedButtonHeight(msg::train_mesh, third)});
-                if (ui::ButtonWrapped(rmsg::train_render, third, h)) {
+                const float half = (ImGui::GetContentRegionAvail().x - px(8.0f) -
+                                    ImGui::GetStyle().ItemSpacing.x) / 2.0f;
+                const float h = std::max({px(30.0f), ui::WrappedButtonHeight(rmsg::train_render, half),
+                                          ui::WrappedButtonHeight(rmsg::train_edit, half),
+                                          ui::WrappedButtonHeight(msg::train_mesh, half),
+                                          ui::WrappedButtonHeight(xmsg::train_export, half)});
+                if (ui::ButtonWrapped(rmsg::train_render, half, h)) {
                     _render_after_open = true;
                     request_open_splat(out);
                 }
                 ui::help_on_hover(rmsg::train_render_help);
                 ImGui::SameLine();
-                if (ui::ButtonWrapped(rmsg::train_edit, third, h)) {
+                if (ui::ButtonWrapped(rmsg::train_edit, half, h)) {
                     _edit_after_open = true;
                     request_open_splat(out);
                 }
                 ui::help_on_hover(rmsg::train_edit_help);
-                ImGui::SameLine();
-                if (ui::ButtonWrapped(msg::train_mesh, third, h)) {
+                if (ui::ButtonWrapped(msg::train_mesh, half, h)) {
                     request_leave(Screen::Mesh, [this, out] {
                         set_mesh_source(out);
                         go_to(Screen::Mesh);
                     });
                 }
                 ui::help_on_hover(msg::link_mesh_help);
+                ImGui::SameLine();
+                if (ui::ButtonWrapped(xmsg::train_export, half, h)) open_export(out);
+                ui::help_on_hover(xmsg::menu_export_help);
             }
             break;
         }
@@ -855,16 +909,22 @@ void GuiApp::draw_train_hud() {
     const int fits = (int)((iw - 2.0f * margin + gap) / (tw + gap));
     if (fits < 1 || ih < th * 3.0f) return;
 
+    static std::vector<TrainRunner::ValPoint> val_pts;
+    _runner.get_validation(val_pts);
+    const TrainRunner::ValStatus val = _runner.latest_validation();
     struct Tile {
         const char* label;
         float (*get)(const TrainRunner::MetricPoint&);
         int digits;
+        float (*val)(const TrainRunner::ValPoint&);   // the held-out score, if any
     };
     static const Tile tiles[] = {
-        {"PSNR", [](const TrainRunner::MetricPoint& p) { return p.psnr; }, 2},
-        {"SSIM", [](const TrainRunner::MetricPoint& p) { return p.ssim; }, 3},
-        {nullptr, [](const TrainRunner::MetricPoint& p) { return p.rgb_loss; }, 4},
-        {nullptr, [](const TrainRunner::MetricPoint& p) { return p.num_splats; }, -1},
+        {"PSNR", [](const TrainRunner::MetricPoint& p) { return p.psnr; }, 2,
+         [](const TrainRunner::ValPoint& v) { return v.psnr; }},
+        {"SSIM", [](const TrainRunner::MetricPoint& p) { return p.ssim; }, 3,
+         [](const TrainRunner::ValPoint& v) { return v.ssim; }},
+        {nullptr, [](const TrainRunner::MetricPoint& p) { return p.rgb_loss; }, 4, nullptr},
+        {nullptr, [](const TrainRunner::MetricPoint& p) { return p.num_splats; }, -1, nullptr},
     };
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const size_t stride = std::max<size_t>(1, pts.size() / 96);
@@ -897,6 +957,12 @@ void GuiApp::draw_train_hud() {
         }
         lo = std::min(lo, last);
         hi = std::max(hi, last);
+        if (tile.val)
+            for (const auto& vp : val_pts)
+                if (std::isfinite(tile.val(vp))) {
+                    lo = std::min(lo, tile.val(vp));
+                    hi = std::max(hi, tile.val(vp));
+                }
         const float sx0 = x + px(10.0f), sx1 = q.x - px(10.0f);
         const float sy0 = q.y - px(20.0f), sy1 = q.y - px(7.0f);
         std::vector<ImVec2> line;
@@ -907,6 +973,19 @@ void GuiApp::draw_train_hud() {
             line.push_back(ImVec2(sx0 + u * (sx1 - sx0), sy1 - val * (sy1 - sy0)));
         }
         ui::StrokeCurve(dl, line.data(), (int)line.size(), ImGui::GetColorU32(kAccentText), px(1.4f));
+        // Validation as draw_metrics shows it, placed by step.
+        const float s0 = (float)pts.front().step, s1 = (float)pts.back().step;
+        if (tile.val && s1 > s0)
+            for (const auto& vp : val_pts) {
+                const float u = std::clamp(((float)vp.step - s0) / (s1 - s0), 0.0f, 1.0f);
+                const float v = hi > lo ? (tile.val(vp) - lo) / (hi - lo) : 0.5f;
+                if (!std::isfinite(v)) continue;
+                const ImVec2 c(sx0 + u * (sx1 - sx0), sy1 - v * (sy1 - sy0));
+                if (val.has_best && vp.step + 1 == val.best_step)
+                    ui::DrawCross(dl, c, px(3.0f), ImGui::GetColorU32(kWarn), px(1.4f));
+                else
+                    dl->AddCircleFilled(c, px(1.5f), ImGui::GetColorU32(kWarn));
+            }
         x += tw + gap;
     }
 }
@@ -939,8 +1018,25 @@ void GuiApp::draw_metrics() {
     // leaves the curve ending before the score printed beside it.
     if (last_i != pts.size() - 1) take(pts.size() - 1);
     const auto& last = pts.back();
+    // Validation scores the same PSNR and SSIM on held-out views; the cross is
+    // the best check under early_stop_metric, the model a restore would keep.
+    const TrainRunner::ValStatus val = _runner.latest_validation();
+    static std::vector<TrainRunner::ValPoint> val_pts;
+    static std::vector<float> val_steps, val_values;
+    _runner.get_validation(val_pts);
+    val_steps.clear();
+    val_values.clear();
+    int marked = -1;
+    if (_plot_metric == PlotMetric::Psnr || _plot_metric == PlotMetric::Ssim)
+        for (const auto& v : val_pts) {
+            if (val.has_best && v.step + 1 == val.best_step) marked = (int)val_steps.size();
+            val_steps.push_back((float)v.step);
+            val_values.push_back(_plot_metric == PlotMetric::Psnr ? v.psnr : v.ssim);
+        }
+    ui::PlotOverlay overlay{val_steps.data(), val_values.data(), (int)val_values.size(),
+                            ImGui::GetColorU32(kWarn), marked};
     ui::PlotLinesRaw(steps.data(), values.data(), (int)values.size(),
-                     ImVec2(-8, px(64.0f)), _plot_metric == PlotMetric::LogLoss);
+                     ImVec2(-8, px(64.0f)), _plot_metric == PlotMetric::LogLoss, overlay);
     {
         char v[128];
         const char* label = _plot_metric == PlotMetric::Psnr ? "PSNR"
@@ -977,6 +1073,16 @@ void GuiApp::draw_metrics() {
     std::snprintf(loss, sizeof loss, "%.4f", last.rgb_loss);
     ui::TextWrapped(msg::status_metrics,
                     {format_count(last.num_splats), psnr, ssim, loss});
+    if (val.has) {
+        char vp[32], vs[32], bp[32];
+        std::snprintf(vp, sizeof vp, "%.2f", val.psnr);
+        std::snprintf(vs, sizeof vs, "%.3f", val.ssim);
+        std::snprintf(bp, sizeof bp, "%.2f", val.best_psnr);
+        // In the overlay's colour, as its legend.
+        ui::TextColoredWrapped(kWarn, msg::status_val_metrics, {vp, vs, bp, val.best_step});
+        if (val.early_stopped)
+            ui::TextDisabled(msg::status_early_stopped, {val.step, val.best_step});
+    }
 }
 
 // Active training time excludes pauses, including when used as the clock's time base.

@@ -6,6 +6,7 @@
 #include "app/TrackLive.h"
 
 #include "app/CubeLut.h"
+#include "app/FfmpegVideo.h"
 #include "app/LidarDataset.h"
 #include "app/gui/DatasetRecord.h"
 #include "dense/Artifact.h"
@@ -55,7 +56,6 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <share.h>
 #include <windows.h>
 #else
 #include <ftw.h>
@@ -102,7 +102,7 @@ struct FileClose {
 
 const char* const kVideoExtensions[kNumVideoExtensions] = {
     ".mp4", ".mov", ".mkv", ".webm", ".m4v", ".insv", ".osv", ".avi",
-    ".mts", ".m2ts", ".360", ".ts", ".wmv", ".lrv", ".prx",
+    ".mts", ".m2ts", ".360", ".ts", ".wmv", ".lrv", ".prx", ".xtv", ".lrf", ".xrf",
 };
 
 bool is_image_file(const fs::path& p) {
@@ -723,11 +723,11 @@ int64_t clip_length(const PrepInput& in, double src_fps, int64_t src_frames) {
 // plan, a lens each of a rig, one of a single camera.
 int images_per_instant(const PrepJob& job, const PrepInput& in, int tracks) {
     if (in.pano360.valid()) {
-        const size_t views = app::pano360_views(in.pano360, job.pano).size();
+        const size_t views = app::pano360_views(in.pano360, input_pano(job, in)).size();
         if (views > 0) return (int)views;
     }
     if (in.active_lens >= 0) return 1;
-    if (in.packed_lenses > 0) return in.packed_lenses;
+    if (cut_lenses(in) > 0) return cut_lenses(in);
     return std::max(tracks, 1);
 }
 #endif
@@ -755,16 +755,30 @@ bool is_video_path(const std::string& path) {
 }
 
 bool is_dual_fisheye_path(const std::string& path) {
-    return lower_ext(path) == ".insv" || lower_ext(path) == ".osv";
+    const std::string e = lower_ext(path);
+    return e == ".insv" || e == ".osv" || e == ".xtv";
 }
 
 bool is_pano360_path(const std::string& path) {
     return lower_ext(path) == ".360";
 }
 
-bool is_packed_lens_path(const std::string& path) {
-    const std::string e = lower_ext(path);
-    return e == ".insp" || e == ".lrv" || e == ".prx";
+app::Pano360Layout input_layout(const app::Pano360Options& job, const PrepInput& in) {
+    const app::Pano360Options o = input_pano(job, in);
+    if (in.pano360_fit.fisheye.valid() && o.mode == app::Pano360Mode::Off) return {};
+    return in.pano360_fit.chosen(o.read, app::sphere_lenses_of(in.active_lens));
+}
+
+int input_pano_size(const app::Pano360Options& job, const PrepInput& in) {
+    const app::Pano360Options o = input_pano(job, in);
+    return o.size > 0 ? o.size : app::pano360_default_size(input_layout(job, in), o);
+}
+
+bool is_packed_lens_path(const std::string& path) { return app::packed_lens_path(path); }
+
+bool may_be_360(const std::string& path) {
+    return is_pano360_path(path) || is_dual_fisheye_path(path) ||
+           (is_packed_lens_path(path) && lower_ext(path) != ".insp") || app::kandao_recording(path);
 }
 
 LensCamera lens_camera(const std::string& path) {
@@ -809,6 +823,50 @@ int probe_packed_lenses(const std::string& dir) {
         return app::packed_lens_count(w, h, exact);
     }
     return 0;
+}
+
+std::optional<app::MaskShape> input_lens_border(const app::Pano360Options& pano, const PrepInput& in) {
+    const app::Pano360Options o = input_pano(pano, in);
+    if (!in.pano360.valid() || o.mode != app::Pano360Mode::Equirect) return std::nullopt;
+    const std::vector<app::Pano360View> views = app::pano360_views(in.pano360, o);
+    return views.empty() ? std::nullopt : app::equirect_lens_region(views[0].rot, in.pano360.lenses);
+}
+
+void apply_lens_borders(std::vector<PrepInput>& inputs, const app::Pano360Options& pano) {
+    for (PrepInput& in : inputs) {
+        // A stitch's lens circles lie past its seam: nothing to find.
+        if (in.pano360.is_fisheye()) {
+            in.stencil.detect_border = false;
+            for (auto& [camera, cs] : in.stencil.cameras) cs.detect_border = false;
+        }
+        if (const std::optional<app::MaskShape> border = input_lens_border(pano, in)) {
+            in.stencil.mask.border = *border;
+            in.stencil.detect_border = false;
+        }
+    }
+}
+
+std::string first_packed_photo(const std::string& dir) {
+    std::error_code ec;
+    if (fs::is_regular_file(dir, ec)) return lower_ext(dir) == ".insp" ? dir : std::string();
+    std::vector<fs::path> found;
+    for (fs::recursive_directory_iterator it(dir, kWalk, ec), end; !ec && it != end; it.increment(ec)) {
+        if (image_discovery::skip_cache(it)) continue;
+        if (it->is_regular_file(ec) && lower_ext(it->path().string()) == ".insp") found.push_back(it->path());
+    }
+    return found.empty() ? std::string() : std::min_element(found.begin(), found.end())->string();
+}
+
+app::Pano360Layout packed_photo_stitch(const std::string& photo) {
+    app::Pano360Layout out;
+#ifdef SS_TOOL_SFM
+    int w = 0, h = 0, ch = 0;
+    if (!photo.empty() && stbi_info(photo.c_str(), &w, &h, &ch))
+        app::pano360_fisheye(sfm::video_lenses(photo), {{w, h}}, out);
+#else
+    (void)photo;
+#endif
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -886,18 +944,18 @@ int probe_video_tracks(const std::string& ffmpeg_exe, const std::string& path,
     return 0;
 }
 
-std::vector<std::string> lens_dirs(const PrepJob& job, const PrepInput& in) {
+std::vector<std::string> lens_dirs(const app::Pano360Options& pano, const PrepInput& in) {
     std::vector<std::string> out;
     // One lens of the file keeps its own folder, so what is keyed by it -- the
     // file's lens calibration (sfm/core/LensCalibration.h), a drawn area, a
     // clicked prompt -- still finds it.
     if (in.active_lens >= 0 && !in.pano360.valid())
         return {"cam" + std::to_string(in.active_lens)};
-    for (int k = 0; in.packed_lenses >= 2 && k < in.packed_lenses; k++)
+    for (int k = 0; cut_lenses(in) >= 2 && k < cut_lenses(in); k++)
         out.push_back("cam" + std::to_string(k));
-    if (!out.empty() || !in.is_video) return out;
+    if (!out.empty() || (!in.is_video && !in.pano360.valid())) return out;
     if (in.pano360.valid()) {
-        for (const app::Pano360View& v : app::pano360_views(in.pano360, job.pano))
+        for (const app::Pano360View& v : app::pano360_views(in.pano360, input_pano(pano, in)))
             if (!v.dir.empty()) out.push_back(v.dir);
         if (out.size() < 2) out.clear();
         return out;
@@ -912,8 +970,9 @@ std::vector<std::string> stencil_cameras(const PrepJob& job, const PrepInput& in
     for (const SubCamera& sc : in.subcameras) out.push_back(sc.rel);
     if (out.empty() && !in.pano360.valid() && !is_pano360_path(in.path))
         out = lens_dirs(job, in);
-    // The other lens of a file cut to one writes nothing, whatever it has drawn.
-    if (in.active_lens >= 0) return out;
+    // The other lens of a file cut to one writes nothing, whatever it has drawn
+    // (a 360 file's lens is half its sphere: its views stay rows).
+    if (in.active_lens >= 0 && !in.pano360.valid()) return out;
     for (const auto& [camera, cs] : in.stencil.cameras)
         if (std::find(out.begin(), out.end(), camera) == out.end()) out.push_back(camera);
     if (out.empty()) out.push_back("");
@@ -937,12 +996,22 @@ std::vector<std::vector<std::string>> input_sequences(const PrepJob& job,
     bool nested = false;
     for (const SubCamera& sc : in.subcameras)
         nested = nested || sc.rel.find('/') != std::string::npos;
-    std::vector<std::string> tops;
+    // Only lenses share positions -- a rig's, or the cam0, cam1, ... a file's
+    // lenses went to (lens_dirs). Flights numbered from 00000 each must not.
+    auto lens_folder = [](const std::string& rel) {
+        const std::string leaf = rel.substr(rel.find_last_of('/') + 1);
+        return leaf.size() > 3 && leaf.compare(0, 3, "cam") == 0 &&
+               leaf.find_first_not_of("0123456789", 3) == std::string::npos;
+    };
+    std::vector<std::string> keys;
     for (const SubCamera& sc : in.subcameras) {
         const std::string top = nested ? sc.rel.substr(0, sc.rel.find('/')) : std::string();
-        const size_t at = (size_t)(std::find(tops.begin(), tops.end(), top) - tops.begin());
-        if (at == tops.size()) {
-            tops.push_back(top);
+        const std::string key = sc.rig != kRigNone    ? top + '/' + std::to_string(sc.rig)
+                                : lens_folder(sc.rel) ? top + '/'
+                                                      : '\n' + sc.rel;
+        const size_t at = (size_t)(std::find(keys.begin(), keys.end(), key) - keys.begin());
+        if (at == keys.size()) {
+            keys.push_back(key);
             out.emplace_back();
         }
         out[at].push_back(join(in.subdir, sc.rel));
@@ -952,34 +1021,9 @@ std::vector<std::vector<std::string>> input_sequences(const PrepJob& job,
 
 Pano360Probe probe_pano360(const std::string& ffmpeg_exe,
                            const std::string& path,
-                           const std::atomic<bool>& cancel) {
-    Pano360Probe out;
-    std::vector<std::pair<int, int>> tracks;
-#ifdef SS_HAVE_VIDEO
-    {
-        std::string err;
-        tracks = app::video_track_sizes(path, err);
-    }
-#endif
-    if (tracks.empty()) {
-        VideoFacts facts;
-        if (ffmpeg_probe_video(ffmpeg_exe, path, facts, cancel))
-            tracks = facts.tracks;
-    }
-    if (tracks.size() != 2 || tracks[0] != tracks[1]) return out;
-    app::Pano360Meta meta;
-#ifdef SS_TOOL_SFM
-    // What the camera says it wrote beats what the frame size suggests: two
-    // GoPro generations pack 5952x1920 differently and only the tag tells them
-    // apart.
-    const sfm::VideoProjection pr = sfm::video_projection(path);
-    meta = app::Pano360Meta{pr.name, pr.mode};
-#endif
-    const int w = tracks[0].first, h = tracks[0].second;
-    if (!app::pano360_detect(2, w, h, meta, out.layout))
-        out.unsupported = app::pano360_unsupported(2, w, h, meta);
-
-    return out;
+                           const std::atomic<bool>& cancel,
+                           const app::Pano360BuiltinGate& builtin) {
+    return app::pano360_probe(path, ffmpeg_exe, builtin, cancel);
 }
 
 namespace {
@@ -1323,179 +1367,109 @@ int DatasetPrep::count_images(const std::string& dir, const std::string& skip) {
     return (int)walk_images(dir, skip).size();
 }
 
-using SourceHashScratch = std::unique_ptr<uint8_t[]>;
+// What the identity records of a file.
+struct SourceStamp {
+    uintmax_t size = 0;
+    long long time = 0;  // last_write_time ticks
+};
 
-#ifdef SS_SOURCE_HASH_TEST_HOOKS
-void source_hash_before_read(const fs::path& file, uintmax_t offset);
-#endif
-
-static std::string hash_frame_source(const fs::path& file, uintmax_t size,
-                                     SourceHashScratch& scratch) {
-    constexpr size_t chunk = spirula::kFileBufferBytes;
-    if (!scratch) scratch.reset(new uint8_t[2 * chunk]);
-    uint8_t* const chunks[] = {scratch.get(), scratch.get() + chunk};
-    size_t lengths[2];
-    std::mutex mutex;
-    std::condition_variable changed;
-    size_t pending = 0;
-    bool finished = false, read_ok = false;
-    std::exception_ptr reader_error;
-    spirula::Sha256 hash;
-
-    const auto read = [&] {
-#ifdef SS_SOURCE_HASH_TEST_HOOKS
-        source_hash_before_read(file, 0);
-#endif
-#ifdef _WIN32
-        auto* opened = _wfsopen(file.c_str(), L"rb", _SH_DENYNO);
-#else
-        auto* opened = std::fopen(file.c_str(), "rb");
-#endif
-        std::unique_ptr<std::FILE, FileClose> stream(opened);
-        if (!stream || std::setvbuf(stream.get(), nullptr, _IONBF, 0) != 0) return false;
-        size_t slot = 0;
-        for (uintmax_t left = size; left;) {
-            {
-                std::unique_lock lock(mutex);
-                changed.wait(lock, [&] { return pending < 2 || finished; });
-                if (finished) return false;
-            }
-            const size_t count = (size_t)std::min<uintmax_t>(left, chunk);
-#ifdef SS_SOURCE_HASH_TEST_HOOKS
-            if (left != size) source_hash_before_read(file, size - left);
-#endif
-            if (std::fread(chunks[slot], 1, count, stream.get()) != count ||
-                std::ferror(stream.get())) return false;
-            {
-                std::lock_guard lock(mutex);
-                lengths[slot] = count;
-                ++pending;
-            }
-            changed.notify_one();
-            slot ^= 1;
-            left -= count;
-        }
-        return std::fgetc(stream.get()) == EOF && std::feof(stream.get()) &&
-               !std::ferror(stream.get());
-    };
-
-    std::thread reader([&] {
-        try {
-            read_ok = read();
-        } catch (...) {
-            reader_error = std::current_exception();
-        }
-        {
-            std::lock_guard lock(mutex);
-            finished = true;
-        }
-        changed.notify_one();
-    });
-    try {
-        std::unique_lock lock(mutex);
-        size_t slot = 0;
-        for (;;) {
-            changed.wait(lock, [&] { return pending || finished; });
-            if (finished && (!read_ok || !pending)) break;
-            const size_t count = lengths[slot];
-            lock.unlock();
-            hash.update(chunks[slot], count);
-            lock.lock();
-            // The slot stays pending until SHA no longer reads it.
-            --pending;
-            slot ^= 1;
-            changed.notify_one();
-        }
-    } catch (...) {
-        {
-            std::lock_guard lock(mutex);
-            finished = true;
-        }
-        changed.notify_one();
-        reader.join();
-        throw;
-    }
-    reader.join();
-    if (reader_error) std::rethrow_exception(reader_error);
-    if (!read_ok || hash.total != size) return {};
-    return hash.hex();
+static bool stamp_source(const fs::path& file, SourceStamp& out) {
+    std::error_code ec;
+    out.size = fs::file_size(file, ec);
+    if (ec) return false;
+    const auto time = fs::last_write_time(file, ec);
+    out.time = (long long)time.time_since_epoch().count();
+    return !ec;
 }
 
-static std::string frame_source_identity_impl(
-    const PrepJob& job, const PrepInput& in, bool content, SourceHashScratch& scratch,
-    const std::vector<std::pair<fs::path, fs::path>>* transferred = nullptr) {
+// A file under the name the identity records and the path it is read from,
+// which a Move transfer can have changed.
+struct SourceFile {
+    fs::path name, at;
+    // The original's, taken before a copy to another drive dated the copy now.
+    std::optional<SourceStamp> copied;
+};
+
+struct SourceFiles {
+    std::string fixed;  // the identity itself when no file is read
+    fs::path root;
+    std::vector<SourceFile> files;
+};
+
+static bool list_frame_sources(const PrepJob& job, const PrepInput& in, SourceFiles& out,
+                               const std::vector<SourceFile>* transferred = nullptr) {
     std::error_code ec;
-    const fs::path root = fs::absolute(in.path, ec).lexically_normal();
-    if (ec) return {};
+    out.root = fs::absolute(in.path, ec).lexically_normal();
+    if (ec) return false;
     if (!in.is_video &&
         (reads_photos_in_place(job.inputs, job.photo_import) ||
-         fs::equivalent(root, fs::path(job.workspace) / "images", ec)))
-        return "in-dataset";
+         fs::equivalent(out.root, fs::path(job.workspace) / "images", ec))) {
+        out.fixed = "in-dataset";
+        return true;
+    }
     ec.clear();
-    std::vector<fs::path> files;
-    if (transferred) {
-        for (const auto& file : *transferred) files.push_back(file.first);
-    } else if (in.is_video) files.push_back(root);
+    if (transferred) out.files = *transferred;
+    else if (in.is_video) out.files.push_back({out.root, out.root, {}});
     else {
         const fs::path workspace = fs::absolute(job.workspace, ec).lexically_normal();
-        if (ec) return {};
-        for (fs::recursive_directory_iterator it(root, fs::directory_options::follow_directory_symlink, ec),
+        if (ec) return false;
+        std::vector<fs::path> found;
+        for (fs::recursive_directory_iterator it(out.root, fs::directory_options::follow_directory_symlink, ec),
              end; !ec && it != end; it.increment(ec)) {
             if (image_discovery::skip_cache(it)) continue;
             if (it->is_directory(ec) && it->path().lexically_normal() == workspace) {
                 it.disable_recursion_pending();
                 continue;
             }
-            if (it->is_regular_file(ec) && is_image_file(it->path())) files.push_back(it->path());
+            if (it->is_regular_file(ec) && is_image_file(it->path())) found.push_back(it->path());
         }
-        if (ec || files.empty()) return {};
-        std::sort(files.begin(), files.end());
+        if (ec || found.empty()) return false;
+        std::sort(found.begin(), found.end());
+        for (const fs::path& file : found) out.files.push_back({file, file, {}});
     }
     const std::string lut = input_lut(job, in);
-    if (in.is_video && !lut.empty() && !app::is_builtin_lut(lut)) files.emplace_back(lut);
+    if (in.is_video && !lut.empty() && !app::is_builtin_lut(lut)) out.files.push_back({lut, lut, {}});
+    return true;
+}
+
+// Names, sizes and modification times, not bytes: reading a multi-GB video
+// before every run took minutes on a slow drive.
+static std::string identify_source(const PrepJob& job, const PrepInput& in,
+                                   const std::vector<SourceFile>* transferred = nullptr) {
+    SourceFiles src;
+    if (!list_frame_sources(job, in, src, transferred)) return {};
+    if (!src.fixed.empty()) return src.fixed;
     spirula::Sha256 identity;
     const auto append = [&](const std::string& value) {
         identity.update(reinterpret_cast<const uint8_t*>(value.data()), value.size());
         const uint8_t zero = 0;
         identity.update(&zero, 1);
     };
-    for (size_t i = 0; i < files.size(); ++i) {
-        const fs::path& name = files[i];
-        const fs::path& file = transferred ? (*transferred)[i].second : name;
-        const auto size = fs::file_size(file, ec);
-        if (ec) return {};
-        const auto stamp = fs::last_write_time(file, ec);
-        if (ec) return {};
-        append(name.lexically_relative(root).generic_string());
-        append(std::to_string(size));
-        if (content) {
-            const std::string digest = hash_frame_source(file, size, scratch);
-            if (digest.empty()) return {};
-            append(digest);
-            if (fs::file_size(file, ec) != size || ec) return {};
-            if (fs::last_write_time(file, ec) != stamp || ec) return {};
-        } else append(std::to_string((long long)stamp.time_since_epoch().count()));
+    for (const SourceFile& f : src.files) {
+        SourceStamp stamp;
+        if (f.copied) stamp = *f.copied;
+        else if (!stamp_source(f.at, stamp)) return {};
+        append(f.name.lexically_relative(src.root).generic_string());
+        append(std::to_string(stamp.size));
+        append(std::to_string(stamp.time));
     }
     return identity.hex();
 }
 
-std::string frame_source_identity(const PrepJob& job, const PrepInput& in, bool content) {
-    SourceHashScratch scratch;
-    return frame_source_identity_impl(job, in, content, scratch);
+std::string frame_source_identity(const PrepJob& job, const PrepInput& in) {
+    return identify_source(job, in);
 }
 
 bool snapshot_frame_sources(PrepJob& job, std::string& error) {
-    SourceHashScratch scratch;
     std::vector<std::string> identities;
     for (const PrepInput& in : job.inputs) {
-        std::string identity = frame_source_identity_impl(job, in, true, scratch);
-        if (identity.empty()) {
+        identities.push_back(frame_source_identity(job, in));
+        if (identities.back().empty()) {
             error = "Cannot identify frame source: " + in.path;
             return false;
         }
-        identities.push_back(std::move(identity));
     }
-    job.source_content = std::move(identities);
+    job.source_identity = std::move(identities);
     return true;
 }
 
@@ -1603,9 +1577,9 @@ int64_t DatasetPrep::estimate_frames(const PrepJob& job, const PrepInput& in,
     }
     // A 360 capture writes one image per view; its two tracks are one frame.
     const int per_frame = in.pano360.valid()
-                              ? (int)app::pano360_views(in.pano360, job.pano).size()
+                              ? (int)app::pano360_views(in.pano360, input_pano(job, in)).size()
                           : in.active_lens >= 0 ? 1
-                                                : std::max(in.packed_lenses, 0);
+                                                : std::max(cut_lenses(in), 0);
 #ifdef SS_BUILD_SAM
     FrameSourceInfo source;
     std::string error;
@@ -1655,7 +1629,7 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
     // it was added would otherwise be read in place.
     for (PrepInput& in : job.inputs)
         if (!in.is_video) in.heif = folder_has_heif(in.path);
-    if (job.source_content.empty() && !snapshot_frame_sources(job, error)) return false;
+    if (job.source_identity.empty() && !snapshot_frame_sources(job, error)) return false;
     if (job.resume && !job.redo_frames) {
         const DatasetRecord record = read_dataset_record(job.workspace);
         const StepRecord& frames = record.step(Step::Frames);
@@ -1668,8 +1642,8 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
             const std::string scope = in.subdir.empty() ? "." : in.subdir;
             const bool identified = std::any_of(frames.fields.begin(), frames.fields.end(),
                 [&](const StepField& field) {
-                    return field.key == "source_content" && field.scope == scope &&
-                           i < job.source_content.size() && field.value == job.source_content[i];
+                    return field.key == "source_inventory" && field.scope == scope &&
+                           i < job.source_identity.size() && field.value == job.source_identity[i];
                 });
             if (!frames.complete || !identified) {
                 error = "Existing frames have no matching completed source identity; extract frames again.";
@@ -1951,6 +1925,7 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
                     extracted[i + k] = true;
                     _streamed[i + k] = results[k].streamed;
                     out.per_folder_cameras |= results[k].output.per_folder_cameras;
+                    out.lens_folders |= results[k].output.lens_folders;
                     for (auto& capture : results[k].output.captures)
                         out.captures.push_back(std::move(capture));
                 }
@@ -2087,17 +2062,14 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
 
     // Only once the images are there, so an interrupted extraction is not
     // recorded as having produced what it was asked for.
-    {
-        SourceHashScratch scratch;
-        for (size_t i = 0; i < job.inputs.size(); ++i) {
-            // Move imports were checked at the ownership transfer, before sorting
-            // can relocate their only remaining copies into images_skipped/.
-            if (!job.inputs[i].is_video && job.photo_import == PhotoImport::Move) continue;
-            if (i >= job.source_content.size() ||
-                frame_source_identity_impl(job, job.inputs[i], true, scratch) != job.source_content[i]) {
-                error = "Frame source changed during preparation; run frame extraction again.";
-                return false;
-            }
+    for (size_t i = 0; i < job.inputs.size(); ++i) {
+        // Move imports were checked at the ownership transfer, before sorting
+        // can relocate their only remaining copies into images_skipped/.
+        if (!job.inputs[i].is_video && job.photo_import == PhotoImport::Move) continue;
+        if (i >= job.source_identity.size() ||
+            frame_source_identity(job, job.inputs[i]) != job.source_identity[i]) {
+            error = "Frame source changed during preparation; run frame extraction again.";
+            return false;
         }
     }
     if (done) done(Stage::Frames, job);
@@ -2259,8 +2231,8 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
 // ---------------------------------------------------------------------------
 
 static bool lockstep_extraction(const PrepJob& job, const PrepInput& in, bool streaming) {
-    if (in.pano360.valid()) return job.pano.mode != app::Pano360Mode::Off;
-    if (in.packed_lenses >= 2) return true;
+    if (in.pano360.valid()) return input_pano(job, in).mode != app::Pano360Mode::Off;
+    if (cut_lenses(in) >= 2) return true;
     return streaming && job.sync_tracks;
 }
 
@@ -2293,8 +2265,10 @@ bool DatasetPrep::extract_video(const PrepJob& job, const PrepInput& in,
             log(fmt(lmsg::resume_keep_frames, {(long long)have, images}),
                 /*detail=*/false);
             std::error_code ec;
-            if (in.active_lens < 0 && fs::is_directory(fs::path(images) / "cam1", ec))
+            if (in.active_lens < 0 && fs::is_directory(fs::path(images) / "cam1", ec)) {
                 out.per_folder_cameras = true;
+                if (!in.pano360.valid()) out.lens_folders = true;
+            }
             auto capture = std::find_if(
                 job.recorded_captures.begin(), job.recorded_captures.end(),
                 [&](const PrepCapture& c) {
@@ -2316,7 +2290,7 @@ bool DatasetPrep::extract_video(const PrepJob& job, const PrepInput& in,
     out.captures.push_back(video_capture(job, in, true));
     return split_packed_frames(in, images, out, error);
 #else
-    const bool ok = in.pano360.valid() && job.pano.mode != app::Pano360Mode::Off
+    const bool ok = in.pano360.valid() && input_pano(job, in).mode != app::Pano360Mode::Off
                         ? extract_360_ffmpeg(job, in, images, out, error)
                         : extract_video_ffmpeg(job, in, images, out, error);
     if (ok) out.captures.push_back(video_capture(job, in, false));
@@ -2348,8 +2322,18 @@ static bool streaming_job(const PrepJob& job, const PrepInput& in,
     // back to, and the sharpness window is its own.
     fx.keep = window > 1 ? (fx.slam ? window : std::min(window, fx.skip)) : 0;
     fx.slam_overlap = job.track_overlap;
+    fx.slam_lens.focal = in.focal_factor;
+    const std::string& lens = in.camera_model.empty() ? job.lens_model : in.camera_model;
+    fx.slam_lens.fisheye = stated_fisheye(lens);
+    fx.slam_lens.equirect = lens == "equirectangular" && !in.pano360.valid();
+    fx.slam_lens.exact = in.lens_exact && in.focal_factor > 0;
+    if (!(in.focal_factor > 0) && in.track_focal_px > 0) {
+        fx.slam_lens.focal_px = in.track_focal_px;
+        fx.slam_lens.exact = in.track_focal_exact;
+    }
     fx.slam_fallback = fx.skip;
-    fx.track_lenses = in.packed_lenses;
+    if (fx.slam) fx.slam_drawn = in.stencil;
+    fx.track_lenses = cut_lenses(in);
     fx.track_file = track_file(job.workspace, in.subdir);
     fx.adaptive = job.adaptive_fps && !every && !fx.slam;
     fx.adaptive_range = job.adaptive_range;
@@ -2362,7 +2346,7 @@ static bool streaming_job(const PrepJob& job, const PrepInput& in,
     fx.quality = 95;
     if (in.pano360.valid()) {
         const std::vector<app::Pano360View> views =
-            app::pano360_views(in.pano360, job.pano);
+            app::pano360_views(in.pano360, input_pano(job, in));
         if (!views.empty()) {
             fx.eac = in.pano360;
             fx.views = views;
@@ -2486,7 +2470,8 @@ bool DatasetPrep::extract_video_streaming(const PrepJob& job, const PrepInput& i
     if (_frame_threads > 0) fx.threads = std::max(1, _frame_threads - 1);
     const std::vector<app::Pano360View>& views = fx.views;
     if (!views.empty()) out.per_folder_cameras = out.per_folder_cameras || views.size() > 1;
-    else if (source.tracks > 1 && in.active_lens < 0) out.per_folder_cameras = true;
+    else if (source.tracks > 1 && in.active_lens < 0)
+        out.per_folder_cameras = out.lens_folders = true;
     const size_t row = input_index(job, in);
     if (row < _plans.size()) fx.plan = _plans[row];
     if (!views.empty())
@@ -2504,7 +2489,7 @@ bool DatasetPrep::extract_video_streaming(const PrepJob& job, const PrepInput& i
     std::unique_ptr<WritePace> pace;
     const int64_t clip = clip_length(in, source.fps > 1.0 ? source.fps : 30.0, source.frames);
     const int passes = fx.views.empty() && !fx.sync_tracks && kept_track(in) < 0 &&
-                               in.packed_lenses < 2 ? std::max(1, source.tracks) : 1;
+                               cut_lenses(in) < 2 ? std::max(1, source.tracks) : 1;
     sinks.progress = [&](int64_t written, int64_t decoded) {
         int64_t at = -1;
         if (plan_images > 0 && clip > 0) {
@@ -2656,7 +2641,7 @@ bool DatasetPrep::extract_video_ffmpeg(const PrepJob& job, const PrepInput& in,
     const int kept = kept_track(in);
     size_t streams = 1;
     if (lens_tracks && kept < 0) streams = facts.tracks.size();
-    if (streams > 1) out.per_folder_cameras = true;
+    if (streams > 1) out.per_folder_cameras = out.lens_folders = true;
     // A packed frame's lenses are one picture, so only separate tracks drift.
     if (streams > 1 && job.sync_tracks) log(lmsg::sync_needs_builtin.get(), /*detail=*/false);
 
@@ -2863,7 +2848,7 @@ bool DatasetPrep::extract_360_ffmpeg(const PrepJob& job, const PrepInput& in,
         return false;
     }
     const std::vector<app::Pano360View> views =
-        app::pano360_views(in.pano360, job.pano);
+        app::pano360_views(in.pano360, input_pano(job, in));
     if (views.empty()) {
         error = lmsg::err_ffmpeg_extract_failed.get();
         return false;
@@ -2897,6 +2882,8 @@ bool DatasetPrep::extract_360_ffmpeg(const PrepJob& job, const PrepInput& in,
     // built-in path leaves it alone and so must this one.
     std::vector<std::string> argv{job.ffmpeg_exe, "-nostdin", "-y", "-noautorotate"};
     append_clip_args(argv, in);
+    const std::vector<std::string> threads = app::ffmpeg_thread_args();
+    argv.insert(argv.end(), threads.begin(), threads.end());
     argv.insert(argv.end(), {"-i", in.path, "-filter_complex", graph, "-map",
                              std::string("[") + app::pano360_canvas_pad() + "]"});
     if (every) append_every_frame_args(argv, job.max_frames);
@@ -3185,10 +3172,73 @@ struct PhotoMove {
     fs::path from, to, fallback, mask_to;
     bool convert = false;
     int orientation = 1;   // EXIF, baked into the pixels by the re-encode
-    // A packed .insp: one JPEG per lens, `to` being the last of them.
+    // A packed .insp: one JPEG per lens, `to` being the last of them -- or,
+    // `stitch`, one per view of the stitch.
     std::vector<fs::path> split;
+    bool stitch = false;
     bool heif = false;     // converted to `to` whatever the import mode
 };
+
+// A packed photo folder stitched: per frame size, the views and their maps
+// out of the first photo of that size's own calibration, built once and shared.
+class PhotoStitch {
+public:
+    struct Plan {
+        app::Pano360Layout layout;
+        std::vector<app::Pano360View> views;
+        std::vector<app::Pano360Remap> maps;
+    };
+    PhotoStitch(const app::Pano360Options& pano, int lenses) : _pano(pano), _lenses(lenses) {}
+    // Null where the photo calibrates no stitch at its size.
+    std::shared_ptr<const Plan> plan_for(const fs::path& photo, int w, int h) {
+        std::lock_guard<std::mutex> lk(_mu);
+        auto it = _plans.find({w, h});
+        if (it != _plans.end()) return it->second;
+        auto plan = std::make_shared<Plan>();
+        plan->layout = packed_photo_stitch(photo.string());
+        if (plan->layout.valid() && plan->layout.track_w == w && plan->layout.track_h == h) {
+            plan->layout.lenses = _lenses;
+            plan->views = app::pano360_views(plan->layout, _pano);
+            plan->maps.resize(plan->views.size());
+            for (size_t k = 0; k < plan->views.size(); k++)
+                app::pano360_remap(plan->layout, plan->views[k], plan->maps[k]);
+        }
+        if (plan->views.empty()) plan.reset();
+        _plans[{w, h}] = plan;
+        return plan;
+    }
+
+private:
+    app::Pano360Options _pano;
+    int _lenses;
+    std::mutex _mu;
+    std::map<std::pair<int, int>, std::shared_ptr<const Plan>> _plans;
+};
+
+// A packed photo as `stitch` cuts its views, one JPEG each to `to` in view
+// order; the photo's EXIF goes along, but its focal, the whole frame's.
+bool stitch_packed_image(const fs::path& from, const std::vector<fs::path>& to, PhotoStitch& stitch) {
+    int w = 0, h = 0, ch = 0;
+    stbi_uc* px = stbi_load(from.string().c_str(), &w, &h, &ch, 3);
+    if (!px) return false;
+    const std::shared_ptr<const PhotoStitch::Plan> plan = stitch.plan_for(from, w, h);
+    bool ok = plan && plan->views.size() == to.size();
+    const std::vector<uint8_t> exif = ok ? sfm::readExifSegment(from.string()) : std::vector<uint8_t>{};
+    std::error_code ec;
+    std::vector<uint8_t> view;
+    for (size_t k = 0; ok && k < to.size(); k++) {
+        const app::Pano360Remap& m = plan->maps[k];
+        view.resize((size_t)m.width * m.height * 3);
+        // A packed layout's canvas is the photo itself.
+        app::pano360_apply(m, px, w, h, 1, view.data());
+        fs::create_directories(to[k].parent_path(), ec);
+        ok = write_jpeg_with_exif(to[k], m.width, m.height, 3, view.data(), exif, /*drop_focal=*/true);
+    }
+    stbi_image_free(px);
+    if (!ok)
+        for (const fs::path& f : to) fs::remove(f, ec);
+    return ok;
+}
 
 // A re-encoded photo takes the .jpg its bytes now are; the parsers match a
 // mask by stem (find_aux_file), so that is free. A name already spoken for --
@@ -3196,7 +3246,8 @@ struct PhotoMove {
 std::vector<PhotoMove> plan_photo_moves(const std::vector<fs::path>& files,
                                         const fs::path& from, const fs::path& to,
                                         const fs::path& mask_root, bool convert,
-                                        int kept_lens, std::vector<std::string>& notes) {
+                                        int kept_lens, std::vector<std::string>& notes,
+                                        const std::vector<std::string>* stitch_dirs = nullptr) {
     std::vector<PhotoMove> plan;
     plan.reserve(files.size());
     std::set<fs::path> taken, mask_taken;
@@ -3208,6 +3259,24 @@ std::vector<PhotoMove> plan_photo_moves(const std::vector<fs::path>& files,
         m.from = f;
         const fs::path rel = under_root(f, from);
         m.to = m.fallback = to / rel;
+        if (stitch_dirs && is_packed_lens_path(f.string())) {
+            // Stitched: a JPEG per view, each in its view's folder.
+            std::string stem = rel.stem().string();
+            for (size_t k = 0; k < stitch_dirs->size(); k++) {
+                const fs::path dir = (*stitch_dirs)[k].empty() ? to : to / (*stitch_dirs)[k];
+                fs::path cand = dir / rel.parent_path() / (stem + ".jpg");
+                if (k == 0 && taken.count(cand)) {
+                    stem += "_insp";
+                    cand = dir / rel.parent_path() / (stem + ".jpg");
+                }
+                taken.insert(cand);
+                m.split.push_back(cand);
+                m.to = cand;
+            }
+            m.stitch = true;
+            plan.push_back(std::move(m));
+            continue;
+        }
         if (is_packed_lens_path(f.string())) {
             // Always cut and re-encoded, whatever the import mode: nothing
             // downstream reads an .insp by that name.
@@ -3602,6 +3671,12 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
             error = fmt(*t.empty, {t.from.string()});
             return false;
         }
+        // Packed photos are always rewritten, never moved, so a redo may clear
+        // what the last cut or stitch left: its folders differ by the settings.
+        if (t.photos && job.redo_frames &&
+            std::all_of(files.begin(), files.end(),
+                        [](const fs::path& f) { return is_packed_lens_path(f.string()); }))
+            clear_generated(t.to, job.workspace);
         // Masks are never re-encoded: they are binary, and JPEG's ringing
         // around every edge is exactly what a mask cannot survive.
         const bool convert =
@@ -3613,8 +3688,17 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
         const fs::path derived_masks =
             convert && !with_masks ? fs::path(masks) : fs::path();
         std::vector<std::string> shape_notes;
-        const std::vector<PhotoMove> plan = plan_photo_moves(
-            files, t.from, t.to, derived_masks, convert, in.active_lens, shape_notes);
+        // A stitched folder's photos become its views; its masks stay as named.
+        std::vector<std::string> view_dirs;
+        std::unique_ptr<PhotoStitch> stitch;
+        if (t.photos && in.pano360.is_fisheye()) {
+            const app::Pano360Options o = input_pano(job, in);
+            for (const app::Pano360View& v : app::pano360_views(in.pano360, o)) view_dirs.push_back(v.dir);
+            stitch = std::make_unique<PhotoStitch>(o, in.pano360.lenses);
+        }
+        const std::vector<PhotoMove> plan =
+            plan_photo_moves(files, t.from, t.to, derived_masks, convert, in.active_lens, shape_notes,
+                             stitch ? &view_dirs : nullptr);
         for (const std::string& n : shape_notes) log(n, /*detail=*/false);
         bool any_split = false, any_heif = false;
         for (const PhotoMove& m : plan) {
@@ -3632,8 +3716,10 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
         std::atomic<size_t> next{0};
         std::atomic<bool> stop{false};
         std::string failure;              // guarded by notes_mu
+        std::vector<std::optional<SourceStamp>> copied(plan.size());
 
-        auto step = [&](const PhotoMove& m) {
+        auto step = [&](size_t i) {
+            const PhotoMove& m = plan[i];
             std::error_code probe_ec;
             if (fs::exists(m.to, probe_ec)) { tally.kept++; return true; }
             std::error_code dir_ec;
@@ -3644,6 +3730,16 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
                     failure = fmt(lmsg::err_copy_failed,
                                   {m.from.string(), t.to.string(),
                                    dir_ec.message()});
+                return false;
+            }
+            if (m.stitch) {
+                if (stitch && stitch_packed_image(m.from, m.split, *stitch)) {
+                    tally.converted++;
+                    return true;
+                }
+                std::lock_guard<std::mutex> lk(notes_mu);
+                if (failure.empty())
+                    failure = fmt(lmsg::err_packed_stitch_failed, {m.from.string()});
                 return false;
             }
             if (!m.split.empty()) {
@@ -3691,13 +3787,20 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
             if (move) {
                 fs::rename(m.from, dst, op_ec);
                 if (!op_ec) { tally.moved++; return true; }
-                // Another filesystem: copy, then drop the original only once
-                // the copy is on disk.
+                // Another filesystem: copy, then drop the original only once the
+                // copy is on disk and the original is unchanged. The copy is dated
+                // now, so the transfer check takes the original's stamp.
                 op_ec.clear();
+                SourceStamp before, after;
+                const bool stamped = stamp_source(m.from, before);
                 fs::copy_file(m.from, dst, op_ec);
                 if (!op_ec) {
-                    std::error_code rm_ec;
-                    fs::remove(m.from, rm_ec);
+                    if (stamped && stamp_source(m.from, after) && after.size == before.size &&
+                        after.time == before.time) {
+                        std::error_code rm_ec;
+                        fs::remove(m.from, rm_ec);
+                        copied[i] = before;
+                    }
                     tally.moved++;
                     return true;
                 }
@@ -3728,7 +3831,7 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
             for (;;) {
                 const size_t i = next.fetch_add(1);
                 if (i >= plan.size() || stop.load() || _cancel.load()) break;
-                if (!step(plan[i])) { stop.store(true); break; }
+                if (!step(i)) { stop.store(true); break; }
                 tally.done.fetch_add(1);
             }
             live.fetch_sub(1);
@@ -3750,7 +3853,7 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
             // No thread could be started, so this one does the plan itself.
             for (size_t i = 0; i < plan.size(); i++) {
                 if (_cancel.load()) break;
-                if (!step(plan[i])) { stop.store(true); break; }
+                if (!step(i)) { stop.store(true); break; }
                 tally.done.fetch_add(1);
                 progress.update(tally.done.load());
             }
@@ -3769,15 +3872,16 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
         if (!failure.empty()) { error = failure; return false; }
         if (_cancel.load()) { error = lmsg::err_cancelled.get(); return false; }
         if (move && t.photos) {
-            std::vector<std::pair<fs::path, fs::path>> transferred;
-            for (const PhotoMove& m : plan) {
+            std::vector<SourceFile> transferred;
+            for (size_t i = 0; i < plan.size(); ++i) {
+                const PhotoMove& m = plan[i];
                 std::error_code exists_ec;
-                transferred.emplace_back(m.from, fs::exists(m.from, exists_ec) ? m.from : m.to);
+                if (fs::exists(m.from, exists_ec)) transferred.push_back({m.from, m.from, {}});
+                else transferred.push_back({m.from, m.convert ? m.fallback : m.to, copied[i]});
             }
             const size_t row = input_index(job, in);
-            SourceHashScratch scratch;
-            if (row >= job.source_content.size() ||
-                frame_source_identity_impl(job, in, true, scratch, &transferred) != job.source_content[row]) {
+            if (row >= job.source_identity.size() ||
+                identify_source(job, in, &transferred) != job.source_identity[row]) {
                 error = "Frame source changed during photo transfer; run preparation again.";
                 return false;
             }
@@ -3819,8 +3923,8 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
 bool DatasetPrep::split_packed_frames(const PrepInput& in,
                                       const std::string& images,
                                       PrepResult& out, std::string& error) {
-    if (in.packed_lenses < 2) return true;
-    if (in.active_lens < 0) out.per_folder_cameras = true;
+    if (cut_lenses(in) < 2) return true;
+    if (in.active_lens < 0) out.per_folder_cameras = out.lens_folders = true;
     // A review moves whole frames between images/ and images_skipped/, so
     // the lenses are cut apart only once it is over (run() calls again).
     if (_split_later) return true;

@@ -1,47 +1,14 @@
 // Compiles the Slang shaders and embeds the SPIR-V, natively.
 //
-// A single self-contained C++17 host tool (no dependencies beyond the standard
-// library), so the Vulkan (SS_BACKEND=vulkan) build needs no Python.
-// CMake compiles this once at configure time (try_compile + COPY_FILE) and uses
-// it in two modes:
-//
-//   discover -I <dir>... <source.slang>...
-//       Scan the compute shaders and print, one blob per line to stdout:
-//           <name>\t<source>\t<entry>\t<defines>\t<dep1> <dep2> ...
-//       CMake turns each line into its own slangc custom command (one Ninja
-//       edge per blob, so the build's -j governs how many slangc run at once,
-//       and Ninja prints "[n/m] SPIR-V <name>" as each finishes). <defines> and
-//       <deps> are space-separated (deps = the source's #include closure).
-//
-//   embed <out.cpp> --list <listfile>
-//       Read the compiled .spv blobs named in <listfile>, drop the .noint64
-//       variants whose base does not actually declare the Int64 capability,
-//       verify no capability leaks, and emit the C++ translation unit
-//       consumed by VulkanPipelines.cpp.
-//
-//   embed --nn <tag> <out.cpp> --list <listfile>
-//       The same, for a library of the inference layer (cmake/SsNn.cmake).
-//       Emits a blob table named after <tag>, which the owning library hands
-//       to the process registry nn/vk/EmbeddedSpirv.h declares -- so src/nn/,
-//       src/sam/ and src/video/ can each contribute shaders to one pipeline
-//       cache, and <tag> keeps their symbols distinct.
-//
-//   embed --sfm <out.cpp> --list <listfile>
-//       The same, for the SfM module (cmake/SsSfm.cmake). Its blobs are
-//       whole-module compiles with no feature variants, so the variant gate and
-//       the capability audit -- both statements about the engine's kernels --
-//       are skipped, and the emitted TU is the one sfm/vk/EmbeddedSpirv.h
-//       declares.
-//
+// A self-contained C++17 host tool, so the Vulkan build needs no Python. CMake
+// compiles it once at configure time (try_compile + COPY_FILE). Modes:
+//   discover -I <dir>... <source.slang>...   one tab-separated line per blob:
+//       <name> <source> <entry> <defines> <dep>...  (tabs, so paths may
+//       contain spaces; <defines> is space-separated, "-" when empty)
+//   embed [--nn <tag> | --sfm] <out.cpp> --list <listfile>
 //   nocontract <in.spv> <out.spv>
-//       Decorate every float arithmetic result with NoContraction. slangc does
-//       not emit it and some drivers then contract or rearrange float
-//       expressions, which destroys the error-free transforms the SfM bundle
-//       adjuster's emulated double-float type is built on. Used only by the
-//       SfM `df` blobs; see src/sfm/ba/README.md.
-//
-// backend/vulkan/README.md has the why behind the blob naming, the feature
-// variants and the capability audit.
+// backend/vulkan/README.md ("spirv_tool modes") documents each mode and the
+// blob naming, feature variants and capability audit.
 
 #include <algorithm>
 #include <cstdint>
@@ -60,6 +27,7 @@ namespace {
 // src/backend/vulkan/VulkanPipelines.cpp) --------------------------------
 struct Feature { const char* suffix; const char* define; };
 const Feature ATOMIC{".atomicadd", "-DSS_NATIVE_F32_ATOMIC_ADD"};
+const Feature XCHG{".xchg", "-DSS_XCHG_FLOAT_ADD"};
 const Feature INT8{".int8", "-DSS_NATIVE_INT8"};
 const Feature NOINT64{".noint64", "-DSS_EMULATE_INT64"};
 
@@ -431,11 +399,14 @@ int run_nocontract(const std::string& in, const std::string& out) {
 // ---- discover mode -------------------------------------------------------
 int run_discover(const std::vector<std::string>& args) {
     std::vector<std::string> incdirs, sources;
+    bool float_exchange = false;
     for (size_t i = 0; i < args.size(); i++) {
         if (args[i] == "-I" && i + 1 < args.size())
             incdirs.push_back(args[++i]);            // "-I" "dir"
         else if (args[i].rfind("-I", 0) == 0)
             incdirs.push_back(args[i].substr(2));    // "-Idir"
+        else if (args[i] == "--float-exchange")
+            float_exchange = true;
         else
             sources.push_back(args[i]);
     }
@@ -463,8 +434,10 @@ int run_discover(const std::vector<std::string>& args) {
                          source.c_str());
 
         std::vector<Feature> feats;
-        if (closure_calls(closure, "atomic_float.slang", {"atomic_add_f32"}))
+        if (closure_calls(closure, "atomic_float.slang", {"atomic_add_f32"})) {
             feats.push_back(ATOMIC);
+            if (float_exchange) feats.push_back(XCHG);
+        }
         if (closure_calls(closure, "int8_compat.slang",
                           {"u8_load", "s8_load", "u8_store"}))
             feats.push_back(INT8);
@@ -475,7 +448,7 @@ int run_discover(const std::vector<std::string>& args) {
 
         std::string deps;
         for (size_t i = 0; i < closure.size(); i++)
-            deps += (i ? " " : "") + closure[i];
+            deps += (i ? "\t" : "") + closure[i];
 
         auto emit = [&](const std::string& entry, const std::string& suffix,
                         const std::vector<std::string>& defs) {
@@ -489,6 +462,13 @@ int run_discover(const std::vector<std::string>& args) {
         };
 
         auto base_subsets = variant_subsets(feats);
+        if (float_exchange) {
+            base_subsets.erase(std::remove_if(base_subsets.begin(), base_subsets.end(),
+                [](const auto& variant) {
+                    return variant.first.find(ATOMIC.suffix) != std::string::npos &&
+                           variant.first.find(XCHG.suffix) != std::string::npos;
+                }), base_subsets.end());
+        }
         for (auto& entry : entries) {
             for (auto& [suffix, defs] : base_subsets) emit(entry, suffix, defs);
             if (noint64_cand) {
@@ -506,7 +486,7 @@ int run_discover(const std::vector<std::string>& args) {
 
 // ---- embed mode ----------------------------------------------------------
 std::string strip_feature_suffixes(std::string name) {
-    const char* sfx[] = {NOINT64.suffix, INT8.suffix, ATOMIC.suffix};
+    const char* sfx[] = {NOINT64.suffix, INT8.suffix, XCHG.suffix, ATOMIC.suffix};
     bool changed = true;
     while (changed) {
         changed = false;

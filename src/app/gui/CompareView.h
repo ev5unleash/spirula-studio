@@ -81,6 +81,8 @@ public:
     }
     // Told the file an edit was just saved to.
     void set_on_model_saved(std::function<void(const std::string&)> f) { _on_model_saved = std::move(f); }
+    // Asked to export a splat pane's model, by its path.
+    void set_on_export(std::function<void(const std::string&)> f) { _on_export = std::move(f); }
 
     // ---- editing (docs/notes/gui-editing-plan.md) ----
     // Open the pane's model for editing, or give it back. One pane at a time:
@@ -157,6 +159,8 @@ private:
         int slot = -1;              // engine scene slot
         uint64_t load_id = 0;       // a new one each time the file is read
         uint64_t uid = 0;           // the pane's own, for as long as it is open
+        // Its run's training frame into the file it read (_saved_moves).
+        spirula::Sim3 moved;
         bool attached = false;
         int after_compute_load = 0;
         int nav_edits_seen = 0;      // ViewportPanel::nav_edits() at the last link
@@ -241,6 +245,9 @@ private:
         ~RunDataset() { if (worker.joinable()) worker.join(); }
     };
     std::map<std::string, std::unique_ptr<RunDataset>> _run_datasets;
+    // Files the editor saved moved this session, by path: how far each now is
+    // from the frame its run trained in. The file itself records nothing.
+    std::map<std::string, spirula::Sim3> _saved_moves;
 
     EditSession _edit;
     int _edit_index = -1;
@@ -266,6 +273,7 @@ private:
     std::function<void()> _pick_file;
     std::function<std::vector<std::string>(const std::string&)> _siblings_of;
     std::function<void(const std::string&)> _on_model_saved;
+    std::function<void(const std::string&)> _on_export;
 };
 
 }  // namespace gui

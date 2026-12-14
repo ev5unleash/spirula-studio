@@ -8,6 +8,7 @@
 #include "checkpoint/SplatYUp.h"
 #include "checkpoint/RegionCameras.h"
 #include "checkpoint/Resume.h"
+#include "core/HardwareThreads.h"
 #include "core/SphericalBeta.h"
 
 #include <algorithm>
@@ -103,8 +104,8 @@ PlyHeader read_header(std::istream& f) {
                 h.region_camera_hash = std::move(hash);
             }
             if (line == "comment spirula_coordinate_system supersplat_y_up") h.y_up = true;
-            if (const auto mode = mip_from_ply_comment(line))
-                h.primitive = *mode ? "mip" : "";
+            if (const auto primitive = primitive_from_ply_comment(line))
+                h.primitive = *primitive;
         } else if (tok == "element") {
             std::string name;
             int64_t count = 0;
@@ -206,7 +207,7 @@ std::string splat_ply_header(int64_t vertices, const ColorBasis& basis,
         if (!valid_region_camera_hash(region_camera_hash)) throw std::runtime_error("invalid partition camera metadata reference");
         h << "comment spirula_roi_cameras " << region_camera_hash << "\n";
     }
-    if (primitive == "mip") h << "comment SplatRenderMode: mip\n";
+    if (primitive == "mip" || primitive == "2dgs") h << "comment SplatRenderMode: " << primitive << "\n";
     if (y_up) h << "comment spirula_coordinate_system supersplat_y_up\n";
     h << "element vertex " << std::setfill('0') << std::setw(20) << vertices << "\n";
     h << "property float x\nproperty float y\nproperty float z\n";
@@ -247,6 +248,12 @@ bool is_splat_ply(const std::string& path) {
     return has_props(h, {"x", "y", "z", "opacity", "scale_0", "scale_1", "scale_2",
                          "rot_0", "rot_1", "rot_2", "rot_3",
                          "f_dc_0", "f_dc_1", "f_dc_2"});
+}
+
+
+bool splat_ply_y_up(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return f && read_header(f).y_up;
 }
 
 
@@ -360,7 +367,7 @@ public:
             _raw.swap(_next);
             if (done + m < nr)
                 pending = std::async(std::launch::async, read_next, std::min(kRows, nr-done-m));
-#pragma omp parallel if(m >= 4096) num_threads(8)
+#pragma omp parallel if(m >= 4096) num_threads(spirula::limit_threads(8))
             {
                 std::vector<float> vals(_h.props.size());
 #pragma omp for schedule(static)

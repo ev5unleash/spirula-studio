@@ -184,6 +184,10 @@ if(MSVC)
     # Pipeline.cpp exceeds COFF's section limit with the header-only mapper.
     target_compile_options(ss_sfm PRIVATE /bigobj)
 endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    set_property(SOURCE ${SS_SFM_SRC}/ba/CpuDenseAvx.cpp APPEND PROPERTY
+        COMPILE_OPTIONS /arch:AVX /fp:precise)
+endif()
 set_property(TARGET ss_sfm PROPERTY CXX_STANDARD 17)
 
 # Most of the pipeline is still header-only (the split into translation units is
@@ -203,3 +207,5 @@ foreach(test_src ${SS_SFM_TESTS})
     target_compile_options(${test_name} PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
 endforeach()
+add_test(NAME security_bal_observation_domain COMMAND security_bal_observation_domain)
+set_tests_properties(security_bal_observation_domain PROPERTIES LABELS "cpu;headless" TIMEOUT 15)

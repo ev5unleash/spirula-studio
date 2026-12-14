@@ -69,6 +69,10 @@ pane shows: the guess while *auto-level* is on, else the file's own +Z --
 off by default for a frame that was measured or saved from the editor. A
 model turned in the editor was levelled by hand against the pane, so its up
 is the pane's, not the guess turned along with it (`RenderSession::scene_up`).
+So is one saved turned: a point cloud keeps auto-level off, and a splat or
+mesh saved moved has its run's cameras carried by the move
+(`SourceInfo::dataset_to_file`). Only this session knows that move -- the file
+records nothing -- so the same file opened later takes its run's guess again.
 Until a second key is laid out up follows all of these as they change
 (`follow_scene_up`); after that it turns with the keys. A model nothing
 levels offers *Take up from the view*. Up decides how an orbit turns, how an aimed camera stays
@@ -201,6 +205,19 @@ on its own, faded, masked or zoomed as its own transition says, the new one
 over the old; then two tints (a dip, then the fades) and the background.
 Readback is one `glReadPixels` of the result.
 
+Behind each layer is its model's trained sky, looked up along the camera's
+rays in that model's frame, or the project's panorama, looked up against the
+primary model's axes levelled so `up` is +Z (`panorama_rows` in
+`render/Panorama.cpp`, shared with the viewport's background). How its axes
+turn into those is `background_axes`: Y-up to Z-up puts the top row on `up`
+and the middle column on -Y, Spirula's Y-up sky layout; Unchanged reads it
+in the model's training axes; Z-up to Y-up is the opposite turn. Absent, it
+is what the file names (`ckpt::sky_image_frame`): a Spirula sky by its `SPRL`
+chunk, an older untagged `background.webp` as training axes, anything else
+Y-up to Z-up. The heading then turns it about `up`. The panorama is tone mapped from linear light with the curve of the model in
+front of it, as that model's sky is; when a layer fades over nothing it stays
+under the frame rather than fading with the layer.
+
 A frame is a list of passes, one per layer and look. A `RenderWorker` keeps a
 single latest-wins request slot, so a second request to the same worker
 before the first came back replaced it and the frame waited forever: the
@@ -248,8 +265,21 @@ panel's slider. A click hits any drawn line or axis.
 The camera's own picture sits in a resizable corner, fills the view, or sits
 beside it: then the pane's controls run the whole width and the view and the
 picture share the row under them, a splitter between. In both full and split
-views, dragging on the picture turns the camera, right-drag slides, the wheel
-moves and Ctrl+wheel zooms.
+views the picture steers the key at the playhead, made there if there is
+none, with the viewport's own input (`held_nav_keys`, `drag_pans`,
+`pressed_nav_mode` in NavCamera): right-drag slides, the wheel and WASD /
+arrows / E/Q move, Ctrl+wheel zooms, and the button in its corner or
+Alt+1..4 picks how a drag turns it -- the viewport's four modes, or
+*Automatic*, which orbits an aimed key's point and turns a free one in place
+-- and the speed. The gamepad steers the picture once the pointer was last
+over it rather than over the view (`owns_gamepad`). One gesture steers one
+key, followed by the playhead, even where constant speed moves its visit.
+While playing or exporting the picture only shows; a press on it stops
+playback and steers nothing until let go.
+
+The hint for what the keys do sits over the view's bottom-left corner, beside
+the corner picture on either side or above it: its length changes as an operator starts and
+ends, which above the view moved the view.
 
 ## Transitions
 
@@ -357,6 +387,9 @@ opens it again. In the editor, *Move the other open models with it* shows the
 placement on every other pane too, so a render of them together stays lined
 up; they go back when the editor is left without saving over the file.
 
+Closing every model a project names, as going Home does, drops the project,
+and the next render mode starts a new one.
+
 ## History
 
 Every state the project has been in is kept (200 of them), named by what
@@ -447,7 +480,10 @@ x right, y up, looking down -z.
 | `format` | (required) | `"spirula-render"` |
 | `version` | `1` | |
 | `up` | `[0, 0, 1]` | Which way is up for `look_at` keys and the 3D transitions |
-| `background` | `[0, 0, 0]` | RGB, 0..1 |
+| `background` | `[0, 0, 0]` | RGB, 0..1: the colour backdrop, and what shows behind a model with no sky |
+| `backdrop` | `"sky"` | `"sky"` or `"colour"`. Without it, black is `"sky"` and any other colour `"colour"` |
+| `background_image` | none | With `"sky"`: an equirectangular PNG, JPEG, lossless WebP, HDR or EXR drawn in place of the models' skies (above). Empty draws each model's own sky, the picture `background.webp` holds |
+| `background_axes` | from the file | `"y_up_to_z_up"`, `"z_up_to_y_up"` or `"unchanged"`: how the image's axes turn into the scene's (above) |
 | `end` | `0` | A loop's end, in seconds; 0 is one average key spacing after the last key |
 | `placement` | identity | Row-major 3x4 `[sR\|t]`: the editor placement the keys were laid out against |
 | `keyframes` | `[]` | The camera's path (below) |

@@ -52,6 +52,7 @@ const Msg& part_label(StepPart p) {
         case StepPart::Unclassified: return msg::timing_part_unclassified;
         case StepPart::Loading:      return msg::timing_part_loading;
         case StepPart::Saving:       return msg::timing_part_saving;
+        case StepPart::Validation:   return msg::timing_part_validation;
         default:                     return msg::vram_cat_other;
     }
 }
@@ -398,7 +399,9 @@ void tips(const TimeBreakdown& b, const TrainConfig& cfg, const SavingsContext& 
                   std::to_string(cfg.sh_degree - 1).c_str(), msg::opt_sh_degree.get(),
                   std::to_string(cfg.sh_degree - 1));
     add(part(StepPart::Viewer), msg::timing_tip_viewer, msg::viewport_live.get());
-    add(part(StepPart::Loading), msg::timing_tip_loading);
+    // A faster disk shortens only the wait for images read from disk, not the uploads.
+    if (cfg.cache_images == "disk")
+        add(b.cells.at(StepPart::Loading, StepScale::Images), msg::timing_tip_loading);
     add(part(StepPart::Saving), msg::timing_tip_raise, fld::steps_per_save.get(), all);
 
     std::stable_sort(found.begin(), found.end(),
