@@ -904,7 +904,7 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
     if (const JsonValue* last_hash = last.find("images_bin")) {
         ours = last_hash->as_string() == hex(file_hash(images_bin));
     } else if (const JsonValue* last_stamp = last.find("images_bin_stamp")) {
-        // Stamp-only markers date from 2026-12-09; equal sizes cannot settle ownership.
+        // A stamp with an equal size but another mtime cannot settle ownership.
         const std::string written = last_stamp->as_string();
         const std::string current = spirula::size_time_stamp(images_bin);
         ours = written == current;
