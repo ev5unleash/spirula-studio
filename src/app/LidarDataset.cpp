@@ -418,8 +418,7 @@ uint64_t fnv1a(const std::string& s) {
     return h;
 }
 
-// FNV-1a of a file. Markers written before `images_bin_stamp` hold one of
-// images.bin; the anchors are small.
+// FNV-1a of images.bin identifies the model independently of its mtime.
 uint64_t file_hash(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
     uint64_t h = 1469598103934665603ull;
@@ -429,6 +428,7 @@ uint64_t file_hash(const fs::path& p) {
         for (std::streamsize i = 0; i < f.gcount(); i++)
             h = (h ^ (uint8_t)buf[(size_t)i]) * 1099511628211ull;
     }
+    if (!f.eof() || f.bad()) throw std::runtime_error("cannot hash " + p.string());
     return h;
 }
 
@@ -889,9 +889,7 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
     bool placeable = false;
     for (const Anchor& a : anchors) placeable = placeable || (a.camera_model >= 0 && !a.rendered);
 
-    // Nothing moves until the result is complete in sparse.lidar_tmp/: a run
-    // killed half way leaves the dataset as it was. sparse/0 is ours only
-    // while its images.bin is the one we wrote.
+    // sparse/0 is ours while images.bin still has the bytes this step wrote.
     const fs::path sparse = ds / "sparse", kept = ds / kUnalignedDir;
     const fs::path marker = sparse / "0" / kAlignedMarker;
     JsonValue last;
@@ -901,13 +899,21 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
         } catch (const std::exception&) {
         }
     }
-    // A new reconstruction over the model this step wrote rewrites images.bin.
     const fs::path images_bin = sparse / "0" / "images.bin";
-    const JsonValue* last_stamp = last.find("images_bin_stamp");
-    const JsonValue* last_hash = last.find("images_bin");
-    const bool ours = fs::exists(marker, ec) &&
-                      (last_stamp ? last_stamp->as_string() == spirula::size_time_stamp(images_bin)
-                                  : !last_hash || last_hash->as_string() == hex(file_hash(images_bin)));
+    bool ours = fs::exists(marker, ec);
+    if (const JsonValue* last_hash = last.find("images_bin")) {
+        ours = last_hash->as_string() == hex(file_hash(images_bin));
+    } else if (const JsonValue* last_stamp = last.find("images_bin_stamp")) {
+        // Stamp-only markers date from 2026-12-09; equal sizes cannot settle ownership.
+        const std::string written = last_stamp->as_string();
+        const std::string current = spirula::size_time_stamp(images_bin);
+        ours = written == current;
+        const size_t sep = written.find(':');
+        if (!ours && sep != std::string::npos && current.compare(0, sep + 1, written, 0, sep + 1) == 0)
+            throw std::runtime_error("cannot tell whether " + (sparse / "0").string() +
+                                     " is this step's result; delete lidar_alignment.json if it is a "
+                                     "new reconstruction, or delete sparse/0 to align sparse_unaligned/ again");
+    }
     // An export's model written flat into sparse/ is read where it is and
     // never moved; numbered models not yet aligned are set aside at the end.
     const bool flat = fs::exists(sparse / "cameras.bin", ec);
@@ -1235,7 +1241,9 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
                                        (long long)res.images}));
     res.residual_m = best_residual;
     const fs::path tmp = ds / "sparse.lidar_tmp";
-    const fs::path model_dir = tmp / "0";
+    const fs::path model_dir = tmp / "0", old = tmp / "old";
+    if (fs::exists(old))
+        throw std::runtime_error("restore or move aside the previous model at " + old.string());
     fs::remove_all(tmp, ec);
     write_model(out, model_dir);
 
@@ -1567,25 +1575,51 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
         w.end();
         w.field("residual_m", res.residual_m);
         w.field("signature", sig);
-        w.field("images_bin_stamp", spirula::size_time_stamp(model_dir / "images.bin"));
+        w.field("images_bin", hex(file_hash(model_dir / "images.bin")));
         w.end();
         std::ofstream f(model_dir / kAlignedMarker, std::ios::trunc);
         f << w.str();
+        f.close();
+        if (!f) throw std::runtime_error("cannot write " + (model_dir / kAlignedMarker).string());
     }
-    // The result is complete: set the reconstruction it came from aside (never
-    // an export's flat files), then put it in place.
+    fs::path archive;
+    size_t moved = 0;
+    bool created_kept = false;
+    const auto restore_fresh = [&] {
+        while (moved) {
+            const fs::path& d = fresh[--moved];
+            fs::rename(kept / d.filename(), d);
+        }
+        if (created_kept) fs::remove(kept);
+        if (!archive.empty()) fs::rename(archive, kept);
+    };
     if (!fresh.empty()) {
-        fs::remove_all(kept, ec);
-        fs::create_directories(kept, ec);
-        for (const fs::path& d : fresh) {
-            fs::rename(d, kept / d.filename(), ec);
-            if (ec) throw std::runtime_error("cannot move " + d.string() + ": " + ec.message());
+        if (fs::exists(fs::symlink_status(kept))) {
+            for (size_t n = 1; ; n++) {
+                archive = ds / (std::string(kUnalignedDir) + "." + std::to_string(n));
+                if (!fs::exists(fs::symlink_status(archive))) break;
+            }
+            fs::rename(kept, archive);
+        }
+        try {
+            created_kept = fs::create_directory(kept);
+            for (const fs::path& d : fresh) {
+                fs::rename(d, kept / d.filename());
+                ++moved;
+            }
+        } catch (const fs::filesystem_error&) {
+            restore_fresh();
+            throw;
         }
     } else if (ours) {
-        fs::remove_all(sparse / "0", ec);
+        fs::rename(sparse / "0", old);
     }
     fs::create_directories(sparse, ec);
     fs::rename(model_dir, sparse / "0", ec);
+    if (ec) {
+        if (fresh.empty() && ours) fs::rename(old, sparse / "0");
+        else restore_fresh();
+    }
     if (ec) throw std::runtime_error("cannot write " + (sparse / "0").string() + ": " + ec.message());
     fs::remove_all(tmp, ec);
     log(format(lmsg::done, {ds.string(), (long long)res.images,
