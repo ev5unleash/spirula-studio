@@ -111,14 +111,16 @@ Files that are not are placed through their images, before the fit:
 after cancellation; rerun with `--overwrite`. The numbered input models are
 moved to `sparse_unaligned/`, where a rerun reads them. If a new reconstruction
 takes their place, the older originals move to the first free `sparse_unaligned.N`.
+A run holds `sparse.lidar_lock` in the dataset; a second run on it is refused.
 A model written flat into `sparse/` (an export's) is read where it is and
 never touched; `sparse/0` goes beside it, and the parser prefers it. A model
 it cannot read (COLMAP text) is refused and left alone.
 `sparse/0/lidar_alignment.json` holds the transforms, an input signature (a
-rerun with the same inputs is skipped), and a checksum of the `images.bin`
+rerun with the same inputs is skipped), and checksums of the model files
 it wrote. Touching or copying the result does not make it look like a new
-reconstruction. If a legacy marker records only size and modification time,
-a matching size with a different time stops the run before it writes anything.
+reconstruction; changing any byte of it does. If a legacy marker records only
+size and modification time, a matching size with a different time stops the
+run before it writes anything.
 Models that share images (the mapper allows 20) keep each image once, in the
 larger model. A reconstruction that fails in
 the GUI runs the step with `--scanner-poses`, so an earlier run's model is not

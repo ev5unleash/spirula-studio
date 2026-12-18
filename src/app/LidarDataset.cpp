@@ -1,4 +1,5 @@
 #include "core/BufferedFile.h"
+#include "core/FileLock.h"
 #include "core/FileStamp.h"
 #include "app/LidarDataset.h"
 
@@ -418,7 +419,6 @@ uint64_t fnv1a(const std::string& s) {
     return h;
 }
 
-// FNV-1a of images.bin identifies the model independently of its mtime.
 uint64_t file_hash(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
     uint64_t h = 1469598103934665603ull;
@@ -436,6 +436,17 @@ std::string hex(uint64_t v) {
     char b[24];
     std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v);
     return b;
+}
+
+// Identifies a model by content, not mtime; empty when a file is missing.
+std::string model_hash(const fs::path& dir) {
+    std::string h;
+    for (const char* name : {"cameras.bin", "images.bin", "points3D.bin"}) {
+        std::error_code ec;
+        if (!fs::is_regular_file(dir / name, ec)) return {};
+        h += hex(file_hash(dir / name));
+    }
+    return h;
 }
 
 // Everything the result depends on but the reconstruction: the clouds as
@@ -889,7 +900,11 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
     bool placeable = false;
     for (const Anchor& a : anchors) placeable = placeable || (a.camera_model >= 0 && !a.rendered);
 
-    // sparse/0 is ours while images.bin still has the bytes this step wrote.
+    // Held to the end: two runs on one dataset would delete each other's staging.
+    std::optional<spirula::FileLock> run_lock;
+    if (fs::is_directory(ds, ec)) run_lock.emplace(ds / "sparse.lidar_lock");
+
+    // sparse/0 is ours while its model files still have the bytes this step wrote.
     const fs::path sparse = ds / "sparse", kept = ds / kUnalignedDir;
     const fs::path marker = sparse / "0" / kAlignedMarker;
     JsonValue last;
@@ -901,8 +916,11 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
     }
     const fs::path images_bin = sparse / "0" / "images.bin";
     bool ours = fs::exists(marker, ec);
-    if (const JsonValue* last_hash = last.find("images_bin")) {
-        ours = last_hash->as_string() == hex(file_hash(images_bin));
+    if (const JsonValue* last_model = last.find("model")) {
+        ours = last_model->as_string() == model_hash(sparse / "0");
+    } else if (const JsonValue* last_hash = last.find("images_bin")) {
+        ours = fs::is_regular_file(images_bin, ec) &&
+               last_hash->as_string() == hex(file_hash(images_bin));
     } else if (const JsonValue* last_stamp = last.find("images_bin_stamp")) {
         // A stamp with an equal size but another mtime cannot settle ownership.
         const std::string written = last_stamp->as_string();
@@ -1575,7 +1593,7 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
         w.end();
         w.field("residual_m", res.residual_m);
         w.field("signature", sig);
-        w.field("images_bin", hex(file_hash(model_dir / "images.bin")));
+        w.field("model", model_hash(model_dir));
         w.end();
         std::ofstream f(model_dir / kAlignedMarker, std::ios::trunc);
         f << w.str();
@@ -1584,8 +1602,9 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
     }
     fs::path archive;
     size_t moved = 0;
-    bool created_kept = false;
-    const auto restore_fresh = [&] {
+    bool created_kept = false, set_aside = false;
+    const auto restore = [&] {
+        if (set_aside) fs::rename(old, sparse / "0");
         while (moved) {
             const fs::path& d = fresh[--moved];
             fs::rename(kept / d.filename(), d);
@@ -1593,33 +1612,34 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
         if (created_kept) fs::remove(kept);
         if (!archive.empty()) fs::rename(archive, kept);
     };
-    if (!fresh.empty()) {
-        if (fs::exists(fs::symlink_status(kept))) {
-            for (size_t n = 1; ; n++) {
-                archive = ds / (std::string(kUnalignedDir) + "." + std::to_string(n));
-                if (!fs::exists(fs::symlink_status(archive))) break;
+    try {
+        if (!fresh.empty()) {
+            if (fs::exists(fs::symlink_status(kept))) {
+                fs::path next;
+                for (size_t n = 1; ; n++) {
+                    next = ds / (std::string(kUnalignedDir) + "." + std::to_string(n));
+                    if (!fs::exists(fs::symlink_status(next))) break;
+                }
+                fs::rename(kept, next);
+                archive = next;
             }
-            fs::rename(kept, archive);
-        }
-        try {
             created_kept = fs::create_directory(kept);
             for (const fs::path& d : fresh) {
                 fs::rename(d, kept / d.filename());
                 ++moved;
             }
-        } catch (const fs::filesystem_error&) {
-            restore_fresh();
-            throw;
         }
-    } else if (ours) {
-        fs::rename(sparse / "0", old);
+        if (ours) {
+            fs::rename(sparse / "0", old);
+            set_aside = true;
+        }
+    } catch (const fs::filesystem_error&) {
+        restore();
+        throw;
     }
     fs::create_directories(sparse, ec);
     fs::rename(model_dir, sparse / "0", ec);
-    if (ec) {
-        if (fresh.empty() && ours) fs::rename(old, sparse / "0");
-        else restore_fresh();
-    }
+    if (ec) restore();
     if (ec) throw std::runtime_error("cannot write " + (sparse / "0").string() + ": " + ec.message());
     fs::remove_all(tmp, ec);
     log(format(lmsg::done, {ds.string(), (long long)res.images,

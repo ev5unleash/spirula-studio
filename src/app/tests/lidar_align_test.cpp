@@ -9,6 +9,7 @@
 #include "app/LidarDataset.h"
 #include "app/ScanDepth.h"
 #include "core/BufferedFile.h"
+#include "core/FileLock.h"
 #include "core/FileStamp.h"
 #include "data/PointCloudFile.h"
 #include "external/stb_image_write.h"
@@ -177,7 +178,8 @@ void check_publish(const fs::path& dir, const std::vector<Vec3>& scan) {
     const fs::path marker = model / kAlignedMarker;
     const JsonValue marker_json = json_parse_file((ds / marker).string());
     check(first.images == 3 && first.seed_points > 0 && snapshot(ds / backup / "0") == original &&
-              marker_json.find("images_bin") && !marker_json.find("images_bin_stamp"),
+              marker_json.find("model") && !marker_json.find("images_bin") &&
+              !marker_json.find("images_bin_stamp"),
           "publish 1: original backed up and output marked by hash");
 
     const auto touch = [&](const fs::path& root) {
@@ -195,7 +197,8 @@ void check_publish(const fs::path& dir, const std::vector<Vec3>& scan) {
     };
 
     const fs::path forced = copy("forced"), copied = copy("ds2"), replaced = copy("replaced"),
-                   legacy = copy("legacy");
+                   legacy = copy("legacy"), edited = copy("edited"), extra = copy("extra"),
+                   busy = copy("busy");
     touch(ds);
     write_lidar_dataset(opt, log);
     check(unchanged(ds), "publish 2: touch reuses the aligned model and preserves the original");
@@ -241,6 +244,38 @@ void check_publish(const fs::path& dir, const std::vector<Vec3>& scan) {
                   what.find("sparse_unaligned") != std::string::npos;
     }
     check(refused && snapshot(legacy) == before, "publish 6: ambiguous legacy stamp leaves files alone");
+
+    opt.dataset = edited.string();
+    write_fixture_model(dir / "edited_src", 0.125);
+    fs::copy_file(dir / "edited_src" / "points3D.bin", edited / model / "points3D.bin",
+                  fs::copy_options::overwrite_existing);
+    const auto edited_model = snapshot(edited / model);
+    write_lidar_dataset(opt, log);
+    check(snapshot(edited / "sparse_unaligned.1") == kept &&
+              snapshot(edited / backup / "0") == edited_model,
+          "publish 7: a model changed beside an unchanged images.bin is kept as an original");
+
+    opt.dataset = extra.string();
+    write_fixture_model(extra / "sparse" / "1", 0.125);
+    const auto added = snapshot(extra / "sparse" / "1");
+    write_lidar_dataset(opt, log);
+    check(snapshot(extra / "sparse_unaligned.1") == kept && snapshot(extra / backup / "1") == added &&
+              !fs::exists(extra / "sparse" / "1") && fs::exists(extra / marker),
+          "publish 8: an aligned sparse/0 beside a new model is replaced");
+
+    opt.dataset = busy.string();
+    opt.overwrite = true;
+    const auto idle = snapshot(busy);
+    bool blocked = false;
+    {
+        const spirula::FileLock held(busy / "sparse.lidar_lock");
+        try {
+            write_lidar_dataset(opt, log);
+        } catch (const spirula::FileLock::Busy&) {
+            blocked = true;
+        }
+    }
+    check(blocked && snapshot(busy) == idle, "publish 9: a locked dataset is left alone");
 }
 
 }  // namespace
