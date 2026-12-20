@@ -43,7 +43,8 @@ bool GuiApp::dataset_busy() const {
 }
 bool GuiApp::native_work_busy() const {
     const TrainRunner::Phase phase = _runner.phase();
-    return _dense_delete.valid() || _mesh.busy() || dataset_busy() || scan_photos_busy() ||
+    return _partition_panel.benchmarking() || _dense_delete.valid() || _mesh.busy() ||
+           dataset_busy() || scan_photos_busy() ||
            phase == TrainRunner::Phase::Loading ||
            phase == TrainRunner::Phase::Preparing ||
            phase == TrainRunner::Phase::Training ||

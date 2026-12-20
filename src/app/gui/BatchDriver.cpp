@@ -215,7 +215,7 @@ void GuiApp::begin_batch(bool skip_invalid) {
         });
         return;
     }
-    if (plan.empty()) {
+    if (plan.empty() && !_partition_panel.benchmarking()) {
         start_batch(skip_invalid);
         return;
     }
@@ -227,7 +227,7 @@ void GuiApp::begin_batch(bool skip_invalid) {
 // Steps the fetches one at a time, then starts the batch. A model that failed to
 // arrive is not handled here: start_batch's own pre-flight names it per row.
 void GuiApp::pump_batch_fetch() {
-    if (!_batch_fetching) return;
+    if (!_batch_fetching || _partition_panel.benchmarking()) return;
     FileDownload* running = nullptr;
     if (_download.state() == FileDownload::State::Running || !_download_model_id.empty())
         running = &_download;

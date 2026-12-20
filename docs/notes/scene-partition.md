@@ -80,6 +80,29 @@ multiple points on a thin foreground object can hide nearby background in
 the same cell. Check reconstruction quality before relying on this proxy.
 `--source proximity` avoids projected overlap entirely, using camera poses.
 
+## Balancing parts across GPUs
+
+Benchmark the same dataset and training settings on each machine. The Vulkan
+probe measures two fixed splat counts and writes one timing file per usable
+local GPU. It does not train or evaluate a model.
+
+```text
+spirula bench DATASET --devices all --config train.json --cap-max 8000000 -o BENCHMARKS
+spirula partition split DATASET --speeds A.json B.json --full-steps 30000 --full-cap 8000000 -o partition.json
+spirula train --data DATASET --device SELECTOR --partition partition.json --partition-part 0
+```
+
+Supply the benchmark files in part order and use each part's device to train
+it. The split prints predicted times, steps and splat caps. Steps account for
+overlap cameras; caps account for the expected share kept by the merge
+(`--keep-fraction`, default 0.61). The predictions are estimates, not a
+guarantee that parts finish together.
+
+Only ViewGraph accepts `--speeds` or manual `--weights`. Weighted manifests
+default to scaled steps, cap and step-based schedules. Use `--partition-budget
+full` to keep the run's own settings. Old and unweighted manifests keep their
+original behavior unless you explicitly request `scaled`, which needs a
+weighted manifest.
 
 ## A region of interest
 
@@ -430,8 +453,11 @@ The Partition button on the dataset screen opens the panel over the parsed
 reconstruction and computes nothing until Compute is pressed. "Queue parts in
 Batch" saves the partition, then asks for the run's preset, splat cap, SH
 degree, step count and floater suppression in a dialog; Queue is the confirmation.
-The cap and step count apply to each part. For a fixed aggregate splat budget,
-divide that budget across the parts; the queue does not divide it automatically.
+For a weighted split, use "Benchmark GPUs" or import matching timing files,
+then compute the split to see each part's predicted time. The Batch budget mode
+can use the recorded per-part schedule or keep the run's own cap and steps.
+For an unweighted split those settings still apply independently to each part.
+The queue does not start jobs on other machines.
 If the batch list still holds rows that have not finished it asks whether to clear
 them first. With "merge once all have trained" ticked the list gets a final
 Merge row (`BatchStage::Merge`), which finds the parts' runs under the runs

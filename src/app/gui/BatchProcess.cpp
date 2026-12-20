@@ -185,6 +185,7 @@ bool same_train_work(const BatchRow& a, const BatchRow& b) {
     if (a.dataset != b.dataset || a.dataset.empty()) return false;
     if (a.does(BatchStage::Merge) != b.does(BatchStage::Merge)) return false;
     if (a.partition != b.partition || a.partition_part != b.partition_part) return false;
+    if (a.partition_budget != b.partition_budget) return false;
     if (a.runs.size() != b.runs.size()) return false;
     for (size_t i = 0; i < a.runs.size(); i++)
         if (!same_run(a.runs[i], b.runs[i])) return false;
@@ -521,6 +522,14 @@ void check_train_stage(const BatchRow& row, const BatchCapabilities& caps,
     }
     if (!row.partition.empty() && !fs::is_regular_file(row.partition, ec))
         out.push_back(issue_of(msg::chk_partition_missing, kSt, true, row.partition));
+    else if (row.partition_budget == "scaled") {
+        try {
+            if (row.partition.empty() || !json_parse_file(row.partition).has("balance"))
+                out.push_back(issue_of(spirula::i18n::msg::log::partition_budget_requires_weights, kSt, true));
+        } catch (const std::exception& e) {
+            out.push_back(issue_of(msg::chk_unsupported, kSt, true, e.what()));
+        }
+    }
 
     const spirula::i18n::Msg* bad[] = {&msg::chk_bad_max_splats,
                                        &msg::chk_bad_sh_degree,
@@ -566,8 +575,11 @@ void check_train_stage(const BatchRow& row, const BatchCapabilities& caps,
                                    kSt, true, p.path.empty() ? p.name : p.path));
             continue;
         }
-        // Everything the trainer refuses outright, asked before the queue has
-        // spent an hour getting to this row.
+        if (!row.partition.empty()) {
+            cfg.partition = row.partition;
+            cfg.partition_part = row.partition_part;
+            cfg.partition_budget = row.partition_budget;
+        }
         if (std::string what = spirula::train_config_error(cfg); !what.empty())
             out.push_back(issue_of(msg::chk_unsupported, kSt, true, what));
         // A missing image folder is a warning, not an error: the COLMAP and
@@ -825,6 +837,7 @@ bool batch_build_train_config(const BatchRow& row, int variant,
     if (!row.partition.empty()) {
         cfg.partition = row.partition;
         cfg.partition_part = row.partition_part;
+        cfg.partition_budget = row.partition_budget;
     }
     if (!run.roi_region.empty()) cfg.roi_region = run.roi_region;
     cfg.output_dir_prefix = row.output_dir.empty()
@@ -929,6 +942,7 @@ BatchRow read_row(const JsonValue& j) {
     if (const JsonValue* v = j.find("output_dir")) r.output_dir = v->as_string();
     if (const JsonValue* v = j.find("partition")) r.partition = v->as_string();
     if (const JsonValue* v = j.find("partition_part")) r.partition_part = (int)v->as_int(-1);
+    if (const JsonValue* v = j.find("partition_budget")) r.partition_budget = v->as_string();
     r.dataset_preset = read_preset(j.find("dataset_preset"));
     if (r.dataset_preset.path.empty() && r.dataset_preset.name.empty())
         r.dataset_preset.name = "general";
@@ -1027,6 +1041,7 @@ void save_batch_list(const std::vector<BatchRow>& rows) {
         if (!r.partition.empty()) {
             w.field("partition", r.partition);
             w.field("partition_part", r.partition_part);
+            w.field("partition_budget", r.partition_budget);
         }
         write_preset(w, "dataset_preset", r.dataset_preset);
         w.key("mesh").object();

@@ -6,6 +6,7 @@
 // the header links of the dataset, training and viewer screens;
 // docs/notes/scene-partition.md.
 
+#include "app/gui/TrainPreset.h"
 #include "app/gui/ViewportPanel.h"
 #include "data/DatasetParser.h"
 #include "data/RegionMesh.h"
@@ -30,7 +31,10 @@ public:
         // Queue one training run per part of the saved partition file, in its region of
         // interest (--roi-region's spelling).
         std::function<int(const std::string& partition_json, int num_parts,
-                          const std::string& roi_region)> queue_batch;
+                          const std::string& roi_region, const spirula::PartitionBudget*)> queue_batch;
+        TrainPreset training;
+        std::string preset_error;
+        std::function<bool()> can_bench;
         std::function<void(const std::string& path)> open_splat;
         std::function<void()> open_batch;
         std::function<void(const std::string& line)> log;
@@ -41,6 +45,7 @@ public:
 
     void open(const std::string& dataset_dir, Hooks hooks);
     bool is_open() const { return _open; }
+    bool benchmarking() const { return _busy && _job == Job::Bench; }
     void close();
     // A region of `dataset` was saved or deleted: the choice and its drawing follow.
     void regions_changed(const std::string& dataset);
@@ -49,10 +54,14 @@ public:
     void destroy_gl();
 
 private:
-    enum class Job { None, Load, Compute, Merge };
+    enum class Job { None, Load, Bench, Compute, Merge };
 
     void start(Job job);
     void run_load();
+    void run_bench();
+    bool draw_bench();
+    void clear_speeds();
+    void invalidate_cut();
     void run_compute();
     void run_merge();
     void poll();
@@ -106,7 +115,9 @@ private:
 
     // ---- options on screen ----
     spirula::PartitionOptions _opt;
-    int _mode = 1;   // 0: number of parts, 1: cameras per part
+    int _mode = 1;   // 0: number of parts, 1: cameras per part, 2: GPUs
+    std::string _import_path, _bench_roi, _settings_hash;
+    std::vector<spirula::PartitionSpeed> _new_speeds;
     int _source_idx = 0;
     std::vector<std::string> _roi_files;   // the dataset's saved regions
     std::string _roi_path;   // the chosen one's file; empty: none

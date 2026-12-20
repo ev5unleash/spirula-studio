@@ -167,8 +167,25 @@ void GuiApp::open_partition_panel(const DatasetFolders& f) {
     PartitionPanel::Hooks hooks;
     hooks.log = [this](const std::string& s) { log(s); };
     hooks.open_splat = [this](const std::string& path) { request_open_splat(path); };
-    hooks.queue_batch = [this, f](const std::string& partition, int n, const std::string& roi) {
+    hooks.can_bench = [this] {
+        return !_batch_fetching && !_batch_active && !native_work_busy() && !training_busy();
+    };
+    BatchRow row;
+    row.runs.push_back(batch_run_on_screen(f.dir));
+    auto& preset = hooks.training;
+    preset.name = row.runs.front().preset.name;
+    batch_build_train_config(row, 0, f.dir, f.image_dir, f.mask_dir, f.mask_flipped,
+                             preset.cfg, preset.base, hooks.preset_error, &preset.touched);
+    preset.cfg.partition.clear();
+    preset.cfg.partition_part = -1;
+    hooks.queue_batch = [this, f, run = row.runs.front()](const std::string& partition, int n,
+                              const std::string& roi, const spirula::PartitionBudget* budget) {
         open_partition_queue(f, partition, n, roi);
+        if (budget) {
+            _pq.run.preset = run.preset;
+            _pq.run.iterations = std::to_string(budget->full_steps);
+            _pq.run.cap_max = std::to_string(budget->full_cap);
+        }
         return 0;
     };
     hooks.open_batch = [this] {
@@ -253,6 +270,7 @@ int GuiApp::add_batch_partition_rows(const DatasetFolders& f, const std::string&
         r.mask_flipped = f.mask_flipped;
         r.partition = partition;
         r.partition_part = k;
+        r.partition_budget = _pq.budget;
         r.does(BatchStage::Train) = true;
         r.runs.push_back(_pq.run);
         _batch.push_back(std::move(r));

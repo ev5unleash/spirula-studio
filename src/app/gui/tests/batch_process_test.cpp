@@ -7,6 +7,7 @@
 #include "app/AppPaths.h"
 #include "core/SourcePath.h"
 #include "i18n/catalog/Gui.h"
+#include "i18n/catalog/Log.h"
 
 #include <chrono>
 #include <cmath>
@@ -74,6 +75,11 @@ static void training_overrides(const fs::path& root) {
     SS_CHECK(build());
     SS_CHECK(cfg.num_iterations == 12 && cfg.cap_max == 12345 && cfg.sh_degree == 0);
     SS_CHECK(cfg.partition == row.partition && cfg.partition_part == 2);
+    SS_CHECK(cfg.partition_budget == "auto");
+    for (const auto* mode : {"scaled", "full"}) {
+        row.partition_budget = mode;
+        SS_CHECK(build() && cfg.partition_budget == mode);
+    }
     SS_CHECK(cfg.floater_suppression == "mild");
     SS_CHECK(close(cfg.depth_distortion_reg, 0.01f) && close(cfg.sh_reg, 0.25f));
     SS_CHECK(touched.count("cap_max") && touched.count("num_iterations") &&
@@ -174,6 +180,9 @@ static void region_per_run(const fs::path& root) {
 static void queue_roundtrip(const fs::path& root) {
     gui::BatchRow row;
     row.dataset = root.string();
+    row.partition = (root / "partition.json").string();
+    row.partition_part = 1;
+    row.partition_budget = "scaled";
     const char* regions[] = {"", "roi/castle.json", "off", "roi/castle.json", "off"};
     int n = 0;
     for (const auto& value : {"", "off", "mild", "moderate", "strong"}) {
@@ -189,6 +198,15 @@ static void queue_roundtrip(const fs::path& root) {
     const auto loaded = gui::load_batch_list();
     SS_CHECK(loaded.size() == 1);
     if (loaded.size() != 1) return;
+    SS_CHECK(loaded[0].partition_budget == "scaled" && loaded[0].partition_part == 1);
+    std::ofstream(row.partition) << "{}";
+    gui::BatchCapabilities caps;
+    caps.device = true;
+    bool requires_weights = false;
+    for (const auto& issue : gui::batch_check_row(loaded[0], loaded, 0, caps))
+        if (issue.fatal && issue.text == &spirula::i18n::msg::log::partition_budget_requires_weights)
+            requires_weights = true;
+    SS_CHECK(requires_weights);
     SS_CHECK(loaded[0].runs.size() == row.runs.size());
     if (loaded[0].runs.size() != row.runs.size()) return;
     for (size_t i = 0; i < row.runs.size(); i++) {
@@ -205,6 +223,7 @@ static void queue_roundtrip(const fs::path& root) {
     if (legacy.size() == 1 && !legacy[0].runs.empty()) {
         SS_CHECK(legacy[0].runs[0].floater_suppression.empty());
         SS_CHECK(legacy[0].runs[0].sh_degree == "0");
+        SS_CHECK(legacy[0].partition_budget == "auto");
     } else {
         SS_CHECK(false);
     }

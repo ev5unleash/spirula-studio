@@ -108,6 +108,7 @@ struct BatchRow {
     // part and joins the parts' models found under `output_dir`.
     std::string partition;
     int partition_part = -1;
+    std::string partition_budget = "auto";
 
     // ---- meshing ----
     // The model to mesh. Empty means the runs this row trained, which is what

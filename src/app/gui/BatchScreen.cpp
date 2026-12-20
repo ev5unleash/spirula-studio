@@ -359,6 +359,17 @@ int GuiApp::queue_partition_rows(bool clear_pending) {
     return n;
 }
 
+static bool draw_partition_budget(std::string& budget) {
+    const char* values[] = {"auto", "scaled", "full"};
+    int choice = budget == "scaled" ? 1 : budget == "full" ? 2 : 0;
+    ImGui::SetNextItemWidth(px(160.0f));
+    const bool changed = ui::Combo(fld::partition_budget, &choice,
+                                   {&fld::choice_auto, &fld::choice_scaled, &fld::choice_full});
+    ui::help_on_hover(fld::partition_budget_help);
+    if (changed) budget = values[choice];
+    return changed;
+}
+
 void GuiApp::draw_partition_queue_modal() {
     namespace pmsg = spirula::i18n::msg::partition;
     if (_pq.open) {
@@ -379,6 +390,7 @@ void GuiApp::draw_partition_queue_modal() {
     if (!_pq.ask_clear) {
         ImGui::SetNextItemWidth(px(kQueueW));
         draw_batch_run(_pq.run, -2, 0, false);
+        draw_partition_budget(_pq.budget);
         ui::Checkbox(pmsg::pq_merge, &_pq.merge);
         ui::help_on_hover(pmsg::pq_merge_help);
         ImGui::Spacing();
@@ -630,6 +642,7 @@ void GuiApp::draw_batch_row_dataset(BatchRow& row, int index) {
 
 void GuiApp::draw_batch_row_train(BatchRow& row, int index) {
     ui::SeparatorText(msg::batch_stage_train);
+    if (!row.partition.empty() && draw_partition_budget(row.partition_budget)) batch_edited();
     ui::Text(msg::batch_runs);
     const float bw = ImGui::GetFrameHeight() + 6.0f;
     // One region column for all the runs, so they line up. A region given by

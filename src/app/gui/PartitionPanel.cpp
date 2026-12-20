@@ -4,11 +4,18 @@
 
 #include "app/webviewer/RegionOverlay.h"
 
+#include "app/AppPaths.h"
+#include "app/Tools.h"
+#include "app/gui/Subprocess.h"
 #include "app/gui/Layout.h"
 #include "app/gui/Ui.h"
 #include "checkpoint/SplatMerge.h"
 #include "checkpoint/SplatPly.h"
 #include "data/RoiDocument.h"
+#include "i18n/Locale.h"
+#include "i18n/catalog/Bench.h"
+#include "i18n/catalog/Dataset.h"
+#include "i18n/catalog/TrainFields.h"
 #include "i18n/catalog/Gui.h"
 #include "i18n/catalog/Partition.h"
 #include "i18n/catalog/Roi.h"
@@ -25,6 +32,7 @@
 namespace fs = std::filesystem;
 namespace gmsg = spirula::i18n::msg::gui;
 namespace pmsg = spirula::i18n::msg::partition;
+namespace bmsg = spirula::i18n::msg::bench;
 
 using spirula::i18n::format;
 
@@ -76,6 +84,10 @@ void PartitionPanel::open(const std::string& dataset_dir, Hooks hooks) {
     _open = true;
     _dataset = dataset_dir;
     _hooks = std::move(hooks);
+    _opt.budget.reset();
+    _settings_hash.clear();
+    _import_path.clear();
+    if (_mode == 2) _mode = 1;
     _loaded = _cov_valid = _part_valid = false;
     _ds = ParsedDataset{};
     _post = PostSplitCameras{};
@@ -105,8 +117,7 @@ void PartitionPanel::open(const std::string& dataset_dir, Hooks hooks) {
 
 void PartitionPanel::close() {
     _open = false;
-    // A split nobody will look at is not worth finishing.
-    if (_job.load() == Job::Compute) _cancel = true;
+    if (_job.load() == Job::Compute || benchmarking()) _cancel = true;
     if (_worker.joinable() && !_busy.load()) _worker.join();
     _view.detach();
 }
@@ -135,6 +146,7 @@ void PartitionPanel::start(Job job) {
         try {
             switch (job) {
                 case Job::Load: run_load(); break;
+                case Job::Bench: run_bench(); break;
                 case Job::Compute: run_compute(); break;
                 case Job::Merge: run_merge(); break;
                 case Job::None: break;
@@ -162,6 +174,52 @@ void PartitionPanel::run_load() {
     _post = std::move(post);
     _tracks = std::move(tracks);
     _loaded = true;
+}
+
+void PartitionPanel::run_bench() {
+    const auto temp = fs::canonical(fs::temp_directory_path());
+    const auto dataset = fs::canonical(_dataset);
+    for (auto dir = temp; ; dir = dir.parent_path()) {
+        if (dir == dataset || (dir != dir.root_path() && fs::equivalent(dir, dataset)))
+            throw std::runtime_error(format(bmsg::output_inside, {temp.string()}));
+        if (dir == dir.root_path()) break;
+    }
+    const auto root = temp / ("spirula-bench-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(root))
+        throw std::runtime_error(format(bmsg::write_error, {root.string()}));
+    const auto config = root / "preset.json";
+    const auto output = root / "devices";
+    save_preset(_hooks.training, config.string());
+    const auto& budget = *_compute_opt.budget;
+    const std::vector<std::string> argv{
+        app::exe_path(), app::kToolBench, "--lang", spirula::i18n::code(spirula::i18n::current()),
+        _dataset, "--devices", "all", "-o", output.string(), "--config", config.string(),
+        "--cap-max", std::to_string(budget.full_cap), "--num-iterations", std::to_string(budget.full_steps),
+        "--roi-region", _bench_roi};
+    const int rc = run_process(argv, {}, [this](const std::string& line) {
+        _log_lines.push_back(line);
+    }, _cancel);
+    std::error_code ec;
+    fs::remove(config, ec);
+    if (rc == kCancelled || _cancel.load()) throw spirula::PartitionCancelled();
+    if (rc != 0) {
+        std::string error = format(bmsg::device_failed, {_hooks.training.name, rc});
+        if (!_log_lines.empty()) error += "\n" + _log_lines.back();
+        throw std::runtime_error(error);
+    }
+    _new_speeds.clear();
+    for (const auto& file : fs::directory_iterator(output)) {
+        if (file.path().extension() != ".json") continue;
+        auto speed = spirula::read_partition_speed(file.path().string());
+        if (!_new_speeds.empty() && speed.settings_hash != _new_speeds.front().settings_hash)
+            throw std::runtime_error(pmsg::bench_mismatch.get());
+        _new_speeds.push_back(std::move(speed));
+    }
+    if (_new_speeds.empty()) throw std::runtime_error(bmsg::no_devices.get());
+    std::sort(_new_speeds.begin(), _new_speeds.end(), [](const auto& a, const auto& b) {
+        return a.device_uuid < b.device_uuid;
+    });
 }
 
 void PartitionPanel::run_compute() {
@@ -275,7 +333,15 @@ void PartitionPanel::poll() {
             _status.clear();
             _view_dirty = true;
             break;
+        case Job::Bench:
+            if (!_cancel && _opt.budget) {
+                _settings_hash = _new_speeds.front().settings_hash;
+                _opt.budget->speeds = std::move(_new_speeds);
+                _status.clear();
+            }
+            break;
         case Job::Compute:
+            if (_cancel) break;
             _part = std::move(_new_part);
             _part_meshes = std::move(_new_meshes);
             _part_roi = _new_roi;
@@ -301,7 +367,8 @@ bool PartitionPanel::options_changed() const {
     if (!_part_valid) return true;
     const spirula::PartitionOptions& a = _part_opt;
     const spirula::PartitionOptions& b = _opt;
-    return a.parts != b.parts || a.max_images != b.max_images ||
+    return a.budget.has_value() != b.budget.has_value() ||
+           a.parts != b.parts || a.max_images != b.max_images ||
            a.ring_fraction != b.ring_fraction || a.ring_min_points != b.ring_min_points ||
            a.method != b.method || a.outside_seed_fraction != b.outside_seed_fraction ||
            a.max_seeds != b.max_seeds ||
@@ -409,6 +476,10 @@ void PartitionPanel::refresh_view() {
 }
 
 void PartitionPanel::choose_roi(const std::string& setting, bool reread) {
+    if (_opt.budget && (reread || setting != _opt.roi_region)) {
+        if (_job == Job::Bench || _job == Job::Compute) _cancel = true;
+        clear_speeds();
+    }
     _opt.roi_region = setting;
     const std::string path = spirula::resolve_roi_setting(setting, _dataset).path;
     _roi_stale |= reread || path != _roi_path;
@@ -510,12 +581,109 @@ void PartitionPanel::draw() {
     if (!open) close();
 }
 
+void PartitionPanel::invalidate_cut() {
+    if (!_part_valid) return;
+    _part_valid = false;
+    _saved_path.clear();
+    _view_dirty = true;
+}
+
+void PartitionPanel::clear_speeds() {
+    _settings_hash.clear();
+    _opt.budget->speeds.clear();
+    invalidate_cut();
+}
+
+bool PartitionPanel::draw_bench() {
+    namespace fld = spirula::i18n::msg::field;
+    if (!_opt.budget) {
+        invalidate_cut();
+        auto& b = _opt.budget.emplace();
+        b.full_steps = _hooks.training.cfg.num_iterations;
+        b.full_cap = _hooks.training.cfg.cap_max;
+    }
+    auto& budget = *_opt.budget;
+    auto& speeds = budget.speeds;
+    ui::TextDisabledWrappedRaw(_hooks.training.name);
+    ImGui::SetNextItemWidth(px(kCompactFieldW));
+    if (ui::InputInt(fld::num_iterations, &budget.full_steps)) clear_speeds();
+    ImGui::SetNextItemWidth(px(kCompactFieldW));
+    if (ui::InputInt(fld::cap_max, &budget.full_cap)) clear_speeds();
+    const bool available = _hooks.can_bench() && _hooks.preset_error.empty();
+    ImGui::BeginDisabled(!available);
+    if (ui::Button(pmsg::btn_bench)) {
+        clear_speeds();
+        _compute_opt = _opt;
+        _bench_roi = _opt.roi_region.empty() ? (_roi_path.empty() ? "off" : _roi_path) : _opt.roi_region;
+        start(Job::Bench);
+    }
+    ImGui::EndDisabled();
+    if (!_hooks.preset_error.empty()) ui::TextColoredWrappedRaw(kErr, _hooks.preset_error);
+    else if (!available && !_busy) ui::TextDisabledWrapped(pmsg::bench_busy);
+    ui::TextDisabledWrapped(pmsg::bench_help);
+    ImGui::BeginDisabled(_settings_hash.empty());
+    ImGui::SetNextItemWidth(-1);
+    ui::InputTextWithHintRaw("##benchpath", gmsg::fd_file_name, &_import_path);
+    ui::help_on_hover(pmsg::opt_speeds);
+    ImGui::BeginDisabled(_import_path.empty());
+    if (ui::Button(pmsg::btn_import_bench)) {
+        try {
+            auto speed = spirula::read_partition_speed(_import_path);
+            if (speed.settings_hash != _settings_hash ||
+                std::any_of(speeds.begin(), speeds.end(), [&](const auto& s) {
+                    return s.device_uuid == speed.device_uuid;
+                }))
+                throw std::runtime_error(pmsg::bench_mismatch.get());
+            speeds.push_back(std::move(speed));
+            _import_path.clear();
+            _status.clear();
+            invalidate_cut();
+        } catch (const std::exception& e) {
+            _status = e.what();
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    _opt.parts = (int)speeds.size();
+    const bool predictions = !options_changed() && _part.budget.has_value();
+    for (int i = 0; i < (int)speeds.size(); ++i) {
+        ImGui::PushID(i);
+        const bool remove = ui::IconButtonRaw("##remove", Icon::Trash, ui::Tone::Ghost, ImGui::GetFrameHeight());
+        ui::help_on_hover(spirula::i18n::msg::dataset::remove);
+        ImGui::SameLine();
+        ui::TextColored(part_vec(i), pmsg::chip_part, {i});
+        ImGui::SameLine();
+        const auto& speed = speeds[i];
+        ui::TextWrappedRaw(speed.device_name);
+        ui::help_on_hover_raw(speed.path.c_str());
+        ui::TextDisabledWrappedRaw(speed.device_uuid);
+        char rate[32];
+        std::snprintf(rate, sizeof rate, "%.3f", 1000 * (speed.a + speed.b * budget.full_cap));
+        ui::TextDisabledWrapped(pmsg::bench_rate, {rate, budget.full_cap});
+        if (predictions) {
+            const auto& part = _part.budget->parts[i];
+            char seconds[32];
+            std::snprintf(seconds, sizeof seconds, "%.2f", *part.predicted_seconds);
+            ui::TextWrapped(pmsg::log_part_budget, {i, part.steps, part.cap, seconds});
+        }
+        ImGui::PopID();
+        if (remove) {
+            speeds.erase(speeds.begin() + i);
+            _opt.parts = (int)speeds.size();
+            invalidate_cut();
+            break;
+        }
+    }
+    return speeds.size() >= 2;
+}
+
 void PartitionPanel::draw_controls() {
     const bool busy = _busy.load();
     if (busy) {
         ui::TextDisabled(_job.load() == Job::Load ? pmsg::status_reading
+                         : _job.load() == Job::Bench ? pmsg::btn_bench
                          : _job.load() == Job::Merge ? pmsg::merge_head : pmsg::status_computing);
-        if (_job.load() == Job::Compute) {
+        if (_job.load() == Job::Compute || _job.load() == Job::Bench) {
             ImGui::SameLine();
             ImGui::BeginDisabled(_cancel.load());
             if (ui::Button(gmsg::cancel)) _cancel = true;
@@ -566,8 +734,18 @@ void PartitionPanel::draw_controls() {
     ImGui::SameLine();
     if (ui::RadioButton(pmsg::mode_max, _mode == 1)) _mode = 1;
     ui::help_on_hover(pmsg::mode_help);
-    ImGui::SetNextItemWidth(px(kCompactFieldW));
-    if (_mode == 0) {
+    if (_opt.method == spirula::PartitionMethod::ViewGraph) {
+        if (ui::RadioButton(pmsg::mode_gpu, _mode == 2)) _mode = 2;
+    } else if (_mode == 2) _mode = 1;
+    if (_mode != 2 && _opt.budget) {
+        clear_speeds();
+        _opt.budget.reset();
+    }
+    bool ready = true;
+    if (_mode != 2) ImGui::SetNextItemWidth(px(kCompactFieldW));
+    if (_mode == 2) {
+        ready = draw_bench();
+    } else if (_mode == 0) {
         int parts = std::max(2, _opt.parts);
         if (ui::InputIntRaw("##parts", &parts)) _opt.parts = std::max(2, parts);
         if (_opt.parts < 2) _opt.parts = 2;
@@ -577,9 +755,6 @@ void PartitionPanel::draw_controls() {
         if (ui::InputIntRaw("##maximages", &mx)) _opt.max_images = std::max(10, mx);
     }
 
-    // ImGui::SetNextItemWidth(px(160.0f));
-    // ui::SliderFloat(pmsg::lbl_ring, &_opt.ring_fraction, 0.0f, 0.5f, "%.2f");
-    // ui::help_on_hover(pmsg::lbl_ring_help);
     {
         static const int kSeeds[] = {250000, 500000, 1000000, 2000000, 4000000};
         static const char* kSeedNames[] = {"250k", "500k", "1M", "2M", "4M"};
@@ -593,12 +768,14 @@ void PartitionPanel::draw_controls() {
     }
 
     const bool stale = options_changed();
+    ImGui::BeginDisabled(!ready);
     if (stale) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.45f, 0.75f, 1.0f));
     if (ui::Button(pmsg::btn_compute)) {
         _compute_opt = _opt;
         start(Job::Compute);
     }
     if (stale) ImGui::PopStyleColor();
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
 
     ImGui::Separator();
@@ -614,7 +791,7 @@ void PartitionPanel::draw_controls() {
 
     ImGui::Separator();
     // ---- save and queue ----
-    ImGui::BeginDisabled(!_part_valid || busy);
+    ImGui::BeginDisabled(stale || busy);
     ui::Text(pmsg::lbl_file);
     ImGui::SetNextItemWidth(px(-8.0f));
     ui::InputTextRaw("##partsave", &_save_path);
@@ -639,7 +816,8 @@ void PartitionPanel::draw_controls() {
                                          fs::absolute(_dataset, ec).lexically_normal().string());
                 _saved_path = _save_path;
             }
-            _hooks.queue_batch(_saved_path, _part.num_parts, _part.options.roi_region);
+            _hooks.queue_batch(_saved_path, _part.num_parts, _part.options.roi_region,
+                               _part.budget ? &*_part.budget : nullptr);
             _status.clear();
         } catch (const std::exception& e) {
             _status = e.what();
@@ -735,7 +913,7 @@ void PartitionPanel::draw_parts_table() {
 void PartitionPanel::draw_merge() {
     const bool busy = _busy.load();
     ui::SeparatorText(pmsg::merge_head);
-    ImGui::BeginDisabled(!_part_valid || busy);
+    ImGui::BeginDisabled(options_changed() || busy);
     ui::Text(pmsg::lbl_runs);
     ImGui::SetNextItemWidth(px(-8.0f));
     if (ui::InputTextRaw("##runsdir", &_runs_dir)) _scanned = false;

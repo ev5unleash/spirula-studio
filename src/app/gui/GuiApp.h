@@ -1357,6 +1357,7 @@ private:
         int num_parts = 0;
         DatasetFolders folders;
         BatchRun run;
+        std::string budget = "auto";
         bool merge = true;
     };
     PartitionQueue _pq;
