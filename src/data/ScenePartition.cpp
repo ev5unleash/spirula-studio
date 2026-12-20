@@ -300,36 +300,17 @@ void camera_track_statistics(const Covisibility& cov, ScenePartition& p,
     p.cut_fraction = total ? double(cut) / double(total) : 0.0;
 }
 
-// Owner per point of `pick`: the nearest camera's part, diffused over a
-// covisibility-weighted kNN graph, then islands dissolved. A plain vote per
-// point interleaved parts wherever both saw a surface (docs/notes/scene-partition.md).
-std::vector<int32_t> own_points(const ParsedDataset& ds, const Covisibility& cov,
-                                const std::vector<int32_t>& frame_label,
-                                const std::vector<float>& centers, int parts,
-                                const std::vector<int64_t>& pick, bool tracked,
-                                const std::atomic<bool>* cancel) {
-    const int64_t n = (int64_t)pick.size();
-    const int K = std::max(1, parts);
-    std::vector<int32_t> out((size_t)n, 0);
-    if (n == 0 || K == 1) return out;
-    std::vector<float> xyz((size_t)n * 3);
-    for (int64_t j = 0; j < n; j++)
-        for (int r = 0; r < 3; r++) xyz[(size_t)j * 3 + r] = (float)ds.points.xyz[(size_t)pick[(size_t)j] * 3 + r];
+struct PointLinks {
+    static constexpr int kNb = 12;
+    std::vector<int32_t> neighbor;
+    std::vector<float> weight;
+};
 
-    // Start from the nearest camera's part. Its nearest *observer* or the
-    // summed closeness of its observers both merged worse (tracks are far
-    // sparser than what each camera actually sees; the doc has the numbers).
-    std::vector<float> s((size_t)n * K, 0.0f), t((size_t)n * K, 0.0f);
-    {
-        const knn::KdTree3 cams(centers.data(), (int64_t)centers.size() / 3);
-#pragma omp parallel for schedule(static) num_threads(spirula::omp_threads())
-        for (int64_t j = 0; j < n; j++) {
-            float d2;
-            int32_t c = -1;
-            if (cams.query(&xyz[(size_t)j * 3], -1, 1, &d2, &c) == 1)
-                s[(size_t)j * K + frame_label[(size_t)c]] = 1.0f;
-        }
-    }
+PointLinks point_links(const Covisibility& cov, const std::vector<float>& xyz,
+                       const std::vector<int64_t>& pick, bool tracked,
+                       const std::atomic<bool>* cancel) {
+    constexpr int kNb = PointLinks::kNb;
+    const int64_t n = (int64_t)pick.size();
     std::vector<int32_t> frame_storage;
     std::vector<int64_t> beg((size_t)n, 0), end((size_t)n, 0);
     const bool shared_rows = !cov.point_row.empty();
@@ -355,9 +336,8 @@ std::vector<int32_t> own_points(const ParsedDataset& ds, const Covisibility& cov
     for (size_t c = 0; c < g.n(); c++)
         std::sort(cam_adj.begin() + g.offs[c], cam_adj.begin() + g.offs[c + 1]);
 
-    constexpr int kNb = 12;
-    std::vector<int32_t> nb((size_t)n * kNb, -1);
-    std::vector<float> w((size_t)n * kNb, 0.0f);
+    PointLinks links{std::vector<int32_t>((size_t)n * kNb, -1),
+                     std::vector<float>((size_t)n * kNb, 0.0f)};
     {
         const knn::KdTree3 tree(xyz.data(), n);
 #pragma omp parallel for schedule(dynamic, 1024) num_threads(spirula::omp_threads())
@@ -384,11 +364,48 @@ std::vector<int32_t> own_points(const ParsedDataset& ds, const Covisibility& cov
                     const int64_t m = end[(size_t)o] - beg[(size_t)o];
                     a = m > 0 ? (float)hits / (float)m : 0.0f;
                 }
-                nb[(size_t)j * kNb + e] = o;
-                w[(size_t)j * kNb + e] = a;
+                links.neighbor[(size_t)j * kNb + e] = o;
+                links.weight[(size_t)j * kNb + e] = a;
             }
         }
     }
+    return links;
+}
+
+// Owner per point of `pick`: the nearest camera's part, diffused over a
+// covisibility-weighted kNN graph, then islands dissolved. A plain vote per
+// point interleaved parts wherever both saw a surface (docs/notes/scene-partition.md).
+std::vector<int32_t> own_points(const ParsedDataset& ds, const Covisibility& cov,
+                                const std::vector<int32_t>& frame_label,
+                                const std::vector<float>& centers, int parts,
+                                const std::vector<int64_t>& pick, bool tracked,
+                                PointLinks* cached_links, const std::atomic<bool>* cancel) {
+    constexpr int kNb = PointLinks::kNb;
+    const int64_t n = (int64_t)pick.size();
+    const int K = std::max(1, parts);
+    std::vector<int32_t> out((size_t)n, 0);
+    if (n == 0 || K == 1) return out;
+    std::vector<float> xyz((size_t)n * 3);
+    for (int64_t j = 0; j < n; j++)
+        for (int r = 0; r < 3; r++) xyz[(size_t)j * 3 + r] = (float)ds.points.xyz[(size_t)pick[(size_t)j] * 3 + r];
+
+    // Nearest observer seeds merged worse: tracks undersample what each camera sees.
+    std::vector<float> s((size_t)n * K, 0.0f), t((size_t)n * K, 0.0f);
+    {
+        const knn::KdTree3 cams(centers.data(), (int64_t)centers.size() / 3);
+#pragma omp parallel for schedule(static) num_threads(spirula::omp_threads())
+        for (int64_t j = 0; j < n; j++) {
+            float d2;
+            int32_t c = -1;
+            if (cams.query(&xyz[(size_t)j * 3], -1, 1, &d2, &c) == 1)
+                s[(size_t)j * K + frame_label[(size_t)c]] = 1.0f;
+        }
+    }
+    PointLinks local_links;
+    PointLinks& links = cached_links ? *cached_links : local_links;
+    if (links.neighbor.empty()) links = point_links(cov, xyz, pick, tracked, cancel);
+    const auto& nb = links.neighbor;
+    const auto& w = links.weight;
 
     for (int it = 0; it < 40; it++) {
         stop_if(cancel);
@@ -957,9 +974,11 @@ int64_t ScenePartition::core_count(int part) const {
     return n;
 }
 
-ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
-                               const PartitionOptions& opt, const PartitionLog& log,
-                               const std::atomic<bool>* cancel) {
+namespace {
+
+ScenePartition cut_scene(const ParsedDataset& ds, const Covisibility& cov, const PartitionOptions& opt,
+                         const std::vector<double>& targets, const PartitionLog& log,
+                         const std::atomic<bool>* cancel, PointLinks* cached_links = nullptr) {
     const int64_t n_cam = ds.num_cameras;
     if (n_cam == 0) throw std::runtime_error("partition: the dataset has no cameras");
     if (!cov.camera_graph_built && opt.method != PartitionMethod::Voronoi)
@@ -1058,6 +1077,15 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
         fill_unseen(p.frame_label, stand);
         absorb_tiny_parts(p.frame_label, own, stand, min_final);
         p.num_parts = renumber_parts(p.frame_label, own);
+    } else if (!targets.empty()) {
+        graph::LabelCutOptions co;
+        co.target_shares = &targets;
+        co.cancel = cancel;
+        p.frame_label = graph::cut_labels(cov.cameras, co);
+        stop_if(cancel);
+        if (p.frame_label.size() != (size_t)n_cam)
+            throw std::runtime_error("partition: weighted cut could not assign every camera");
+        p.num_parts = (int)targets.size();
     } else {
         // ---- the cut ----
         graph::LabelCutOptions co;
@@ -1152,7 +1180,7 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
             p.point_label[(size_t)i] = p.field->label(&ds.points.xyz[(size_t)i * 3]);
     } else {
         if (!graph_cut)
-            own = own_points(ds, cov, p.frame_label, stand, p.num_parts, pick, tracked, cancel);
+            own = own_points(ds, cov, p.frame_label, stand, p.num_parts, pick, tracked, cached_links, cancel);
         std::vector<float> xyz, dirs;
         std::vector<int32_t> lab;
         for (size_t j = 0; j < pick.size(); j++) {
@@ -1237,10 +1265,31 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
         }
     }
 
+    return p;
+}
+
+int missing_spatial_part(const ScenePartition& p) {
+    if (!p.field || p.field->empty()) return 0;
+    const auto seeds = p.field->histogram();
+    for (int k = 0; k < p.num_parts; k++)
+        if ((size_t)k >= seeds.size() || seeds[(size_t)k] == 0) return k;
+    return -1;
+}
+
+std::runtime_error missing_spatial_seed_error(const std::string& context, int part) {
+    return std::runtime_error(context + ": weighted part " + std::to_string(part) +
+                              " has no spatial ownership seed; try different weights or fewer parts");
+}
+
+void finish_scene(ScenePartition& p, const ParsedDataset& ds, const Covisibility& cov,
+                  const PartitionLog& log, const std::atomic<bool>* cancel) {
+    const int64_t n_cam = ds.num_cameras, n_pts = ds.points.num();
+    const bool tracked = cov.has_tracks() && cov.num_points() == n_pts;
+    const auto& opt = p.options;
+
     // ---- what each part seeds from ----
     p.part_points.assign((size_t)p.num_parts, {});
     {
-        std::vector<int32_t> part_of_frame((size_t)n_cam, -1);
         std::vector<std::vector<uint8_t>> in_part((size_t)p.num_parts,
                                                   std::vector<uint8_t>((size_t)n_cam, 0));
         for (int k = 0; k < p.num_parts; k++)
@@ -1293,7 +1342,203 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
             log(buf);
         }
     }
-    return p;
+}
+
+double required_number(const JsonValue& src, const char* key, double low, double high,
+                       bool integer = false) {
+    const double x = src.get_double(key, std::numeric_limits<double>::quiet_NaN());
+    if (!std::isfinite(x) || x < low || x > high || (integer && x != std::floor(x)))
+        throw std::runtime_error(std::string("partition: invalid or missing ") + key);
+    return x;
+}
+
+std::string required_string(const JsonValue& src, const char* key) {
+    const JsonValue* value = src.find(key);
+    if (!value || value->type != JsonValue::Type::String)
+        throw std::runtime_error(std::string("partition: invalid or missing ") + key);
+    return value->str;
+}
+
+void validate_speed(const PartitionSpeed& speed) {
+    if (speed.settings_hash.empty() || speed.device_uuid.empty() ||
+        !std::isfinite(speed.a) || !std::isfinite(speed.b) || speed.a < 0 || speed.b < 0 ||
+        !(speed.a > 0 || speed.b > 0))
+        throw std::runtime_error("partition: invalid benchmark identity or timing");
+}
+
+PartitionSpeed parse_speed(const JsonValue& json, const std::string& path) {
+    const double max = std::numeric_limits<double>::max();
+    PartitionSpeed speed{path, required_string(json, "device_name"), required_string(json, "device_uuid"),
+                         required_string(json, "driver"), required_string(json, "settings_hash"),
+                         required_number(json, "a", 0, max), required_number(json, "b", 0, max)};
+    validate_speed(speed);
+    return speed;
+}
+
+void normalize_shares(std::vector<double>& shares) {
+    const double max = *std::max_element(shares.begin(), shares.end());
+    for (double& x : shares) x = std::max(std::numeric_limits<double>::min(), x / max);
+    const double sum = std::accumulate(shares.begin(), shares.end(), 0.0);
+    for (double& x : shares) x /= sum;
+}
+
+// With the latest cut's excess views held fixed, invert the increasing time
+// curve for each device and find the time whose shares add to one.
+std::vector<double> solve_targets(const std::vector<std::array<double, 2>>& rates,
+                                  const std::vector<double>& excess, double min_share) {
+    const auto time = [&](size_t k, double x) {
+        return std::clamp(x + excess[k], min_share, 1.0) * (rates[k][0] + rates[k][1] * x);
+    };
+    double lo = 0, hi = 0;
+    for (size_t k = 0; k < rates.size(); k++) hi = std::max(hi, time(k, 1));
+    std::vector<double> shares(rates.size());
+    for (int i = 0; i < 54; i++) {
+        const double seconds = (lo + hi) * 0.5;
+        double sum = 0;
+        for (size_t k = 0; k < rates.size(); k++) {
+            double a = min_share, b = 1;
+            for (int j = 0; j < 45; j++) {
+                const double x = (a + b) * 0.5;
+                if (time(k, x) <= seconds) a = x;
+                else b = x;
+            }
+            sum += shares[k] = (a + b) * 0.5;
+        }
+        if (sum < 1) lo = seconds;
+        else hi = seconds;
+    }
+    normalize_shares(shares);
+    return shares;
+}
+
+int round_budget(double value) {
+    const double rounded = std::round(value);
+    if (!std::isfinite(rounded) || rounded > std::numeric_limits<int>::max())
+        throw std::runtime_error("partition: budget exceeds the supported integer range");
+    return std::max(1, (int)rounded);
+}
+
+}  // namespace
+
+PartitionSpeed read_partition_speed(const std::string& path) {
+    try {
+        return parse_speed(json_parse_file(path), path);
+    } catch (const std::runtime_error& e) {
+        throw std::runtime_error(path + ": " + e.what());
+    }
+}
+
+ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
+                               const PartitionOptions& opt, const PartitionLog& log,
+                               const std::atomic<bool>* cancel) {
+    if (!opt.budget) {
+        ScenePartition p = cut_scene(ds, cov, opt, {}, log, cancel);
+        finish_scene(p, ds, cov, log, cancel);
+        return p;
+    }
+
+    const auto& input = *opt.budget;
+    const size_t n = input.weights.empty() ? input.speeds.size() : input.weights.size();
+    if (opt.method != PartitionMethod::ViewGraph)
+        throw std::runtime_error("partition: weights and speeds require viewgraph");
+    if ((!input.weights.empty() && !input.speeds.empty()) || n < 2 || n > 254 ||
+        (int64_t)n > ds.num_cameras || (opt.parts != 0 && (size_t)opt.parts != n))
+        throw std::runtime_error("partition: supply one weight or speed per part (2 to 254 parts, no more than cameras)");
+    if (input.full_steps <= 0 || input.full_cap <= 0 ||
+        !(input.keep_fraction > 0 && input.keep_fraction <= 1))
+        throw std::runtime_error("partition: budgets require positive full steps and cap, and a keep fraction in (0,1]");
+    const double cap_scale = input.full_cap / input.keep_fraction;
+    if (!std::isfinite(cap_scale))
+        throw std::runtime_error("partition: full cap divided by keep fraction is out of range");
+    if (std::any_of(input.weights.begin(), input.weights.end(),
+                    [](double x) { return !(x > 0) || !std::isfinite(x); }))
+        throw std::runtime_error("partition: weights must be positive finite numbers");
+
+    std::vector<std::array<double, 2>> rates;
+    double max_rate = 0;
+    for (const PartitionSpeed& speed : input.speeds) {
+        validate_speed(speed);
+        if (speed.settings_hash != input.speeds.front().settings_hash)
+            throw std::runtime_error("partition: benchmark files must have matching settings_hash");
+        const double slope = speed.b * cap_scale;
+        const double rate = speed.a + slope;
+        if (!(rate > 0) || !std::isfinite(rate))
+            throw std::runtime_error("partition: benchmark timing is out of range");
+        rates.push_back({speed.a, slope});
+        max_rate = std::max(max_rate, rate);
+    }
+    for (auto& rate : rates) {
+        rate[0] /= max_rate;
+        rate[1] /= max_rate;
+    }
+
+    PartitionOptions cut_opt = opt;
+    cut_opt.parts = (int)n;
+    std::vector<double> excess(n, 0);
+    std::vector<double> targets = rates.empty() ? input.weights : solve_targets(rates, excess, 1.0 / ds.num_cameras);
+    const bool legacy_equal = rates.empty() &&
+        std::all_of(targets.begin(), targets.end(), [&](double x) { return x == targets.front(); });
+    if (rates.empty()) normalize_shares(targets);
+
+    ScenePartition best;
+    const std::vector<double> no_targets;
+    std::vector<int64_t> cores(n);
+    PointLinks links;
+    int missing_part = -1;
+    double best_error = std::numeric_limits<double>::infinity();
+    // ponytail: bound expensive recuts; discrete rings can oscillate, so keep the closest real cut.
+    for (int attempt = 0; attempt < (rates.empty() ? 1 : 8); attempt++) {
+        ScenePartition p = cut_scene(ds, cov, cut_opt, legacy_equal ? no_targets : targets, log, cancel,
+                                      rates.empty() ? nullptr : &links);
+        if (p.num_parts != (int)n)
+            throw std::runtime_error("partition: the equal-weight cut could not make the requested part count");
+        const int unowned = missing_spatial_part(p);
+        if (unowned >= 0) {
+            missing_part = unowned;
+            if (rates.empty()) break;
+        } else {
+            p.budget.emplace(PartitionBudget{input.full_steps, input.full_cap, input.keep_fraction, {}});
+            p.budget->parts.resize(n);
+        }
+        std::fill(cores.begin(), cores.end(), 0);
+        for (int32_t label : p.frame_label) cores[(size_t)label]++;
+        double lo = std::numeric_limits<double>::infinity(), hi = 0;
+        for (size_t k = 0; k < n; k++) {
+            const int64_t core = cores[k];
+            const double view_share = (double)(core + (int64_t)p.ring[k].size()) / ds.num_cameras;
+            excess[k] = view_share - targets[k];
+            if (!p.budget) continue;
+            auto& b = p.budget->parts[k];
+            b.target_share = targets[k];
+            b.core_share = (double)core / ds.num_cameras;
+            b.train_view_share = view_share;
+            b.steps = round_budget(input.full_steps * b.train_view_share);
+            b.cap = round_budget(cap_scale * b.target_share);
+            if (rates.empty()) continue;
+            b.bench = input.speeds[k];
+            const double seconds = b.steps * (b.bench->a + b.bench->b * b.cap);
+            if (!(seconds > 0) || !std::isfinite(seconds))
+                throw std::runtime_error("partition: predicted training time is out of range");
+            b.predicted_seconds = seconds;
+            lo = std::min(lo, seconds);
+            hi = std::max(hi, seconds);
+        }
+        if (p.budget) {
+            const double error = rates.empty() ? 0 : 1 - lo / hi;
+            if (error < best_error) {
+                best_error = error;
+                best = std::move(p);
+            }
+        }
+        if (best_error <= 0.005) break;
+        std::vector<double> next = solve_targets(rates, excess, 1.0 / ds.num_cameras);
+        if (next == targets) break;
+        targets = std::move(next);
+    }
+    if (!best.budget) throw missing_spatial_seed_error("partition", missing_part);
+    links = {};
+    finish_scene(best, ds, cov, log, cancel);
+    return best;
 }
 
 // ===========================================================================
@@ -1998,6 +2243,9 @@ void write_file(const std::string& path, const std::string& bytes) {
 
 void write_partition(const ScenePartition& p, const std::string& json_path,
                      const std::string& dataset) {
+    if (p.budget)
+        if (const int part = missing_spatial_part(p); part >= 0)
+            throw missing_spatial_seed_error(json_path, part);
     const fs::path jp(json_path);
     const std::string bin_name = jp.stem().string() + ".bin";
     std::error_code ec;
@@ -2045,6 +2293,13 @@ void write_partition(const ScenePartition& p, const std::string& json_path,
     w.field("num_points", (long long)p.point_label.size());
     w.field("cut_fraction", p.cut_fraction);
     w.field("binary", bin_name);
+    if (p.budget) {
+        w.key("balance").object();
+        w.field("full_steps", p.budget->full_steps);
+        w.field("full_cap", p.budget->full_cap);
+        w.field_raw("keep_fraction", json_number_exact(p.budget->keep_fraction));
+        w.end();
+    }
     w.key("frame_names").array();
     for (const std::string& s : p.frame_names) w.value(s);
     w.end();
@@ -2059,6 +2314,26 @@ void write_partition(const ScenePartition& p, const std::string& json_path,
         w.key("ring").array();
         for (int32_t f : p.ring[(size_t)k]) w.value(f);
         w.end();
+        if (p.budget) {
+            const auto& b = p.budget->parts[(size_t)k];
+            w.field_raw("target_share", json_number_exact(b.target_share));
+            w.field_raw("core_share", json_number_exact(b.core_share));
+            w.field_raw("train_view_share", json_number_exact(b.train_view_share));
+            w.field("steps", b.steps);
+            w.field("cap", b.cap);
+            w.field_raw("predicted_seconds", b.predicted_seconds ? json_number_exact(*b.predicted_seconds) : "null");
+            if (b.bench) {
+                w.key("bench").object();
+                w.field("path", b.bench->path);
+                w.field("device_name", b.bench->device_name);
+                w.field("device_uuid", b.bench->device_uuid);
+                w.field("driver", b.bench->driver);
+                w.field("settings_hash", b.bench->settings_hash);
+                w.field_raw("a", json_number_exact(b.bench->a));
+                w.field_raw("b", json_number_exact(b.bench->b));
+                w.end();
+            }
+        }
         w.end();
     }
     w.end();
@@ -2095,7 +2370,9 @@ ScenePartition read_partition(const std::string& json_path, std::string* dataset
             (int)o->get_double("proximity_neighbours", p.options.proximity_neighbours);
         if (const JsonValue* r = o->find("roi_region")) p.options.roi_region = r->as_string();
     }
-    p.num_parts = (int)root.find("num_parts")->as_int(0);
+    const JsonValue* balance = root.find("balance");
+    p.num_parts = balance ? (int)required_number(root, "num_parts", 2, 254, true)
+                          : (int)root.find("num_parts")->as_int(0);
     p.cut_fraction = root.get_double("cut_fraction", 0.0);
     if (const JsonValue* a = root.find("frame_names"); a && a->is_array())
         for (const JsonValue& v : a->arr) p.frame_names.push_back(v.as_string());
@@ -2104,12 +2381,38 @@ ScenePartition read_partition(const std::string& json_path, std::string* dataset
     if (p.frame_label.size() != p.frame_names.size())
         throw std::runtime_error(json_path + ": frame_names and frame_parts differ in length");
     p.ring.assign((size_t)p.num_parts, {});
-    if (const JsonValue* a = root.find("parts"); a && a->is_array()) {
+    const JsonValue* a = root.find("parts");
+    if (a && a->is_array()) {
         if ((int)a->arr.size() != p.num_parts)
             throw std::runtime_error(json_path + ": parts[] does not match num_parts");
         for (size_t k = 0; k < a->arr.size(); k++)
             if (const JsonValue* r = a->arr[k].find("ring"); r && r->is_array())
                 for (const JsonValue& v : r->arr) p.ring[k].push_back((int32_t)v.as_int(-1));
+    }
+    if (balance) {
+        if (!a || !a->is_array())
+            throw std::runtime_error(json_path + ": invalid weighted parts");
+        constexpr int max_int = std::numeric_limits<int>::max();
+        const double positive = std::numeric_limits<double>::denorm_min();
+        auto& budget = p.budget.emplace();
+        budget.full_steps = (int)required_number(*balance, "full_steps", 1, max_int, true);
+        budget.full_cap = (int)required_number(*balance, "full_cap", 1, max_int, true);
+        budget.keep_fraction = required_number(*balance, "keep_fraction", positive, 1);
+        for (const JsonValue& row : a->arr) {
+            auto& b = budget.parts.emplace_back();
+            b.target_share = required_number(row, "target_share", positive, 1);
+            b.core_share = required_number(row, "core_share", positive, 1);
+            b.train_view_share = required_number(row, "train_view_share", b.core_share, 1);
+            b.steps = (int)required_number(row, "steps", 1, budget.full_steps, true);
+            b.cap = (int)required_number(row, "cap", 1, max_int, true);
+            if (const JsonValue* bench = row.find("bench")) {
+                b.bench = parse_speed(*bench, required_string(*bench, "path"));
+                b.predicted_seconds = required_number(row, "predicted_seconds", positive,
+                                                      std::numeric_limits<double>::max());
+            } else if (const JsonValue* time = row.find("predicted_seconds"); !time || !time->is_null()) {
+                throw std::runtime_error(json_path + ": predicted_seconds requires a benchmark");
+            }
+        }
     }
 
     const std::string bin_name = root.find("binary") ? root.find("binary")->as_string()
@@ -2126,6 +2429,9 @@ ScenePartition read_partition(const std::string& json_path, std::string* dataset
     p.field = std::make_shared<LabelField>();
     if (!LabelField::read(bin.data() + at, bin.size() - at, used, *p.field))
         throw std::runtime_error(bin_name + ": bad label field");
+    if (p.budget)
+        if (const int part = missing_spatial_part(p); part >= 0)
+            throw missing_spatial_seed_error(json_path, part);
     at += used;
     uint64_t n_centers = 0;
     if (!get(bin, at, n_centers) || at + n_centers * 12 > bin.size())

@@ -15,6 +15,7 @@
 #include "core/SphericalBeta.h"
 #include "data/JsonWrite.h"
 #include "data/DatasetParser.h"
+#include "data/FileBytes.h"
 #include "data/SparseEdit.h"
 #include "data/Json.h"
 #include "data/RegionProgram.h"
@@ -335,6 +336,178 @@ void write_text(const fs::path& p, const std::string& s) {
     f << s;
 }
 
+void check_weighted_partition(const fs::path& dir) {
+    using namespace spirula;
+    std::vector<graph::Edge> edges;
+    for (uint32_t i = 1; i < 98; i++) edges.push_back({i - 1, i, 1});
+    const auto g = graph::build_graph(100, edges);
+    for (const auto& shares : {std::vector<double>{0.27, 0.73}, std::vector<double>{0.21, 0.52, 0.27}}) {
+        graph::LabelCutOptions co;
+        co.target_shares = &shares;
+        const auto labels = graph::cut_labels(g, co);
+        bool balanced = labels.size() == g.n();
+        for (size_t k = 0; k < shares.size(); k++)
+            balanced &= std::abs(std::count(labels.begin(), labels.end(), (int32_t)k) -
+                                 100 * shares[k]) <= 2;
+        check(balanced, "weighted cut matches two or three target shares in ID order, including isolates");
+    }
+
+    std::vector<graph::Edge> separated;
+    for (uint32_t i = 1; i < 100; i++)
+        if (i != 80) separated.push_back({i - 1, i, 1});
+    graph::LabelCutOptions co;
+    const std::vector<double> targets = {1, 4};
+    co.target_shares = &targets;
+    const auto disconnected = graph::cut_labels(graph::build_graph(100, separated), co);
+    check(disconnected.size() == 100 &&
+              std::count(disconnected.begin(), disconnected.begin() + 80, 1) == 80 &&
+              std::count(disconnected.begin() + 80, disconnected.end(), 0) == 20,
+          "weighted bisection can exchange sides without cutting disconnected components or swapping IDs");
+
+    std::vector<graph::Edge> shuffled;
+    for (uint32_t i = 1; i < 99; i++)
+        shuffled.push_back({37 * (i - 1) % 99, 37 * i % 99, 1});
+    const std::vector<double> corridor_targets = {0.4, 0.6};
+    co.target_shares = &corridor_targets;
+    const auto labels = graph::cut_labels(graph::build_graph(100, shuffled), co);
+    check(labels.size() == 100 &&
+              std::count(labels.begin(), labels.end(), 0) == 40 &&
+              std::count(labels.begin(), labels.end(), 1) == 60 &&
+              std::count_if(shuffled.begin(), shuffled.end(),
+                            [&](const graph::Edge& e) { return labels[e.a] != labels[e.b]; }) == 1,
+          "weighted cut crosses one corridor edge despite shuffled IDs and an isolated camera");
+
+    const Corridor corr = make_corridor(60, 40, 5);
+    const auto& ds = corr.ds;
+    PartitionOptions opt;
+    opt.parts = 2;
+    const auto cov = build_covisibility(ds, &corr.tracks, opt);
+    const auto legacy = partition_scene(ds, cov, opt);
+    auto& b = opt.budget.emplace();
+    b.full_steps = 30000;
+    b.full_cap = 1000000;
+    b.weights = {8, 8};
+    auto equal = partition_scene(ds, cov, opt);
+    const auto base = dir / "base" / "partition.json";
+    const auto weighted = dir / "weighted" / "partition.json";
+    const auto bytes = [](const fs::path& p) { return read_file_bytes(p.string(), "scene_partition_test"); };
+    write_partition(legacy, base.string(), "corridor");
+    write_partition(equal, weighted.string(), "corridor");
+    const auto equal_saved = read_partition(weighted.string());
+    check(equal_saved.budget && equal_saved.budget->parts[0].target_share == 0.5 &&
+              !equal_saved.budget->parts[0].predicted_seconds,
+          "explicit equal weights record budgets without inventing timing data");
+    check(!json_parse_file(base.string()).has("balance"), "legacy JSON has no budget metadata");
+    equal.budget.reset();
+    write_partition(equal, weighted.string(), "corridor");
+    check(bytes(base) == bytes(weighted) &&
+              bytes(base.parent_path() / "partition.bin") == bytes(weighted.parent_path() / "partition.bin"),
+          "explicit equal weights preserve every legacy manifest and table byte aside from budget metadata");
+
+    b.weights = {1, 4};
+    const auto uneven = partition_scene(ds, cov, opt);
+    const auto& smaller_part = uneven.budget->parts[0];
+    const auto& larger_part = uneven.budget->parts[1];
+    check(std::abs(uneven.core_count(0) - 12) <= 1 && uneven.core_count(0) < uneven.core_count(1) &&
+              smaller_part.target_share == 0.2 && larger_part.target_share == 0.8 && label_changes(uneven.frame_label) == 1,
+          "weighted scene uses a graph cut and keeps the smallest target at part 0");
+    check(smaller_part.cap == 327869 && larger_part.cap == 1311475 &&
+              smaller_part.train_view_share > smaller_part.core_share && smaller_part.steps == (int)std::lround(
+                  b.full_steps * (double)uneven.frames_of(0).size() / ds.num_cameras),
+          "step and cap arithmetic uses achieved overlap and the expected merge keep fraction");
+
+    const auto speed0 = dir / "slow.json", speed1 = dir / "fast.json";
+    write_text(speed0, R"({"device_name":"slow","device_uuid":"uuid:slow","driver":"1","settings_hash":"same","a":0.0002,"b":2e-9})");
+    write_text(speed1, R"({"device_name":"fast","device_uuid":"uuid:fast","driver":"2","settings_hash":"same","a":0.0001,"b":1e-9})");
+    b.weights.clear();
+    b.speeds = {read_partition_speed(speed0.string()), read_partition_speed(speed1.string())};
+    b.keep_fraction = 0.5;
+    opt.ring_fraction = 0;
+    Covisibility overlap;
+    overlap.cameras = cov.cameras;
+    const auto solved = partition_scene(ds, overlap, opt);
+    write_partition(solved, weighted.string(), "corridor");
+    const auto saved = read_partition(weighted.string());
+    const auto& s0 = saved.budget->parts[0];
+    const auto& s1 = saved.budget->parts[1];
+    const double t0 = 30000 * (0.0002 + 2e-9 * s0.cap), t1 = 30000 * (0.0001 + 1e-9 * s1.cap);
+    check(saved.budget->full_steps == 30000 && saved.budget->full_cap == 1000000 &&
+              s0.steps == 30000 && s1.steps == 30000 && s0.bench && s0.bench->device_uuid == "uuid:slow" &&
+              s1.bench && s1.bench->path == speed1.string() && s0.predicted_seconds == t0 && s1.predicted_seconds == t1 &&
+              std::abs(t0 - t1) / std::max(t0, t1) < 0.015,
+          "solver balances predicted times using achieved overlapping views and preserves device IDs on disk");
+    ParsedDataset part0 = ds;
+    PartitionApplied applied;
+    check(apply_partition(part0, saved, 0, applied) &&
+              std::lround((double)b.full_steps * applied.frames_after / ds.num_cameras) == s0.steps &&
+              applied.core == saved.core_count(0) &&
+              saved.core_count(0) < saved.core_count(1),
+          "applying manifest part 0 keeps the views budgeted for the slower device");
+
+    auto rejects = [&](const PartitionOptions& options) {
+        try { partition_scene(ds, cov, options); }
+        catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    b.speeds[1].settings_hash = "different";
+    check(rejects(opt), "benchmarks with different settings are rejected");
+    b.speeds.clear();
+    b.weights = {1, std::numeric_limits<double>::infinity()};
+    check(rejects(opt), "nonfinite weights are rejected");
+    b.weights = {1, 2, 3};
+    check(rejects(opt), "a target count mismatching --parts is rejected");
+    b.weights = {1, 2};
+    b.full_steps = 0;
+    check(rejects(opt), "weighted splits require a full step budget");
+    b.full_steps = 30000;
+    opt.method = PartitionMethod::Graph;
+    const bool graph_rejected = rejects(opt);
+    opt.method = PartitionMethod::Voronoi;
+    check(graph_rejected && rejects(opt), "graph and Voronoi reject weights");
+
+    auto isolated = make_corridor(4, 0, 1);
+    isolated.ds.c2w[3 * 12 + 3] = 1000;
+    Covisibility isolated_cov;
+    isolated_cov.cameras = graph::build_graph(4, {{0, 1, 1}, {1, 2, 1}});
+    opt.method = PartitionMethod::ViewGraph;
+    b.weights = {3, 1};
+    const auto camera_seeded = partition_scene(isolated.ds, isolated_cov, opt);
+    const auto camera_manifest = dir / "camera-seeded" / "partition.json";
+    write_partition(camera_seeded, camera_manifest.string(), "isolated");
+    const auto camera_saved = read_partition(camera_manifest.string());
+    const double remote_center[3] = {1000, 0, 5};
+    check(camera_saved.core_count(1) == 1 && LabelRegion(camera_saved.field, 1).contains(remote_center),
+          "a weighted split with no points gives the isolated camera a spatial region");
+
+    isolated.ds.points.xyz = {0, 0, 0, 0, 1, 0, 0, -1, 0};
+    isolated.ds.points.rgb.assign(9, 128);
+    const auto refuses_unowned = [](auto action) {
+        try { action(); }
+        catch (const std::runtime_error& e) {
+            return std::string(e.what()).find("weighted part 1 has no spatial ownership seed") != std::string::npos;
+        }
+        return false;
+    };
+    check(refuses_unowned([&] { partition_scene(isolated.ds, isolated_cov, opt); }),
+          "a weighted split rejects a nonempty core whose part has no point ownership");
+
+    auto unowned = camera_seeded;
+    const float seed[3] = {0, 0, 0};
+    const int32_t seed_label = 0;
+    unowned.field = std::make_shared<LabelField>(LabelField::build(seed, &seed_label, nullptr, 1));
+    const auto rejected_manifest = dir / "unowned" / "partition.json";
+    check(refuses_unowned([&] { write_partition(unowned, rejected_manifest.string(), "isolated"); }) &&
+              !fs::exists(rejected_manifest.parent_path()),
+          "writing a weighted partition rejects missing ownership before creating files");
+    unowned.budget.reset();
+    const auto legacy_manifest = dir / "unowned-legacy" / "partition.json";
+    write_partition(unowned, legacy_manifest.string(), "isolated");
+    fs::copy_file(legacy_manifest.parent_path() / "partition.bin",
+                  camera_manifest.parent_path() / "partition.bin", fs::copy_options::overwrite_existing);
+    check(refuses_unowned([&] { read_partition(camera_manifest.string()); }),
+          "reading a weighted partition rejects a table with missing ownership");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -394,8 +567,15 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (argc == 2 && std::string(argv[1]) == "--weighted") {
+        const auto dir = fs::temp_directory_path() / "spirula_scene_partition_weighted_test";
+        fs::remove_all(dir);
+        check_weighted_partition(dir);
+        fs::remove_all(dir);
+        return g_failures ? 1 : 0;
+    }
     if (argc != 1) {
-        std::fprintf(stderr, "usage: scene_partition_test [--overlap-seeds DATASET PARTITION OUTPUT | --camera-metadata CONFIG DIRECTORY]\n");
+        std::fprintf(stderr, "usage: scene_partition_test [--weighted | --overlap-seeds DATASET PARTITION OUTPUT | --camera-metadata CONFIG DIRECTORY]\n");
         return 2;
     }
     check_voronoi_graph_free();
@@ -935,6 +1115,7 @@ int main(int argc, char** argv) {
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp / "dataset", ec);
+    check_weighted_partition(tmp / "balance");
     const std::string json = (tmp / "dataset" / "partition.json").string();
     write_partition(p, json, (tmp / "dataset").string());
     {

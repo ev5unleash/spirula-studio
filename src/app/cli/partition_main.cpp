@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,10 @@ void usage() {
         std::fprintf(stderr, "    %s\n", l.c_str());
     std::fprintf(stderr, "\n%s\n", P::head_split.get());
     help_row("--parts <n>", P::opt_parts);
+    help_row("--weights <w1> <w2> ...", P::opt_weights);
+    help_row("--speeds <a.json> <b.json> ...", P::opt_speeds);
+    help_row("--full-steps <n> --full-cap <n>", P::opt_full_budget);
+    help_row("--keep-fraction <fraction>", P::opt_keep_fraction);
     help_row("--max-images <n>", P::opt_max_images);
     help_row("--method graph|viewgraph|voronoi", P::opt_method);
     help_row("--ring <fraction>", P::opt_ring);
@@ -72,9 +78,21 @@ int bad_value(const char* value, const char* flag) {
     return 2;
 }
 
+bool parse_int(const char* value, int& out, int min) {
+    char* end = nullptr;
+    const long long x = std::strtoll(value, &end, 10);
+    if (end == value || *end || x < min || x > std::numeric_limits<int>::max()) return false;
+    out = (int)x;
+    return true;
+}
+
 int run_split(int argc, char** argv) {
     spirula::PartitionOptions opt;
     std::string dataset, output, roi_setting;
+    std::vector<std::string> speed_paths;
+    auto budget = [&]() -> spirula::PartitionBudgetOptions& {
+        return opt.budget ? *opt.budget : opt.budget.emplace();
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -85,7 +103,47 @@ int run_split(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--help" || a == "-h") { usage(); return 0; }
-        else if (a == "--parts") opt.parts = std::atoi(next());
+        else if (a == "--parts") {
+            const char* value = next();
+            if (!parse_int(value, opt.parts, 0)) return bad_value(value, "--parts");
+        }
+        else if (a == "--weights" || a == "--speeds") {
+            if (!speed_paths.empty() || (opt.budget && !opt.budget->weights.empty()) ||
+                i + 1 >= argc || argv[i + 1][0] == '-')
+                return bad_value("", a.c_str());
+            auto& b = budget();
+            while (i + 1 < argc && argv[i + 1][0] != '-') {
+                const char* value = next();
+                if (a == "--speeds") {
+                    speed_paths.emplace_back(value);
+                } else {
+                    const char* start = value;
+                    for (;;) {
+                        char* end = nullptr;
+                        const double x = std::strtod(start, &end);
+                        if (end == start || (*end && *end != ',') || !std::isfinite(x) || x <= 0)
+                            return bad_value(value, a.c_str());
+                        b.weights.push_back(x);
+                        if (*end == '\0') break;
+                        start = end + 1;
+                    }
+                }
+            }
+        }
+        else if (a == "--full-steps" || a == "--full-cap") {
+            auto& b = budget();
+            const char* value = next();
+            if (!parse_int(value, a == "--full-steps" ? b.full_steps : b.full_cap, 1))
+                return bad_value(value, a.c_str());
+        }
+        else if (a == "--keep-fraction") {
+            const char* value = next();
+            char* end = nullptr;
+            auto& b = budget();
+            b.keep_fraction = std::strtod(value, &end);
+            if (end == value || *end || !(b.keep_fraction > 0 && b.keep_fraction <= 1))
+                return bad_value(value, a.c_str());
+        }
         else if (a == "--max-images") opt.max_images = std::atoi(next());
         else if (a == "--ring") opt.ring_fraction = (float)std::atof(next());
         else if (a == "--ring-min-points") opt.ring_min_points = std::atoi(next());
@@ -124,6 +182,18 @@ int run_split(int argc, char** argv) {
     if (opt.parts < 0 || opt.max_images < 1 || opt.max_seeds < 1000 || opt.ring_fraction < 0)
         return bad_value("", opt.parts < 0 ? "--parts" : opt.max_images < 1 ? "--max-images"
                                           : opt.max_seeds < 1000 ? "--max-seeds" : "--ring");
+
+    if (opt.budget) {
+        const auto& b = *opt.budget;
+        const size_t count = b.weights.empty() ? speed_paths.size() : b.weights.size();
+        if (opt.method != spirula::PartitionMethod::ViewGraph)
+            return bad_value(spirula::partition_method_name(opt.method), "--method");
+        if (count < 2 || count > 254 || (opt.parts && (size_t)opt.parts != count))
+            return bad_value("", speed_paths.empty() ? "--weights" : "--speeds");
+        if (b.full_steps <= 0) return bad_value("", "--full-steps");
+        if (b.full_cap <= 0) return bad_value("", "--full-cap");
+        for (const auto& path : speed_paths) opt.budget->speeds.push_back(spirula::read_partition_speed(path));
+    }
 
     std::printf("%s\n", format(P::log_reading, {dataset}).c_str());
     DatasetParserConfig dcfg;
@@ -171,6 +241,12 @@ int run_split(int argc, char** argv) {
                                 .c_str());
         if (part.core_pieces[(size_t)k] > 1)
             std::printf("%s\n", format(P::log_part_pieces, {k, part.core_pieces[(size_t)k]}).c_str());
+        if (part.budget) {
+            const auto& b = part.budget->parts[(size_t)k];
+            char seconds[32] = "-";
+            if (b.predicted_seconds) std::snprintf(seconds, sizeof seconds, "%.6g", *b.predicted_seconds);
+            std::printf("%s\n", format(P::log_part_budget, {k, b.steps, b.cap, seconds}).c_str());
+        }
     }
 
     if (output.empty()) output = (fs::path(dataset) / "partition.json").string();
@@ -260,11 +336,15 @@ int spirula_partition_main(int argc, char** argv) {
     const std::string verb = argv[1];
     if (verb == "--help" || verb == "-h") { usage(); return 0; }
     // argv[1] becomes the verb's argv[0], so the parsers above start at 1.
-    if (verb == "split") return run_split(argc - 1, argv + 1);
-    if (verb == "merge") return run_merge(argc - 1, argv + 1);
-    // A bare dataset path means split.
-    std::error_code ec;
-    if (fs::is_directory(verb, ec)) return run_split(argc, argv);
+    try {
+        if (verb == "split") return run_split(argc - 1, argv + 1);
+        if (verb == "merge") return run_merge(argc - 1, argv + 1);
+        std::error_code ec;
+        if (fs::is_directory(verb, ec)) return run_split(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
     std::fprintf(stderr, "%s\n", format(P::err_usage, {app::program_name()}).c_str());
     return 2;
 }

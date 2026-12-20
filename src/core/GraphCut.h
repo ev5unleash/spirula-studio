@@ -204,6 +204,8 @@ struct BisectOptions {
     double balance = 0.0;
     // Set: the split gives up and returns {}.
     const std::atomic<bool>* cancel = nullptr;
+    double target_left = -1.0;  // fraction of nodes; negative uses the ordinary sweep
+    size_t left_min = 1, right_min = 1;
 };
 
 // Split `nodes` in two along the normalized cut, then give each side the
@@ -212,25 +214,53 @@ struct BisectOptions {
 inline std::vector<std::vector<uint32_t>> bisect(const WeightedGraph& g,
                                                  const std::vector<uint32_t>& nodes,
                                                  const BisectOptions& opt) {
-    if (nodes.size() < 2 * std::max<size_t>(1, opt.min_part)) return {};
+    const bool weighted = opt.target_left >= 0.0;
+    const size_t m = nodes.size();
+    if (m < (weighted ? opt.left_min + opt.right_min : 2 * std::max<size_t>(1, opt.min_part)))
+        return {};
+    const double target = weighted ? std::clamp(opt.target_left * m,
+                                                (double)opt.left_min, (double)(m - opt.right_min)) : 0.0;
+    const size_t target_lo = (size_t)std::floor(target), target_hi = (size_t)std::ceil(target);
     std::vector<uint32_t> local_of(g.n(), UINT32_MAX);
-    for (size_t i = 0; i < nodes.size(); i++) local_of[nodes[i]] = (uint32_t)i;
+    auto index_nodes = [&] {
+        for (size_t i = 0; i < m; i++) local_of[nodes[i]] = (uint32_t)i;
+    };
 
-    std::vector<double> f = detail::fiedler(g, nodes, local_of, 300, opt.cancel);
+    std::vector<uint32_t> order(m);
+    auto components = weighted ? connected_components(g, nodes) : std::vector<std::vector<uint32_t>>{};
+    if (components.size() > 1) {
+        size_t at = 0;
+        for (auto& comp : components) {
+            std::sort(comp.begin(), comp.end());
+            const size_t end = at + comp.size();
+            auto spans = [&](size_t split) { return at < split && split < end; };
+            if (spans(target_lo) || spans(target_hi) || spans(m - target_lo) || spans(m - target_hi)) {
+                // Active neighbors are in this component, so old indices need no clearing.
+                for (size_t i = 0; i < comp.size(); i++) local_of[comp[i]] = (uint32_t)i;
+                const auto f = detail::fiedler(g, comp, local_of, 300, opt.cancel);
+                if (cancelled(opt.cancel)) return {};
+                if (!f.empty())
+                    std::stable_sort(comp.begin(), comp.end(),
+                                     [&](uint32_t a, uint32_t b) { return f[local_of[a]] < f[local_of[b]]; });
+            }
+            for (uint32_t v : comp) order[at++] = v;
+        }
+        index_nodes();
+        for (uint32_t& v : order) v = local_of[v];
+    } else {
+        index_nodes();
+        const std::vector<double> f = detail::fiedler(g, nodes, local_of, 300, opt.cancel);
+        if (cancelled(opt.cancel)) return {};
+        std::iota(order.begin(), order.end(), 0u);
+        if (!f.empty())
+            std::stable_sort(order.begin(), order.end(),
+                             [&](uint32_t a, uint32_t b) { return f[a] < f[b]; });
+    }
     if (cancelled(opt.cancel)) return {};
-    std::vector<uint32_t> order(nodes.size());
-    std::iota(order.begin(), order.end(), 0u);
-    // No Fiedler vector (disconnected or degenerate): the input order, which
-    // for a video capture is the capture order and is the cut one would draw
-    // by hand.
-    if (!f.empty())
-        std::stable_sort(order.begin(), order.end(),
-                         [&](uint32_t a, uint32_t b) { return f[a] < f[b]; });
 
     // cut(S) * (1/vol(S) + 1/vol(V\S)) swept along the order; the running
     // sums keep it linear in the edge count. Balance uses the caller's cost
     // when given, so a side is judged by what it will cost to process.
-    const size_t m = nodes.size();
     std::vector<uint32_t> rank(m);
     for (size_t i = 0; i < m; i++) rank[order[i]] = (uint32_t)i;
     double total_vol = 0;
@@ -244,6 +274,10 @@ inline std::vector<std::vector<uint32_t>> bisect(const WeightedGraph& g,
     double vol = 0, cut = 0, best = 1e300;
     size_t best_split = 0;
     const size_t min_part = std::max<size_t>(1, opt.min_part);
+    size_t component = 0;
+    size_t component_end = components.empty() ? m : components.front().size();
+    bool reverse = false;
+    double best_distance = 0;
     for (size_t i = 0; i + 1 < m; i++) {
         const uint32_t li = order[i];
         const uint32_t v = nodes[li];
@@ -253,8 +287,28 @@ inline std::vector<std::vector<uint32_t>> bisect(const WeightedGraph& g,
             if (j == UINT32_MAX) continue;
             cut += rank[j] <= i ? -g.w[k] : g.w[k];
         }
-        if (i + 1 < min_part || m - i - 1 < min_part) continue;
         const double other = total_vol - vol;
+        if (weighted) {
+            if (i + 1 == component_end) {
+                cut = 0;
+                component_end += components[++component].size();
+            }
+            for (bool flip : {false, true}) {
+                const size_t size = flip ? m - i - 1 : i + 1;
+                if (size < target_lo || size > target_hi) continue;
+                const double score = vol > 0 && other > 0 ? std::max(0.0, cut) * (1.0 / vol + 1.0 / other) : 0.0;
+                const double distance = std::fabs((double)size - target);
+                if (score < best || (score == best && (distance < best_distance ||
+                                      (distance == best_distance && reverse && !flip)))) {
+                    best = score;
+                    best_distance = distance;
+                    best_split = i + 1;
+                    reverse = flip;
+                }
+            }
+            continue;
+        }
+        if (i + 1 < min_part || m - i - 1 < min_part) continue;
         if (vol <= 0 || other <= 0) continue;
         if (opt.balance > 0 && (vol < opt.balance * total_vol || other < opt.balance * total_vol))
             continue;
@@ -266,7 +320,7 @@ inline std::vector<std::vector<uint32_t>> bisect(const WeightedGraph& g,
     std::vector<std::vector<uint32_t>> parts(2);
     std::vector<char> side(m, 1);
     for (size_t i = 0; i < m; i++) {
-        const bool left = rank[i] < best_split;
+        const bool left = (rank[i] < best_split) != reverse;
         side[i] = left ? 0 : 1;
         parts[left ? 0 : 1].push_back(nodes[i]);
     }
@@ -355,6 +409,8 @@ struct LabelCutOptions {
     int refine_passes = 3;
     // Set: the cut stops within one power iteration and returns {}.
     const std::atomic<bool>* cancel = nullptr;
+    // Positive camera shares in label order. Overrides size-based cleanup.
+    const std::vector<double>* target_shares = nullptr;
 };
 
 namespace detail {
@@ -393,12 +449,44 @@ inline void reconnect_parts(const WeightedGraph& g, std::vector<int32_t>& label,
     }
 }
 
+inline bool cut_target_range(const WeightedGraph& g, const std::vector<double>& shares,
+                             const std::vector<uint32_t>& nodes, size_t begin, size_t end,
+                             std::vector<int32_t>& labels, const std::atomic<bool>* cancel) {
+    if (cancelled(cancel)) return false;
+    if (end - begin == 1) {
+        for (uint32_t v : nodes) labels[v] = (int32_t)begin;
+        return true;
+    }
+    const size_t mid = begin + (end - begin) / 2;
+    const double left = std::accumulate(shares.begin() + begin, shares.begin() + mid, 0.0);
+    const double right = std::accumulate(shares.begin() + mid, shares.begin() + end, 0.0);
+    BisectOptions bo;
+    bo.target_left = left / (left + right);
+    bo.left_min = mid - begin;
+    bo.right_min = end - mid;
+    bo.cancel = cancel;
+    const auto halves = bisect(g, nodes, bo);
+    return halves.size() == 2 &&
+           cut_target_range(g, shares, halves[0], begin, mid, labels, cancel) &&
+           cut_target_range(g, shares, halves[1], mid, end, labels, cancel);
+}
+
 }  // namespace detail
 
-// A disjoint partition of every node into dense labels ordered by decreasing
-// part cost. A component too small to cut keeps its own label: an isolated
-// node is a part of its own, not a stray in someone else's.
+// Dense labels in target order when supplied; otherwise costliest first.
 inline std::vector<int32_t> cut_labels(const WeightedGraph& g, const LabelCutOptions& opt) {
+    if (opt.target_shares) {
+        const auto& shares = *opt.target_shares;
+        if (shares.empty() || shares.size() > g.n() ||
+            !std::isfinite(std::accumulate(shares.begin(), shares.end(), 0.0)) ||
+            std::any_of(shares.begin(), shares.end(), [](double x) { return !(x > 0) || !std::isfinite(x); }))
+            return {};
+        std::vector<uint32_t> all(g.n());
+        std::iota(all.begin(), all.end(), 0u);
+        std::vector<int32_t> labels(g.n(), -1);
+        if (!detail::cut_target_range(g, shares, all, 0, shares.size(), labels, opt.cancel)) return {};
+        return labels;
+    }
     auto cost_of = [&](const std::vector<uint32_t>& part) {
         double c = 0;
         for (uint32_t v : part) c += opt.cost ? std::max(opt.cost[v], 0.0) : 1.0;

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,35 @@ bool covisibility_source_from_name(const std::string& s, CovisibilitySource& out
 enum class PartitionMethod { Graph = 0, ViewGraph, Voronoi };
 const char* partition_method_name(PartitionMethod m);
 bool partition_method_from_name(const std::string& s, PartitionMethod& out);
+
+struct PartitionSpeed {
+    std::string path, device_name, device_uuid, driver, settings_hash;
+    double a = 0, b = 0;  // seconds / step = a + b * splats
+};
+
+PartitionSpeed read_partition_speed(const std::string& path);
+
+struct PartitionBudgetOptions {
+    int full_steps = 0, full_cap = 0;
+    double keep_fraction = 0.61;
+    // Supply exactly one list in desired part-ID order.
+    std::vector<double> weights;
+    std::vector<PartitionSpeed> speeds;
+};
+
+struct PartitionPartBudget {
+    // Shares are relative to the input cameras after any region crop.
+    double target_share = 0, core_share = 0, train_view_share = 0;
+    int steps = 0, cap = 0;
+    std::optional<double> predicted_seconds;
+    std::optional<PartitionSpeed> bench;
+};
+
+struct PartitionBudget {
+    int full_steps = 0, full_cap = 0;
+    double keep_fraction = 0.61;
+    std::vector<PartitionPartBudget> parts;
+};
 
 struct PartitionOptions {
     PartitionMethod method = PartitionMethod::ViewGraph;
@@ -57,6 +87,7 @@ struct PartitionOptions {
     // The region of interest split, as --roi-region spells it; a split records the one it read,
     // "off" for none, so the parts' runs train in it. "" in a file from before regions.
     std::string roi_region;
+    std::optional<PartitionBudgetOptions> budget;
 };
 
 // Projection rows are shared by nearby file-order points to bound observer storage.
@@ -127,6 +158,7 @@ struct ScenePartition {
     // Per part: of what its cameras see, the share that is its own, averaged
     // over the cameras (0..1; 0 without tracks). Not saved.
     std::vector<float> view_share;
+    std::optional<PartitionBudget> budget;
 };
 
 // The partition of `ds` by `cov`. Throws when the dataset has no cameras, and
