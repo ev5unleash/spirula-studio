@@ -251,6 +251,7 @@ int probe_device(const Options& opts) {
 
     TrainerSession session;
     session.cfg = opts.cfg;
+    session.cfg.partition_budget = "full";
     session.cfg.progressive_resolution = false;
     session.cfg.output_dir_name.clear();
     session.cfg.output_dir_prefix.clear();

@@ -21,6 +21,7 @@
 #include "checkpoint/SplatPly.h"
 #include "core/AtomicFile.h"
 #include "core/Similarity.h"
+#include "config/PartitionTrainingBudget.h"
 #include "config/TrainConfigJson.h"
 #include "core/ColorSpace.h"
 #include "core/ImageFile.h"
@@ -986,6 +987,7 @@ void save_config_json(const TrainConfig& c, const fs::path& out_dir,
     std::string text = "{\n    \"preset\": " + json_quote(preset);
     for (const auto& [key, value] : train_config_json_pairs(c))
         text += ",\n    " + json_quote(key) + ": " + value;
+    if (c.partition_schedules_effective) text += ",\n    \"partition_schedules_effective\": true";
     text += "\n}\n";
     if (!write_file_atomic(out_dir / "config.json", text.data(), text.size()))
         throw std::runtime_error("cannot write config.json");
@@ -1128,11 +1130,25 @@ std::string train_config_error(const TrainConfig& c) {
 }
 
 void TrainerSession::apply_partition_config(ParsedDataset& d) {
-    if (cfg.partition.empty()) return;
+    const bool training = &d == &ds;
+    if (cfg.partition.empty()) {
+        if (training && cfg.partition_budget == "scaled")
+            throw std::runtime_error(lmsg::partition_budget_requires_weights.get());
+        return;
+    }
     const ScenePartition p = read_partition(cfg.partition);
     if (cfg.partition_part < 0 || cfg.partition_part >= p.num_parts)
         throw std::runtime_error(lfmt(lmsg::err_partition_part, {p.num_parts}));
-    if (&d == &ds && (int64_t)p.point_label.size() == d.points.num()) {
+    if (training && cfg.partition_budget == "scaled" && !p.budget)
+        throw std::runtime_error(lmsg::partition_budget_requires_weights.get());
+    if (training && p.budget && apply_partition_training_budget(cfg, *p.budget)) {
+        log(lfmt(lmsg::partition_budget_active, {cfg.partition_part, cfg.num_iterations, cfg.cap_max}));
+        for (const auto& [flag, member] : kPartitionStepSchedules)
+            log(lfmt(lmsg::partition_budget_schedule, {flag, cfg.*member}));
+        log(lfmt(lmsg::partition_budget_schedule, {"--max-steps", cfg.max_steps.value_or(cfg.num_iterations)}));
+        log(lfmt(lmsg::partition_budget_schedule, {"--long-axis-split-opacity-k[2]", cfg.long_axis_split_opacity_k[2]}));
+    }
+    if (training && (int64_t)p.point_label.size() == d.points.num()) {
         roi_cloud = d.points.xyz;
         roi_cloud_inside.resize(p.point_label.size());
         for (size_t i = 0; i < p.point_label.size(); i++)
@@ -1144,9 +1160,9 @@ void TrainerSession::apply_partition_config(ParsedDataset& d) {
              {cfg.partition_part, (long long)a.frames_after, (long long)a.core,
               (long long)a.ring, (long long)a.points_after}));
     if (a.missing > 0) log(lfmt(lmsg::partition_missing_frames, {(long long)a.missing}));
-    if (&d == &ds && p.field) roi = std::make_shared<LabelRegion>(p.field, cfg.partition_part);
+    if (training && p.field) roi = std::make_shared<LabelRegion>(p.field, cfg.partition_part);
     // The parts cover the region the partition split; unset, the run trains in that one.
-    if (&d == &ds && cfg.roi_region.empty()) cfg.roi_region = p.options.roi_region;
+    if (training && cfg.roi_region.empty()) cfg.roi_region = p.options.roi_region;
 }
 
 void TrainerSession::load_region() {
@@ -1215,6 +1231,16 @@ void TrainerSession::setup_region() {
     log(lfmt(lmsg::region_applied, {prog.num_nodes(), cfg.roi_outside_weight}));
 }
 
+static void check_progressive_config(const TrainConfig& cfg) {
+    // A weighted run may have saved dormant overrides; validate them only against actual stages.
+    if (cfg.partition_schedules_effective && !cfg.progressive_resolution.has_value() &&
+        cfg.progressive_resolution_schedule.empty()) return;
+    // The largest size checks the most stages an unset setting can take.
+    if (const auto steps = resolution_setpoints(cfg, INT_MAX);
+        !steps.empty() && cfg.progressive_splat_budget)
+        progressive::resolve_budget(steps, cfg.progressive_splat_budget_schedule, 1, cfg.cap_max);
+}
+
 void TrainerSession::check_config() {
     if (std::string what = train_config_error(cfg); !what.empty())
         throw std::runtime_error(what);
@@ -1229,10 +1255,8 @@ void TrainerSession::check_config() {
         log(lmsg::warn_init_ply_ignored.get());
     else if (!cfg.init_ply.empty())
         find_splat_ply(cfg.init_ply);  // before the dataset is parsed, not after
-    // Before the dataset: the largest size checks the most stages an unset setting can take.
-    if (const progressive::Setpoints steps = resolution_setpoints(cfg, INT_MAX);
-        !steps.empty() && cfg.progressive_splat_budget)
-        progressive::resolve_budget(steps, cfg.progressive_splat_budget_schedule, 1, cfg.cap_max);
+    if (cfg.partition.empty() || cfg.partition_budget == "full" || cfg.partition_schedules_effective)
+        check_progressive_config(cfg);
     const bool orient_ok = (cfg.orientation_method == "up" ||
                             cfg.orientation_method == "pca" ||
                             cfg.orientation_method == "vertical" ||
@@ -1447,6 +1471,8 @@ void TrainerSession::load_dataset() {
     ds = parse_dataset(cfg.data, pcfg, cfg.data_format);
     roi.reset();
     apply_partition_config(ds);
+    if (!cfg.partition.empty() && cfg.partition_budget == "auto" && !cfg.partition_schedules_effective)
+        check_progressive_config(cfg);
     load_region();
     // `gsplat` needs seed points; without them `up` / `poses` were used.
     if (ds.pose_normalization_fell_back)
@@ -1756,7 +1782,7 @@ void TrainerSession::setup_engine_steps(const ProbeSetup* probe) {
     }
     if (!probe || !out_dir.empty()) fs::create_directories(out_dir);
     if (!probe && write_config_json) {
-        save_config_json(cfg, out_dir, preset);
+        if (!cfg.partition_schedules_effective) save_config_json(cfg, out_dir, preset);
         save_scene_transform_json(ds, cfg, out_dir);
         _run_started = std::chrono::system_clock::now();
         _device_name = backend::device_info(backend::device_current()).name;
@@ -1945,6 +1971,11 @@ void TrainerSession::setup_engine_steps(const ProbeSetup* probe) {
             const int64_t per = std::max(1, _batches_per_epoch);
             for (auto& entry : budget) entry.first = (entry.first + per / 2) / per * per;
         }
+        if (cfg.partition_schedules_effective) {
+            progressive::keep_last_at_step(budget);
+            // Automatic caps depend on the original seed, which resume can replace.
+            cfg.progressive_splat_budget_schedule = progressive::format_schedule(budget);
+        }
         log(lfmt(lmsg::splat_budget_seed, {(long long)seeded, (long long)cfg.cap_max}));
         const int stop = std::max(cfg.refine_stop_iter, cfg.num_iterations - cfg.refine_stop_num_iter);
         int64_t before = 0;
@@ -2036,6 +2067,8 @@ void TrainerSession::setup_engine_steps(const ProbeSetup* probe) {
     } else {
         engine_init_calib_warp(0, CalibWarpConfig{});
     }
+
+    if (cfg.partition_schedules_effective && !probe && write_config_json) save_config_json(cfg, out_dir, preset);
 
     // ---- Resume --------------------------------------------------------
     // Last, because engine_load_checkpoint() overwrites the skeleton just

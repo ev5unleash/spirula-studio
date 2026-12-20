@@ -527,7 +527,7 @@ int spirula_train_main(int argc, char** argv) {
         if (g_train_interrupted.load()) {
             const std::string stopped =
                 format(cmsg::train_stopped_resume,
-                       {(long long)session.cur_step.load(), cfg.num_iterations,
+                       {(long long)session.cur_step.load(), session.cfg.num_iterations,
                         fs::absolute(session.out_dir).string()});
             std::printf("%s\n", stopped.c_str());
             runlog::write_line(run_log, stopped);

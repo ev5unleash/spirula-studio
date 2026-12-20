@@ -131,9 +131,22 @@ inline Budget automatic_budget(const Setpoints& step_stages, int64_t seed, int64
     return out;
 }
 
+inline int64_t round_budget_count(double count, int64_t cap) {
+    return std::max<int64_t>(1, count >= (double)cap ? cap : std::llround(count));
+}
+
+inline int64_t absolute_budget_count(double count, int64_t cap, int full_cap) {
+    if (full_cap == 0) return round_budget_count(count, cap);
+    if (count >= full_cap) return cap;
+    if (count != std::trunc(count))
+        return round_budget_count(count * ((double)cap / full_cap), cap);
+    const auto n = (int64_t)count;
+    return std::max<int64_t>(1, cap / full_cap * n + (cap % full_cap * n + full_cap / 2) / full_cap);
+}
+
 // One budget value: a splat count ("500000"), a fraction of `cap` ("0.25") or a
 // percent ("25%"). False when `text` is none of these.
-inline bool budget_value(const std::string& text, int64_t cap, int64_t& out) {
+inline bool budget_value(const std::string& text, int64_t cap, int64_t& out, int full_cap = 0) {
     std::string t = text;
     while (!t.empty() && (t.back() == ' ' || t.back() == '	')) t.pop_back();
     while (!t.empty() && (t.front() == ' ' || t.front() == '	')) t.erase(t.begin());
@@ -142,30 +155,40 @@ inline bool budget_value(const std::string& text, int64_t cap, int64_t& out) {
     size_t used = 0;
     double v = 0.0;
     try { v = std::stod(t, &used); } catch (const std::exception&) { return false; }
-    if (used != t.size() || !(v > 0.0) || (percent && v > 100.0)) return false;
-    const double splats = percent ? v / 100.0 * (double)cap : v <= 1.0 ? v * (double)cap : v;
-    out = std::clamp<int64_t>((int64_t)std::llround(splats), 1, std::max<int64_t>(cap, 1));
+    if (used != t.size() || !(v > 0.0) || !std::isfinite(v) || (percent && v > 100.0)) return false;
+    out = (percent || v <= 1.0) ? round_budget_count((percent ? v / 100.0 : v) * cap, cap)
+                                : absolute_budget_count(v, cap, full_cap);
     return true;
+}
+
+inline std::vector<std::string> stage_budget_items(const std::string& text, size_t max_items) {
+    std::vector<std::string> items(1);
+    for (char c : text) {
+        if (c == ',') items.emplace_back();
+        else items.back() += c;
+    }
+    if (items.size() > max_items)
+        throw std::runtime_error("progressive_splat_budget_schedule has " + std::to_string(items.size()) +
+                                 " values for " + std::to_string(max_items) + " resolution stages");
+    return items;
+}
+
+inline int64_t stage_budget_override(const std::string& text, int64_t cap, int full_cap = 0) {
+    if (text.find_first_not_of(" \t") == std::string::npos) return 0;
+    int64_t value = 0;
+    if (!budget_value(text, cap, value, full_cap))
+        throw std::runtime_error("progressive_splat_budget_schedule: '" + text +
+                                 "' is not a splat count, a fraction of the maximum or a percent");
+    return value;
 }
 
 // One value per resolution stage, comma separated; a blank entry, or a stage past
 // the last entry, takes the automatic value. Ceilings may only grow.
 inline Budget stage_budget(const Setpoints& step_stages, const std::string& text, int64_t seed, int64_t cap) {
     Budget out = automatic_budget(step_stages, seed, cap);
-    std::vector<std::string> items(1);
-    for (char c : text) {
-        if (c == ',') items.emplace_back();
-        else items.back() += c;
-    }
-    if (items.size() > out.size())
-        throw std::runtime_error("progressive_splat_budget_schedule has " + std::to_string(items.size()) +
-                                 " values for " + std::to_string(out.size()) + " resolution stages");
-    for (size_t k = 0; k < items.size(); ++k) {
-        if (items[k].find_first_not_of(" 	") == std::string::npos) continue;
-        if (!budget_value(items[k], cap, out[k].second))
-            throw std::runtime_error("progressive_splat_budget_schedule: '" + items[k] +
-                                     "' is not a splat count, a fraction of the maximum or a percent");
-    }
+    const auto items = stage_budget_items(text, out.size());
+    for (size_t k = 0; k < items.size(); ++k)
+        if (const auto count = stage_budget_override(items[k], cap)) out[k].second = count;
     for (size_t k = 1; k < out.size(); ++k)
         if (out[k].second < out[k - 1].second)
             throw std::runtime_error("progressive_splat_budget_schedule may only grow: a later stage's budget is smaller");
@@ -178,7 +201,7 @@ inline Budget resolve_budget(const Setpoints& step_stages, const std::string& te
 
 // "step:splats" pairs, splats a whole number or a percent of `cap`, e.g.
 // "0:25%, 3000:500000, 9000:100%". Clamped to `cap`; may only grow.
-inline Budget parse_budget(const std::string& text, int64_t cap) {
+inline Budget parse_budget(const std::string& text, int64_t cap, int full_cap = 0) {
     std::string flat = text;
     std::replace(flat.begin(), flat.end(), ',', ' ');
     std::istringstream in(flat);
@@ -197,11 +220,11 @@ inline Budget parse_budget(const std::string& text, int64_t cap) {
             n = std::stod(item.substr(colon + 1, end - colon - 1), &used_n);
         } catch (const std::exception&) { used_step = 0; }
         if (colon == std::string::npos || used_step != colon || used_n != end - colon - 1 ||
-            step < 0 || !(n > 0.0) || (percent && n > 100.0))
+            step < 0 || !(n > 0.0) || !std::isfinite(n) || (percent && n > 100.0))
             throw std::runtime_error("progressive_splat_budget_schedule: '" + item +
                                      "' is not step:splats (a step >= 0 and a splat count or a percent up to 100%)");
-        const double splats = percent ? n / 100.0 * (double)cap : n;
-        out.emplace_back(step, std::clamp<int64_t>((int64_t)std::llround(splats), 1, std::max<int64_t>(cap, 1)));
+        out.emplace_back(step, percent ? round_budget_count(n / 100.0 * cap, cap)
+                                       : absolute_budget_count(n, cap, full_cap));
     }
     if (out.empty()) throw std::runtime_error("progressive_splat_budget_schedule is empty");
     std::sort(out.begin(), out.end());
@@ -214,6 +237,23 @@ inline Budget parse_budget(const std::string& text, int64_t cap) {
     }
     if (out.front().first != 0) out.insert(out.begin(), {0, out.front().second});
     return out;
+}
+
+template <typename Schedule>
+inline void keep_last_at_step(Schedule& schedule) {
+    const auto end = std::unique(schedule.rbegin(), schedule.rend(),
+        [](const auto& a, const auto& b) { return a.first == b.first; });
+    schedule.erase(schedule.begin(), end.base());
+}
+
+template <typename Schedule>
+inline std::string format_schedule(const Schedule& schedule) {
+    std::string text;
+    for (const auto& [step, value] : schedule) {
+        if (!text.empty()) text += ", ";
+        text += std::to_string(step) + ':' + std::to_string(value);
+    }
+    return text;
 }
 
 inline Budget resolve_budget(const Setpoints& step_stages, const std::string& text, int64_t seed, int64_t cap) {

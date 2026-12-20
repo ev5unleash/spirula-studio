@@ -2,6 +2,10 @@
 // and the batches DataManager builds from it in both cache modes: sizes,
 // intrinsics and area-filtered pixels per epoch. Host only.
 
+#include "app/TrainerCore.h"
+#include "checkpoint/Resume.h"
+#include "config/PartitionTrainingBudget.h"
+#include "core/CheckpointIO.h"
 #include "data/DataManager.h"
 #include "data/DownscaleCache.h"
 #include "data/ResolutionSchedule.h"
@@ -11,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <vector>
@@ -94,6 +99,154 @@ void schedule_math() {
     check(throws([] { progressive::parse_budget("0:abc", 1000); }), "a budget that is not a number");
     check(throws([] { progressive::parse_budget("5:10, 5:20", 1000); }), "a step named twice");
     check(throws([] { progressive::parse_budget(" ", 1000); }), "an empty budget");
+}
+
+spirula::PartitionBudget partition_budget(int steps, int cap) {
+    spirula::PartitionBudget budget;
+    budget.full_steps = 30000;
+    budget.full_cap = 1000000;
+    budget.parts.resize(2);
+    budget.parts[1].steps = steps;
+    budget.parts[1].cap = cap;
+    return budget;
+}
+
+void partition_schedule_math() {
+    using progressive::Budget;
+    using progressive::Setpoints;
+    using spirula::apply_partition_training_budget;
+    TrainConfig c;
+    c.partition_part = 1;
+    c.num_iterations = 9999;
+    c.cap_max = 56789;
+    c.max_steps = 30000;
+    c.refine_start_iter = 600;
+    c.refine_every = 1;
+    c.refine_stop_iter = 12000;
+    c.refine_stop_num_iter = 0;
+    c.sh_degree_warmup_every = -1;
+    c.pca_reg_refresh_every = 200;
+    c.pca_reg_neighbors = 31;
+    c.pca_reg_window = 128;
+    c.progressive_resolution_schedule = "0:4, 3000:2, 9000:1";
+    c.progressive_splat_budget_schedule = "0:10%, 3000:300000, 9000:100%";
+    const auto budget = partition_budget(12000, 1500000);
+    apply_partition_training_budget(c, budget);
+    check(c.num_iterations == 12000 && c.cap_max == 1500000 && c.max_steps == 12000 &&
+          c.refine_start_iter == 240 && c.refine_every == 1 && c.refine_stop_iter == 4800 &&
+          c.refine_stop_num_iter == 0 && c.sh_degree_warmup_every == -1 &&
+          c.pca_reg_refresh_every == 80 && c.pca_reg_neighbors == 31 && c.pca_reg_window == 128 &&
+          c.long_axis_split_opacity_k == train_v3f(0.5f, 0.55f, 6000.0f),
+          "the manifest's full run sets the scale; sentinels and spatial settings stay put");
+    check(spirula::resolution_setpoints(c, 4000) == Setpoints{{0, 4}, {1200, 2}, {3600, 1}} &&
+          progressive::parse_budget(c.progressive_splat_budget_schedule, c.cap_max) ==
+              Budget{{0, 150000}, {1200, 450000}, {3600, 1500000}},
+          "manual steps scale with time and manual counts and percentages use the effective cap");
+
+    c = TrainConfig{};
+    c.partition_part = 1;
+    c.partition_budget = "scaled";
+    c.progressive_resolution_schedule = "0:8, 1:4, 2:2, 30000:1";
+    c.progressive_splat_budget_schedule = "2, 25%, 0.5, 100%";
+    apply_partition_training_budget(c, budget);
+    const auto keys = spirula::resolution_setpoints(c, 4000);
+    check(keys == Setpoints{{0, 8}, {1, 2}, {12000, 1}} &&
+          progressive::resolve_budget(keys, c.progressive_splat_budget_schedule, 100, c.cap_max) ==
+              Budget{{0, 3}, {1, 750000}, {12000, 1500000}},
+          "rounded collisions keep the later divisor and the matching stage cap");
+
+    c = TrainConfig{};
+    c.partition_part = 1;
+    c.progressive_splat_budget_schedule = "2, , 100%";
+    const auto small_cap = partition_budget(12000, 1000);
+    apply_partition_training_budget(c, small_cap);
+    const auto automatic = spirula::resolution_setpoints(c, 4000);
+    check(automatic == Setpoints{{0, 4}, {1200, 2}, {3600, 1}} &&
+          progressive::resolve_budget(automatic, c.progressive_splat_budget_schedule, 100, c.cap_max) ==
+              Budget{{0, 1}, {1200, 464}, {3600, 1000}},
+          "automatic timing uses part steps and blank overrides use the new seed/cap curve");
+
+    c = TrainConfig{};
+    c.partition_part = 1;
+    c.progressive_splat_budget_schedule = "0:2, 1:30%, 2:50%, 30000:100%";
+    apply_partition_training_budget(c, small_cap);
+    check(progressive::parse_budget(c.progressive_splat_budget_schedule, c.cap_max) ==
+              Budget{{0, 1}, {1, 500}, {12000, 1000}},
+          "an explicit splat-cap collision keeps the later growth limit");
+
+    auto half_tie = partition_budget(12000, 29);
+    half_tie.full_cap = 100;
+    for (const char* splats : {"0:50%, 1:50", "50%, 50"}) {
+        c = TrainConfig{};
+        c.partition_part = 1;
+        c.progressive_resolution_schedule = "0:2, 1:1";
+        c.progressive_splat_budget_schedule = splats;
+        check(!throws([&] {
+            apply_partition_training_budget(c, half_tie);
+            check(progressive::resolve_budget(spirula::resolution_setpoints(c, 4000),
+                  c.progressive_splat_budget_schedule, 1, c.cap_max) == Budget{{0, 15}, {1, 15}},
+                  std::string(splats) + ": equivalent percentage and absolute caps round to 15");
+        }), std::string(splats) + ": equivalent caps are accepted");
+    }
+}
+
+void partition_replay(const fs::path& dir) {
+    const auto manifest = partition_budget(12000, 500000);
+    TrainConfig c;
+    c.partition = "weighted.json";
+    c.partition_part = 1;
+    c.progressive_resolution_schedule = "0:2, 3000:1";
+    c.progressive_splat_budget_schedule = "0:50%, 3000:100%";
+    spirula::apply_partition_training_budget(c, manifest);
+    spirula::save_config_json(c, dir, "3dgs");
+    const auto file = dir / "config.json";
+    auto replay = ckpt::config_from_json(file);
+    spirula::apply_partition_training_budget(replay, manifest);
+    check(replay.num_iterations == 12000 && replay.cap_max == 500000 && replay.refine_start_iter == 200,
+          "reloading effective flags cannot shrink the scaled timeline again");
+
+    TrainConfig cli;
+    cli.resume = (dir / "state.tar").string();
+    {
+        std::ofstream tar(cli.resume, std::ios::binary);
+        const std::string state = R"({"step":300,"full_resume":true})";
+        ckpt::tar_write_bytes(tar, "state.json", state.data(), state.size());
+        const float opacity = -4.0f;
+        auto npy = ckpt::npy_header("<f4", 1);
+        npy.append(reinterpret_cast<const char*>(&opacity), sizeof(opacity));
+        ckpt::tar_write_bytes(tar, "world.opacities.npy", npy.data(), npy.size());
+        ckpt::tar_finish(tar);
+    }
+    for (const char* mode : {"scaled", "auto"}) {
+        cli.partition_budget = mode;
+        replay = ckpt::build_resume_config(cli, "", {"partition_budget"});
+        spirula::apply_partition_training_budget(replay, manifest);
+        check(replay.partition_budget == mode && replay.num_iterations == 12000 &&
+              replay.cap_max == 500000 && replay.refine_start_iter == 200 &&
+              spirula::resolution_setpoints(replay, 4000) == progressive::Setpoints{{0, 2}, {1200, 1}} &&
+              progressive::parse_budget(replay.progressive_splat_budget_schedule, replay.cap_max) ==
+                  progressive::Budget{{0, 250000}, {1200, 500000}},
+              std::string("resume with explicit ") + mode + " keeps effective steps, caps and mode");
+    }
+
+    c = TrainConfig{};
+    c.partition = "weighted.json";
+    c.partition_part = 1;
+    c.progressive_splat_budget_schedule = "50%, , 100%";
+    spirula::apply_partition_training_budget(c, manifest);
+    spirula::save_config_json(c, dir, "3dgs");
+    cli.partition_budget = "full";
+    spirula::TrainerSession session;
+    session.cfg = ckpt::build_resume_config(cli, "", {"partition_budget"});
+    check(spirula::resolution_setpoints(session.cfg, 640).empty() &&
+          !throws([&] { session.check_config(); }),
+          "a weighted run with no automatic resolution stages resumes despite dormant splat overrides");
+
+    std::ofstream(file) << R"({"partition":"weighted.json","partition_part":1,"num_iterations":8000,"cap_max":900000})";
+    replay = ckpt::config_from_json(file);
+    spirula::apply_partition_training_budget(replay, manifest);
+    check(replay.num_iterations == 8000 && replay.cap_max == 900000,
+          "replaying a legacy partition config keeps its originally planned flags");
 }
 
 constexpr int W = 8, H = 8;
@@ -257,9 +410,11 @@ void split_camera(const std::string& image) {
 
 int main() {
     schedule_math();
+    partition_schedule_math();
     const fs::path dir = fs::temp_directory_path() / "spirula-progressive-resolution-test";
     fs::remove_all(dir);
     fs::create_directories(dir);
+    partition_replay(dir);
     const std::string image = write_image(dir);
     data_manager(image, CacheMode::CPU, "cpu cache");
     data_manager(image, CacheMode::DISK, "disk stream");

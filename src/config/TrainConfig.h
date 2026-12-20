@@ -149,6 +149,7 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(bool, init_ply_add_points, false, "dataset", "advanced", "")           \
     X(std::string, partition, "", "dataset", "advanced", "<file>.json")      \
     X(int, partition_part, -1, "dataset", "advanced", "")                    \
+    X(std::string, partition_budget, "auto", "dataset", "advanced", "auto|scaled|full") \
     X(std::string, roi_region, "", "dataset", "advanced", "<data>/<file>.json") \
     X(float, roi_outside_weight, 1e-4f, "dataset", "advanced", "")           \
     X(float, roi_outside_opacity_decay, 1.0f, "dataset", "advanced", "")     \
@@ -444,6 +445,8 @@ struct TrainConfig {
     type member = default_;
     SS_CONFIG_FIELDS(SS_DECLARE_FIELD)
 #undef SS_DECLARE_FIELD
+    // Run-config metadata, not a user setting.
+    bool partition_schedules_effective = false;
 };
 
 // Fields whose default ({}) is not a usable value. Checked after flag

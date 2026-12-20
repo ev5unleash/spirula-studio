@@ -126,6 +126,10 @@ static void restore_fields(const JsonValue& root, TrainConfig& c) {
     // And one from before --sh-relative-step stepped SH in coefficient units.
     if (!root.find("sh_relative_step")) c.sh_relative_step = false;
     train_config_from_json(root, c);
+    c.partition_schedules_effective = false;
+    if (const auto* v = root.find("partition_schedules_effective"))
+        json_field::assign(c.partition_schedules_effective, *v);
+    if (!c.partition.empty() && !root.find("partition_budget")) c.partition_budget = "full";
 }
 
 TrainConfig config_from_json(const fs::path& config_json, TrainConfig c) {

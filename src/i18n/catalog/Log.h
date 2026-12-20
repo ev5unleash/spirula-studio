@@ -2352,6 +2352,41 @@ SS_MSG(partition_applied,
     RU("Часть разбиения {0}: камер {1} (ядро {2}, кольцо {3}), начальных точек {4}"),
     TR("Bölümleme parçası {0}: kamera {1} (çekirdek {2}, halka {3}), tohum noktası {4}"));
 
+SS_MSG(partition_budget_requires_weights,
+    EN("--partition-budget scaled requires a partition file with weights. Use auto or full instead."),
+    JA("--partition-budget scaled には重み付きの分割ファイルが必要です。auto または full を使ってください。"),
+    ZH_HANS("--partition-budget scaled 需要带权重的分区文件。请改用 auto 或 full。"),
+    ZH_HANT("--partition-budget scaled 需要有權重的分區檔案。請改用 auto 或 full。"),
+    KO("--partition-budget scaled에는 가중치가 있는 분할 파일이 필요합니다. auto 또는 full을 사용하세요."),
+    DE("--partition-budget scaled erfordert eine Partitionsdatei mit Gewichten. Verwenden Sie auto oder full."),
+    FR("--partition-budget scaled exige un fichier de partition avec des poids. Utilisez auto ou full."),
+    ES("--partition-budget scaled requiere un archivo de partición con pesos. Usa auto o full."),
+    PT("--partition-budget scaled requer um ficheiro de partição com pesos. Use auto ou full."),
+    IT("--partition-budget scaled richiede un file di partizione con pesi. Usa auto o full."),
+    NL("--partition-budget scaled vereist een partitiebestand met gewichten. Gebruik auto of full."),
+    RU("Для --partition-budget scaled нужен файл разбиения с весами. Используйте auto или full."),
+    TR("--partition-budget scaled için ağırlıklı bölümleme dosyası gerekir. auto veya full kullanın."));
+
+SS_MSG(partition_budget_active,
+    EN("Part {0}: steps {1}, splat cap {2}"),
+    JA("パート {0}: ステップ数 {1}、スプラット数の上限 {2}"),
+    ZH_HANS("分区 {0}：步数 {1}，泼溅数量上限 {2}"),
+    ZH_HANT("分區 {0}：步數 {1}，潑濺數量上限 {2}"),
+    KO("파트 {0}: 스텝 수 {1}, 최대 스플랫 수 {2}"),
+    DE("Teil {0}: Schritte {1}, Splat-Limit {2}"),
+    FR("Partie {0} : pas {1}, plafond de splats {2}"),
+    ES("Parte {0}: pasos {1}, límite de splats {2}"),
+    PT("Parte {0}: passos {1}, limite de splats {2}"),
+    IT("Parte {0}: passi {1}, limite di splat {2}"),
+    NL("Deel {0}: stappen {1}, splatlimiet {2}"),
+    RU("Часть {0}: шагов {1}, лимит сплатов {2}"),
+    TR("Parça {0}: adım sayısı {1}, splat sınırı {2}"));
+
+SS_MSG(partition_budget_schedule,
+    EN("{0} = {1}"), JA("{0} = {1}"), ZH_HANS("{0} = {1}"), ZH_HANT("{0} = {1}"),
+    KO("{0} = {1}"), DE("{0} = {1}"), FR("{0} = {1}"), ES("{0} = {1}"),
+    PT("{0} = {1}"), IT("{0} = {1}"), NL("{0} = {1}"), RU("{0} = {1}"), TR("{0} = {1}"));
+
 SS_MSG(partition_missing_frames,
     EN("Partition: frames of this part not found in the dataset: {0}"),
     JA("分割: このパートのフレームのうちデータセットに見つからないもの: {0}"),

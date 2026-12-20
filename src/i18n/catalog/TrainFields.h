@@ -2752,6 +2752,25 @@ SS_MSG(partition_help,
     NL("partition.json van het Partition-paneel of spirula partition.\nTraint één deel met eigen en overlappende camera’s plus zichtbare punten; daarna samenvoegen."),
     RU("partition.json из панели Partition или spirula partition. Обучает часть по её камерам, перекрывающим камерам и видимым точкам; затем части объединяются."),
     TR("Partition paneli ya da spirula partition kaynaklı partition.json.\nBölümü kendi ve örtüşen kameralarıyla, görünür noktalarla eğitir; sonra bölümleri birleştirir."));
+SS_MSG(partition_budget,
+    EN("Per-part budget"), JA("パート別の予算"), ZH_HANS("分区预算"), ZH_HANT("分區預算"),
+    KO("파트별 예산"), DE("Budget pro Teil"), FR("Budget par partie"),
+    ES("Presupuesto por parte"), PT("Orçamento por parte"), IT("Budget per parte"),
+    NL("Budget per deel"), RU("Бюджет на часть"), TR("Parça başına bütçe"));
+SS_MSG(partition_budget_help,
+    EN("`scaled` adjusts steps and the splat cap per part. `full` keeps both settings. `auto` uses `scaled` only for weighted partitions."),
+    JA("`scaled` はパート別にステップ数とスプラット数の上限を調整し、`full` は設定を維持します。`auto` は重み付き分割でのみ `scaled` を使います。"),
+    ZH_HANS("`scaled` 按分区调整步数和泼溅数量上限。`full` 保留原设置。`auto` 仅在分区有权重时使用 `scaled`。"),
+    ZH_HANT("`scaled` 按分區調整步數和潑濺數量上限。`full` 保留原設定。`auto` 僅在分區有權重時使用 `scaled`。"),
+    KO("`scaled`는 파트별로 스텝 수와 최대 스플랫 수를 조정하고 `full`은 설정을 유지합니다. `auto`는 가중치가 있는 분할에만 `scaled`를 씁니다."),
+    DE("`scaled` passt Schritte und Splat-Limit pro Teil an. `full` behält beide Werte bei. `auto` nutzt `scaled` nur bei gewichteter Aufteilung."),
+    FR("`scaled` ajuste les pas et le plafond de splats par partie. `full` garde les réglages. `auto` utilise `scaled` uniquement si la partition est pondérée."),
+    ES("`scaled` ajusta los pasos y el límite de splats por parte. `full` mantiene los ajustes. `auto` usa `scaled` solo en particiones con pesos."),
+    PT("`scaled` ajusta os passos e o limite de splats por parte. `full` mantém os valores. `auto` usa `scaled` só em partições com pesos."),
+    IT("`scaled` adatta i passi e il limite di splat per parte. `full` mantiene i valori. `auto` usa `scaled` solo per partizioni con pesi."),
+    NL("`scaled` past stappen en splatlimiet per deel aan. `full` behoudt beide waarden. `auto` gebruikt `scaled` alleen bij gewogen verdelingen."),
+    RU("`scaled` меняет число шагов и лимит сплатов для каждой части. `full` сохраняет настройки. `auto` выбирает `scaled` только для разбиения с весами."),
+    TR("`scaled` adım sayısını ve splat sınırını parçaya göre ayarlar. `full` ayarları korur. `auto` yalnızca ağırlıklı bölümlemede `scaled` kullanır."));
 SS_MSG(partition_part,
     EN("Part to train"), JA("学習するパート"), ZH_HANS("要训练的分区"),
     ZH_HANT("要訓練的分區"), KO("학습할 파트"), DE("Zu trainierender Teil"),
@@ -9281,6 +9300,21 @@ SS_MSG(choice_ultra,
     PT("ultra"),         IT("ultra"),        NL("ultra"),        RU("максимальное"),
     TR("ultra"));
 
+SS_MSG(choice_auto,
+    EN("auto"), JA("自動"), ZH_HANS("自动"), ZH_HANT("自動"), KO("자동"),
+    DE("automatisch"), FR("automatique"), ES("automático"), PT("automático"),
+    IT("automatico"), NL("automatisch"), RU("автоматически"), TR("otomatik"));
+
+SS_MSG(choice_scaled,
+    EN("scaled"), JA("重みに応じて調整"), ZH_HANS("按权重调整"), ZH_HANT("按權重調整"),
+    KO("가중치에 따라 조정"), DE("skaliert"), FR("ajusté"), ES("ajustado"),
+    PT("ajustado"), IT("adattato"), NL("geschaald"), RU("по весам"), TR("ölçekli"));
+
+SS_MSG(choice_full,
+    EN("full"), JA("全体の予算"), ZH_HANS("完整预算"), ZH_HANT("完整預算"),
+    KO("전체 예산"), DE("voll"), FR("complet"), ES("completo"), PT("completo"),
+    IT("intero"), NL("volledig"), RU("полный"), TR("tam"));
+
 SS_MSG(choice_all,
     EN("all"),           JA("すべて"),        ZH_HANS("全部"),     ZH_HANT("全部"),
     KO("전체"),           DE("alle"),         FR("toutes"),       ES("todas"),
@@ -9739,6 +9773,10 @@ inline constexpr ChoiceText kChoiceText[] = {
     {"calib_correction", "off",      &choice_off},
     {"calib_correction", "basic",    &choice_basic},
     {"calib_correction", "accurate", &choice_accurate},
+
+    {"partition_budget", "auto",   &choice_auto},
+    {"partition_budget", "scaled", &choice_scaled},
+    {"partition_budget", "full",   &choice_full},
 
     {"eval_mode", "all",      &choice_all},
     {"eval_mode", "interval", &choice_interval},
