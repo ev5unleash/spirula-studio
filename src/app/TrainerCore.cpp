@@ -25,6 +25,7 @@
 #include "core/ColorSpace.h"
 #include "core/ImageFile.h"
 #include "i18n/catalog/Log.h"
+#include "i18n/catalog/Bench.h"
 #include "data/CameraMath.h"
 #include "data/ImageProbe.h"
 #include "data/RandomPoints.h"
@@ -352,9 +353,9 @@ static void suppress_initial_scales(SeedSplats& s, int64_t n_distinct,
     for (int64_t i = 0; i < num * 3; i++) s.scales[(size_t)i] += re_offset;
 }
 
-SeedSplats seed_splats(const ColmapPoints3D& pts, const TrainConfig& cfg,
-                       const ColorResolution& color,
-                       const PostSplitCameras* post) {
+static SeedSplats seed_point_splats(const ColmapPoints3D& pts, const TrainConfig& cfg,
+                                    const ColorResolution& color,
+                                    const PostSplitCameras* post, int exact_count) {
     std::mt19937 rng(42);
     std::normal_distribution<float> gauss(0.f, 1.f);
     std::uniform_real_distribution<float> uni(0.f, 1.f);
@@ -362,19 +363,18 @@ SeedSplats seed_splats(const ColmapPoints3D& pts, const TrainConfig& cfg,
     float scale_init   = cfg.scale_init.value_or(0.5f);
     float opacity_init = cfg.opacity_init.value_or(0.1f);
 
-    // Resolve seed count into [min_init, cap_max].
-    int64_t n_src = pts.num();
+    const int64_t n_src = pts.num();
     if (n_src == 0) throw std::runtime_error("seed_splats: empty point cloud");
-    int64_t min_init = std::max<int64_t>(
-        (int64_t)(std::min(cfg.min_init_fraction, 1.0f) * cfg.cap_max), 1);
-    min_init = std::min<int64_t>(min_init, cfg.cap_max);
+    const int64_t limit = exact_count ? exact_count : cfg.cap_max;
+    const int64_t min_init = exact_count ? exact_count : std::min<int64_t>(limit,
+        std::max<int64_t>(1, (int64_t)(std::min(cfg.min_init_fraction, 1.0f) * cfg.cap_max)));
 
     std::vector<int64_t> pick;
-    if (n_src > cfg.cap_max) {
+    if (n_src > limit) {
         pick.resize(n_src);
         std::iota(pick.begin(), pick.end(), 0);
         std::shuffle(pick.begin(), pick.end(), rng);
-        pick.resize(cfg.cap_max);
+        pick.resize(limit);
     } else {
         // Repeat modulo when under min_init; the repeats are jittered apart
         // below, and pick[0 .. n_src) stay one per source point.
@@ -384,8 +384,7 @@ SeedSplats seed_splats(const ColmapPoints3D& pts, const TrainConfig& cfg,
     }
     const int64_t n_distinct = std::min<int64_t>((int64_t)pick.size(), n_src);
     const int64_t num = (int64_t)pick.size();
-    const int64_t cap = cfg.preallocate_splat_tensors
-        ? std::max<int64_t>(num, cfg.cap_max) : num;
+    const int64_t cap = cfg.preallocate_splat_tensors ? std::max(num, limit) : num;
     const ColorBasis basis{cfg.sh_degree, cfg.sb_lobes};
     const int64_t K = basis.coeffs();
 
@@ -447,6 +446,11 @@ SeedSplats seed_splats(const ColmapPoints3D& pts, const TrainConfig& cfg,
                           &s.features_sh[(size_t)((i * K + basis.sh_coeffs()) * 3 +
                                                   sb::kLobeFloats * l)]);
     return s;
+}
+
+SeedSplats seed_splats(const ColmapPoints3D& pts, const TrainConfig& cfg,
+                       const ColorResolution& color, const PostSplitCameras* post) {
+    return seed_point_splats(pts, cfg, color, post, 0);
 }
 
 SeedSplats seed_splats_from_ply(const std::string& path, const TrainConfig& cfg,
@@ -1719,7 +1723,7 @@ void TrainerSession::setup_engine() {
     }
 }
 
-void TrainerSession::setup_engine_steps() {
+void TrainerSession::setup_engine_steps(const ProbeSetup* probe) {
 #ifndef SS_BACKEND_VULKAN
     check_cuda_runtime();
 #endif
@@ -1734,7 +1738,7 @@ void TrainerSession::setup_engine_steps() {
     }
 
     // ---- Output dir ----------------------------------------------------
-    if (!out_dir_override.empty()) {
+    if (probe || !out_dir_override.empty()) {
         out_dir = fs::path(out_dir_override);
     } else {
         // Settings as set, so the name is the GUI's preview; <seed> is what was used.
@@ -1750,8 +1754,8 @@ void TrainerSession::setup_engine_steps() {
             log(lfmt(lmsg::run_dir_exists_renamed, {taken.string(), out_dir.string()}));
         }
     }
-    fs::create_directories(out_dir);
-    if (write_config_json) {
+    if (!probe || !out_dir.empty()) fs::create_directories(out_dir);
+    if (!probe && write_config_json) {
         save_config_json(cfg, out_dir, preset);
         save_scene_transform_json(ds, cfg, out_dir);
         _run_started = std::chrono::system_clock::now();
@@ -1771,9 +1775,9 @@ void TrainerSession::setup_engine_steps() {
         }
         write_run_record("running");
     }
-    log(lfmt(lmsg::output_directory, {fs::absolute(out_dir).string()}));
+    if (!out_dir.empty()) log(lfmt(lmsg::output_directory, {fs::absolute(out_dir).string()}));
     _perf_dir.clear();
-    if (cfg.log_performance) {
+    if (!probe && cfg.log_performance) {
         _perf_dir = fs::absolute(TrainPerfLog::new_session_dir(out_dir));
         if (_system.start(_perf_dir)) log(lfmt(lmsg::perf_log_started, {_perf_dir.string()}));
         else log(lfmt(lmsg::perf_log_failed, {_perf_dir.string()}));
@@ -1783,7 +1787,8 @@ void TrainerSession::setup_engine_steps() {
     engine_reset();
 
     ColorResolution color = resolve_color(cfg);
-    SeedSplats seed = seed_world(color);
+    SeedSplats seed = probe ? seed_point_splats(ds.points, cfg, color, &post, probe->splats)
+                            : seed_world(color);
     int64_t cap = (int64_t)seed.opacities.size();
     if (cfg.primitive == "2dgs")
         for (int64_t i = 0; i < cap; i++) seed.scales[(size_t)i * 3 + 2] = kSurfelLogScaleZ;
@@ -1805,7 +1810,8 @@ void TrainerSession::setup_engine_steps() {
     setup_region();
     // Pixels showing only what lies outside the region train nothing the
     // merge keeps, and pull splats in front of the camera to explain them.
-    _region_masks = apply_region_masks(ds, has_mask, out_dir / "roi_masks");
+    if (!probe || !_region_masks)
+        _region_masks = apply_region_masks(ds, has_mask, out_dir / "roi_masks");
     if (_region_masks) has_mask = true;
 
     // Background blending.
@@ -1867,6 +1873,7 @@ void TrainerSession::setup_engine_steps() {
 
     DataManagerConfig dm;
     dm.cache_mode  = (cfg.cache_images == "disk") ? CacheMode::DISK : CacheMode::CPU;
+    dm.probe_views = probe ? probe->views : 0;
     dm.seed = (uint64_t)std::max(cfg.sampling_seed,0);
     // A split needs a mask even when none is on disk: the synthesized
     // all-white one becomes the post-split FOV mask (0 past the lens),
@@ -1902,6 +1909,7 @@ void TrainerSession::setup_engine_steps() {
                             : lfmt(lmsg::progressive_stage_full, {(long long)from}));
     }
     set_downscale_cache(dm);   // after the stages, which it reads
+    const std::vector<int32_t> no_views;
     engine_setup_data_manager(
         dm, ds.camera_models, ds.camera_distortions,
         ds.image_filenames,
@@ -1917,9 +1925,9 @@ void TrainerSession::setup_engine_steps() {
         post.any_warp ? post.face_axes : std::vector<float>{},
         post.input_intrins, post.input_dist_coeffs,
         post.redistort_models, post.redistort_params,
-        ds.train_indices, ds.val_indices);
+        ds.train_indices, probe ? no_views : ds.val_indices);
     engine_set_view_stats(dm.deficit_sampling);
-    setup_val_views();
+    if (!probe) setup_val_views();
 
     // ---- Bilagrid / PPISP init -----------------------------------------
     // Enablement conditions are static here (dataset modalities known up
@@ -2209,6 +2217,76 @@ std::map<std::string, float> TrainerSession::train_step(int step) {
         }
     }
     return losses;
+}
+
+std::array<double, 2> TrainerSession::benchmark(const TrainProbeWindow& window,
+                                                const fs::path& scratch) {
+    namespace bmsg = i18n::msg::bench;
+    if (ds.train_indices.empty()) throw std::runtime_error(bmsg::no_views.get());
+    if (roi && cfg.roi_mask_pixels && scratch.empty())
+        throw std::runtime_error(bmsg::roi_needs_output.get());
+
+    cfg.eval_lpips = false;
+    cfg.cache_downscaled_images = false;
+    cfg.progressive_resolution = false;
+    cfg.refine_stop_iter = 0;
+    cfg.refine_stop_num_iter = cfg.num_iterations;
+    cfg.view_sampling = "uniform";
+    cfg.sampling_seed = cfg.sampling_seed > 0 ? cfg.sampling_seed : 42;
+    out_dir_override = scratch.string();
+
+    const int counts[] = {window.low_splats, window.high_splats};
+    std::array<double, 2> means{};
+    const int end = window.warmup_steps + window.timed_steps;
+    for (int c = 0; c < 2; ++c) {
+        const ProbeSetup probe{counts[c], window.views};
+        log(lfmt(bmsg::measuring, {probe.splats}));
+        std::lock_guard<std::mutex> lk(engine_mutex);
+        struct StopPrefetch { ~StopPrefetch() { engine_stop_train_prefetch(); } } stop;
+        setup_engine_steps(&probe);
+        auto check_count = [&] {
+            const auto actual = engine_get_cur_num_splats();
+            if (actual != probe.splats)
+                throw std::runtime_error(lfmt(bmsg::wrong_splats, {(long long)actual, probe.splats}));
+        };
+        check_count();
+
+        auto step = [&](int i) {
+            train_step(i);
+            backend::device_synchronize();
+            if (const char* error = backend::last_error())
+                throw std::runtime_error(error);
+        };
+        backend::device_synchronize();
+        for (int i = 0; i < window.warmup_steps; ++i) step(i);
+        engine_take_data_wait_seconds();
+        TrainPerfLog perf;
+        if (!scratch.empty()) {
+            const auto dir = scratch / std::to_string(probe.splats);
+            perf.open(scratch, dir);
+            if (!perf.enabled())
+                throw std::runtime_error(lfmt(bmsg::write_error, {dir.string()}));
+        }
+
+        for (int i = window.warmup_steps; i < end; ++i) {
+            const auto started = std::chrono::steady_clock::now();
+            step(i);
+            const double seconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - started).count();
+            means[c] += seconds;
+            check_count();
+            const double wait = engine_take_data_wait_seconds();
+            perf.add_step(seconds, wait, -1.0, 0.0);
+            perf.tick(i + 1, engine_train_resolution_divisor(), probe.splats, false, [] {
+                size_t bytes = engine_get_scratch_bytes();
+                for (const auto& e : engine_get_pool_breakdown()) bytes += std::get<2>(e);
+                return bytes;
+            }, [] { return spirula::processRamBytes(); });
+        }
+        means[c] /= window.timed_steps;
+    }
+    engine_reset();
+    return means;
 }
 
 void TrainerSession::pause_clock_start() {

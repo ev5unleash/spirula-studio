@@ -15,6 +15,9 @@
 #include "app/VulkanLayers.h"
 #include "core/LicenseTexts.h"
 #include "i18n/Locale.h"
+#ifdef SS_TOOL_BENCH
+#include "i18n/catalog/Bench.h"
+#endif
 #include "i18n/catalog/Cli.h"
 #include "i18n/catalog/Dense.h"
 #include "i18n/catalog/Log.h"
@@ -90,6 +93,9 @@ const std::vector<Tool>& tools() {
 #endif
 #ifdef SS_TOOL_TRAIN
         {app::kToolTrain, &cmsg::tool_train, spirula_train_main},
+#endif
+#ifdef SS_TOOL_BENCH
+        {app::kToolBench, &spirula::i18n::msg::bench::summary, spirula_bench_main},
 #endif
 #ifdef SS_TOOL_SAM
         {app::kToolSam, &cmsg::tool_sam, spirula_sam_main},

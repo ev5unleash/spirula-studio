@@ -50,6 +50,9 @@ struct DataManagerConfig {
     // fetch_one only: nothing preloaded or prefetched, each image decoded when
     // asked for. Eval and validation views, which a pass reads once each.
     bool fetch_only = false;
+    // Benchmark only: repeat whole scheduled steps in order from the CPU cache.
+    // Positive budgets are in source views, with room for the largest step.
+    int probe_views = 0;
 
     // Decoded mask bytes are flags: bit 0 = RGB supervised, bit 1 = segment
     // (alpha target 0, background_mode drawn there). 0 ignore, 1 keep.

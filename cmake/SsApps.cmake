@@ -118,6 +118,10 @@ endif()
 # ---- trainer: no Python at runtime ----
 list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/main.cpp)
 list(APPEND SS_TOOL_DEFS SS_TOOL_TRAIN=1)
+if(SS_BACKEND STREQUAL "vulkan")
+    list(APPEND SS_TOOL_SOURCES ${SS_SRC}/app/cli/bench_main.cpp)
+    list(APPEND SS_TOOL_DEFS SS_TOOL_BENCH=1)
+endif()
 
 # ---- scene partitioning: split a dataset for training in parts, merge back ----
 # Host-only over the parsers and the splat PLY reader, so every build has it.

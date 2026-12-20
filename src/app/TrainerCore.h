@@ -237,6 +237,14 @@ struct TrainerCallbacks {
     std::function<bool(const std::string&)> on_data_error;
 };
 
+struct TrainProbeWindow {
+    int low_splats;
+    int high_splats;
+    int warmup_steps = 32;
+    int timed_steps = 200;
+    int views = 32;
+};
+
 class TrainerSession {
 public:
     TrainerSession() = default;
@@ -337,6 +345,9 @@ public:
     // or save_on_stop was cleared).
     void train(const TrainerCallbacks& cb = {});
 
+    std::array<double, 2> benchmark(const TrainProbeWindow& window,
+                                    const std::filesystem::path& scratch);
+
     // One step: build the EngineStepConfig for `step` and run it. This is the
     // whole of train()'s per-step work, and the reason TrainerCore exists --
     // build_step_config() is the ported logic that would otherwise drift.
@@ -384,7 +395,11 @@ public:
     void log(const std::string& msg);
 
 private:
-    void setup_engine_steps();
+    struct ProbeSetup {
+        int splats;
+        int views;
+    };
+    void setup_engine_steps(const ProbeSetup* probe = nullptr);
     void train_steps(const TrainerCallbacks& cb);
     // <out_dir>/run.json. A no-op until setup_engine() has made out_dir.
     void write_run_record(const char* status, const std::string& error = {});

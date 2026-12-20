@@ -343,6 +343,7 @@ const Enumeration& enumeration() {
             EnumeratedDevice d;
             d.index = (int)i;
             sel::probeIdentity(devices[i], &d);
+            if (d.driver.empty()) d.driver = std::to_string(d.props.driverVersion);
             d.vram_bytes = (uint64_t)device_local_vram(devices[i]);
             d.usable = p.required_ok;
             if (!p.required_ok) d.unusable_reason = p.unusable;
@@ -814,6 +815,7 @@ DeviceInfo device_info(int index) {
     info.vram_bytes = d.vram_bytes;
     info.usable = d.usable;
     info.issue = vk::enumeration().issues[index];
+    info.driver = d.driver.c_str();
     return info;
 }
 

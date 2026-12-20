@@ -1136,7 +1136,8 @@ private:
     // shape mismatch. Inter-group differences are fine.
     std::vector<IndexGroup> build_index_groups_member(
         const std::vector<int32_t>& flat_indices) const;
-    void preload_cpu_cache();
+    std::vector<int32_t> select_probe_steps();
+    void preload_cpu_cache(const std::vector<int32_t>& probe_indices);
     // Without `zero_pixels` the pixel buffers keep their old bytes, for a
     // caller that overwrites every row (fill_batch_from_cache).
     void allocate_batch(DecodedBatch& b,
@@ -1234,6 +1235,10 @@ DataManagerImpl::DataManagerImpl(
       _input_dist_coeffs(std::move(input_dist_coeffs)),
       _train_indices(std::move(train_indices))
 {
+    if (_cfg.probe_views > 0) {
+        _cfg.cache_mode = CacheMode::CPU;   // Disk publishes steps in decode-completion order.
+        _cfg.deficit_sampling = false;
+    }
     int64_t N = (int64_t)_image_filenames.size();
     _empty_mask.assign((size_t)N, kEmptyUntracked);
     for (int32_t i : _train_indices)
@@ -1355,7 +1360,7 @@ DataManagerImpl::DataManagerImpl(
 
     if (_cfg.fetch_only) return;
     if (_cfg.cache_mode == CacheMode::CPU) {
-        preload_cpu_cache();
+        preload_cpu_cache(_cfg.probe_views > 0 ? select_probe_steps() : std::vector<int32_t>{});
     } else {
         start_disk_pipeline();
     }
@@ -1783,10 +1788,43 @@ std::vector<IndexGroup> DataManagerImpl::build_index_groups_member(
 
 
 // ===========================================================================
-// CPU mode — preload everything in parallel
+// CPU cache
 // ===========================================================================
-void DataManagerImpl::preload_cpu_cache() {
+std::vector<int32_t> DataManagerImpl::select_probe_steps() {
+    if (_train_schedule.empty()) return {};
+    const auto input_views = [](const StepSpec& step) {
+        return std::accumulate(step.begin(), step.end(), size_t{0},
+            [](size_t n, const SubBatchSpec& sub) { return n + sub.picks.size(); });
+    };
+    const auto largest = std::max_element(_train_schedule.begin(), _train_schedule.end(),
+        [&](const StepSpec& a, const StepSpec& b) { return input_views(a) < input_views(b); });
+    const size_t largest_size = input_views(*largest);
+    const size_t budget = std::max((size_t)_cfg.probe_views, largest_size);
+    size_t remaining = budget - largest_size;
+    std::vector<int32_t> selected;
+    selected.reserve(std::min(budget, _train_indices.size()));
+
+    // Keep complete steps so mixed-resolution packing and warp passes match training.
+    auto kept = _train_schedule.begin();
+    for (auto step = kept; step != _train_schedule.end(); ++step) {
+        if (step != largest) {
+            const size_t n = input_views(*step);
+            if (n > remaining) continue;
+            remaining -= n;
+        }
+        for (const auto& sub : *step)
+            selected.insert(selected.end(), sub.picks.begin(), sub.picks.end());
+        if (kept != step) *kept = std::move(*step);
+        ++kept;
+    }
+    _train_schedule.erase(kept, _train_schedule.end());
+    return selected;
+}
+
+void DataManagerImpl::preload_cpu_cache(const std::vector<int32_t>& probe_indices) {
     int64_t N = (int64_t)_image_filenames.size();
+    const bool probe = _cfg.probe_views > 0;
+    const int64_t n_load = probe ? (int64_t)probe_indices.size() : N;
     _rgb_cache.resize(N);
     if (has_masks())   _mask_cache.resize(N);
     if (has_depths())  _depth_cache.resize(N);
@@ -1800,10 +1838,7 @@ void DataManagerImpl::preload_cpu_cache() {
             coarse.push_back(stages[k].second);
     for (int d : coarse) _rgb_cache_scaled[d].resize(N);
 
-    // Pick a sensible worker count for the preload sweep — capped by the
-    // number of images, so we don't spawn 32 threads to decode 4 images.
-    int n_threads = (int)std::max(1u, spirula::hardware_threads());
-    n_threads = std::min(n_threads, (int)N);
+    const int n_threads = std::min((int)std::max(1u, spirula::hardware_threads()), (int)n_load);
 
     std::atomic<int64_t> next_idx{0};
     std::atomic<int64_t> done_count{0};
@@ -1822,8 +1857,9 @@ void DataManagerImpl::preload_cpu_cache() {
                     std::lock_guard<std::mutex> lk(err_mu);
                     if (first_err) return;
                 }
-                int64_t i = next_idx.fetch_add(1);
-                if (i >= N) return;
+                const int64_t job = next_idx.fetch_add(1);
+                if (job >= n_load) return;
+                const int64_t i = probe ? probe_indices[(size_t)job] : job;
                 int W = _widths[i], H = _heights[i];
 
                 // RGB.
@@ -1867,7 +1903,7 @@ void DataManagerImpl::preload_cpu_cache() {
                     std::lock_guard<std::mutex> lk(print_mu);
                     std::fprintf(stderr, "\r%s",
                                  format(dmsg::loading_images,
-                                        {(long long)d, (long long)N}).c_str());
+                                        {(long long)d, (long long)n_load}).c_str());
                     std::fflush(stderr);
                 }
             }
@@ -2321,8 +2357,10 @@ StepSpec DataManagerImpl::next_train_step_spec() {
     std::lock_guard<std::mutex> lk(_sampling_mu);
     if (_train_groups.empty())
         throw std::runtime_error("DataManager: no training indices configured");
-    if (_train_sched_cursor >= _train_schedule.size())
-        build_train_schedule_locked();   // next epoch
+    if (_train_sched_cursor >= _train_schedule.size()) {
+        if (_cfg.probe_views > 0) _train_sched_cursor = 0;
+        else build_train_schedule_locked();
+    }
     ++_issued;
     return _train_schedule[_train_sched_cursor++];
 }
@@ -2718,7 +2756,8 @@ void DataManagerImpl::fetch_now(int32_t index, DecodedBatch& out) {
     // would get.
     const std::vector<int32_t> one{index};
     std::vector<IndexGroup> g = build_index_groups_member(one);
-    const bool cached = _cfg.cache_mode == CacheMode::CPU && !_cfg.fetch_only;
+    const bool cached = _cfg.cache_mode == CacheMode::CPU && !_cfg.fetch_only &&
+                        !_rgb_cache[(size_t)index].empty();
     allocate_batch(out, g.front(), one, 1, /*zero_pixels=*/!cached);
 
     if (cached) {

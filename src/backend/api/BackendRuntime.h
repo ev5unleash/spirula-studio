@@ -71,6 +71,9 @@ struct DeviceInfo {
     uint64_t vram_bytes;  // device-local memory
     bool usable;          // meets the backend's feature requirements
     DeviceIssue issue = DeviceIssue::NoneKnown;
+#ifdef SS_BACKEND_VULKAN
+    const char* driver = "";   // reported name and version (static storage)
+#endif
 };
 // Number of devices visible to the backend (0: none / no driver).
 int device_count();

@@ -38,9 +38,12 @@ void write_image(const std::string& path, int index) {
 }
 
 DataManager make_manager(const ImagePaths& paths, CacheMode mode,
-                         std::vector<int32_t> train, std::vector<int32_t> val = {}) {
+                         std::vector<int32_t> train, std::vector<int32_t> val = {},
+                         int probe_views = 0, int batch_size = 1, int second_width = kWidth) {
     DataManagerConfig cfg;
     cfg.cache_mode = mode;
+    cfg.probe_views = probe_views;
+    cfg.train_batch_size = batch_size;
     cfg.load_masks = cfg.load_depths = cfg.load_normals = false;
     cfg.seed = 42;
     cfg.workers_rgb = 1;
@@ -48,7 +51,7 @@ DataManager make_manager(const ImagePaths& paths, CacheMode mode,
     std::vector<float> viewmats(32, 0.0f);
     for (int i = 0; i < 4; ++i) viewmats[i * 5] = viewmats[16 + i * 5] = 1.0f;
     return DataManager(cfg, {0, 0}, {0, 0}, {paths[0], paths[1]}, {}, {}, {},
-        {kWidth, kWidth}, {kHeight, kHeight}, {}, {}, std::move(viewmats),
+        {kWidth, second_width}, {kHeight, kHeight}, {}, {}, std::move(viewmats),
         {10, 10, 4, 4, 10, 10, 4, 4}, std::vector<float>(16, 0.0f),
         {}, {}, {}, {}, {}, {}, {}, std::move(train), std::move(val));
 }
@@ -118,6 +121,33 @@ void train(const ImagePaths& paths, CacheMode mode, bool holdout, std::atomic<in
         DecodedBatch batch;
         manager.fetch_one(1, batch);
         check_batch(batch, 1);
+    }
+}
+
+void probe_preloads_only_its_sample(const ImagePaths& paths, std::atomic<int>& steps) {
+    int32_t sampled;
+    {
+        auto reference = make_manager(paths, CacheMode::CPU, {0, 1});
+        sampled = reference.next_train_batch().indices.at(0);
+    }
+    auto with_missing = paths;
+    with_missing[1 - sampled] += ".missing";
+    auto probe = make_manager(with_missing, CacheMode::DISK, {0, 1}, {}, 1);
+    for (int i = 0; i < kSteps; ++i, ++steps) check_step(probe, sampled);
+}
+
+void probe_keeps_whole_step(const ImagePaths& paths, std::atomic<int>& steps) {
+    auto probe = make_manager(paths, CacheMode::DISK, {0, 1}, {}, 1, 3, kWidth / 2);
+    for (int i = 0; i < kSteps; ++i, ++steps) {
+        const auto& step = probe.next_train_step();
+        require(step.subs.size() == 2, "probe truncated a mixed-resolution step");
+        const int32_t first = step.subs[0]->indices.at(0);
+        const int32_t second = step.subs[1]->indices.at(0);
+        require(first != second && first + second == 1,
+                "probe did not keep both cameras in the planned step");
+        for (const auto& sub : step.subs)
+            require(sub->width == (sub->indices[0] == 0 ? kWidth : kWidth / 2),
+                    "probe changed a camera's scheduled resolution");
     }
 }
 
@@ -297,6 +327,8 @@ int main() {
         write_image(paths[0], 0);
         write_image(paths[1], 1);
         run_watched("CPU with holdout", [&](auto& steps) { train(paths, CacheMode::CPU, true, steps); });
+        run_watched("probe skips unsampled decode", [&](auto& steps) { probe_preloads_only_its_sample(paths, steps); });
+        run_watched("probe keeps whole step", [&](auto& steps) { probe_keeps_whole_step(paths, steps); });
         run_watched("DISK without holdout", [&](auto& steps) { train(paths, CacheMode::DISK, false, steps); });
         run_watched("full-queue teardown", [&](auto&) { full_queue_teardown(paths); });
         run_watched("missing-file retry", [&](auto& steps) { missing_file(paths, true, steps); });
