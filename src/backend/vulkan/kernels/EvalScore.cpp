@@ -5,7 +5,11 @@
 #include <core/PixelFormat.h>
 #include <core/Tensor.h>
 
+#include "backend/vulkan/kernels/EvalScore.h"
 #include "backend/vulkan/kernels/KernelCommon.h"
+
+#include <algorithm>
+#include <vector>
 
 namespace {
 
@@ -81,6 +85,43 @@ void eval_clamp(TorchTensorView rgb) {
     p.wgs_per_row = f.per_row;
     if (f.rows > 65535) throw std::runtime_error("eval score: grid dimension exceeds 65535");
     vkk::dispatch_ring("eval_score.eval_clamp", {}, f.per_row, f.rows, 1, &p, sizeof(p));
+}
+
+spirula::EvalRenderIssue spirula::eval_render_issue_vulkan(
+    const TorchTensorView& pred, const TorchTensorView& ref,
+    const TorchTensorView& mask, uint32_t* partials) {
+    int64_t H, W;
+    image(pred, "eval_render_guard", H, W);
+    const int64_t n = H * W;
+    check_pixels(n);
+    if (n == 0) return EvalRenderIssue::None;
+
+    EvalScoreParams p = base();
+    p.cur = ptr(pred);
+    p.ref = ptr(ref);
+    p.ref_fmt = (uint32_t)pixel_format(ref);
+    set_mask(p, mask, H, W);
+    p.dst = (uint64_t)partials;
+    p.n = (uint32_t)n;
+    const vkk::Fold f = vkk::fold_1d(n, kEvalScorePixels);
+    p.wgs_per_row = f.per_row;
+    vkk::dispatch_ring("eval_score.eval_render_guard", {}, f.per_row, f.rows, 1, &p, sizeof(p));
+
+    constexpr uint32_t invalid_rgb = 0x1000000u;
+    const size_t groups = (size_t)eval_score_groups(n);
+    std::vector<uint32_t> host(groups * kEvalRenderGuardWordsPerGroup);
+    backend::memcpy_sync(host.data(), partials, host.size() * sizeof(uint32_t),
+                         backend::MemcpyKind::DeviceToHost);
+    uint32_t pred_status = 0, gt_min = invalid_rgb, gt_max = 0;
+    for (size_t i = 0; i < host.size(); i += kEvalRenderGuardWordsPerGroup) {
+        pred_status = std::max(pred_status, host[i]);
+        gt_min = std::min(gt_min, host[i + 1]);
+        gt_max = std::max(gt_max, host[i + 2]);
+    }
+    if (pred_status == 2) return EvalRenderIssue::NonFinite;
+    if (pred_status == 0 && (gt_min < gt_max || gt_max == invalid_rgb))
+        return EvalRenderIssue::Blank;
+    return EvalRenderIssue::None;
 }
 
 void eval_cc_sums(TorchTensorView cur, TorchTensorView img, TorchTensorView ref,

@@ -413,7 +413,7 @@ private:
                                         const std::vector<uint8_t>& turns) const;
     // Whether `how` scores on the GPU: the arena it adds for views of
     // how.view_pixels fits beside this process and, mid-run, training's forecast peak.
-    bool scores_on_device(const ViewScoring& how, bool mask, bool training) const;
+    bool scores_on_device(const ViewScoring& how, bool mask, bool training);
     // Split cameras' validation views get a manager of their own that renders
     // them unsplit, unless eval_on_faces. After the training DataManager.
     void setup_val_views();

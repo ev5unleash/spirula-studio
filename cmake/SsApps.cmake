@@ -604,6 +604,16 @@ add_test(NAME data_manager_validation_test COMMAND data_manager_validation_test)
 set_tests_properties(data_manager_validation_test PROPERTIES
     LABELS "cpu;headless" TIMEOUT 15)
 
+if(SS_BACKEND STREQUAL "vulkan")
+    add_executable(eval_blank_render ${SS_SRC}/app/tests/eval_blank_render.cpp)
+    add_dependencies(eval_blank_render spirula)
+    target_include_directories(eval_blank_render PRIVATE ${SS_SRC})
+    target_link_libraries(eval_blank_render PRIVATE ss_inference_worker)
+    set_property(TARGET eval_blank_render PROPERTY CXX_STANDARD 17)
+    add_test(NAME eval_blank_render COMMAND eval_blank_render $<TARGET_FILE:spirula>)
+    set_tests_properties(eval_blank_render PROPERTIES LABELS "gpu;headless" TIMEOUT 90)
+endif()
+
 # Frame names in a crash report. POSIX: the Windows walk is separate code.
 if(NOT WIN32)
     add_executable(crash_log_test

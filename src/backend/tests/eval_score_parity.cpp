@@ -7,11 +7,16 @@
 #include "app/EvalMetrics.h"
 #include "engine/Engine.h"
 
+#ifdef SS_BACKEND_VULKAN
+#include "backend/vulkan/kernels/EvalScore.h"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -147,6 +152,67 @@ void mask_resample(int H, int W, int Hm, int Wm) {
     for (void* p : {(void*)s, (void*)d, (void*)counts}) backend::device_free(p);
 }
 
+#ifdef SS_BACKEND_VULKAN
+void render_guard() {
+    using spirula::EvalRenderIssue;
+    constexpr int H = 37, W = 127, pixels = H * W, last = 3 * (pixels - 1);
+    std::vector<float> pred(3 * pixels, 0.0f), ref(3 * pixels, 0.25f);
+    std::vector<uint8_t> ref8(3 * pixels, 64), mask(pixels, 0x02);
+    for (int i = 0; i < pixels; ++i) {
+        pred[3 * i + 1] = 0.25f;
+        pred[3 * i + 2] = 1.0f;
+    }
+    ref8[last] = 65;
+    mask.front() = 0x03;
+    float* d_pred = upload(pred);
+    float* d_ref = upload(ref);
+    uint8_t* d_ref8 = upload(ref8);
+    uint8_t* d_mask = upload(mask);
+    const size_t words = (size_t)eval_score_groups(pixels) * spirula::kEvalRenderGuardWordsPerGroup;
+    auto* partials = (uint32_t*)backend::device_malloc(words * sizeof(uint32_t));
+    const TorchTensorView mask_tv((uint64_t)d_mask, 1, {H, W});
+    auto expect = [&](const char* what, EvalRenderIssue want, TorchTensorView ref_tv) {
+        backend::memcpy_sync(d_pred, pred.data(), pred.size() * sizeof(float), MemcpyKind::HostToDevice);
+        backend::memcpy_sync(d_mask, mask.data(), mask.size(), MemcpyKind::HostToDevice);
+        const auto got = spirula::eval_render_issue_vulkan(rgb(d_pred, H, W), ref_tv, mask_tv, partials);
+        close(what, (int)got, (int)want, 0);
+    };
+
+    const TorchTensorView u8_ref = rgb(d_ref8, H, W, 1);
+    expect("guard: bit 0 excludes GT change", EvalRenderIssue::None, u8_ref);
+    mask.back() = 0x03;
+    expect("guard: kept GT change across groups", EvalRenderIssue::Blank, u8_ref);
+
+    const float half_byte = 0.5f / 255.0f;
+    pred[last] = std::nextafter(half_byte, 0.0f);
+    expect("guard: below PNG half-byte", EvalRenderIssue::Blank, u8_ref);
+    pred[last] = half_byte;
+    expect("guard: at PNG half-byte", EvalRenderIssue::None, u8_ref);
+
+    mask.back() = 0x02;
+    mask[1] = 0x03;
+    ref8[3] = 65;
+    backend::memcpy_sync(d_ref8, ref8.data(), ref8.size(), MemcpyKind::HostToDevice);
+    expect("guard: masked-out pred still varies", EvalRenderIssue::None, u8_ref);
+    pred[last + 1] = std::numeric_limits<float>::quiet_NaN();
+    expect("guard: masked-out pred NaN", EvalRenderIssue::NonFinite, u8_ref);
+    pred[last + 1] = std::numeric_limits<float>::infinity();
+    expect("guard: masked-out pred infinity", EvalRenderIssue::NonFinite, u8_ref);
+
+    pred[last] = 0.0f;
+    pred[last + 1] = 0.25f;
+    ref[last] = std::numeric_limits<float>::quiet_NaN();
+    backend::memcpy_sync(d_ref, ref.data(), ref.size() * sizeof(float), MemcpyKind::HostToDevice);
+    const TorchTensorView f32_ref = rgb(d_ref, H, W);
+    expect("guard: masked-out GT NaN", EvalRenderIssue::None, f32_ref);
+    mask.back() = 0x03;
+    expect("guard: kept GT NaN", EvalRenderIssue::Blank, f32_ref);
+
+    for (void* p : {(void*)d_pred, (void*)d_ref, (void*)d_ref8, (void*)d_mask, (void*)partials})
+        backend::device_free(p);
+}
+#endif
+
 int bench(int W, int H) {
     const Views v = make(H, W, 3);
     uint8_t* gt8 = upload(v.gt8);
@@ -185,6 +251,9 @@ int main(int argc, char** argv) {
     mask_resample(217, 301, 100, 151);
     mask_resample(300, 200, 600, 400);
     mask_resample(97, 131, 97, 131);
+#ifdef SS_BACKEND_VULKAN
+    render_guard();
+#endif
     if (failures) {
         std::printf("eval_score_parity: %d FAILED\n", failures);
         return 1;

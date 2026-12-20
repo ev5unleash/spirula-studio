@@ -32,7 +32,7 @@ struct EvalScoreParams {
     uint* mask;        // [H,W] bytes, bit 0 (has_mask); mask_bit0's source [Hm,Wm]
     float* warp;       // [30] f32: the fit's coefficients, (row, channel)
     float* partials;   // per-workgroup sums
-    uint* dst;         // mask_bit0's [H,W] bytes
+    uint* dst;         // mask_bit0's [H,W] bytes or render_guard's uint partials
     int H, W, Hm, Wm;
     uint ref_fmt, has_mask;
     float lo, hi, center;
@@ -96,6 +96,61 @@ void eval_clamp(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     uint i = (wg.y * p.wgs_per_row + wg.x) * kBlock + tid;
     if (i >= p.n) return;
     p.cur[i] = clamp(p.cur[i], 0.0f, 1.0f);
+}
+
+static const uint kInvalidRgb = 0x1000000u;
+groupshared uint3 _es_guard[32];
+
+uint es_png_byte(float v) {
+    // A float addition of 0.5 would misround values immediately below a half.
+    precise float scaled = clamp(v, 0.0f, 1.0f) * 255.0f;
+    uint whole = uint(scaled);
+    precise float fraction = scaled - float(whole);
+    return whole + uint(fraction >= 0.5f);
+}
+
+uint es_png_rgb(float3 v) {
+    if (any((asuint(v) & 0x7f800000u) == 0x7f800000u)) return kInvalidRgb;
+    return (es_png_byte(v.x) << 16) | (es_png_byte(v.y) << 8) | es_png_byte(v.z);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void eval_render_guard(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                       uniform EvalScoreParams* pp) {
+    EvalScoreParams p = *pp;
+    uint group = wg.y * p.wgs_per_row + wg.x;
+    uint p0 = group * kPixels;
+    if (p0 >= p.n) return;
+
+    uint first = es_png_rgb(float3(p.cur[0], p.cur[1], p.cur[2]));
+    uint pred_status = 0, gt_min = kInvalidRgb, gt_max = 0;
+    for (uint k = 0; k < kPerThread; ++k) {
+        uint i = p0 + k * kBlock + tid;
+        if (i >= p.n) break;
+        uint pred = es_png_rgb(float3(p.cur[3 * i], p.cur[3 * i + 1], p.cur[3 * i + 2]));
+        pred_status = max(pred_status, pred == kInvalidRgb ? 2u : uint(pred != first));
+        if (es_mask_ok(p, i)) {
+            uint gt = es_png_rgb(rgb_load3(p.ref, gindex_t(i), p.ref_fmt));
+            gt_min = min(gt_min, gt);
+            gt_max = max(gt_max, gt);
+        }
+    }
+    uint wsize = WaveGetLaneCount();
+    uint3 wave = uint3(WaveActiveMax(pred_status), WaveActiveMin(gt_min), WaveActiveMax(gt_max));
+    if (WaveIsFirstLane()) _es_guard[tid / wsize] = wave;
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0) {
+        // Three uint words per workgroup: prediction status, kept GT min and max.
+        uint3 result = _es_guard[0];
+        for (uint w = 1; w < kBlock / wsize; ++w) {
+            uint3 other = _es_guard[w];
+            result = uint3(max(result.x, other.x), min(result.y, other.y), max(result.z, other.z));
+        }
+        p.dst[3 * group] = result.x;
+        p.dst[3 * group + 1] = result.y;
+        p.dst[3 * group + 2] = result.z;
+    }
 }
 
 [shader("compute")]

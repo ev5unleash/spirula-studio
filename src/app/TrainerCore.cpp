@@ -2,6 +2,7 @@
 
 #include "app/TrainerCore.h"
 #include "app/EarlyStopping.h"
+#include "app/EvalGuard.h"
 #include "app/RunName.h"
 #include "checkpoint/RegionCameras.h"
 #include "app/ForecastTrace.h"
@@ -2362,6 +2363,7 @@ struct ViewScoring {
     LpipsScorer* lpips = nullptr;    // every variant, on the 8-bit images
     bool save_images = false;        // eval-*.png in out_dir
     bool device = false;             // L1/PSNR/SSIM and the fits on the GPU (engine_score_views)
+    bool guard_render = false;
     int64_t view_pixels = 1 << 20;   // the largest view: sizes the workers against host RAM
     std::function<void()> on_view;   // once per scored view
     std::function<void(int64_t)> prefetch;   // decode this source while the current one scores
@@ -2377,15 +2379,21 @@ struct ViewScores {
     bool lpips_ok = false;
 };
 
-bool TrainerSession::scores_on_device(const ViewScoring& how, bool mask, bool training) const {
-    // SS_EVAL_ON_HOST=1: the host path always, to compare the two.
-    if (const char* v = spirula::env("EVAL_ON_HOST"); v && *v && v[0] != '0') return false;
+bool TrainerSession::scores_on_device(const ViewScoring& how, bool mask, bool training) {
+    if (const char* v = spirula::env("EVAL_ON_HOST"); v && *v && v[0] != '0') {
+        log(lmsg::eval_scoring_forced_host.get());
+        return false;
+    }
+    auto report = [&](bool device) {
+        log(device ? lmsg::eval_scoring_device.get() : lmsg::eval_scoring_memory_host.get());
+        return device;
+    };
     EngineScoreConfig sc;
     sc.variants = how.variants;
     const double extra = (double)engine_score_extra_bytes(how.view_pixels, mask, sc);
-    if (extra == 0.0) return true;
+    if (extra == 0.0) return report(true);
     const backend::MemoryUsage mu = backend::memory_usage();
-    if (!mu.has_total) return false;
+    if (!mu.has_total) return report(false);
     const double margin = std::max(512.0 * (1 << 20), 0.05 * (double)mu.total_bytes);
     double held = mu.has_process ? (double)mu.process_bytes : 0.0;
     const double others = mu.has_used && mu.used_bytes > mu.process_bytes
@@ -2395,8 +2403,8 @@ bool TrainerSession::scores_on_device(const ViewScoring& how, bool mask, bool tr
         const VramForecast f = _forecast.vram(false);
         if (f.projected) held = std::max(held, f.peak_mean + 2.0 * f.peak_sigma);
     }
-    if (mu.has_commit && extra + margin > (double)mu.commit_free_bytes) return false;
-    return held + others + extra + margin <= (double)mu.total_bytes;
+    if (mu.has_commit && extra + margin > (double)mu.commit_free_bytes) return report(false);
+    return report(held + others + extra + margin <= (double)mu.total_bytes);
 }
 
 // The held-out views, scored as eval() scores a view: over the mask when the
@@ -2976,10 +2984,7 @@ namespace {
 // therefore what the Python LPIPS tool sees.
 std::vector<uint8_t> to_png_bytes(const std::vector<float>& rgb) {
     std::vector<uint8_t> out(rgb.size());
-    for (size_t i = 0; i < rgb.size(); i++) {
-        float v = std::min(std::max(rgb[i], 0.0f), 1.0f);
-        out[i] = (uint8_t)std::lround(v * 255.0f);
-    }
+    std::transform(rgb.begin(), rgb.end(), out.begin(), eval_png_byte);
     return out;
 }
 
@@ -3253,17 +3258,20 @@ void TrainerSession::render_and_score(int64_t sources, const ViewForward& forwar
             std::vector<float> gt, render, intrins;
             std::vector<uint8_t> mask;
             std::vector<EngineScoredView> scored;
-            {
-                std::lock_guard<std::mutex> lk(engine_mutex);
+            auto score_batch = [&](int64_t retry_face = -1) {
+                const bool retry = retry_face >= 0;
                 const int n_view = forward(i, pass, &passes);
                 if (const char* err = backend::last_error())
                     throw std::runtime_error(std::string("GPU backend error: ") + err);
-                if (n_view == 0) break;
-                if (how.prefetch && pass + 1 >= passes && i + 1 < sources) how.prefetch(i + 1);
+                if (n_view == 0) return false;
+                if (!retry && how.prefetch && pass + 1 >= passes && i + 1 < sources)
+                    how.prefetch(i + 1);
                 if (how.device) {
                     EngineScoreConfig sc;
                     sc.variants = how.variants;
                     sc.images = host_images;
+                    sc.guard_render = how.guard_render;
+                    sc.inspect_face = retry_face;
                     scored = engine_score_views(sc);
                     if (const char* err = backend::last_error())
                         throw std::runtime_error(std::string("GPU backend error: ") + err);
@@ -3280,9 +3288,9 @@ void TrainerSession::render_and_score(int64_t sources, const ViewForward& forwar
                         TorchTensorView{0, 0, {}}, TorchTensorView{0, 0, {}});
                     engine_copy_gt_rgb_to_host(
                         TorchTensorView{(uint64_t)(uintptr_t)gt.data(), 4, {B, H, W, Cc}});
-                    // Bit 0 of the decoded mask: the pixels whose colour trains.
                     auto ms = engine_get_gt_alpha_shape();
                     const int64_t mh = std::get<1>(ms), mw = std::get<2>(ms);
+                    mask.clear();
                     if (std::get<0>(ms) == B && mh > 0 && mw > 0) {
                         std::vector<uint8_t> source((size_t)(B * mh * mw));
                         engine_copy_gt_alpha_to_host(TorchTensorView{
@@ -3296,9 +3304,51 @@ void TrainerSession::render_and_score(int64_t sources, const ViewForward& forwar
                                     mask[(b*H+y)*W+x] = source[(b*mh+sy)*mw+sx] & 1;
                                 }
                     }
-                    if (align) {
+                    if (align && !retry) {
                         intrins.resize((size_t)B * 4);
                         engine_copy_camera_intrins_to_host(intrins.data());
+                    }
+                    if (how.guard_render)
+                        if (const char* err = backend::last_error())
+                            throw std::runtime_error(std::string("GPU backend error: ") + err);
+                }
+                return true;
+            };
+            auto view_count = [&]() { return how.device ? (int64_t)scored.size() : B; };
+            auto render_issue = [&](int64_t v) {
+                if (how.device) return scored[(size_t)v].render_issue;
+                const int64_t pixels = H * W;
+                const int64_t offset = v * pixels * Cc;
+                return eval_render_issue(render.data() + offset, gt.data() + offset, pixels,
+                                         (int)Cc, mask.empty() ? nullptr : mask.data() + v * pixels);
+            };
+            {
+                std::unique_lock<std::mutex> lk(engine_mutex);
+                if (!score_batch()) break;
+                if (how.guard_render) {
+                    for (int64_t v = 0; v < view_count(); ++v) {
+                        const EvalRenderIssue issue = render_issue(v);
+                        if (issue == EvalRenderIssue::None) continue;
+                        const long long number = next_slot + v + 1;
+                        std::string retry_log;
+                        try {
+                            const int64_t retry_index = how.device ? 0 : v;
+                            if (!score_batch(v) || retry_index >= view_count() ||
+                                (how.device && scored.front().skip)) {
+                                retry_log = lfmt(lmsg::eval_render_retry_failed,
+                                                 {number, lmsg::eval_no_views.get()});
+                            } else {
+                                const bool recovered = render_issue(retry_index) == EvalRenderIssue::None;
+                                retry_log = lfmt(recovered ? lmsg::eval_render_recovered
+                                                           : lmsg::eval_render_still_invalid, {number});
+                            }
+                        } catch (const std::exception& e) {
+                            retry_log = lfmt(lmsg::eval_render_retry_failed, {number, e.what()});
+                        }
+                        lk.unlock();
+                        log(retry_log);
+                        throw std::runtime_error(lfmt(issue == EvalRenderIssue::Blank
+                            ? lmsg::eval_blank_render : lmsg::eval_nonfinite_render, {number}));
                     }
                 }
             }
@@ -3480,6 +3530,7 @@ void TrainerSession::eval(const std::function<void(const EvalProgress&)>& on_pro
     if (cfg.eval_align.value_or(cfg.use_calib_warp)) how.variants.insert(how.variants.end(), {"al_", "alcc_"});
     how.lpips = lpips.get();
     how.save_images = cfg.save_eval_images;
+    how.guard_render = true;
     how.view_pixels = 1;
     for (int64_t i = 0; i < epost.n_post; i++)
         how.view_pixels = std::max(how.view_pixels, (int64_t)epost.post_widths[(size_t)i] *
@@ -3502,10 +3553,14 @@ void TrainerSession::eval(const std::function<void(const EvalProgress&)>& on_pro
     lpips.reset();
     // LPIPS that failed on a view is dropped from every view.
     std::map<std::string, std::vector<float>> per_image;
-    for (const EvalViewScore& v : scored.views) {
+    for (size_t i = 0; i < scored.views.size(); ++i) {
+        const EvalViewScore& v = scored.views[i];
         if (!v.filled) continue;
-        for (const auto& [k, x] : v.metrics)
+        for (const auto& [k, x] : v.metrics) {
+            if (!valid_eval_metric(k, x))
+                throw std::runtime_error(lfmt(lmsg::eval_invalid_metric, {(long long)i + 1, k}));
             if (scored.lpips_ok || k.find("lpips") == std::string::npos) per_image[k].push_back(x);
+        }
     }
 
     if (per_image.empty()) {

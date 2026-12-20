@@ -13,6 +13,10 @@
 #include "core/PixelFormat.h"
 #include "kernels/pixelwise/EvalScore.cuh"
 
+#ifdef SS_BACKEND_VULKAN
+#include "backend/vulkan/kernels/EvalScore.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -37,9 +41,10 @@ TorchTensorView mask_view(uint64_t ptr, int64_t H, int64_t W) {
 }
 
 // Read back every call, so one owned buffer serves each kind of sum in turn.
-float* partials(size_t floats) {
-    return (float*)DevicePool::global().acquire_dynamic(
-        VramCategory::Other, "eng.eval_score.partials", std::max<size_t>(floats, 1) * sizeof(float));
+template <typename T = float>
+T* partials(size_t elements) {
+    return (T*)DevicePool::global().acquire_dynamic(
+        VramCategory::Other, "eng.eval_score.partials", std::max<size_t>(elements, 1) * sizeof(T));
 }
 
 std::vector<float> download_f32(uint64_t ptr, size_t n) {
@@ -253,10 +258,14 @@ std::vector<EngineScoredView> engine_score_views(const EngineScoreConfig& cfg) {
     const auto& alpha = e.gt.alpha;
     const bool has_mask = e.gt.has_mask && alpha.data_ptr() != nullptr && alpha.size<0>() == B;
     const int64_t Hm = has_mask ? alpha.size<1>() : 0, Wm = has_mask ? alpha.size<2>() : 0;
-    const bool align = aligns(cfg), fit = align || wants(cfg, "cc_");
+    const bool inspect = cfg.inspect_face >= 0;
+    if (cfg.inspect_face >= B) return {};
+    const bool guard = cfg.guard_render || inspect;
+    const bool align = !inspect && aligns(cfg);
+    const bool fit = !inspect && (align || wants(cfg, "cc_"));
 
     DevicePool& pool = DevicePool::global();
-    pool.begin_phase(PoolPhase::Loss, score_reserve(H, W, has_mask, cfg));
+    pool.begin_phase(PoolPhase::Loss, inspect ? 0 : score_reserve(H, W, has_mask, cfg));
     const size_t img_bytes = (size_t)(H * W * 3) * sizeof(float);
     auto buffer = [&](const char* key, size_t size) {
         return (uint64_t)pool.acquire_dynamic(VramCategory::Pixel, std::string("eng.eval_score.") + key,
@@ -271,16 +280,18 @@ std::vector<EngineScoredView> engine_score_views(const EngineScoreConfig& cfg) {
     const uint32_t gt_elem = std::get<1>(gt);
     const auto* intrins = (const float4*)e.camera.intrins.data_ptr();
 
-    std::vector<EngineScoredView> views((size_t)B);
-    for (int64_t b = 0; b < B; ++b) {
-        EngineScoredView& v = views[(size_t)b];
+    const int64_t first = inspect ? cfg.inspect_face : 0;
+    std::vector<EngineScoredView> views(inspect ? 1 : (size_t)B);
+    for (size_t index = 0; index < views.size(); ++index) {
+        const int64_t b = first + (int64_t)index;
+        EngineScoredView& v = views[index];
         v.H = (int)H;
         v.W = (int)W;
         const uint64_t pred = std::get<0>(render) + (uint64_t)(b * H * W * 3) * sizeof(float);
         const TorchTensorView pred_tv = rgb_view(pred, 4, H, W);
         const TorchTensorView ref = rgb_view(std::get<0>(gt) + (uint64_t)(b * H * W * 3) * gt_elem,
                                              gt_elem, H, W);
-        eval_clamp(pred_tv);
+        if (!guard) eval_clamp(pred_tv);
         uint64_t m = 0;
         if (has_mask) {
             const size_t groups = (size_t)eval_score_groups(H * W);
@@ -292,6 +303,7 @@ std::vector<EngineScoredView> engine_score_views(const EngineScoreConfig& cfg) {
             double kept = 0.0;
             for (float c : download_f32((uint64_t)counts, groups)) kept += c;
             if (kept == 0.0) {
+                if (guard && !inspect) eval_clamp(pred_tv);
                 v.skip = true;
                 continue;
             }
@@ -300,6 +312,38 @@ std::vector<EngineScoredView> engine_score_views(const EngineScoreConfig& cfg) {
             if (v.masked) m = mask01;
         }
         const TorchTensorView mtv = mask_view(m, H, W);
+        const size_t n3 = (size_t)(H * W * 3);
+        auto download_images = [&] {
+            v.pred = download_f32(pred, n3);
+            v.gt = download_gt(std::get<0>(ref), gt_elem, n3);
+            if (has_mask) {
+                v.mask.resize((size_t)(H * W));
+                backend::memcpy_sync(v.mask.data(), (const void*)mask01, v.mask.size(),
+                                     backend::MemcpyKind::DeviceToHost);
+            }
+        };
+        if (guard) {
+            if (cfg.images) {
+                download_images();
+                v.render_issue = spirula::eval_render_issue(v.pred.data(), v.gt.data(), H * W, 3,
+                                                            m ? v.mask.data() : nullptr);
+            }
+#ifdef SS_BACKEND_VULKAN
+            else {
+                const size_t words = (size_t)eval_score_groups(H * W) *
+                                     spirula::kEvalRenderGuardWordsPerGroup;
+                v.render_issue = spirula::eval_render_issue_vulkan(pred_tv, ref, mtv,
+                                                                   partials<uint32_t>(words));
+            }
+#endif
+            if (inspect || v.render_issue != spirula::EvalRenderIssue::None) {
+                views.resize(index + 1);
+                return views;
+            }
+            if (cfg.images)
+                for (float& x : v.pred) x = std::clamp(x, 0.0f, 1.0f);
+            eval_clamp(pred_tv);
+        }
         // The alignment's flow is fitted on the colour-corrected render, the
         // fit that leaves the mask out when the view has one.
         if (fit && (wants(cfg, "cc_") || (align && !m)))
@@ -336,15 +380,8 @@ std::vector<EngineScoredView> engine_score_views(const EngineScoreConfig& cfg) {
         }
         batch.run();
         if (cfg.images) {
-            const size_t n3 = (size_t)(H * W * 3);
-            v.pred = download_f32(pred, n3);
+            if (!cfg.guard_render) download_images();
             if (align) v.al = download_f32(al, n3);
-            v.gt = download_gt(std::get<0>(ref), gt_elem, n3);
-            if (has_mask) {
-                v.mask.resize((size_t)(H * W));
-                backend::memcpy_sync(v.mask.data(), (const void*)mask01, v.mask.size(),
-                                     backend::MemcpyKind::DeviceToHost);
-            }
         }
     }
     return views;

@@ -87,6 +87,7 @@
   X("eval_score.eval_clamp",                         Scope,       Pixels) \
   X("eval_score.eval_diff_sums",                     Scope,       Pixels) \
   X("eval_score.eval_mask_bit0",                     Scope,       Pixels) \
+  X("eval_score.eval_render_guard",                 Scope,       Pixels) \
   X("eval_score.eval_ssim",                          Scope,       Pixels) \
   X("fpbo.fpbo",                                     Optimizer,   Splats) \
   X("fused_ssim.flip_bwd_inplace",                   Loss,        Pixels) \

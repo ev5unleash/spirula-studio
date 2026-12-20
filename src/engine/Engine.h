@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/EvalGuard.h"
 #include "core/Tensor.h"
 
 #include <future>
@@ -297,9 +298,12 @@ struct EngineScoreConfig {
     // Which of "", "cc_", "al_", "alcc_" to score, by metrics.json prefix.
     std::vector<std::string> variants{""};
     bool images = false;   // host copies of gt, pred, al and the mask, for LPIPS and PNGs
+    bool guard_render = false;
+    int64_t inspect_face = -1;  // diagnose only this batch index, without scoring
 };
 struct EngineScoredView {
     bool skip = false;        // its mask keeps no pixel
+    spirula::EvalRenderIssue render_issue = spirula::EvalRenderIssue::None;
     bool full_mask = false;   // its mask keeps every pixel, so it is scored whole
     bool masked = false;      // a partial mask: each variant's `masked` is filled
     struct Variant { std::string prefix; EngineImageScores whole, masked; };
@@ -308,9 +312,8 @@ struct EngineScoredView {
     std::vector<float> gt, pred, al;   // with `images`: [H, W, 3], clamped; al with alignment
     std::vector<uint8_t> mask;         // with `images` and a mask: [H, W], 1 where scored
 };
-// Every view of the batch the last engine_eval_forward / engine_val_forward
-// staged, scored as render_and_score scores it on the host. Clamps the render
-// in place; its scratch is the Loss phase's slice of the arena.
+// Scores views in batch order, stopping at the first invalid render with guard_render.
+// inspect_face returns just that face's guard result (empty if the face is absent).
 std::vector<EngineScoredView> engine_score_views(const EngineScoreConfig& cfg);
 // Device bytes engine_score_views needs for views of `pixels`, beyond the arena already held.
 size_t engine_score_extra_bytes(int64_t pixels, bool mask, const EngineScoreConfig& cfg);

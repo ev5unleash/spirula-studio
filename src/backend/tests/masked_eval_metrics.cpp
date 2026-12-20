@@ -1,4 +1,5 @@
 #include "app/EvalMetrics.h"
+#include "app/EvalGuard.h"
 
 #include <algorithm>
 #include <cmath>
@@ -137,8 +138,35 @@ void color_fit_matches_reference() {
 }
 }
 
+void eval_guard() {
+    using spirula::EvalRenderIssue;
+    float gt[] = {0.01f, 0.02f, 0.03f, 0.02f, 0.02f, 0.03f};
+    float pred[6]{};
+    auto check = [&](const uint8_t* mask = nullptr) {
+        return spirula::eval_render_issue(pred, gt, 2, 3, mask);
+    };
+    require(check() == EvalRenderIssue::Blank, "black render passed on varying ground truth");
+    const float background[] = {0.4f, 0.5f, 0.6f, 0.4f, 0.5001f, 0.6f};
+    std::copy_n(background, 6, pred);
+    require(check() == EvalRenderIssue::Blank, "constant non-black PNG color passed");
+    const uint8_t mask[] = {1, 2};
+    require(check(mask) == EvalRenderIssue::None, "masked variation made ground truth nonconstant");
+    std::copy_n(gt, 6, pred);
+    require(check() == EvalRenderIssue::None, "dark nonconstant render was rejected");
+    pred[5] = std::numeric_limits<float>::quiet_NaN();
+    require(check() == EvalRenderIssue::NonFinite, "NaN missed after render variation");
+    const float inf = std::numeric_limits<float>::infinity();
+    require(spirula::valid_eval_metric("masked_cc_psnr", inf), "perfect PSNR was rejected");
+    require(spirula::valid_eval_metric("psnr", 6.0f), "low PSNR was rejected");
+    require(spirula::valid_eval_metric("ssim", -0.1f), "negative SSIM was rejected");
+    require(!spirula::valid_eval_metric("masked_alcc_l1", -0.1f), "negative L1 passed");
+    require(!spirula::valid_eval_metric("psnr", -inf), "negative infinite PSNR passed");
+    require(!spirula::valid_eval_metric("l1", inf), "infinite L1 passed");
+    require(!spirula::valid_eval_metric("ssim", pred[5]), "NaN SSIM passed");
+}
+
 int main() {
-    try { ignored_pixels(); masked_color_fit(); ssim_of_many(); color_fit_matches_reference(); }
+    try { ignored_pixels(); masked_color_fit(); ssim_of_many(); color_fit_matches_reference(); eval_guard(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     std::puts("masked_eval_metrics passed");
 }
