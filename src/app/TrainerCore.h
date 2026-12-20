@@ -13,6 +13,7 @@
 #include "data/Json.h"
 #include "data/Region.h"
 #include "data/ResolutionSchedule.h"
+#include "data/ScenePartition.h"
 #include "app/webviewer/RenderWorker.h"
 #include "config/TrainConfig.h"
 #include "i18n/TimeFormat.h"
@@ -33,6 +34,7 @@
 
 namespace spirula {
 
+struct PartitionCalibration;
 struct RegionCameras;
 
 // ===========================================================================
@@ -270,6 +272,7 @@ public:
 
     // Filled by load_dataset().
     TrainConfig cfg_as_set;   // cfg before load_dataset() resolves it; names the run
+    std::string calibration_workload_key;
     ParsedDataset ds;
     PostSplitCameras post;
     bool has_mask = false;
@@ -400,7 +403,9 @@ private:
         int views;
     };
     void setup_engine_steps(const ProbeSetup* probe = nullptr);
-    void train_steps(const TrainerCallbacks& cb);
+    void train_steps(const TrainerCallbacks& cb, PartitionCalibration& calibration);
+    std::optional<PartitionPartBudget> _calibration_part;
+    std::string _calibration_scene, _calibration_source;
     // <out_dir>/run.json. A no-op until setup_engine() has made out_dir.
     void write_run_record(const char* status, const std::string& error = {});
     std::chrono::system_clock::time_point _run_started{};

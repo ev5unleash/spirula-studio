@@ -5,6 +5,7 @@
 // model's splats on its own side (checkpoint/SplatMerge.h).
 
 #include "app/TrainerCore.h"
+#include "app/TrainingCalibrationKey.h"
 #include "config/TrainConfigJson.h"
 #include "checkpoint/SplatMerge.h"
 #include "checkpoint/RegionCameras.h"
@@ -416,8 +417,24 @@ void check_weighted_partition(const fs::path& dir) {
                   b.full_steps * (double)uneven.frames_of(0).size() / ds.num_cameras),
           "step and cap arithmetic uses achieved overlap and the expected merge keep fraction");
 
+    TrainConfig workload, partitioned = workload;
+    partitioned.partition = "part.json";
+    partitioned.partition_budget = "scaled";
+    partitioned.partition_part = 1;
+    partitioned.cap_max = 100;
+    const auto training_key = training_calibration_key(workload, ds);
+    check(training_key == training_calibration_key(partitioned, ds),
+          "default progressive setting and weighted part controls preserve benchmark training identity");
+    partitioned.view_sampling = "deficit";
+    check(training_key != training_calibration_key(partitioned, ds),
+          "the training key distinguishes sampling even if the probes both use uniform sampling");
+    ParsedDataset other_capture = ds;
+    other_capture.c2w[3] += 1;
+    check(training_key != training_calibration_key(workload, other_capture),
+          "a different camera capture with the same frame names cannot publish the original history");
+
     const auto speed0 = dir / "slow.json", speed1 = dir / "fast.json";
-    write_text(speed0, R"({"device_name":"slow","device_uuid":"uuid:slow","driver":"1","settings_hash":"same","a":0.0002,"b":2e-9})");
+    write_text(speed0, R"({"device_name":"slow","device_uuid":"uuid:slow","driver":"1","settings_hash":"same","training_settings_hash":"actual","a":0.0002,"b":2e-9})");
     write_text(speed1, R"({"device_name":"fast","device_uuid":"uuid:fast","driver":"2","settings_hash":"same","a":0.0001,"b":1e-9})");
     b.weights.clear();
     b.speeds = {read_partition_speed(speed0.string()), read_partition_speed(speed1.string())};
@@ -434,6 +451,7 @@ void check_weighted_partition(const fs::path& dir) {
     check(saved.budget->full_steps == 30000 && saved.budget->full_cap == 1000000 &&
               s0.steps == 30000 && s1.steps == 30000 && s0.bench && s0.bench->device_uuid == "uuid:slow" &&
               s1.bench && s1.bench->path == speed1.string() && s0.predicted_seconds == t0 && s1.predicted_seconds == t1 &&
+              s0.predicted_source == "bench" && s1.predicted_source == "bench" &&
               std::abs(t0 - t1) / std::max(t0, t1) < 0.015,
           "solver balances predicted times using achieved overlapping views and preserves device IDs on disk");
     ParsedDataset part0 = ds;
@@ -443,6 +461,104 @@ void check_weighted_partition(const fs::path& dir) {
               applied.core == saved.core_count(0) &&
               saved.core_count(0) < saved.core_count(1),
           "applying manifest part 0 keeps the views budgeted for the slower device");
+
+    PartitionCalibration record;
+    record.device_uuid = s0.bench->device_uuid;
+    record.settings_hash = s0.bench->settings_hash;
+    record.training_settings_hash = "actual";
+    record.scene = partition_calibration_scene(saved.frame_names);
+    record.loader_mode = "disk";
+    record.cap = 200;
+    record.images = 1;
+    record.observe(40, 1);
+    record.observe(120, 1);
+    for (int i = 0; i < 100; i++) record.observe(record.cap, 3);
+    const auto sidecar = partition_calibration_path(speed0.string());
+    write_partition_calibration(record, sidecar);
+    PartitionHistory history;
+    history.parts = {read_partition_calibration(sidecar)};
+
+    auto fixed = saved;
+    auto& fixed_budget = *fixed.budget;
+    fixed_budget.full_steps = 8;
+    auto& left = fixed_budget.parts[0];
+    auto& right = fixed_budget.parts[1];
+    left.cap = 200;
+    left.bench->a = 2;
+    left.bench->b = 0.02;
+    left.steps = 6;
+    right.bench->a = 2;
+    right.bench->b = 0;
+    right.steps = 5;
+    const auto exact_input = fixed;
+    rebalance_partition(fixed, history);
+    check(left.steps == 5 && right.steps == 6 && left.predicted_seconds == 11 && right.predicted_seconds == 12 &&
+              left.predicted_source == "history" && right.predicted_source == "bench",
+          "rebalancing uses recorded growth and mature rates at the same cap, with per-part bench fallback");
+    const auto rebalanced_path = dir / "rebalanced" / "partition.json";
+    write_partition(fixed, rebalanced_path.string(), "corridor");
+    const auto rebalanced = read_partition(rebalanced_path.string());
+    check(rebalanced.budget->parts[0].predicted_source == "history" &&
+              rebalanced.budget->parts[0].steps == 5 && rebalanced.budget->parts[0].cap == 200 &&
+              rebalanced.budget->parts[1].cap == s1.cap && rebalanced.frame_label == saved.frame_label &&
+              rebalanced.frame_names == saved.frame_names && rebalanced.ring == saved.ring &&
+              bytes(rebalanced_path.parent_path() / "partition.bin") == bytes(weighted.parent_path() / "partition.bin"),
+          "rebalanced manifest preserves the cap, frames, ring, and point ownership");
+
+    history.parts[0].cap = 100;
+    rebalance_partition(fixed, history);
+    check(left.steps == 4 && right.steps == 7 && left.predicted_seconds == 12 && right.predicted_seconds == 14 &&
+              left.predicted_source == "history-scaled",
+          "different caps scale both growth and mature time by the benchmark ratio");
+
+    history.parts[0] = record;
+    auto growth = exact_input;
+    auto& growth_left = growth.budget->parts[0];
+    auto& growth_right = growth.budget->parts[1];
+    growth_left.steps = 2;
+    growth_right.steps = 1;
+    growth_right.bench->a = 0.5;
+    rebalance_partition(growth, history);
+    check(growth_left.steps == 1 && growth_right.steps == 2 &&
+              growth_left.predicted_seconds == 1 && growth_right.predicted_seconds == 1,
+          "a schedule ending before cap charges only the requested growth steps");
+
+    history.parts[0].growth_steps = 0;
+    history.parts[0].growth_seconds = 0;
+    rebalance_partition(growth, history);
+    check(growth_left.predicted_source == "history" && growth_left.predicted_seconds == 3,
+          "a run that starts at cap uses mature time from the first step");
+
+    for (auto key : {&PartitionCalibration::device_uuid, &PartitionCalibration::settings_hash,
+                     &PartitionCalibration::training_settings_hash,
+                     &PartitionCalibration::scene, &PartitionCalibration::loader_mode}) {
+        history.parts[0] = record;
+        history.parts[0].*key = key == &PartitionCalibration::loader_mode ? "cpu" : "different";
+        auto fallback = exact_input;
+        rebalance_partition(fallback, history);
+        const auto& parts = fallback.budget->parts;
+        check(parts[0].steps == 3 && parts[1].steps == 8 && parts[0].predicted_source == "bench" &&
+                  parts[0].predicted_seconds == 18 && parts[1].predicted_seconds == 16,
+              "any history identity mismatch falls back to bench and preserves the total within the step bound");
+    }
+    auto tied = exact_input;
+    tied.budget->parts[0].bench->b = 0;
+    rebalance_partition(tied, {});
+    check(tied.budget->parts[0].steps == 6 && tied.budget->parts[1].steps == 5,
+          "equal completion times give an odd remaining step to the first part");
+
+    record.cap = 300000;
+    record.mature_seconds = 0.01;
+    b.history.parts = {record};
+    const auto recut = partition_scene(ds, overlap, opt);
+    const auto& fitted = recut.budget->parts[0];
+    const double ratio = (b.speeds[0].a + b.speeds[0].b * fitted.cap) / (b.speeds[0].a + b.speeds[0].b * record.cap);
+    const double estimate = ratio * (2 + (fitted.steps - 2) * 0.0001);
+    check(fitted.predicted_source == "history-scaled" && recut.budget->parts[1].predicted_source == "bench" &&
+              fitted.target_share > 0.5 && fitted.target_share > s0.target_share &&
+              std::abs(*fitted.predicted_seconds - estimate) < 1e-9,
+          "split uses the measured phases when choosing new cut shares, regardless of historical image count");
+    b.history = {};
 
     auto rejects = [&](const PartitionOptions& options) {
         try { partition_scene(ds, cov, options); }

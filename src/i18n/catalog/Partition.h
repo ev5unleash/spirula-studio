@@ -110,6 +110,21 @@ SS_MSG(opt_speeds,
     RU("JSON-файлы замеров в порядке частей. Только viewgraph."),
     TR("Parça sırasına göre ölçüm JSON dosyaları. Yalnızca viewgraph."));
 
+SS_MSG(opt_history_loader,
+    EN("Image loader for matching past runs. Default: disk."),
+    JA("過去の実行と照合する画像の読み込み方式。既定: disk。"),
+    ZH_HANS("匹配历史运行的图像加载方式。默认：disk。"),
+    ZH_HANT("比對歷史執行的影像載入方式。預設：disk。"),
+    KO("이전 실행과 일치시킬 이미지 로드 방식. 기본값: disk."),
+    DE("Bildlademodus zum Abgleich mit früheren Läufen. Standard: disk."),
+    FR("Mode de chargement des images pour comparer les exécutions. Défaut : disk."),
+    ES("Modo de carga de imágenes para comparar con ejecuciones previas. Predeterminado: disk."),
+    PT("Modo de leitura de imagens para comparar execuções. Padrão: disk."),
+    IT("Modalità di caricamento immagini per confrontare le esecuzioni. Default: disk."),
+    NL("Laadmodus voor beelden om eerdere runs te vergelijken. Standaard: disk."),
+    RU("Режим загрузки изображений для сравнения с прошлыми запусками. По умолчанию: disk."),
+    TR("Geçmiş çalıştırmaları eşleştirmek için görüntü yükleme modu. Varsayılan: disk."));
+
 SS_MSG(opt_full_budget,
     EN("Full-run steps and splat cap. Required with --weights or --speeds."),
     JA("全体のステップ数とスプラット上限。--weights または --speeds に必須。"),

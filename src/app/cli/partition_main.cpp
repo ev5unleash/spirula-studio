@@ -20,7 +20,9 @@
 #include <exception>
 #include <filesystem>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -47,6 +49,7 @@ void usage() {
     const std::string prog = app::program_name();
     std::fprintf(stderr, "%s -- %s\n\n", prog.c_str(), P::tagline.get());
     std::fprintf(stderr, "    %s split <dataset> [options]\n", prog.c_str());
+    std::fprintf(stderr, "    %s --rebalance <partition.json> -o <file> [--history-loader cpu|disk]\n", prog.c_str());
     std::fprintf(stderr, "    %s merge <partition.json> [options]\n\n", prog.c_str());
     for (const std::string& l : spirula::i18n::wrap(P::usage_intro.get(), 80))
         std::fprintf(stderr, "    %s\n", l.c_str());
@@ -54,6 +57,7 @@ void usage() {
     help_row("--parts <n>", P::opt_parts);
     help_row("--weights <w1> <w2> ...", P::opt_weights);
     help_row("--speeds <a.json> <b.json> ...", P::opt_speeds);
+    help_row("--history-loader cpu|disk", P::opt_history_loader);
     help_row("--full-steps <n> --full-cap <n>", P::opt_full_budget);
     help_row("--keep-fraction <fraction>", P::opt_keep_fraction);
     help_row("--max-images <n>", P::opt_max_images);
@@ -86,9 +90,39 @@ bool parse_int(const char* value, int& out, int min) {
     return true;
 }
 
+bool valid_history_loader(const std::string& mode) {
+    return mode == "disk" || mode == "cpu";
+}
+
+void load_history(spirula::PartitionHistory& history, size_t part, const std::string& bench_path,
+                  const fs::path& manifest_dir = {}) {
+    if (bench_path.empty()) return;
+    fs::path path(spirula::partition_calibration_path(bench_path));
+    std::error_code ec;
+    if (path.is_relative() && !manifest_dir.empty() && !fs::exists(path, ec))
+        path = manifest_dir / path;
+    if (!fs::exists(path, ec)) return;
+    spirula::PartitionCalibration record;
+    try {
+        record = spirula::read_partition_calibration(path.string());
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    if (!record.usable()) return;
+    history.parts.resize(part + 1);
+    history.parts[part] = std::move(record);
+}
+
+void print_budget(int k, const spirula::PartitionPartBudget& b) {
+    char seconds[64] = "-";
+    if (b.predicted_seconds)
+        std::snprintf(seconds, sizeof seconds, "%.6g [%s]", *b.predicted_seconds, b.predicted_source.c_str());
+    std::printf("%s\n", format(P::log_part_budget, {k, b.steps, b.cap, seconds}).c_str());
+}
+
 int run_split(int argc, char** argv) {
     spirula::PartitionOptions opt;
-    std::string dataset, output, roi_setting;
+    std::string dataset, output, roi_setting, history_loader;
     std::vector<std::string> speed_paths;
     auto budget = [&]() -> spirula::PartitionBudgetOptions& {
         return opt.budget ? *opt.budget : opt.budget.emplace();
@@ -129,6 +163,10 @@ int run_split(int argc, char** argv) {
                     }
                 }
             }
+        }
+        else if (a == "--history-loader") {
+            history_loader = next();
+            if (!valid_history_loader(history_loader)) return bad_value(history_loader.c_str(), a.c_str());
         }
         else if (a == "--full-steps" || a == "--full-cap") {
             auto& b = budget();
@@ -183,8 +221,9 @@ int run_split(int argc, char** argv) {
         return bad_value("", opt.parts < 0 ? "--parts" : opt.max_images < 1 ? "--max-images"
                                           : opt.max_seeds < 1000 ? "--max-seeds" : "--ring");
 
+    if (!history_loader.empty() && speed_paths.empty()) return bad_value(history_loader.c_str(), "--history-loader");
     if (opt.budget) {
-        const auto& b = *opt.budget;
+        auto& b = *opt.budget;
         const size_t count = b.weights.empty() ? speed_paths.size() : b.weights.size();
         if (opt.method != spirula::PartitionMethod::ViewGraph)
             return bad_value(spirula::partition_method_name(opt.method), "--method");
@@ -192,7 +231,13 @@ int run_split(int argc, char** argv) {
             return bad_value("", speed_paths.empty() ? "--weights" : "--speeds");
         if (b.full_steps <= 0) return bad_value("", "--full-steps");
         if (b.full_cap <= 0) return bad_value("", "--full-cap");
-        for (const auto& path : speed_paths) opt.budget->speeds.push_back(spirula::read_partition_speed(path));
+        if (!history_loader.empty()) b.history.loader_mode = history_loader;
+        for (const auto& path : speed_paths) {
+            auto speed = spirula::read_partition_speed(path);
+            speed.path = fs::absolute(path).lexically_normal().string();
+            load_history(b.history, b.speeds.size(), speed.path);
+            b.speeds.push_back(std::move(speed));
+        }
     }
 
     std::printf("%s\n", format(P::log_reading, {dataset}).c_str());
@@ -211,6 +256,8 @@ int run_split(int argc, char** argv) {
     auto log = [](const std::string& s) { std::printf("%s\n", s.c_str()); };
     spirula::RegionCrop crop;
     if (roi) {
+        if (opt.budget && !opt.budget->history.parts.empty())
+            opt.budget->history_scene = spirula::partition_scene_key(ds);
         crop = spirula::crop_to_region(ds, &tracks, *roi, opt, log);
         std::printf("%s\n", format(P::log_roi, {roi_choice.path, (long long)crop.frames.size(),
                                                 (long long)ds.num_cameras, (long long)crop.points.size(),
@@ -241,12 +288,7 @@ int run_split(int argc, char** argv) {
                                 .c_str());
         if (part.core_pieces[(size_t)k] > 1)
             std::printf("%s\n", format(P::log_part_pieces, {k, part.core_pieces[(size_t)k]}).c_str());
-        if (part.budget) {
-            const auto& b = part.budget->parts[(size_t)k];
-            char seconds[32] = "-";
-            if (b.predicted_seconds) std::snprintf(seconds, sizeof seconds, "%.6g", *b.predicted_seconds);
-            std::printf("%s\n", format(P::log_part_budget, {k, b.steps, b.cap, seconds}).c_str());
-        }
+        if (part.budget) print_budget(k, part.budget->parts[(size_t)k]);
     }
 
     if (output.empty()) output = (fs::path(dataset) / "partition.json").string();
@@ -258,6 +300,46 @@ int run_split(int argc, char** argv) {
     const size_t sp = prog.find(' ');
     if (sp != std::string::npos) prog = prog.substr(0, sp);
     std::printf("%s\n", format(P::log_next, {prog, dataset, output}).c_str());
+    return 0;
+}
+
+int run_rebalance(int argc, char** argv) {
+    std::string input, output;
+    spirula::PartitionHistory history;
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        if (a == "--help" || a == "-h") { usage(); return 0; }
+        if (a == "--history-loader" || a == "-o" || a == "--output") {
+            if (++i == argc || argv[i][0] == '-') return bad_value("", a.c_str());
+            if (a == "--history-loader") {
+                history.loader_mode = argv[i];
+                if (!valid_history_loader(history.loader_mode)) return bad_value(argv[i], a.c_str());
+            } else {
+                output = argv[i];
+            }
+        } else if (input.empty() && !a.empty() && a[0] != '-') {
+            input = a;
+        } else {
+            usage();
+            return 2;
+        }
+    }
+    if (input.empty() || output.empty()) { usage(); return 2; }
+
+    std::printf("%s\n", format(P::log_reading, {input}).c_str());
+    std::string dataset;
+    auto part = spirula::read_partition(input, &dataset);
+    if (part.budget) {
+        const auto dir = fs::path(input).parent_path();
+        for (size_t k = 0; k < part.budget->parts.size(); k++) {
+            const auto& b = part.budget->parts[k];
+            if (b.bench) load_history(history, k, b.bench->path, dir);
+        }
+    }
+    spirula::rebalance_partition(part, history);
+    for (int k = 0; k < part.num_parts; k++) print_budget(k, part.budget->parts[(size_t)k]);
+    spirula::write_partition(part, output, dataset);
+    std::printf("%s\n", format(P::log_written, {output}).c_str());
     return 0;
 }
 
@@ -338,6 +420,7 @@ int spirula_partition_main(int argc, char** argv) {
     // argv[1] becomes the verb's argv[0], so the parsers above start at 1.
     try {
         if (verb == "split") return run_split(argc - 1, argv + 1);
+        if (verb == "--rebalance") return run_rebalance(argc - 1, argv + 1);
         if (verb == "merge") return run_merge(argc - 1, argv + 1);
         std::error_code ec;
         if (fs::is_directory(verb, ec)) return run_split(argc, argv);

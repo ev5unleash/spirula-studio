@@ -11,6 +11,7 @@
 #include "core/GraphCut.h"
 #include "data/DatasetParser.h"
 #include "data/LabelField.h"
+#include "data/PartitionCalibration.h"
 #include "data/SparseEdit.h"
 
 #include <atomic>
@@ -36,9 +37,15 @@ bool partition_method_from_name(const std::string& s, PartitionMethod& out);
 struct PartitionSpeed {
     std::string path, device_name, device_uuid, driver, settings_hash;
     double a = 0, b = 0;  // seconds / step = a + b * splats
+    std::string training_settings_hash;
 };
 
 PartitionSpeed read_partition_speed(const std::string& path);
+
+struct PartitionHistory {
+    std::string loader_mode = "disk";
+    std::vector<PartitionCalibration> parts;
+};
 
 struct PartitionBudgetOptions {
     int full_steps = 0, full_cap = 0;
@@ -46,6 +53,8 @@ struct PartitionBudgetOptions {
     // Supply exactly one list in desired part-ID order.
     std::vector<double> weights;
     std::vector<PartitionSpeed> speeds;
+    PartitionHistory history;
+    std::string history_scene;  // Full scene key when splitting a region crop.
 };
 
 struct PartitionPartBudget {
@@ -54,6 +63,7 @@ struct PartitionPartBudget {
     int steps = 0, cap = 0;
     std::optional<double> predicted_seconds;
     std::optional<PartitionSpeed> bench;
+    std::string predicted_source;
 };
 
 struct PartitionBudget {
@@ -160,6 +170,9 @@ struct ScenePartition {
     std::vector<float> view_share;
     std::optional<PartitionBudget> budget;
 };
+
+std::string partition_scene_key(const ParsedDataset& ds);
+void rebalance_partition(ScenePartition& p, const PartitionHistory& history);
 
 // The partition of `ds` by `cov`. Throws when the dataset has no cameras, and
 // PartitionCancelled once `cancel` is set.

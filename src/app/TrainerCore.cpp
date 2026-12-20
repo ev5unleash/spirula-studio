@@ -20,6 +20,7 @@
 #include "core/HostMemory.h"
 #include "checkpoint/SplatPly.h"
 #include "core/AtomicFile.h"
+#include "app/TrainingCalibrationKey.h"
 #include "core/Similarity.h"
 #include "config/PartitionTrainingBudget.h"
 #include "config/TrainConfigJson.h"
@@ -30,7 +31,7 @@
 #include "data/CameraMath.h"
 #include "data/ImageProbe.h"
 #include "data/RandomPoints.h"
-#include "data/ScenePartition.h"
+#include "data/PartitionCalibration.h"
 #include "data/Json.h"
 #include "data/JsonWrite.h"
 #include "data/RegionProgram.h"
@@ -1131,16 +1132,29 @@ std::string train_config_error(const TrainConfig& c) {
 
 void TrainerSession::apply_partition_config(ParsedDataset& d) {
     const bool training = &d == &ds;
+    if (training) {
+        _calibration_part.reset();
+        _calibration_scene.clear();
+        _calibration_source.clear();
+    }
     if (cfg.partition.empty()) {
         if (training && cfg.partition_budget == "scaled")
             throw std::runtime_error(lmsg::partition_budget_requires_weights.get());
         return;
     }
-    const ScenePartition p = read_partition(cfg.partition);
+    const ScenePartition p = read_partition(cfg.partition, training ? &_calibration_source : nullptr);
     if (cfg.partition_part < 0 || cfg.partition_part >= p.num_parts)
         throw std::runtime_error(lfmt(lmsg::err_partition_part, {p.num_parts}));
     if (training && cfg.partition_budget == "scaled" && !p.budget)
         throw std::runtime_error(lmsg::partition_budget_requires_weights.get());
+    if (training) {
+        _calibration_scene = partition_calibration_scene(p.frame_names);
+        if (p.budget && cfg.partition_budget != "full" &&
+            (cfg.roi_region.empty() || cfg.roi_region == p.options.roi_region)) {
+            const auto& part = p.budget->parts[cfg.partition_part];
+            if (part.bench) _calibration_part = part;
+        }
+    }
     if (training && p.budget && apply_partition_training_budget(cfg, *p.budget)) {
         log(lfmt(lmsg::partition_budget_active, {cfg.partition_part, cfg.num_iterations, cfg.cap_max}));
         for (const auto& [flag, member] : kPartitionStepSchedules)
@@ -1469,6 +1483,7 @@ void TrainerSession::load_dataset() {
     pcfg.metashape_ply           = cfg.metashape_ply;
     pcfg.metashape_psx           = cfg.metashape_psx;
     ds = parse_dataset(cfg.data, pcfg, cfg.data_format);
+    calibration_workload_key = training_calibration_key(cfg_as_set, ds);
     roi.reset();
     apply_partition_config(ds);
     if (!cfg.partition.empty() && cfg.partition_budget == "auto" && !cfg.partition_schedules_effective)
@@ -2433,18 +2448,90 @@ void TrainerSession::observe_memory(int step, int64_t splats_ran) {
               std::string(pct)}));
 }
 
+#ifdef SS_BACKEND_VULKAN
+static bool inside_dataset(const fs::path& existing, const fs::path& dataset) {
+    for (auto path = existing;; path = path.parent_path()) {
+        if (fs::equivalent(path, dataset)) return true;
+        if (path == path.root_path()) return false;
+    }
+}
+
+static std::string verified_calibration_path(const PartitionSpeed& assigned,
+                                            const backend::DeviceInfo& device,
+                                            const std::string& dataset,
+                                            const std::string& partition_source,
+                                            const std::string& training_key) try {
+    if (assigned.device_uuid != device.uuid || assigned.driver != device.driver) return {};
+    const fs::path recorded(assigned.path);
+    // A relative benchmark path in the manifest has no recorded working directory.
+    if (!recorded.is_absolute()) return {};
+    const auto bench = fs::canonical(recorded);
+    const auto parent = fs::canonical(recorded.parent_path());
+    if (inside_dataset(bench, dataset) || inside_dataset(parent, dataset)) return {};
+    const fs::path source(partition_source);
+    if (source.is_absolute() && fs::is_directory(source) &&
+        (inside_dataset(bench, source) || inside_dataset(parent, source))) return {};
+
+    const auto actual = read_partition_speed(bench.string());
+    if (actual.device_uuid != assigned.device_uuid || actual.driver != assigned.driver ||
+        actual.settings_hash != assigned.settings_hash || actual.a != assigned.a || actual.b != assigned.b ||
+        actual.training_settings_hash != training_key || assigned.training_settings_hash != training_key ||
+        training_key.empty())
+        return {};
+    return partition_calibration_path((parent / recorded.filename()).string());
+} catch (const std::exception&) {
+    return {};
+}
+#endif
+
 void TrainerSession::train(const TrainerCallbacks& cb) {
     // Left running, the prefetch decoders outlive main() and read destroyed statics.
     struct StopPrefetch { ~StopPrefetch() { engine_stop_train_prefetch(); } } stop_prefetch;
+    const auto device = backend::device_info(backend::device_current());
+    PartitionCalibration calibration;
+    calibration.device_uuid = device.uuid;
+    calibration.scene = cfg.partition.empty() ? partition_calibration_scene(ds.image_filenames)
+                                              : _calibration_scene;
+    calibration.loader_mode = cfg.cache_images == "disk" ? "disk" : "cpu";
+    calibration.cap = cfg.cap_max;
+    calibration.images = (int64_t)ds.train_indices.size();
+
+    const auto save_calibration = [&](bool completed) {
+        try {
+            if (out_dir.empty()) return;
+            calibration.settings_hash = calibration_workload_key;
+            calibration.training_settings_hash = calibration_workload_key;
+            std::string sidecar;
+#ifdef SS_BACKEND_VULKAN
+            if (_calibration_part && cfg.partition_schedules_effective &&
+                _calibration_part->cap == cfg.cap_max && _calibration_part->steps == cfg.num_iterations &&
+                start_step == 0 && cfg.resume.empty() && cfg.init_ply.empty() && _resolution_stages.empty()) {
+                const auto& assigned = *_calibration_part->bench;
+                sidecar = verified_calibration_path(assigned, device, cfg.data, _calibration_source,
+                                                    calibration.settings_hash);
+                if (!sidecar.empty()) calibration.settings_hash = assigned.settings_hash;
+            }
+#endif
+            write_partition_calibration(calibration, (out_dir / "calibration.json").string());
+            if (completed && !_diverged_loss_reported && !sidecar.empty() && calibration.usable())
+                write_partition_calibration(calibration, sidecar);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+        }
+    };
     try {
-        train_steps(cb);
+        train_steps(cb, calibration);
     } catch (const std::exception& e) {
+        save_calibration(false);
         write_run_record("failed", e.what());
         throw;
+    } catch (...) {
+        save_calibration(false);
+        throw;
     }
-    write_run_record(
-        !early_stopped.load() && std::max(cur_step.load(), start_step) < cfg.num_iterations
-            ? "stopped" : "completed");
+    const bool completed = early_stopped.load() || cur_step.load() >= cfg.num_iterations;
+    save_calibration(completed);
+    write_run_record(completed ? "completed" : "stopped");
 }
 
 // One view to score: host copies of a render and its ground truth.
@@ -2565,7 +2652,7 @@ ValidationMetrics TrainerSession::evaluate_validation(int completed_step) {
     return vm;
 }
 
-void TrainerSession::train_steps(const TrainerCallbacks& cb) {
+void TrainerSession::train_steps(const TrainerCallbacks& cb, PartitionCalibration& calibration) {
     {
         std::lock_guard<std::mutex> lk(_time_mutex);
         _start_time = std::chrono::steady_clock::now();
@@ -2597,6 +2684,8 @@ void TrainerSession::train_steps(const TrainerCallbacks& cb) {
     }
 
     _perf.open(out_dir, _perf_dir);
+    cur_step = start_step;
+    _diverged_loss_reported = false;
     early_stopped = false;
     has_val_metrics = false;
     last_val_psnr = 0.0f;
@@ -2730,7 +2819,7 @@ void TrainerSession::train_steps(const TrainerCallbacks& cb) {
         const int completed = step + 1;
         ValidationMetrics val_m;
         bool has_val_step = false;
-        double val_s = 0.0;
+        double val_s = 0.0, val_save_s = 0.0;
         const bool val_due = !ds.val_indices.empty() && cfg.validation_every > 0 &&
             !stop_requested.load() &&
             ((completed % cfg.validation_every == 0) ||
@@ -2769,6 +2858,7 @@ void TrainerSession::train_steps(const TrainerCallbacks& cb) {
                               (long long)val_tracker.stale_checks}));
                 }
                 if (vu.improved && cfg.early_stop_restore_best) {
+                    const auto save_start = std::chrono::steady_clock::now();
                     try {
                         const double peak = _forecast.vram(false).peak_mean;
                         std::lock_guard<std::mutex> lk(engine_mutex);
@@ -2778,6 +2868,8 @@ void TrainerSession::train_steps(const TrainerCallbacks& cb) {
                         best_model.step = -1;
                         log(lfmt(lmsg::val_best_save_failed, {e.what()}));
                     }
+                    val_save_s = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - save_start).count();
                 }
                 if (vu.should_stop) {
                     early_stopped = true;
@@ -2790,6 +2882,8 @@ void TrainerSession::train_steps(const TrainerCallbacks& cb) {
             val_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             _forecast.add_validation(val_s, _live_splats.load());
         }
+        // Densification happens after rendering: the cap-reaching step still ran below cap.
+        calibration.observe(splats_ran, (latency - save_s) + (val_s - val_save_s));
         // The regularizer's own time, a step or more after the pass it is of.
         // A step that probed is not what a step costs: it stays out of the ETA.
         if (traced.reg_kind) _forecast.add_regularizer(traced.reg, reg_splats, reg_probed);

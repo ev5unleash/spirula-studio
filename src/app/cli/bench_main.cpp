@@ -252,7 +252,6 @@ int probe_device(const Options& opts) {
     TrainerSession session;
     session.cfg = opts.cfg;
     session.cfg.partition_budget = "full";
-    session.cfg.progressive_resolution = false;
     session.cfg.output_dir_name.clear();
     session.cfg.output_dir_prefix.clear();
     session.log_fn = [](const std::string& s) { std::fprintf(stderr, "%s\n", s.c_str()); };
@@ -270,6 +269,7 @@ int probe_device(const Options& opts) {
     JsonWriter result;
     result.object().field("device_name", device.name).field("device_uuid", device.uuid)
         .field("driver", device.driver).field("settings_hash", settings_hash(session.cfg, w))
+        .field("training_settings_hash", session.calibration_workload_key)
         .field("a", a).field("b", b).field("low_splats", w.low_splats).field("high_splats", w.high_splats)
         .field("low_seconds_per_step", lo).field("high_seconds_per_step", hi)
         .field("warmup_steps", w.warmup_steps).field("timed_steps", w.timed_steps).end();

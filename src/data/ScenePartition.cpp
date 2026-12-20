@@ -1368,9 +1368,11 @@ void validate_speed(const PartitionSpeed& speed) {
 
 PartitionSpeed parse_speed(const JsonValue& json, const std::string& path) {
     const double max = std::numeric_limits<double>::max();
+    const auto* training = json.find("training_settings_hash");
     PartitionSpeed speed{path, required_string(json, "device_name"), required_string(json, "device_uuid"),
                          required_string(json, "driver"), required_string(json, "settings_hash"),
-                         required_number(json, "a", 0, max), required_number(json, "b", 0, max)};
+                         required_number(json, "a", 0, max), required_number(json, "b", 0, max),
+                         training ? training->as_string() : std::string{}};
     validate_speed(speed);
     return speed;
 }
@@ -1382,20 +1384,86 @@ void normalize_shares(std::vector<double>& shares) {
     for (double& x : shares) x /= sum;
 }
 
-// With the latest cut's excess views held fixed, invert the increasing time
-// curve for each device and find the time whose shares add to one.
-std::vector<double> solve_targets(const std::vector<std::array<double, 2>>& rates,
-                                  const std::vector<double>& excess, double min_share) {
+struct TimingCurve {
+    double growth_rate, mature_rate;
+    int growth_steps;
+
+    double seconds(double steps) const {
+        return std::min(steps, (double)growth_steps) * growth_rate +
+               std::max(0.0, steps - growth_steps) * mature_rate;
+    }
+
+    int steps_at(double seconds, int limit) const {
+        int lo = 1, hi = limit;
+        while (lo < hi) {
+            const int steps = lo + (hi - lo) / 2 + 1;
+            if (this->seconds(steps) <= seconds) lo = steps;
+            else hi = steps - 1;
+        }
+        return lo;
+    }
+};
+
+struct TimingModel {
+    const PartitionSpeed& bench;
+    const PartitionCalibration* history = nullptr;
+    double growth_rate = 0, mature_rate = 0, recorded_rate = 0;
+
+    double bench_rate(double cap) const { return bench.a + bench.b * cap; }
+
+    TimingCurve at(double cap) const {
+        if (!history) return {0, bench_rate(cap), 0};
+        const double ratio = cap == history->cap ? 1 : bench_rate(cap) / recorded_rate;
+        return {growth_rate * ratio, mature_rate * ratio, history->growth_steps};
+    }
+
+    const char* source(int cap) const {
+        return !history ? "bench" : cap == history->cap ? "history" : "history-scaled";
+    }
+};
+
+TimingModel timing_model(const PartitionSpeed& bench, const PartitionHistory& history, size_t part,
+                         const std::string& scene, double min_cap, double max_cap, int full_steps) {
+    validate_speed(bench);
+    TimingModel model{bench};
+    const auto valid = [full_steps](const TimingCurve& curve) {
+        return (curve.growth_steps == 0 || curve.growth_rate > 0) && curve.mature_rate > 0 &&
+               std::isfinite(curve.seconds(full_steps));
+    };
+    if (!valid(model.at(min_cap)) || !valid(model.at(max_cap)))
+        throw std::runtime_error("partition: benchmark timing is out of range");
+    if (part >= history.parts.size()) return model;
+    const auto& record = history.parts[part];
+    if (!record.usable() || record.device_uuid != bench.device_uuid ||
+        record.settings_hash != bench.settings_hash || record.scene != scene ||
+        record.training_settings_hash != bench.training_settings_hash || record.loader_mode != history.loader_mode)
+        return model;
+
+    const double recorded_rate = model.bench_rate(record.cap);
+    if (min_cap != record.cap || max_cap != record.cap) {
+        if (!(recorded_rate > 0) || !std::isfinite(recorded_rate)) return model;
+    }
+    model.history = &record;
+    if (record.growth_steps > 0) model.growth_rate = record.growth_seconds / record.growth_steps;
+    model.mature_rate = record.mature_seconds / record.mature_steps;
+    model.recorded_rate = recorded_rate;
+    return valid(model.at(min_cap)) && valid(model.at(max_cap)) ? model : TimingModel{bench};
+}
+
+// Hold the latest cut's excess views fixed while solving for equal training time.
+std::vector<double> solve_targets(const std::vector<TimingModel>& models, const std::vector<double>& excess,
+                                  double min_share, double cap_scale, int full_steps) {
     const auto time = [&](size_t k, double x) {
-        return std::clamp(x + excess[k], min_share, 1.0) * (rates[k][0] + rates[k][1] * x);
+        const double steps = full_steps * std::clamp(x + excess[k], min_share, 1.0);
+        return models[k].at(std::max(1.0, cap_scale * x)).seconds(steps);
     };
     double lo = 0, hi = 0;
-    for (size_t k = 0; k < rates.size(); k++) hi = std::max(hi, time(k, 1));
-    std::vector<double> shares(rates.size());
+    for (size_t k = 0; k < models.size(); k++) hi = std::max(hi, time(k, 1));
+    std::vector<double> shares(models.size());
     for (int i = 0; i < 54; i++) {
-        const double seconds = (lo + hi) * 0.5;
+        const double seconds = lo + (hi - lo) * 0.5;
         double sum = 0;
-        for (size_t k = 0; k < rates.size(); k++) {
+        for (size_t k = 0; k < models.size(); k++) {
             double a = min_share, b = 1;
             for (int j = 0; j < 45; j++) {
                 const double x = (a + b) * 0.5;
@@ -1428,6 +1496,67 @@ PartitionSpeed read_partition_speed(const std::string& path) {
     }
 }
 
+std::string partition_scene_key(const ParsedDataset& ds) {
+    return partition_calibration_scene(FrameIndex(ds.image_filenames).unique_tails());
+}
+
+void rebalance_partition(ScenePartition& p, const PartitionHistory& history) {
+    if (!p.budget)
+        throw std::runtime_error("partition: rebalancing requires a partition made with --speeds");
+
+    auto& budget = *p.budget;
+    const int limit = budget.full_steps;
+    const auto scene = history.parts.empty() ? std::string{} : partition_calibration_scene(p.frame_names);
+    struct PartTiming {
+        TimingCurve curve;
+        const char* source;
+    };
+    std::vector<PartTiming> timing;
+    timing.reserve(budget.parts.size());
+    int64_t total = 0;
+    double lo = 0, hi = 0;
+    for (size_t k = 0; k < budget.parts.size(); k++) {
+        const auto& part = budget.parts[k];
+        if (!part.bench)
+            throw std::runtime_error("partition: rebalancing requires a benchmark for every part");
+        const auto model = timing_model(*part.bench, history, k, scene, part.cap, part.cap, limit);
+        timing.push_back({model.at(part.cap), model.source(part.cap)});
+        total += part.steps;
+        hi = std::max(hi, timing.back().curve.seconds(part.steps));
+    }
+
+    const int64_t n = (int64_t)timing.size();
+    // Find adjacent time thresholds below and at the first feasible allocation.
+    while (total > n) {
+        const double mid = hi / 2 > lo
+            ? std::sqrt(std::max(lo, std::numeric_limits<double>::denorm_min())) * std::sqrt(hi)
+            : lo + (hi - lo) * 0.5;
+        if (!(mid > lo && mid < hi)) break;
+        int64_t count = 0;
+        for (const auto& t : timing) count += t.curve.steps_at(mid, limit);
+        if (count < total) lo = mid;
+        else hi = mid;
+    }
+
+    for (size_t k = 0; k < timing.size(); k++) {
+        auto& part = budget.parts[k];
+        part.steps = timing[k].curve.steps_at(lo, limit);
+        total -= part.steps;
+    }
+    // Spend tied steps in part-ID order.
+    for (size_t k = 0; k < timing.size(); k++) {
+        auto& part = budget.parts[k];
+        const auto& [curve, source] = timing[k];
+        if (total > 0) {
+            const int add = (int)std::min<int64_t>(total, curve.steps_at(hi, limit) - part.steps);
+            part.steps += add;
+            total -= add;
+        }
+        part.predicted_seconds = curve.seconds(part.steps);
+        part.predicted_source = source;
+    }
+}
+
 ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
                                const PartitionOptions& opt, const PartitionLog& log,
                                const std::atomic<bool>* cancel) {
@@ -1454,31 +1583,25 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
                     [](double x) { return !(x > 0) || !std::isfinite(x); }))
         throw std::runtime_error("partition: weights must be positive finite numbers");
 
-    std::vector<std::array<double, 2>> rates;
-    double max_rate = 0;
-    for (const PartitionSpeed& speed : input.speeds) {
-        validate_speed(speed);
+    const std::string scene = !input.history.parts.empty() && input.history_scene.empty()
+        ? partition_scene_key(ds) : input.history_scene;
+    std::vector<TimingModel> models;
+    models.reserve(input.speeds.size());
+    for (size_t k = 0; k < input.speeds.size(); k++) {
+        const auto& speed = input.speeds[k];
         if (speed.settings_hash != input.speeds.front().settings_hash)
             throw std::runtime_error("partition: benchmark files must have matching settings_hash");
-        const double slope = speed.b * cap_scale;
-        const double rate = speed.a + slope;
-        if (!(rate > 0) || !std::isfinite(rate))
-            throw std::runtime_error("partition: benchmark timing is out of range");
-        rates.push_back({speed.a, slope});
-        max_rate = std::max(max_rate, rate);
-    }
-    for (auto& rate : rates) {
-        rate[0] /= max_rate;
-        rate[1] /= max_rate;
+        models.push_back(timing_model(speed, input.history, k, scene, 1, std::ceil(cap_scale), input.full_steps));
     }
 
     PartitionOptions cut_opt = opt;
     cut_opt.parts = (int)n;
     std::vector<double> excess(n, 0);
-    std::vector<double> targets = rates.empty() ? input.weights : solve_targets(rates, excess, 1.0 / ds.num_cameras);
-    const bool legacy_equal = rates.empty() &&
+    const auto solve = [&] { return solve_targets(models, excess, 1.0 / ds.num_cameras, cap_scale, input.full_steps); };
+    std::vector<double> targets = models.empty() ? input.weights : solve();
+    const bool legacy_equal = models.empty() &&
         std::all_of(targets.begin(), targets.end(), [&](double x) { return x == targets.front(); });
-    if (rates.empty()) normalize_shares(targets);
+    if (models.empty()) normalize_shares(targets);
 
     ScenePartition best;
     const std::vector<double> no_targets;
@@ -1487,15 +1610,15 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
     int missing_part = -1;
     double best_error = std::numeric_limits<double>::infinity();
     // ponytail: bound expensive recuts; discrete rings can oscillate, so keep the closest real cut.
-    for (int attempt = 0; attempt < (rates.empty() ? 1 : 8); attempt++) {
+    for (int attempt = 0; attempt < (models.empty() ? 1 : 8); attempt++) {
         ScenePartition p = cut_scene(ds, cov, cut_opt, legacy_equal ? no_targets : targets, log, cancel,
-                                      rates.empty() ? nullptr : &links);
+                                      models.empty() ? nullptr : &links);
         if (p.num_parts != (int)n)
             throw std::runtime_error("partition: the equal-weight cut could not make the requested part count");
         const int unowned = missing_spatial_part(p);
         if (unowned >= 0) {
             missing_part = unowned;
-            if (rates.empty()) break;
+            if (models.empty()) break;
         } else {
             p.budget.emplace(PartitionBudget{input.full_steps, input.full_cap, input.keep_fraction, {}});
             p.budget->parts.resize(n);
@@ -1514,24 +1637,23 @@ ScenePartition partition_scene(const ParsedDataset& ds, const Covisibility& cov,
             b.train_view_share = view_share;
             b.steps = round_budget(input.full_steps * b.train_view_share);
             b.cap = round_budget(cap_scale * b.target_share);
-            if (rates.empty()) continue;
+            if (models.empty()) continue;
             b.bench = input.speeds[k];
-            const double seconds = b.steps * (b.bench->a + b.bench->b * b.cap);
-            if (!(seconds > 0) || !std::isfinite(seconds))
-                throw std::runtime_error("partition: predicted training time is out of range");
+            const double seconds = models[k].at(b.cap).seconds(b.steps);
             b.predicted_seconds = seconds;
+            b.predicted_source = models[k].source(b.cap);
             lo = std::min(lo, seconds);
             hi = std::max(hi, seconds);
         }
         if (p.budget) {
-            const double error = rates.empty() ? 0 : 1 - lo / hi;
+            const double error = models.empty() ? 0 : 1 - lo / hi;
             if (error < best_error) {
                 best_error = error;
                 best = std::move(p);
             }
         }
         if (best_error <= 0.005) break;
-        std::vector<double> next = solve_targets(rates, excess, 1.0 / ds.num_cameras);
+        std::vector<double> next = solve();
         if (next == targets) break;
         targets = std::move(next);
     }
@@ -2322,6 +2444,8 @@ void write_partition(const ScenePartition& p, const std::string& json_path,
             w.field("steps", b.steps);
             w.field("cap", b.cap);
             w.field_raw("predicted_seconds", b.predicted_seconds ? json_number_exact(*b.predicted_seconds) : "null");
+            if (b.predicted_seconds)
+                w.field("predicted_source", b.predicted_source.empty() ? "bench" : b.predicted_source);
             if (b.bench) {
                 w.key("bench").object();
                 w.field("path", b.bench->path);
@@ -2329,6 +2453,8 @@ void write_partition(const ScenePartition& p, const std::string& json_path,
                 w.field("device_uuid", b.bench->device_uuid);
                 w.field("driver", b.bench->driver);
                 w.field("settings_hash", b.bench->settings_hash);
+                if (!b.bench->training_settings_hash.empty())
+                    w.field("training_settings_hash", b.bench->training_settings_hash);
                 w.field_raw("a", json_number_exact(b.bench->a));
                 w.field_raw("b", json_number_exact(b.bench->b));
                 w.end();
@@ -2409,7 +2535,11 @@ ScenePartition read_partition(const std::string& json_path, std::string* dataset
                 b.bench = parse_speed(*bench, required_string(*bench, "path"));
                 b.predicted_seconds = required_number(row, "predicted_seconds", positive,
                                                       std::numeric_limits<double>::max());
-            } else if (const JsonValue* time = row.find("predicted_seconds"); !time || !time->is_null()) {
+                b.predicted_source = row.has("predicted_source") ? required_string(row, "predicted_source") : "bench";
+                if (b.predicted_source != "bench" && b.predicted_source != "history" && b.predicted_source != "history-scaled")
+                    throw std::runtime_error(json_path + ": invalid predicted_source");
+            } else if (const JsonValue* time = row.find("predicted_seconds");
+                       !time || !time->is_null() || row.has("predicted_source")) {
                 throw std::runtime_error(json_path + ": predicted_seconds requires a benchmark");
             }
         }

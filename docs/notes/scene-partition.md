@@ -98,6 +98,20 @@ overlap cameras; caps account for the expected share kept by the merge
 (`--keep-fraction`, default 0.61). The predictions are estimates, not a
 guarantee that parts finish together.
 
+Training writes `calibration.json` in the run output. A compatible weighted
+run with enough measurements at its cap also updates the benchmark's
+`.calibration.json` sidecar. Keep benchmark files outside the dataset and use
+the same loader and training settings in future runs. The CLI reports
+`history` at the recorded cap, `history-scaled` for another cap, and `bench`
+when there is no compatible history.
+
+```text
+spirula partition --rebalance partition.json --history-loader disk -o recalibrated.json
+```
+
+Rebalancing changes steps, not the cut, splat caps, or total steps. Use
+`--history-loader cpu` if training keeps decoded images in memory.
+
 Only ViewGraph accepts `--speeds` or manual `--weights`. Weighted manifests
 default to scaled steps, cap and step-based schedules. Use `--partition-budget
 full` to keep the run's own settings. Old and unweighted manifests keep their
