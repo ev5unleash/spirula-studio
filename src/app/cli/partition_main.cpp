@@ -53,6 +53,9 @@ void usage() {
     std::fprintf(stderr, "    %s merge <partition.json> [options]\n\n", prog.c_str());
     for (const std::string& l : spirula::i18n::wrap(P::usage_intro.get(), 80))
         std::fprintf(stderr, "    %s\n", l.c_str());
+    std::fputc('\n', stderr);
+    for (const std::string& l : spirula::i18n::wrap(P::experimental_budgets.get(), 80))
+        std::fprintf(stderr, "    %s\n", l.c_str());
     std::fprintf(stderr, "\n%s\n", P::head_split.get());
     help_row("--parts <n>", P::opt_parts);
     help_row("--weights <w1> <w2> ...", P::opt_weights);
