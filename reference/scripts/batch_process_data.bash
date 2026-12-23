@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Batch data processing script, for small object-centered scenes with masks
+# Batch data processing script for small object-centered scenes with supplied masks
 # Assume you already have the `scripts` folder added to path
 
 extract_frame_skip=50
@@ -19,12 +19,11 @@ extension="*.mov"
 if false; then
 
 mapfile -t files < <(ls)
-sam2_cmd=""
 for file in "${files[@]}"; do
   if [[ "$file" == $extension ]]; then
     echo "* Processing $file"
 
-    extract_frames.py $file -s $extract_frame_skip --mask 1
+    extract_frames.py "$file" -s "$extract_frame_skip" || exit $?
     cd ${file%.*}
 
     colmap feature_extractor --database_path database.db --image_path ./images --ImageReader.single_camera 1 --ImageReader.camera_model $camera_model --SiftExtraction.max_num_features $max_num_features
@@ -39,14 +38,10 @@ for file in "${files[@]}"; do
 
     enhance_images.py ./ --max_tile_size 1024
 
-    sam2_cmd+=$(cat "run_sam2.bash" | grep python3)
-    sam2_cmd+=$'\\n'
     cd ..
   fi
 done
-echo ''
-echo "Run the following commands from SAM2 folder to manually generate masks:"
-echo -e $sam2_cmd
+echo "Generate dataset masks in Spirula Studio before training with masks."
 
 fi
 
@@ -55,7 +50,6 @@ fi
 if true; then
 
 mapfile -t files < <(ls)
-sam2_cmd=""
 for file in "${files[@]}"; do
   if [[ "$file" == $extension ]]; then
     echo "* Training $file"

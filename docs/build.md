@@ -16,19 +16,15 @@ compiling its own copy.
 
 Always build through the dev scripts.
 
-`spirula --licenses` prints the license of every piece of third-party code
-compiled into the build, with its copyright notice: AprilTag (BSD-2-Clause),
-the OpenCV Apache-2.0 license for its ArUco tables, Zstandard (BSD-3-Clause),
-GoPro Labs' GP-Log2 LUT generator (Apache-2.0), the RoMa v2 and FlexGlue
-ports and `npy.hpp` (MIT) where those are built, and in GUI builds Dear ImGui
-(MIT) and the embedded fonts (SIL OFL 1.1: Source Sans 3, Source Code Pro,
-Noto Sans CJK). With the inference layer it then prints the licenses of the
-model weights Spirula can download: SAM 2.1, Grounding DINO and BiRefNet. These
-texts travel with the executable on both backends, including headless builds.
-Nobody is asked to accept them. `tools/gen_license_texts.py` reads the vendored license files
-directly; regenerate its committed output when those files change.
-`LICENSES/MIT-ImGui.txt` is Dear ImGui's LICENSE.txt at the tag
-`cmake/SsApps.cmake` fetches; copy it again when that tag moves.
+`spirula --licenses` prints the project's source address, the GNU GPLv3,
+and the full [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt), including
+the components used only on macOS or Linux. The GPLv3 is also in [`LICENSE`](../LICENSE).
+Builds with the inference layer also print the terms for the three model
+weights it can download: SAM 2.1, Grounding DINO and BiRefNet.
+
+When updating a bundled component, copy its license from that upstream
+revision and run `python tools/gen_license_texts.py` to regenerate the
+committed notice file and embedded texts.
 
 ## CMake layout
 

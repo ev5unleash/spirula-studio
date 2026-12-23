@@ -1058,13 +1058,16 @@ endforeach()
 # `--licenses` through the real binary (Main.cpp), not a stand-in for it.
 if(SS_BUILD_SAM)
     add_executable(licenses_cli_test ${SS_SRC}/app/tests/licenses_cli_test.cpp)
-    add_dependencies(licenses_cli_test spirula)
-    target_compile_definitions(licenses_cli_test PRIVATE
-        SS_SPIRULA_EXE="$<TARGET_FILE:spirula>" SS_EXPECT_FLEXGLUE=$<BOOL:${SS_BUILD_SFM}>
-        SS_EXPECT_GUI=$<BOOL:${SS_BUILD_GUI}>)
+    ss_add_cpu_test(licenses_cli_test SPIRULA)
     set_property(TARGET licenses_cli_test PROPERTY CXX_STANDARD 17)
     target_compile_options(licenses_cli_test PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
+endif()
+
+find_program(SS_PYTHON NAMES python3 python)
+if(SS_PYTHON)
+    ss_add_cpu_test(third_party_notices_test TARGET "${SS_PYTHON}"
+        ARGS "${SS_ROOT}/tools/third_party_notices_test.py")
 endif()
 
 file(GLOB_RECURSE SS_SECURITY_TESTS CONFIGURE_DEPENDS ${SS_SRC}/security_*.cpp)
