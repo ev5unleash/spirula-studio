@@ -361,7 +361,8 @@ void PointsDoc::save(int target, const std::string& path,
         spirula::write_ply_points(
             to, _ds.points.xyz.data(),
             _ds.points.rgb.empty() ? nullptr : _ds.points.rgb.data(),
-            _ds.points.num(), keep.data(), &moved, coordinates);
+            _ds.points.num(), keep.data(), &moved, coordinates,
+            loose ? spirula::PlyNonfinite::Preserve : spirula::PlyNonfinite::Reject);
     };
     std::error_code ec;
     if (spirula::dense::dense_dataset_of(path).empty())

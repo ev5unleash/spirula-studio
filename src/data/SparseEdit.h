@@ -107,10 +107,11 @@ SparseStats read_sparse_stats(const std::string& dataset_dir);
 
 // A plain point cloud, for anything that has no reconstruction behind it.
 enum class PlyCoordinates { Float32, Float64 };
+enum class PlyNonfinite { Reject, Preserve };
 class PointCloudWriter {
 public:
     PointCloudWriter(const std::string& path, PlyCoordinates coordinates = PlyCoordinates::Float32);
-    void append(const double xyz[3], const uint8_t rgb[3]);
+    void append(const double xyz[3], const uint8_t rgb[3], PlyNonfinite nonfinite = PlyNonfinite::Reject);
     void finish();
     uint64_t count() const { return count_; }
 private:
@@ -123,7 +124,8 @@ private:
 };
 void write_ply_points(const std::string& path, const double* xyz,
                       const uint8_t* rgb, int64_t n, const uint8_t* keep,
-                      const Sim3* moved = nullptr, PlyCoordinates coordinates = PlyCoordinates::Float32);
+                      const Sim3* moved = nullptr, PlyCoordinates coordinates = PlyCoordinates::Float32,
+                      PlyNonfinite nonfinite = PlyNonfinite::Reject);
 
 class LoosePointSave {
 public:

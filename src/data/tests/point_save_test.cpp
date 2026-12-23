@@ -91,6 +91,20 @@ void check_saves(const fs::path& path) {
     require(read(path) == original, "undo did not restore the original file bytes");
     puts("PASS byte-exact filtering and delete/save/undo/save");
 
+    doc.set_selection({255, 0, 0});
+    doc.run(gui::make_hide_op(doc, true));
+    doc.save(0, path.string(), nullptr);
+    filtered = original;
+    filtered[filtered.find("0003") + 3] = '2';
+    filtered.erase(body + kStride, kStride);
+    require(read(path) == filtered, "deleting unselected points removed a nonfinite row");
+    doc.save(0, path.string(), nullptr);
+    require(read(path) == filtered, "repeated save lost the retained nonfinite row");
+    doc.undo();
+    doc.save(0, path.string(), nullptr);
+    require(read(path) == original, "undo used the wrong row map after retaining nonfinite rows");
+    puts("PASS inverted deletion keeps nonfinite rows across saves and undo");
+
     Sim3 move;
     move.R[0] = 0; move.R[1] = -1;
     move.R[3] = 1; move.R[4] = 0;
@@ -126,15 +140,18 @@ void check_saves(const fs::path& path) {
 void check_refusal(const fs::path& path) {
     const auto original = fixture(path, true);
     auto doc = open(path);
-    hide(doc, 2);
+    hide(doc, 0);
     bool refused = false;
     try { doc.save(0, path.string(), nullptr); }
     catch (const std::exception&) { refused = true; }
     require(refused && read(path) == original, "overwrote a PLY whose faces refer to vertex indices");
     const auto copy = path.parent_path() / "copy.ply";
     doc.save(0, copy.string(), nullptr);
-    require(read_ply_points(copy.string()).num() == 2 && read(path) == original, "Save a copy did not leave the source alone");
-    puts("PASS unsupported layout refusal and Save a copy");
+    const ColmapPoints3D points = read_ply_points(copy.string());
+    require(points.num() == 2 && read(path) == original, "Save a copy did not leave the source alone");
+    require(std::isnan(points.xyz[3]) && points.xyz[4] == 4649776.12345678 && points.xyz[5] == 12.125,
+            "Save a copy changed the coordinates of a nonfinite row");
+    puts("PASS unsupported layout refusal and Save a copy with a retained nonfinite row");
 }
 
 void check_write_failure(const fs::path& path) {
