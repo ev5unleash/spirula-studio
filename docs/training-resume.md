@@ -44,6 +44,10 @@ running when the next save is due, training waits for it, so saves never queue
 and only one snapshot is held at a time. The PLY writer filters and packs on the CPU and applies Y-up conversion as
 configured; Spirula reverses that conversion when decoding the PLY.
 
+A periodic save that fails is reported and training continues; the next one is
+the retry. If the final save fails, the run fails. A run whose loss diverges
+stops with an error and saves nothing more.
+
 All output streams close successfully under `.tmp` names before any output
 is published. The PLY goes first, then `background.webp` if present, then the
 TAR. Each replacement is atomic, but readers opening files during the
@@ -88,3 +92,8 @@ Ctrl-C during `spirula train` works like **Stop and Save**: the current step
 finishes, a resumable checkpoint is written and the command prints the line
 that continues it. A second Ctrl-C quits at once without saving. With
 `steps_per_save = 0` there is nothing to save, and Ctrl-C quits at once.
+
+SIGTERM does the same, as do SIGHUP on Linux and macOS and, on Windows,
+Ctrl-Break, closing the console window, logging off and shutting down. Windows
+allows about 5 seconds after these last three: a save that takes longer is cut
+off and the previous checkpoint stays.
