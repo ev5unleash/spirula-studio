@@ -4,6 +4,8 @@
 
 #include "app/LidarDataset.h"
 #include "app/gui/ColmapRunner.h"
+#include "app/gui/DatasetPreset.h"
+#include "app/gui/tests/shared_settings_fixture.h"
 #include "app/gui/DatasetPlan.h"
 #include "app/gui/SfmRunner.h"
 #include "data/Json.h"
@@ -1581,6 +1583,49 @@ int main() {
         expect(back.rows.size() == 1 && back.rows[0].lens_priors.count("cam1") &&
                    back.rows[0].lens_priors.at("cam1").distortion == "0",
                "the record keeps the lens table's rows");
+    }
+
+    // ---- a record someone else wrote names no command-line text ------------
+    {
+        const fs::path w = ws / "foreign";
+        fs::create_directories(w);
+        PrepInput bad;
+        bad.path = (w / "images").string();
+        bad.camera_model = "--no-masks=--finish-command";
+        SubCamera sub;
+        sub.rel = "cam0";
+        sub.camera_model = "C:/x/model";
+        bad.subcameras.push_back(sub);
+        PrepInput good = bad;
+        good.camera_model = "opencv-fisheye";
+        good.subcameras[0].camera_model = "PINHOLE";
+        const bool all[kNumSteps] = {true, true, true, true};
+        write_record_settings(w.string(), kForeignDatasetSettings,
+                              encode_record_inputs({{bad, good}, {}}), all);
+        const DatasetRecord rec = read_dataset_record(w.string());
+        DatasetSettings s;
+        read_dataset_settings_json(rec.settings, s);
+        const RecordInputs rows = decode_record_inputs(rec.inputs);
+        std::string got;
+        for (const std::string& name : leaked_settings(s)) got += " " + name;
+        expect(got.empty(), "a record's settings keep none of:" + got);
+        expect(rows.rows.size() == 2 && rows.rows[0].camera_model.empty() &&
+                   rows.rows[0].subcameras[0].camera_model.empty(),
+               "a lens nobody knows is left at the default");
+        expect(rows.rows.size() == 2 && rows.rows[1].camera_model == "opencv-fisheye" &&
+                   rows.rows[1].subcameras[0].camera_model == "PINHOLE",
+               "a known lens is kept");
+
+        std::ofstream(w / ".spirula-recon")
+            << "builtin\n--camera-model\n--no-masks=--finish-command\n--max-features\n"
+               "--a=b\n--image-exposure\n--a=b\n--distortion\n--a=b\n";
+        SfmJob j;
+        const std::string lens = j.camera_model;
+        bool colmap = false;
+        read_legacy_settings(w.string(), j, colmap);
+        expect(j.camera_model == lens && !j.options.count("max-features") &&
+                   j.image_exposure.empty() && j.init_distortion.empty(),
+               "the old stamps carry no command-line text either");
     }
     fs::remove_all(ws);
     std::printf(g_failures ? "\nFAILED: %d\n" : "\nall passed\n", g_failures);

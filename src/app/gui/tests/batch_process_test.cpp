@@ -3,6 +3,7 @@
 #include "app/gui/DatasetRecord.h"
 #include "app/gui/SourceList.h"
 #include "app/gui/TrainPreset.h"
+#include "app/gui/tests/shared_settings_fixture.h"
 #include "data/Json.h"
 #include "app/AppPaths.h"
 #include "core/SourcePath.h"
@@ -175,6 +176,20 @@ static void region_per_run(const fs::path& root) {
     SS_CHECK(!missing("castle.json"));
     row.runs[1].roi_region = "roi/gone.json";
     SS_CHECK(missing("gone.json"));
+}
+
+static void foreign_dataset_row(const fs::path& root) {
+    const fs::path path = root / "row_preset.json";
+    std::ofstream(path, std::ios::binary) << foreign_dataset_preset();
+    gui::BatchRow row;
+    row.dataset = root.string();
+    row.dataset_preset.path = path.string();
+    row.does(gui::BatchStage::Dataset) = true;
+    gui::BatchModelNeeds needs;
+    SS_CHECK(gui::batch_model_needs(row, needs));
+    SS_CHECK(needs.geometry_model != "C:/x/model.pt");
+    SS_CHECK(needs.dense_checkpoint == spirula::dense::DenseConfig{}.checkpoint);
+    SS_CHECK(leaked_settings(gui::load_dataset_preset(row.dataset_preset.path).s).empty());
 }
 
 static void queue_roundtrip(const fs::path& root) {
@@ -453,6 +468,7 @@ int main() {
     finish_command_not_loaded(root);
     region_per_run(root);
     queue_roundtrip(root);
+    foreign_dataset_row(root);
     queue_save_denial();
     running_task_forecast();
     per_input_unwrap();

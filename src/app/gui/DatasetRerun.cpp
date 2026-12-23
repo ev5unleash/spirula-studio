@@ -595,7 +595,7 @@ void GuiApp::restore_from_record(bool announce) {
         // A record is written by whichever build ran last; one it cannot
         // read is reported, never a reason to close the application.
         try {
-            read_dataset_settings_json(rec.settings, s);
+            read_dataset_settings_json(rec.settings, s, _workspace);
         } catch (const std::exception& e) {
             log(i18n::format(dmsg::log_settings_unreadable, {_workspace, e.what()}));
             return;

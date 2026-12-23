@@ -2,12 +2,15 @@
 
 #include "app/AppPaths.h"
 #include "app/gui/Subprocess.h"
+#include "app/FlagValues.h"
+#include "i18n/catalog/Log.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 
@@ -127,7 +130,11 @@ std::unique_ptr<FrameSink> open_output_sink(const RenderProject& p, const Encode
         const fs::path parent = fs::u8path(o.path).parent_path();
         if (!parent.empty()) fs::create_directories(parent, ec);
         const bool sphere = !p.keys.empty() && p.lens_at(0).projection == Projection::Equirect;
-        return open_pipe_sink(encoder_argv(e, W, H, o.fps, o.codec, o.quality, sphere, o.path));
+        const auto argv = encoder_argv(e, W, H, o.fps, o.codec, o.quality, sphere, o.path);
+        if (e.exe == app::exe_path() && app::has_finish_command(argv))
+            throw std::runtime_error(
+                spirula::i18n::msg::log::err_finish_command_not_allowed.get());
+        return open_pipe_sink(argv);
     }
     if (o.kind == OutputKind::Video) return open_gif_sink(o.path, W, H, o.fps, frames, o.quality);
     std::string path = o.path;

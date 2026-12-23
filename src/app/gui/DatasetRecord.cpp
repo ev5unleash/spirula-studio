@@ -1,4 +1,5 @@
 #include "app/gui/DatasetRecord.h"
+#include "app/gui/SharedSettings.h"
 
 #include "core/RelativePath.h"
 #include "data/JsonWrite.h"
@@ -426,6 +427,15 @@ RecordInputs decode_record_inputs(const JsonValue& v,
                         sc.lens_prior = read_lens_prior(*prior);
                     s.subcameras.push_back(std::move(sc));
                 }
+            auto clear = [&](std::string& value, const char* name, bool bad) {
+                if (!bad) return;
+                if (!workspace.empty()) note_ignored_setting(name, workspace);
+                value.clear();
+            };
+            clear(s.camera_model, "camera_model", !known_camera_model(s.camera_model));
+            for (SubCamera& sc : s.subcameras)
+                clear(sc.camera_model, "camera_model", !known_camera_model(sc.camera_model));
+            if (s.color) clear(s.color->gamut, "color", is_flag_text(s.color->gamut));
             out.rows.push_back(std::move(s));
         }
     if (const JsonValue* clicks = v.find("clicks"); clicks && clicks->is_array())

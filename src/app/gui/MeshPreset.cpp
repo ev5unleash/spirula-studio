@@ -2,11 +2,15 @@
 
 #include "app/gui/MeshPreset.h"
 
+#include "app/gui/PresetFile.h"
+#include "app/gui/SharedSettings.h"
+
 #include "data/JsonField.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <stdexcept>
+#include <type_traits>
 
 namespace gui {
 
@@ -124,6 +128,23 @@ MeshPreset load_mesh_preset(const std::string& path) {
             const int one = (int)v->as_int(1);
             for (int i = 0; i < kNumMeshColorModes; i++) p.job.colors[i] = i == one;
         }
+    }
+    if (!is_own_preset(path, PresetKind::Mesh)) {
+        if (!p.job.extra_args.empty()) {
+            note_ignored(spirula::i18n::format(spirula::i18n::msg::log::ignored_saved_options,
+                                               {path}));
+            p.job.extra_args.clear();
+        }
+        auto drop = [&](auto& value, const char* key) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(value)>, std::string>) {
+                if (!is_flag_text(value)) return;
+                note_ignored_setting(key, path);
+                value.clear();
+            }
+        };
+#define SS_MESH_DROP(key, member) drop(p.job.member, key);
+        SS_MESH_PRESET_FIELDS(SS_MESH_DROP)
+#undef SS_MESH_DROP
     }
     sanitize_mesh_job(p.job);
     if (p.name.empty()) p.name = std::filesystem::path(path).stem().string();
