@@ -83,8 +83,8 @@ modes recompiles everything once.
 
 | goal | command |
 |---|---|
-| CUDA CLI + GUI | `bash build_develop.bash -DSS_BACKEND=cuda` |
-| Vulkan CLI + GUI | `bash build_develop.bash -DSS_BACKEND=vulkan` |
+| Vulkan CLI + GUI (default) | `bash build_develop.bash` |
+| CUDA CLI + GUI (legacy) | `bash build_develop.bash -DSS_BACKEND=cuda` |
 | Vulkan, no window | `bash build_develop.bash -DSS_BACKEND=vulkan -DSS_BUILD_GUI=OFF` |
 | parity tests | add `-DSS_BUILD_BACKEND_TESTS=ON` (Vulkan builds them unconditionally) |
 | Vulkan GUI, everything on | `bash build_develop.bash -DSS_BACKEND=vulkan -DSS_ENABLE_PATENTED=ON` |
@@ -96,7 +96,7 @@ from one checkout and neither reconfigures the other.
 
 | option | default | effect |
 |---|---|---|
-| `SS_BACKEND` | `cuda` | `cuda` \| `vulkan`. `vulkan` builds the portable engine layer + `backend/vulkan/` **without the CUDA toolkit**. |
+| `SS_BACKEND` | `vulkan` | `vulkan` \| `cuda` (legacy). `vulkan` builds the portable engine layer + `backend/vulkan/` **without the CUDA toolkit**. |
 | `SS_BUILD_GUI` | `ON` | the graphical application (`spirula` with no arguments); FetchContent's GLFW 3.5.1 (with `cmake/patches/`) + Dear ImGui v1.92.8 (needs network once). `OFF` builds only the command-line tools, which need neither a display nor GL and fetch nothing. |
 | `SS_SEPARATE_TOOLS` | `OFF` | *also* build `spirula-sfm` and `spirula-sam` standalone — same code, but neither links the engine (24 MB vs the combined 61 MB) |
 | `SS_BUILD_BACKEND_TESTS` | `OFF` | build `backend/tests/*` (CUDA branch; Vulkan always builds them) |
@@ -233,7 +233,7 @@ its first argument (`src/app/Tools.h`):
 | `spirula train` | the CLI trainer |
 | `spirula sfm` | structure from motion |
 | `spirula sam` | segmentation, tracking and frame extraction |
-| `spirula mesh` | meshing (CUDA backend only) |
+| `spirula mesh` | meshing |
 
 A copy or symlink named `spirula-sfm` runs that tool directly, so scripts
 written against the separate executables keep working; `SS_SEPARATE_TOOLS`
@@ -270,7 +270,7 @@ on Windows.
 
 ## Backend specifics
 
-**CUDA.** Needs a recent CUDA toolkit (+ a compatible MSVC on Windows).
+**CUDA (legacy).** Needs a recent CUDA toolkit (+ a compatible MSVC on Windows).
 Architectures come from `nvidia-smi --query-gpu=compute_cap`; override with
 `-DCMAKE_CUDA_ARCHITECTURES`.
 

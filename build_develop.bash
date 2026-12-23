@@ -9,7 +9,7 @@
 # One tree per backend, so building one does not reconfigure the other. Only
 # the warning flags are consumed: your own -B still reaches CMake, and the
 # build step below would then target a tree it did not configure.
-ss_backend=cuda
+ss_backend=vulkan
 ss_warnings=error
 for arg in "$@"; do
     shift

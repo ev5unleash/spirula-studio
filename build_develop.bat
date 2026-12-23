@@ -5,7 +5,8 @@ rem   build_develop.bat -DSS_BACKEND=vulkan -DSS_BUILD_GUI=OFF
 rem Warnings fail the compile. --allow-warnings only prints them, a way past
 rem a warning your compiler raises and ours do not. --warnings-at-end (CI)
 rem builds to the end and then fails, so the log lists every warning.
-rem Builds the standalone spirula.exe into build_cuda\ or build_vulkan\.
+rem Builds the standalone spirula.exe into build_vulkan\ (default) or, with
+rem -DSS_BACKEND=cuda (legacy), build_cuda\.
 rem Works from a plain cmd prompt: locates VS via vswhere and calls vcvars64,
 rem uses the VS-bundled CMake/Ninja when none are on PATH, and picks the
 rem newest installed CUDA toolkit unless CUDA_PATH is already set.
@@ -17,8 +18,8 @@ rem One tree per backend, so building one does not reconfigure the other. The
 rem arguments are read, never rebuilt: your own -B still reaches CMake, and the
 rem build step below would then target a tree it did not configure.
 rem ---------------------------------------------------------------------------
-set "BACKENDSEL=cuda"
-echo %* | findstr /i /c:"BACKEND=vulkan" >nul && set "BACKENDSEL=vulkan"
+set "BACKENDSEL=vulkan"
+echo %* | findstr /i /c:"BACKEND=cuda" >nul && set "BACKENDSEL=cuda"
 set "BUILDDIR=build_%BACKENDSEL%"
 
 rem The warning flags are cut out of the text: cmd would split -DX=Y at its "=".
