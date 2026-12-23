@@ -677,6 +677,19 @@ static void test_torn_overwrite() {
     std::printf("preset torn overwrite: %s\n", failures ? "failed" : "OK");
 }
 
+static void test_newer_preset() {
+    const auto path = scratch() / "newer.json";
+    const std::string newer = R"({"spirula_preset":2,"kind":"dataset","name":"later","settings":{}})";
+    std::ofstream(path, std::ios::binary) << newer;
+    bool refused = false;
+    try { gui::load_dataset_preset(path.string()); }
+    catch (const std::exception&) { refused = true; }
+    CHECK(refused);
+    CHECK(preset_write_failed(path, R"({"spirula_preset":1,"kind":"dataset"})"));
+    CHECK(file_bytes(path) == newer);
+    fs::remove(path);
+}
+
 int main() {
 #ifdef _WIN32
     _putenv_s("APPDATA", (scratch() / "config").string().c_str());
@@ -694,6 +707,7 @@ int main() {
     test_dense_draft_restore();
     test_kinds_do_not_cross();
     test_preset_symlinks();
+    test_newer_preset();
     if (failures) {
         std::printf("preset_roundtrip_test: %d failure(s)\n", failures);
         return 1;

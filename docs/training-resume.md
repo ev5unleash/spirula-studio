@@ -48,8 +48,14 @@ A periodic save that fails is reported and training continues; the next one is
 the retry. If the final save fails, the run fails. A run whose loss diverges
 stops with an error and saves nothing more.
 
-All output streams close successfully under `.tmp` names before any output
-is published. The PLY goes first, then `background.webp` if present, then the
+The TAR's last member, `checksums.json`, holds the SHA-256 of every other
+member. A resume checks them all before writing anything into the run folder
+and refuses a damaged archive; resume from an earlier `_step-` checkpoint
+then. Checkpoints from before this check (`format_version` 1) load unchecked,
+and one from a newer version is refused with a request to update.
+
+All output streams close successfully under `.tmp` names and are flushed to
+disk before any output is published. The PLY goes first, then `background.webp` if present, then the
 TAR. Each replacement is atomic, but readers opening files during the
 replacement burst can see a mix of generations.
 

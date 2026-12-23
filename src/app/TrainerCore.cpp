@@ -1778,6 +1778,13 @@ void TrainerSession::setup_engine_steps(const ProbeSetup* probe) {
         }
     }
 
+    // Before anything is written, so a refused resume leaves the run folder as it was.
+    if (!cfg.resume.empty()) {
+        const fs::path tar = ckpt::resolve_checkpoint(cfg.resume).tar_path;
+        ckpt::check_resumable(tar);
+        ckpt::verify_checkpoint(tar);
+    }
+
     // ---- Output dir ----------------------------------------------------
     if (probe || !out_dir_override.empty()) {
         out_dir = fs::path(out_dir_override);
