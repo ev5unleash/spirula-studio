@@ -1,6 +1,9 @@
 #include "app/gui/DatasetRecord.h"
+#include "app/gui/SharedSettings.h"
 
 #include "core/RelativePath.h"
+#include "data/DatasetOwnership.h"
+#include "data/ImageDiscovery.h"
 #include "data/JsonWrite.h"
 
 #include <algorithm>
@@ -123,6 +126,7 @@ StepRecord decode_step(const JsonValue& v) {
     r.frames_id = text(v, "frames_id");
     r.masks_id = text(v, "masks_id");
     r.model_id = text(v, "model_id");
+    r.mask_dir = text(v, "mask_dir");
     r.complete = v.find("complete") && v.find("complete")->as_bool();
     if (const JsonValue* f = v.find("fields"); f && f->is_array())
         for (const JsonValue& e : f->arr)
@@ -150,6 +154,7 @@ JsonValue encode_step(const StepRecord& r) {
     if (!r.frames_id.empty()) set(v, "frames_id", str(r.frames_id));
     if (!r.masks_id.empty()) set(v, "masks_id", str(r.masks_id));
     if (!r.model_id.empty()) set(v, "model_id", str(r.model_id));
+    if (!r.mask_dir.empty()) set(v, "mask_dir", str(r.mask_dir));
     set(v, "complete", boolean(r.complete));
     JsonValue fields = array();
     for (const StepField& f : r.fields) {
@@ -203,6 +208,13 @@ DatasetRecord read_dataset_record(const std::string& workspace) {
             if (const JsonValue* v = made ? made->find(key) : nullptr) value = *v;
         }
     return rec;
+}
+
+std::string recorded_combined_masks(const std::string& workspace, const StepRecord& masks) {
+    if (!workspace.empty() && masks.complete && image_discovery::combined_masks_name(masks.mask_dir) &&
+        dataset_ownership::marked(fs::path(workspace) / masks.mask_dir))
+        return masks.mask_dir;
+    return {};
 }
 
 void write_record_settings(const std::string& workspace,
@@ -426,6 +438,15 @@ RecordInputs decode_record_inputs(const JsonValue& v,
                         sc.lens_prior = read_lens_prior(*prior);
                     s.subcameras.push_back(std::move(sc));
                 }
+            auto clear = [&](std::string& value, const char* name, bool bad) {
+                if (!bad) return;
+                if (!workspace.empty()) note_ignored_setting(name, workspace);
+                value.clear();
+            };
+            clear(s.camera_model, "camera_model", !known_camera_model(s.camera_model));
+            for (SubCamera& sc : s.subcameras)
+                clear(sc.camera_model, "camera_model", !known_camera_model(sc.camera_model));
+            if (s.color) clear(s.color->gamut, "color", is_flag_text(s.color->gamut));
             out.rows.push_back(std::move(s));
         }
     if (const JsonValue* clicks = v.find("clicks"); clicks && clicks->is_array())

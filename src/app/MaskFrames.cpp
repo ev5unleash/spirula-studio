@@ -7,6 +7,7 @@
 #include "app/InferenceWorkerDevices.h"
 #include "app/MaskWorker.h"
 #include "app/WriterPool.h"
+#include "app/FlagValues.h"
 #include "birefnet/BiRefNet.h"
 #include "core/AtomicFile.h"
 #include "core/BufferedFile.h"
@@ -214,6 +215,10 @@ bool run_in_process(const MaskFramesJob& job, const MaskFramesSinks& sinks,
             // link to the user's own file.
             std::error_code ec;
             fs::remove(f.output, ec);
+            if (ec) {
+                error = f.output.string() + ": " + ec.message();
+                return false;
+            }
             WriteJob wj;
             wj.mask = std::move(mask);
             wj.path = f.output.string();
@@ -331,6 +336,10 @@ bool run_workers(const MaskFramesJob& job, const MaskFramesSinks& sinks,
         std::vector<std::vector<std::string>> commands;
         for (const auto& device : devices)
             commands.push_back({exe_path(), "sam", "--mask-worker", device});
+        for (const auto& command : commands)
+            if (has_finish_command(command))
+                throw std::runtime_error(
+                    spirula::i18n::msg::log::err_finish_command_not_allowed.get());
         const uint64_t resident_per_worker = 2 * (fs::file_size(mo.model) +
             (mo.detector.empty() ? 0 : fs::file_size(mo.detector))) + 16 * 1024 * 1024;
         const uint64_t admitted = std::min(commands.size(), tasks.size());

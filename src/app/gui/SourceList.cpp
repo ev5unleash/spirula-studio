@@ -46,7 +46,8 @@ bool is_generic_folder_name(std::string n) {
 bool is_reserved_dataset_name(std::string n) {
     for (char& c : n) c = (char)std::tolower((unsigned char)c);
     return n == "images" || n == "masks" || n == "sparse" || n == "features" ||
-           n == "depths" || n == "normals" || n == "colmap" || n == "outputs";
+           n == "depths" || n == "normals" || n == "colmap" || n == "outputs" ||
+           image_discovery::combined_masks_name(n);
 }
 
 // The sub-folder one input's frames go into, before de-duplication. It climbs

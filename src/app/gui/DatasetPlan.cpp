@@ -6,6 +6,8 @@
 #include "app/CubeLut.h"
 #include "app/FrameMask.h"
 #include "app/gui/ColmapRunner.h"
+#include "app/gui/DatasetPreset.h"
+#include "app/gui/SharedSettings.h"
 #include "app/gui/SfmOptions.h"
 #include "app/gui/SfmRunner.h"
 #include "core/ColorSpace.h"
@@ -1291,11 +1293,9 @@ DatasetPlan plan_dataset(const PlanJob& job, const WorkspaceState& ws,
         set(mk, Act::Redo, Why::Requested);
     } else {
         const StepFields now = masks_fields(job.prep);
-        // Masks that came with the input are there already; only a feature
-        // prompt still has something to fold in, which may be over the input's
-        // own folder: its record is what says it was done.
-        const bool features = job.prep.mask_enable && !job.prep.mask_feature_prompt.empty();
-        const bool have = masks_adopted ? (!features || ws.masks || rm.present) : ws.masks;
+        const bool from_video = rm.complete && !rf.captures.empty() && !job.prep.flip_found_masks;
+        const bool combined = masks_adopted && !now.empty() && !from_video;
+        const bool have = !ws.combined_masks.empty() || (!combined && (masks_adopted || ws.masks));
         if (!have) {
             set(mk, Act::Run);
         } else if (!rm.present) {
@@ -1424,7 +1424,13 @@ DatasetRecord read_legacy_settings(const std::string& workspace, SfmJob& job,
     if (!recon.empty() && recon[0] == "builtin") {
         StepRecord& m = rec.steps[(int)Step::Model];
         m.present = m.complete = true;
+        const std::string lens = job.camera_model;
         apply_legacy_recon(recon, (fs::path(workspace) / "images").string(), job, m.fields);
+        if (!known_camera_model(job.camera_model)) {
+            note_ignored_setting("camera_model", workspace);
+            job.camera_model = lens;
+        }
+        drop_untrusted_sfm(job, workspace);
     }
     return rec;
 }
@@ -1688,13 +1694,20 @@ void StepRecorder::note(Step s, const std::string& made) {
     write_step_record(_ws, s, r);
 }
 
-void StepRecorder::finish(Step s, std::vector<PrepCapture> captures) {
+void StepRecorder::finish(Step s, std::vector<PrepCapture> captures, std::string mask_dir) {
     StepRecord& r = _open[(int)s];
     if (!r.present) return;
     r.complete = true;
     r.captures = std::move(captures);
+    r.mask_dir = std::move(mask_dir);
     write_step_record(_ws, s, r);
     r = StepRecord{};
+}
+
+void StepRecorder::finish_masks(const StepPlan& plan, const PrepJob& job, std::string mask_dir) {
+    if ((plan.act == Act::Reuse || plan.act == Act::Keep) && !job.keep_masks)
+        begin(Step::Masks, masks_fields(job));
+    finish(Step::Masks, {}, std::move(mask_dir));
 }
 
 }  // namespace gui

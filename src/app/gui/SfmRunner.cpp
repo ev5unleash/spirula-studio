@@ -35,6 +35,7 @@
 #include "aliked/model/Fetch.h"
 #include "loma/Loma.h"
 #include "app/gui/FetchSource.h"
+#include "app/FlagValues.h"
 #include "nn/io/Fetch.h"
 #endif
 
@@ -1013,7 +1014,8 @@ void SfmRunner::run(SfmJob job) {
             };
             const StepFields asked = frames_fields(job.prep);
             auto done = [&](Stage s, const PrepJob& p) {
-                if (s == Stage::Masks) return record.finish(Step::Masks);
+                if (s == Stage::Masks)
+                    return record.finish_masks(plan[Step::Masks], p, prep.mask_dir_cfg);
                 // A threshold moved while the frames were being looked at.
                 if (makes(plan[Step::Frames].act) && !(frames_fields(p) == asked))
                     record.begin(Step::Frames, frames_fields(p));
@@ -1159,6 +1161,8 @@ void SfmRunner::run(SfmJob job) {
                 if (_prog.stage(Stage::Mapping).status != StageStatus::Pending)
                     record.note(Step::Model, kMadeMatches);
             };
+            if (app::has_finish_command(settings))
+                return fail(lmsg::err_finish_command_not_allowed.get());
             int rc = 0;
             if (job.subprocess) {
                 std::vector<std::string> argv = {

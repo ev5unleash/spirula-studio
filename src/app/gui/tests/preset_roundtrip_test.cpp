@@ -10,6 +10,8 @@
 #include "app/gui/DatasetPreset.h"
 #include "app/gui/MeshPreset.h"
 #include "app/gui/PresetFile.h"
+#include "app/gui/SharedSettings.h"
+#include "app/gui/tests/shared_settings_fixture.h"
 #include "core/SourcePath.h"
 #include "dense/ConfigFields.h"
 
@@ -54,6 +56,38 @@ static fs::path scratch() {
     std::error_code ec;
     fs::create_directories(d, ec);
     return d;
+}
+
+static std::string own(gui::PresetKind kind, const char* name) {
+    return (fs::path(gui::preset_dir(kind)) / name).string();
+}
+
+// Only a preset in Spirula's own folder keeps command-line text and file names.
+static void test_foreign_presets() {
+    auto write = [](const std::string& path, const std::string& text) {
+        std::ofstream(path, std::ios::binary) << text;
+    };
+    const std::string outside = (scratch() / "dropped.json").string();
+    write(outside, foreign_dataset_preset());
+    for (const std::string& name : leaked_settings(gui::load_dataset_preset(outside).s)) {
+        std::printf("FAIL dropped dataset preset keeps %s\n", name.c_str());
+        failures++;
+    }
+    CHECK(!gui::take_ignored_notes().empty());
+    gui::load_dataset_preset(outside);
+    CHECK(gui::take_ignored_notes().empty());  // each is said once
+    const std::string mine = own(gui::PresetKind::Dataset, "mine.json");
+    write(mine, foreign_dataset_preset());
+    CHECK_EQ(gui::load_dataset_preset(mine).s.sfm.extra_args, std::string("--some-flag 3"));
+
+    const std::string mesh = "{\"spirula_preset\": 1, \"kind\": \"mesh\", "
+                             "\"settings\": {\"extra_args\": \"--verbose\"}}";
+    const std::string dropped = (scratch() / "dropped_mesh.json").string();
+    write(dropped, mesh);
+    CHECK(gui::load_mesh_preset(dropped).job.extra_args.empty());
+    const std::string kept = own(gui::PresetKind::Mesh, "mine.json");
+    write(kept, mesh);
+    CHECK_EQ(gui::load_mesh_preset(kept).job.extra_args, std::string("--verbose"));
 }
 
 static void test_dataset_preset() {
@@ -201,7 +235,7 @@ static void test_dataset_preset() {
     s.colmap.final_bundle_adjust = false;
     s.colmap.vocab_tree_path = "C:/tmp/vocab.bin";
 
-    const std::string path = (scratch() / "dataset.json").string();
+    const std::string path = own(gui::PresetKind::Dataset, "dataset.json");
     gui::save_dataset_preset(p, path);
     const gui::DatasetPreset back = gui::load_dataset_preset(path);
 
@@ -361,7 +395,7 @@ static void test_mesh_preset() {
     p.job.data_dir = "C:/datasets/one";
     p.job.output = "C:/runs/one/mesh";
 
-    const std::string path = (scratch() / "mesh.json").string();
+    const std::string path = own(gui::PresetKind::Mesh, "mesh.json");
     gui::save_mesh_preset(p, path);
     const gui::MeshPreset back = gui::load_mesh_preset(path);
 
@@ -494,8 +528,8 @@ static void test_unknown_key_ignored() {
 
 // A preset of one kind must not load as another, whatever its name is.
 static void test_kinds_do_not_cross() {
-    const std::string ds = (scratch() / "dataset.json").string();
-    const std::string mesh = (scratch() / "mesh.json").string();
+    const std::string ds = own(gui::PresetKind::Dataset, "dataset.json");
+    const std::string mesh = own(gui::PresetKind::Mesh, "mesh.json");
     bool threw = false;
     try {
         (void)gui::load_mesh_preset(ds);
@@ -644,6 +678,13 @@ static void test_torn_overwrite() {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("APPDATA", (scratch() / "config").string().c_str());
+#else
+    setenv("XDG_CONFIG_HOME", (scratch() / "config").string().c_str(), 1);
+#endif
+    fs::create_directories(scratch() / "config");
+    test_foreign_presets();
     test_torn_overwrite();
     test_dataset_preset();
     test_mesh_preset();

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
+#include <string_view>
 
 namespace image_discovery {
 
@@ -30,8 +32,32 @@ inline bool skip_hidden(std::filesystem::recursive_directory_iterator& it) {
     return true;
 }
 
+inline constexpr std::string_view kCombinedMasks = "masks_combined";
+
+template <class Char>
+inline bool combined_masks_name_impl(std::basic_string_view<Char> name) {
+    if (name.size() < kCombinedMasks.size() ||
+        !std::equal(kCombinedMasks.begin(), kCombinedMasks.end(), name.begin())) return false;
+    name.remove_prefix(kCombinedMasks.size());
+    return name.empty() || (name.size() > 1 && name.front() == '_' &&
+        std::all_of(name.begin() + 1, name.end(), [](Char c) { return c >= '0' && c <= '9'; }));
+}
+
+inline bool combined_masks_name(std::string_view name) {
+    return combined_masks_name_impl(name);
+}
+
+inline bool combined_masks_path(const std::filesystem::path& path) {
+    return combined_masks_name_impl(std::basic_string_view<std::filesystem::path::value_type>(
+        path.filename().native()));
+}
+
 inline bool skip_ignored(std::filesystem::recursive_directory_iterator& it) {
-    return skip_cache(it) || skip_hidden(it);
+    if (skip_cache(it) || skip_hidden(it)) return true;
+    const auto name = it->path().filename();
+    if (name != "masks" && !combined_masks_path(name)) return false;
+    it.disable_recursion_pending();
+    return true;
 }
 
 template <class IsImage>

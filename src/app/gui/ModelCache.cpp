@@ -8,6 +8,7 @@
 #include "app/AppPaths.h"
 #include "app/OwnWeights.h"
 #include "app/gui/Subprocess.h"
+#include "app/FlagValues.h"
 #include "core/ModelMirror.h"
 #include "core/AtomicFile.h"
 #include "core/Sha256.h"
@@ -234,6 +235,12 @@ void FileDownload::run_command(std::vector<std::string> argv) {
     std::string cmd;
     for (const std::string& a : argv) cmd += (cmd.empty() ? "$ " : " ") + a;
     log(cmd);
+    if (app::has_finish_command(argv)) {
+        std::lock_guard<std::mutex> lk(_mu);
+        _status = spirula::i18n::msg::log::err_finish_command_not_allowed.get();
+        _state = State::Failed;
+        return;
+    }
     std::string last;
     const int rc = run_process(argv, "", [&](const std::string& raw) {
         std::string line = raw;

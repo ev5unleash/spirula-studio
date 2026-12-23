@@ -16,6 +16,10 @@ required = {
     "Source Sans 3 (interface font)", "Source Code Pro (log font)", "Noto Sans CJK (CJK fonts)",
     "PoseLib", "geogram", "OpenEXR", "sam3.cpp", "splat-transform", "miniz",
     "gsplat", "PPISP", "MoltenVK (macOS)", "libomp (macOS)",
+    "fused-ssim", "fused-bilagrid", "Rounded cone intersection (Inigo Quilez)",
+    "Hash without Sine (Dave Hoskins)", "COLMAP", "ALIKED", "GLFW", "Wayland protocols (Linux)",
+    "ProggyClean (Dear ImGui default font)", "ProggyForever (Dear ImGui default font)",
+    "cereal (macOS)", "SPIRV-Cross (macOS)", "SPIRV-Tools (macOS)",
 }
 missing = sorted(required - sections.keys())
 if missing:

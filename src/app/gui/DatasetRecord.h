@@ -36,6 +36,7 @@ struct StepRecord {
     // output of the one before it can tell (`frames_id` and so on).
     std::string id;
     std::string frames_id, masks_id, model_id;
+    std::string mask_dir;
     // False from the moment the step starts until it finishes.
     bool complete = false;
     StepFields fields;
@@ -61,6 +62,7 @@ struct DatasetRecord {
 
 // Never throws: an unreadable file is no record.
 DatasetRecord read_dataset_record(const std::string& workspace);
+std::string recorded_combined_masks(const std::string& workspace, const StepRecord& masks);
 
 // Each rewrites only its own part of the file. `makes` names the steps the
 // run starting now makes, which the settings are then recorded as making.

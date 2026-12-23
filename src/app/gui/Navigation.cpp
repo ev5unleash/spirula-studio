@@ -4,6 +4,7 @@
 #include "app/gui/GuiApp.h"
 
 #include "app/CrashLog.h"
+#include "app/gui/DatasetRecord.h"
 #include "data/RoiDocument.h"
 #include "data/SparseEdit.h"
 #include "dense/Artifact.h"
@@ -122,7 +123,9 @@ void GuiApp::open_edited_dataset() {
 }
 
 void GuiApp::request_open_dataset(std::string dir) {
-    request_open_dataset(DatasetFolders{std::move(dir)});
+    const auto record = read_dataset_record(dir);
+    auto masks = recorded_combined_masks(dir, record.step(Step::Masks));
+    request_open_dataset(DatasetFolders{std::move(dir), "", std::move(masks)});
 }
 
 void GuiApp::request_open_dataset(const DatasetFolders& f, bool keep_log) {

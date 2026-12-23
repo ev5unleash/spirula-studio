@@ -65,7 +65,12 @@ bool dataset_apply_preset(DatasetSettings& s, const std::string& name);
 // The settings alone, as the JSON object a preset file nests them in -- what a
 // dataset's own record keeps (DatasetRecord.h). Reading sanitizes.
 std::string dataset_settings_json(const DatasetSettings& s);
-void read_dataset_settings_json(const JsonValue& fields, DatasetSettings& s);
+// `source` names the file in the log; the fields are never trusted.
+void read_dataset_settings_json(const JsonValue& fields, DatasetSettings& s,
+                                const std::string& source = {});
+
+// Removes what an untrusted `source` set on a job read from a folder's stamps.
+void drop_untrusted_sfm(SfmJob& job, const std::string& source);
 
 // Throws std::runtime_error when the file cannot be written / read.
 void save_dataset_preset(const DatasetPreset& p, const std::string& path);

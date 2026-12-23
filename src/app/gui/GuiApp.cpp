@@ -12,6 +12,7 @@
 #endif
 #include "app/VulkanLayers.h"
 #include "app/gui/GuiAppShared.h"
+#include "app/gui/SharedSettings.h"
 #include "app/gui/Ui.h"
 #include "app/gui/ViewBookmarks.h"
 #include "checkpoint/Resume.h"
@@ -583,6 +584,7 @@ void GuiApp::frame() {
 
     append_logs();
     poll_dataset_finish_command();
+    for (const std::string& line : take_ignored_notes()) log(line);
     pump_dense_delete();
     run_pending_if_stopped();
     if (!_edit_train_dataset.empty()) open_edited_dataset();

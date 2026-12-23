@@ -96,6 +96,13 @@ int main() {
     write_image(clean_root / ".Trashes" / "trashed.png");
     check(!image_discovery::holds_images_outside(clean_root, clean_images, image),
           "hidden files and hidden folders outside images/ do not block narrowing");
+    write_image(clean_root / "masks" / "original.png");
+    write_image(clean_root / "masks_combined" / "own.png");
+    write_image(clean_root / "masks_combined_2" / "result.png");
+    check(!image_discovery::holds_images_outside(clean_root, clean_images, image),
+          "input and combined mask folders do not add source photographs");
+    check(discover(clean_root / "masks_combined_2", /*ignored=*/true) ==
+              std::set<std::string>{"result.png"}, "an explicit mask root remains readable");
     fs::remove_all(root);
     return failures != 0;
 }

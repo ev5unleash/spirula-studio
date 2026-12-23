@@ -4,11 +4,15 @@
 
 #include "app/LidarDataset.h"
 #include "app/gui/ColmapRunner.h"
+#include "app/gui/DatasetPreset.h"
+#include "app/gui/tests/shared_settings_fixture.h"
 #include "app/gui/DatasetPlan.h"
 #include "app/gui/SfmRunner.h"
+#include "data/DatasetOwnership.h"
 #include "data/Json.h"
 #include "sfm/core/Resume.h"
 #include "dense/Artifact.h"
+#include "external/stb_image_write.h"
 #include "data/JsonWrite.h"
 
 #include <algorithm>
@@ -129,8 +133,60 @@ SfmJob dropped_images(const fs::path& ws, const SfmJob& built) {
 
 }  // namespace
 
+// The plan keeps the masks, but the run combines them into a folder of its own.
+void test_masks_remade_over_a_keep(const fs::path& root, bool recorded) {
+    fs::remove_all(root);
+    const fs::path ws = root / "dataset", photos = ws / "images";
+    const std::vector<unsigned char> px(32 * 32 * 3, 128);
+    fs::create_directories(photos);
+    fs::create_directories(ws / "masks");
+    for (const std::string name : {"a", "b", "c"}) {
+        stbi_write_jpg((photos / (name + ".jpg")).string().c_str(), 32, 32, 3, px.data(), 90);
+        stbi_write_png((ws / "masks" / (name + ".png")).string().c_str(), 32, 32, 1, px.data(), 32);
+    }
+    SfmJob job;
+    job.prep.workspace = ws.string();
+    PrepInput in;
+    in.path = photos.string();
+    in.stencil.mask.shapes.resize(1);
+    if (recorded) {
+        in.mask_dir = (root / "own_masks").string();
+        fs::copy(ws / "masks", in.mask_dir);
+        job.prep.flip_found_masks = true;
+    }
+    job.prep.inputs = {in};
+    if (recorded) {
+        StepRecorder old(ws.string(), DatasetRecord{});
+        old.begin(Step::Masks, masks_fields(job.prep));
+        old.finish(Step::Masks, {}, "masks");
+    }
+    const DatasetRecord rec = read_plan_record(ws.string(), job.prep);
+    const DatasetPlan p = plan(job);
+    expect(p[Step::Masks].act == Act::Reuse, "masks on disk are planned as reused");
+    StepRecorder record(ws.string(), rec);
+    RunProgress progress;
+    std::atomic<bool> cancel{false};
+    DatasetPrep prep(&progress, {}, cancel);
+    PrepResult out;
+    std::string error;
+    const bool ran = prep.run(
+        job.prep, out, error,
+        [&](PrepJob& j) { apply_masks_plan(p[Step::Masks], j); },
+        [&](Stage s, const PrepJob& j) {
+            if (s == Stage::Masks) record.finish_masks(p[Step::Masks], j, out.mask_dir_cfg);
+        });
+    expect(ran && out.mask_dir_cfg == "masks_combined", "the run combines the masks: " + error);
+    const StepRecord now = read_dataset_record(ws.string()).step(Step::Masks);
+    expect(now.complete && now.mask_dir == "masks_combined",
+           std::string("the record names masks_combined: ") +
+               (recorded ? "old record" : "no record"));
+    fs::remove_all(root);
+}
+
 int main() {
     const fs::path ws = fs::temp_directory_path() / "spirula_dataset_plan_test";
+    for (bool recorded : {false, true})
+        test_masks_remade_over_a_keep(ws.string() + "_combine", recorded);
     const SfmJob made = video_job(ws);
 
     {
@@ -496,6 +552,36 @@ int main() {
                "model: the same reconstruction, no change" + why);
         expect(p[Step::Geometry].act == Act::Run && !p.ask(),
                "only depth and normals run, and nothing is asked");
+    }
+
+    {
+        const fs::path w = ws.string() + "_combined";
+        fs::remove_all(w);
+        SfmJob j;
+        j.prep.workspace = w.string();
+        j.prep.photo_import = PhotoImport::InPlace;
+        j.prep.flip_found_masks = true;
+        PrepInput input;
+        input.path = (w / "images").string();
+        input.mask_dir = (w / "masks").string();
+        j.prep.inputs = {input};
+        touch(w / "images" / "a.jpg");
+        touch(w / "masks" / "a.png");
+        expect(plan(j)[Step::Masks].act == Act::Run,
+               "flipping adopted masks starts a combination even without an earlier record");
+        touch(w / "masks_combined_2" / "a.png");
+        dataset_ownership::write_marker(w / "masks_combined_2");
+        StepRecorder rec(w.string(), DatasetRecord{});
+        rec.begin(Step::Masks, masks_fields(j.prep));
+        expect(plan(j)[Step::Masks].act == Act::Run,
+               "an incomplete combination is not reused");
+        rec.finish(Step::Masks, {}, "masks_combined_2");
+        expect(plan(j)[Step::Masks].act == Act::Reuse,
+               "a completed and owned suffixed combination is reused");
+        fs::remove(w / "masks_combined_2" / dataset_ownership::kMarker);
+        expect(plan(j)[Step::Masks].act == Act::Run,
+               "an unowned replacement does not satisfy the completed mask record");
+        fs::remove_all(w);
     }
 
     // ---- a dataset made from two videos, dropped back the same way ---------
@@ -1581,6 +1667,49 @@ int main() {
         expect(back.rows.size() == 1 && back.rows[0].lens_priors.count("cam1") &&
                    back.rows[0].lens_priors.at("cam1").distortion == "0",
                "the record keeps the lens table's rows");
+    }
+
+    // ---- a record someone else wrote names no command-line text ------------
+    {
+        const fs::path w = ws / "foreign";
+        fs::create_directories(w);
+        PrepInput bad;
+        bad.path = (w / "images").string();
+        bad.camera_model = "--no-masks=--finish-command";
+        SubCamera sub;
+        sub.rel = "cam0";
+        sub.camera_model = "C:/x/model";
+        bad.subcameras.push_back(sub);
+        PrepInput good = bad;
+        good.camera_model = "opencv-fisheye";
+        good.subcameras[0].camera_model = "PINHOLE";
+        const bool all[kNumSteps] = {true, true, true, true};
+        write_record_settings(w.string(), kForeignDatasetSettings,
+                              encode_record_inputs({{bad, good}, {}}), all);
+        const DatasetRecord rec = read_dataset_record(w.string());
+        DatasetSettings s;
+        read_dataset_settings_json(rec.settings, s);
+        const RecordInputs rows = decode_record_inputs(rec.inputs);
+        std::string got;
+        for (const std::string& name : leaked_settings(s)) got += " " + name;
+        expect(got.empty(), "a record's settings keep none of:" + got);
+        expect(rows.rows.size() == 2 && rows.rows[0].camera_model.empty() &&
+                   rows.rows[0].subcameras[0].camera_model.empty(),
+               "a lens nobody knows is left at the default");
+        expect(rows.rows.size() == 2 && rows.rows[1].camera_model == "opencv-fisheye" &&
+                   rows.rows[1].subcameras[0].camera_model == "PINHOLE",
+               "a known lens is kept");
+
+        std::ofstream(w / ".spirula-recon")
+            << "builtin\n--camera-model\n--no-masks=--finish-command\n--max-features\n"
+               "--a=b\n--image-exposure\n--a=b\n--distortion\n--a=b\n";
+        SfmJob j;
+        const std::string lens = j.camera_model;
+        bool colmap = false;
+        read_legacy_settings(w.string(), j, colmap);
+        expect(j.camera_model == lens && !j.options.count("max-features") &&
+                   j.image_exposure.empty() && j.init_distortion.empty(),
+               "the old stamps carry no command-line text either");
     }
     fs::remove_all(ws);
     std::printf(g_failures ? "\nFAILED: %d\n" : "\nall passed\n", g_failures);
