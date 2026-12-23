@@ -1090,11 +1090,23 @@ void SfmRunner::run(SfmJob job) {
             std::vector<std::string> now = recon_args(job, prep);
             now.insert(now.end(), lidar.sfm_args.begin(), lidar.sfm_args.end());
             set_stage(Stage::Features, lmsg::stage_reconstructing_features.get());
-            remove_tree(ws / ".progress");
+            const fs::path progress = ws / ".progress";
+            // An old snapshot must not attest that this child admitted extraction.
+            if (job.subprocess) {
+                const fs::path status = progress / "status.bin";
+                fs::remove(status, ec);
+                if (ec) {
+                    const std::string error = fmt(spirula::i18n::msg::sfm::extract_failed_file,
+                                                  {status.string(), ec.message()});
+                    log(error, false);
+                    return fail(error);
+                }
+            }
+            remove_tree(progress);
             // What the run is asked for, the same list either way.
             std::vector<std::string> settings = {
                 prep.image_dir, "-o", ws.string(),
-                "--progress-dir", (ws / ".progress").string(),
+                "--progress-dir", progress.string(),
             };
             for (size_t k = 0; k < now.size(); k++) {
                 settings.push_back(now[k]);
