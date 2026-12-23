@@ -222,7 +222,8 @@ std::string settings_hash(TrainConfig cfg, const TrainProbeWindow& w) {
         if (name == "data" || name == "cache_images" ||
             name == "output_dir_prefix" || name == "output_dir_name" ||
             name == "finish_command" || name == "log_performance" || name == "disable_viewer" ||
-            name == "viewer_port" || name == "keep_viewer_alive" || name == "lpips_checkpoints") continue;
+            name == "viewer_port" || name == "viewer_host" ||
+            name == "keep_viewer_alive" || name == "lpips_checkpoints") continue;
         settings.field_raw(key, value);
     }
     const auto encoded = settings.end().str();

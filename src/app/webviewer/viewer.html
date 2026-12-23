@@ -1492,7 +1492,7 @@ $("center-mode").addEventListener("change", e => {
 
 $("btn-pause").addEventListener("click", async () => {
   try {
-    const response = await fetch('/pause-toggle');
+    const response = await fetch('/pause-toggle', {method: 'POST'});
     const result = await response.json();
     if (result.paused) {
       $("btn-pause").textContent = "Resume Training";
