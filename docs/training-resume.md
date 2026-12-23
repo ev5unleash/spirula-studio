@@ -100,6 +100,5 @@ that continues it. A second Ctrl-C quits at once without saving. With
 `steps_per_save = 0` there is nothing to save, and Ctrl-C quits at once.
 
 SIGTERM does the same, as do SIGHUP on Linux and macOS and, on Windows,
-Ctrl-Break, closing the console window, logging off and shutting down. Windows
-allows about 5 seconds after these last three: a save that takes longer is cut
-off and the previous checkpoint stays.
+Ctrl-Break and closing the console window. Windows allows about 5 seconds after
+a close: a save that takes longer is cut off and the previous checkpoint stays.

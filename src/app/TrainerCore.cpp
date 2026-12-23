@@ -2212,7 +2212,8 @@ std::future<void> TrainerSession::write_checkpoint(int step, bool full, bool per
     return {};
 }
 
-void TrainerSession::prune_checkpoints() {
+// Never fails a run whose checkpoint was written; the next save prunes again.
+void TrainerSession::prune_checkpoints() try {
     if (!cfg.save_only_latest_checkpoint) return;
     const std::string run_name = checkpoint_run_name(out_dir);
     std::vector<fs::path> stale;
@@ -2225,6 +2226,8 @@ void TrainerSession::prune_checkpoints() {
             stale.push_back(e.path());
     }
     for (const auto& p : stale) remove_tree(p);
+} catch (const std::exception& e) {
+    log(e.what());
 }
 
 // One step. Split out of train() so a front-end that keeps its own loop

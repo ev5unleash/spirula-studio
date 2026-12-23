@@ -106,6 +106,23 @@ void failed_periodic_save(const fs::path& root, int steps) {
     require(saved_step(tar) == steps, "the final save is missing");
 }
 
+// Windows refuses to remove an open file, which is what makes the prune fail.
+void failed_prune(const fs::path& root) {
+    seed(root);
+    const auto name = root.filename().string();
+    const auto stale = root / (name + "_step-000000001.ply");
+    std::ofstream(stale) << "stale";
+    const std::ifstream held(stale);
+
+    spirula::TrainerSession session;
+    configure(session, root, 6);
+    session.train();
+    require(saved_step(root / (name + ".tar")) == 6, "the final save is missing");
+#ifdef _WIN32
+    require(fs::exists(stale), "the held file was removed, so nothing failed");
+#endif
+}
+
 void diverged_run(const fs::path& root) {
     seed(root);
     const auto name = root.filename().string();
@@ -155,6 +172,7 @@ int main() {
     };
     run("failed-save-in-loop", [](const fs::path& d) { failed_periodic_save(d, 13); });
     run("failed-save-after-loop", [](const fs::path& d) { failed_periodic_save(d, 5); });
+    run("failed-prune", failed_prune);
     run("diverged", diverged_run);
     engine_reset();
     fs::remove_all(root);

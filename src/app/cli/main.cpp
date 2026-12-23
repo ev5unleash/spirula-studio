@@ -86,11 +86,11 @@ extern "C" void trainOnInterrupt(int sig) {
 }
 
 #ifdef _WIN32
-// Ctrl-Break, window close, logoff and shutdown. The last three end the process
-// when this returns, so for them it never does: the run saves and main() returns.
+// Ctrl-Break and window close; Ctrl-C is SIGINT. A close ends the process when
+// this returns, so for it it never does: the run saves and main() returns.
 static BOOL WINAPI trainOnConsoleEvent(DWORD event) {
     std::atomic<bool>* stop = g_train_stop.load();
-    if (event == CTRL_C_EVENT || !stop) return FALSE;   // Ctrl-C is SIGINT
+    if ((event != CTRL_BREAK_EVENT && event != CTRL_CLOSE_EVENT) || !stop) return FALSE;
     if (g_train_interrupted.exchange(true) && event == CTRL_BREAK_EVENT) return FALSE;
     stop->store(true);
     _write(2, g_train_stopping.data(), (unsigned)g_train_stopping.size());
