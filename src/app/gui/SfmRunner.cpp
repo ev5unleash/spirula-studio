@@ -6,6 +6,7 @@
 
 #include "app/gui/SfmInProcess.h"
 
+#include "sfm/core/FeatureFiles.h"
 #include "sfm/core/WorkspaceLock.h"
 
 #include <fstream>
@@ -117,7 +118,7 @@ std::string sweep_sfm_intermediates(const std::string& ws,
                       !fs::equivalent(held->workspace(), dir, ec)))
             held = &own.emplace(ws);
         remove_tree(dir / ".progress");
-        remove_tree(dir / "features");
+        sfm::sweepStaleFeatures(dir / "features");
         held->clear();
         fs::remove(dir / "matches.bin", ec);
         fs::remove(dir / "matches.bin.bak", ec);
@@ -1048,7 +1049,7 @@ void SfmRunner::run(SfmJob job) {
         // Frames this run replaced: features/ and matches.bin describe the old
         // ones, and the resume signature is made of settings and cannot see it.
         if (prep.frames_rebuilt) {
-            remove_tree(ws / "features");
+            sfm::sweepStaleFeatures(ws / "features");
             workspace_lock->clear();
             std::error_code fec;
             fs::remove(ws / "matches.bin", fec);
