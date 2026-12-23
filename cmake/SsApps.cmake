@@ -630,6 +630,10 @@ add_executable(model_download_test
     ${SS_SRC}/app/OwnWeights.cpp)
 ss_configure_app(model_download_test)
 target_link_libraries(model_download_test PRIVATE ss_license)
+if(TARGET ss_nn)
+    target_link_libraries(model_download_test PRIVATE ss_nn)
+    target_compile_definitions(model_download_test PRIVATE SS_TEST_FETCH_SOURCE=1)
+endif()
 
 add_executable(subprocess_lifecycle_test
     ${SS_SRC}/app/gui/tests/subprocess_lifecycle_test.cpp

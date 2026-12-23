@@ -239,6 +239,7 @@ jobs:
         shell: pwsh
         run: |
           curl.exe -sSL -o vulkan_sdk.exe https://sdk.lunarg.com/sdk/download/1.4.357.0/windows/vulkan_sdk.exe
+          if ((Get-FileHash vulkan_sdk.exe).Hash -ne '81f474711e9042f4cd22b31b2f7a8870db2e428b21586fb43dd80150be97310d') { throw 'vulkan_sdk.exe: SHA-256 mismatch' }
           $p = Start-Process -FilePath .\vulkan_sdk.exe -NoNewWindow -Wait -PassThru `
                -ArgumentList '--root','C:\VulkanSDK','--accept-licenses','--default-answer','--confirm-command','install'
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
@@ -319,6 +320,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           curl.exe -sSfL -o vulkan_rt.zip https://sdk.lunarg.com/sdk/download/1.4.357.0/windows/vulkan-runtime-components.zip
+          if ((Get-FileHash vulkan_rt.zip).Hash -ne 'a14672efed15aafc7f5a16572d35cd3a3416eadf670aeee3cdf50ee32d5fbf83') { throw 'vulkan_rt.zip: SHA-256 mismatch' }
           Expand-Archive vulkan_rt.zip vulkan_rt
           Copy-Item vulkan_rt\*\x64\vulkan-1.dll "$env:SystemRoot\System32"
           Expand-Archive (Get-Item assets\spirula-*.zip) unpacked

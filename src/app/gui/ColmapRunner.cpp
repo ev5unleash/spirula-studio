@@ -8,6 +8,7 @@
 
 #include "core/Env.h"
 #include "core/ModelMirror.h"
+#include "core/Sha256.h"
 
 #include "i18n/catalog/Log.h"
 #include "app/AppPaths.h"
@@ -53,6 +54,8 @@ const char* kVocabTreeName = "vocab_tree_faiss_flickr100K_words256K.bin";
 const char* kVocabTreeUrl =
     "https://github.com/colmap/colmap/releases/download/3.11.1/"
     "vocab_tree_faiss_flickr100K_words256K.bin";
+const char* kVocabTreeSha256 =
+    "96ca8ec8ea60b1f73465aaf2c401fd3b3ca75cdba2d3c50d6a2f6f760f275ddc";
 
 // Initial ImageReader.camera_params for a model: given focal length and a
 // centered principal point, all distortion coefficients zero. Order follows
@@ -413,9 +416,12 @@ std::string ColmapRunner::resolve_vocab_tree(const ColmapJob& job) {
         rc = exec({"curl", "-L", "-f", "--progress-bar", "--connect-timeout", "30",
                    "--speed-limit", "1024", "--speed-time", "60",
                    "-o", tmp.string(), url});
-        if (rc == 0 || rc == kCancelled) break;
+        if (rc == kCancelled) break;
+        if (rc == 0 && spirula::sha256_file(tmp.string()) == kVocabTreeSha256) break;
         fs::remove(tmp, ec);
-        log("vocabulary tree download from " + url + " failed");
+        log("vocabulary tree download from " + url +
+            (rc == 0 ? " does not match its SHA-256" : " failed"));
+        rc = 1;
     }
     if (rc != 0) {
         fs::remove(tmp, ec);

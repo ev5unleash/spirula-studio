@@ -37,8 +37,7 @@ void TrainRunner::fetch_eval_models(const TrainConfig& cfg) {
     if (!spirula::lpips_wanted(cfg) || !cfg.lpips_checkpoints.empty()) return;
     namespace gmsg = spirula::i18n::msg::gui;
     for (const nn::FetchFile& f : lpips::missing_files({lpips::Net::Alex, lpips::Net::Vgg})) {
-        PendingDownload d = pending_download(f);
-        d.sha256 = f.sha256;
+        const PendingDownload d = pending_download(f);
         FileDownload dl;
         dl.start(d);
         while (dl.state() == FileDownload::State::Running) {

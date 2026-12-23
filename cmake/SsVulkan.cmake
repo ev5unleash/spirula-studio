@@ -13,6 +13,7 @@
 # Everywhere else this is the platform loader as found by FindVulkan.
 
 set(SS_MOLTENVK_VERSION "1.4.2")
+set(SS_MOLTENVK_SHA256 f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e)
 set(SS_MOLTENVK_DIR "" CACHE PATH
     "Unpacked MoltenVK release (holds MoltenVK/include and MoltenVK/static); \
 empty = fetch the pinned release")
@@ -32,7 +33,8 @@ function(_ss_fetch_moltenvk lib_var include_var)
             set(_url "https://github.com/KhronosGroup/MoltenVK/releases/download/v${SS_MOLTENVK_VERSION}/MoltenVK-macos.tar")
             set(_tar ${CMAKE_BINARY_DIR}/${_name}.tar)
             message(STATUS "Downloading ${_url} (~60 MB, once)")
-            file(DOWNLOAD ${_url} ${_tar} SHOW_PROGRESS STATUS _dl)
+            file(DOWNLOAD ${_url} ${_tar}
+                EXPECTED_HASH SHA256=${SS_MOLTENVK_SHA256} SHOW_PROGRESS STATUS _dl)
             list(GET _dl 0 _dl_code)
             if(NOT _dl_code EQUAL 0)
                 file(REMOVE ${_tar})
@@ -70,6 +72,7 @@ endfunction()
 # enums, no commands, so newer headers build fine against an older loader.
 set(SS_VULKAN_HEADERS_MIN 302)
 set(SS_VULKAN_HEADERS_VERSION "1.4.357")
+set(SS_VULKAN_HEADERS_SHA256 7dc0dbcf1d49dd3d7da3761c251c6097dfbaac475321a4a8a99269d3d5abecdc)
 
 function(_ss_vulkan_header_version inc out_var)
     set(${out_var} 0 PARENT_SCOPE)
@@ -93,7 +96,8 @@ function(_ss_fetch_vulkan_headers out_var)
         set(_url "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${SS_VULKAN_HEADERS_VERSION}.tar.gz")
         set(_tar ${CMAKE_BINARY_DIR}/${_name}.tar.gz)
         message(STATUS "Downloading ${_url}")
-        file(DOWNLOAD ${_url} ${_tar} STATUS _dl)
+        file(DOWNLOAD ${_url} ${_tar}
+            EXPECTED_HASH SHA256=${SS_VULKAN_HEADERS_SHA256} STATUS _dl)
         list(GET _dl 0 _dl_code)
         if(NOT _dl_code EQUAL 0)
             file(REMOVE ${_tar})

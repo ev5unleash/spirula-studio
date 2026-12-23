@@ -144,7 +144,11 @@ function(ss_cjk_faces)
 
         if(id IN_LIST wanted)
             set(dst ${CMAKE_BINARY_DIR}/fonts/${file})
-            if(NOT EXISTS ${dst})
+            set(have "")
+            if(EXISTS ${dst})
+                file(SHA256 ${dst} have)
+            endif()
+            if(NOT have STREQUAL sha)
                 message(STATUS "Downloading CJK font ${file} (${bytes} bytes)")
                 file(DOWNLOAD ${url} ${dst}
                      EXPECTED_HASH SHA256=${sha}
