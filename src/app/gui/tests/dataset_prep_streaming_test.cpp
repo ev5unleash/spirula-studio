@@ -6,6 +6,7 @@
 #include "i18n/catalog/Data.h"
 #include "nn/Device.h"
 #include "core/Sha256.h"
+#include "data/DatasetOwnership.h"
 #include "external/stb_image_write.h"
 
 #include <algorithm>
@@ -137,6 +138,7 @@ void parallel_extract(const fs::path& video, const fs::path& root, bool blur = f
     size_t compared = 0;
     for (const auto& file : fs::recursive_directory_iterator(root / "serial/images/a")) {
         if (!file.is_regular_file()) continue;
+        if (file.path().filename() == gui::dataset_ownership::kMarker) continue;
         const auto relative = fs::relative(file.path(), root / "serial/images/a");
         const auto hash = spirula::sha256_file(file.path().string());
         for (const char* camera : {"a", "b"})
