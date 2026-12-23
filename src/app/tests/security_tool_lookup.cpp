@@ -74,8 +74,8 @@ int main(int argc, char** argv) {
             fs::remove(planted / tool);
             fs::remove(on_path / tool);
         }
-        // The empty entries must not stand for the current folder either.
-        _putenv_s("PATH", (path_dir.string() + ";;").c_str());
+        // Neither an empty nor a relative entry may stand for the current folder.
+        _putenv_s("PATH", (".;;..\\planted;" + path_dir.string()).c_str());
         std::system(("\"\"" + spirula + "\" " + args + " --lang en > \"" + log.string() +
                      "\" 2>&1\"").c_str());
         std::stringstream text;
