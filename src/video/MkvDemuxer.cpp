@@ -49,7 +49,7 @@ void MkvDemuxer::seek(uint64_t off) {
 }
 
 bool MkvDemuxer::readBytes(void* dst, uint64_t len) {
-    if (pos_ + len > file_size_) return false;
+    if (pos_ > file_size_ || len > file_size_ - pos_) return false;
     file_.read((char*)dst, (std::streamsize)len);
     if ((uint64_t)file_.gcount() != len) return false;
     pos_ += len;
@@ -251,12 +251,14 @@ bool MkvDemuxer::parseTrackEntry(uint64_t end) {
             case kTrackType:   track_type = readUInt(size); break;
             case kDefaultDuration: default_duration = (double)readUInt(size) * 1e-9; break;
             case kCodecID: {
+                if (pos_ > file_size_ || size > file_size_ - pos_) return false;
                 codec_id.resize((size_t)size);
                 readBytes(codec_id.data(), size);
                 while (!codec_id.empty() && codec_id.back() == '\0') codec_id.pop_back();
                 break;
             }
             case kCodecPrivate:
+                if (pos_ > file_size_ || size > file_size_ - pos_) return false;
                 tk.info.codec_config.resize((size_t)size);
                 readBytes(tk.info.codec_config.data(), size);
                 break;
@@ -396,6 +398,11 @@ bool MkvDemuxer::next(Packet& out, std::string& error) {
             return false;
         }
 
+        // A block shorter than its header would make the payload size wrap.
+        if (next_elem < pos_ || next_elem - pos_ > file_size_ - pos_) {
+            error = "truncated Matroska block";
+            return false;
+        }
         const uint64_t payload = next_elem - pos_;
         out.data.resize((size_t)payload);
         if (!readBytes(out.data.data(), payload)) {

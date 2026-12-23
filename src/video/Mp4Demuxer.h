@@ -45,6 +45,9 @@ private:
 
     std::string   path_;
     std::ifstream file_;
+    uint64_t      file_size_ = 0;
+    // Bytes left for constant-size tables, one budget for all tracks of the file.
+    uint64_t      uniform_budget_ = 0;
     std::vector<Track>     tracks_;
     std::vector<TrackInfo> infos_;
     int    selected_ = -1;
