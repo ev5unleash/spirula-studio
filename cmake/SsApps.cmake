@@ -494,6 +494,15 @@ target_sources(point_save_test PRIVATE
     ${SS_SRC}/app/gui/edit/SelectShape.cpp
     ${SS_SRC}/app/gui/edit/Selection.cpp)
 
+add_executable(mesh_save_test
+    ${SS_SRC}/app/gui/tests/mesh_save_test.cpp
+    ${SS_SRC}/app/gui/edit/EditDoc.cpp
+    ${SS_SRC}/app/gui/edit/MeshDoc.cpp
+    ${SS_SRC}/app/gui/edit/SelectShape.cpp
+    ${SS_SRC}/app/gui/edit/Selection.cpp)
+ss_configure_app(mesh_save_test)
+ss_add_cpu_test(mesh_save_test)
+
 foreach(test_name IN ITEMS
         alpha_mask_test atomic_file_test background_export_test buffered_file_test
         camera_frame_test checkpoint_adapt_stream_test checkpoint_io_test

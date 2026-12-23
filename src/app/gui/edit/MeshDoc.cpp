@@ -139,11 +139,8 @@ void move_mesh(meshing::MeshData& m, const spirula::Sim3& T) {
     }
 }
 
-void filter_sibling(const std::string& path, const FaceCut& cut,
-                    const spirula::Sim3& moved) {
-    meshing::MeshData m;
-    std::string err;
-    if (!meshing::read_mesh(path, m, err)) throw std::runtime_error(err);
+void filter_sibling(const std::string& path, const meshing::MeshData& m,
+                    const FaceCut& cut, const spirula::Sim3& moved) {
     meshing::MeshData out;
     // Matched in the coordinates the file was written in, moved after.
     mesh_drop_faces(m, cut, out);
@@ -162,6 +159,21 @@ void filter_sibling(const std::string& path, const FaceCut& cut,
                              : meshing::MeshColorMode::Vertex;
     meshing::write_mesh(out, mode, spec, meshing::mesh_output_strip_ext(path),
                         false);
+}
+
+// A copy may replace the chosen file and that file's own sidecars, nothing else.
+void require_free_name(const std::string& chosen, const std::vector<std::string>& outputs,
+                       const std::string& source) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const bool replaces = fs::exists(chosen, ec);
+    // Same folder and stem as the source, so its sidecars are these names.
+    const bool beside = fs::equivalent(
+        meshing::mesh_output_strip_ext(chosen) + fs::path(source).extension().string(), source, ec);
+    for (size_t i = 0; i < outputs.size(); i++)
+        if (fs::exists(outputs[i], ec) && (!replaces || (i > 0 && beside)))
+            throw std::runtime_error(spirula::i18n::format(
+                msg::save_copy_name_taken, {fs::path(outputs[i]).filename().u8string()}));
 }
 
 bool textured(const meshing::MeshData& m) {
@@ -333,7 +345,7 @@ std::vector<SaveTarget> MeshDoc::save_targets() const {
 // lands beside the source instead of over it.
 std::string MeshDoc::default_save_path(int target) const {
     const std::vector<SaveTarget> t = save_targets();
-    if (target < 0 || target >= (int)t.size()) return {};
+    if (target < 0 || target >= (int)t.size() || _m.multi_material) return {};
     const std::string& s = source_path();
     const std::string& ext = t[(size_t)target].ext;
     const bool same = s.size() > ext.size() &&
@@ -343,6 +355,7 @@ std::string MeshDoc::default_save_path(int target) const {
 
 void MeshDoc::set_siblings(std::vector<std::string> paths) {
     _siblings.clear();
+    _originals.clear();
     for (std::string& p : paths)
         if (p != source_path()) _siblings.push_back(std::move(p));
 }
@@ -358,6 +371,11 @@ void MeshDoc::save(int target, const std::string& path,
     const std::vector<SaveTarget> targets = save_targets();
     const int t = std::clamp(target, 0, (int)targets.size() - 1);
     const std::vector<uint8_t>& keep = alive_of(0);
+    std::error_code ec;
+    const bool in_place = path == source_path() ||
+                          std::filesystem::equivalent(path, source_path(), ec);
+    if (in_place && _m.multi_material)
+        throw std::runtime_error(msg::save_over_data_loss.get());
 
     // Drop the faces a deleted vertex took with it, then the vertices nothing
     // refers to any more -- a file full of orphans is not what was asked for.
@@ -400,17 +418,31 @@ void MeshDoc::save(int target, const std::string& path,
         if (!meshing::check_export_support(spec, mode).empty())
             mode = meshing::MeshColorMode::None;
     }
-    meshing::write_mesh(out, mode, spec,
-                        meshing::mesh_output_strip_ext(path), false);
-    if (progress) (*progress)++;
+    const std::string base = meshing::mesh_output_strip_ext(path);
+    if (!in_place)
+        require_free_name(path, meshing::mesh_output_paths(spec, mode, base), source_path());
 
     // The run's other formats are the same surface, so what left this one
-    // leaves them too -- matched by position, since the atlas renumbers.
-    if (!_link || _siblings.empty()) return;
-    const FaceCut cut = dropped_faces();
-    if (cut.empty() && moved.is_identity()) return;
-    for (const std::string& s : _siblings) {
-        filter_sibling(s, cut, moved);
+    // leaves them too. All are read before anything is written.
+    const bool all = in_place && _link && !_siblings.empty();
+    const FaceCut cut = all ? dropped_faces() : FaceCut();
+    const bool rewrite = all && (!cut.empty() || !moved.is_identity() || !_originals.empty());
+    if (rewrite && _originals.empty()) {
+        std::vector<meshing::MeshData> read(_siblings.size());
+        for (size_t i = 0; i < _siblings.size(); i++) {
+            std::string err;
+            if (!meshing::read_mesh(_siblings[i], read[i], err)) throw std::runtime_error(err);
+            if (read[i].multi_material)
+                throw std::runtime_error(msg::save_over_data_loss.get());
+        }
+        _originals = std::move(read);
+    }
+
+    meshing::write_mesh(out, mode, spec, base, false);
+    if (progress) (*progress)++;
+    if (!rewrite) return;
+    for (size_t i = 0; i < _siblings.size(); i++) {
+        filter_sibling(_siblings[i], _originals[i], cut, moved);
         if (progress) (*progress)++;
     }
 }

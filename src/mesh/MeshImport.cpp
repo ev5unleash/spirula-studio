@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -468,6 +469,8 @@ bool read_obj(const std::string& path, MeshData& out, std::string& error) {
     };
 
     std::string mtllib;
+    std::string material;
+    std::optional<std::string> face_material;
     std::istringstream in(text);
     std::string line;
     while (std::getline(in, line)) {
@@ -497,6 +500,11 @@ bool read_obj(const std::string& path, MeshData& out, std::string& error) {
                     rest.pop_back();
                 mtllib = rest;
             }
+        } else if (kw == "usemtl") {
+            material.clear();
+            std::getline(ls >> std::ws, material);
+            while (!material.empty() && (material.back() == '\r' || material.back() == ' '))
+                material.pop_back();
         } else if (kw == "f") {
             std::vector<int> poly;
             std::string tok;
@@ -527,7 +535,11 @@ bool read_obj(const std::string& path, MeshData& out, std::string& error) {
                 poly.push_back(intern(rv, resolve(ti, uv.size()),
                                       resolve(ni, nrm.size())));
             }
-            if (poly.size() >= 3) add_polygon(out, poly);
+            if (poly.size() >= 3) {
+                add_polygon(out, poly);
+                if (!face_material) face_material = material;
+                else if (*face_material != material) out.multi_material = true;
+            }
         }
     }
 
@@ -897,6 +909,7 @@ bool read_gltf(const std::string& path, MeshData& out, std::string& error) {
     }
 
     int texture_source = -1;
+    std::optional<int64_t> used_material;
 
     // ---- primitives ----
     for (size_t mi = 0; mi < meshes->arr.size(); ++mi) {
@@ -993,6 +1006,11 @@ bool read_gltf(const std::string& path, MeshData& out, std::string& error) {
                     out.F.push_back({(int)(base + t), (int)(base + t + 1),
                                      (int)(base + t + 2)});
             }
+
+            const JsonValue* used = pr.find("material");
+            const int64_t material = used ? used->as_int(-1) : -1;
+            if (!used_material) used_material = material;
+            else if (*used_material != material) out.multi_material = true;
 
             // baseColorTexture -> image source (first one wins)
             if (texture_source < 0) {
