@@ -250,6 +250,11 @@ void print_licenses() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // Before any child starts, and inherited by it and its cmd: a program named
+    // without a path is never taken from the current folder.
+    _putenv_s("NoDefaultCurrentDirectoryInExePath", "1");
+#endif
 #ifdef __APPLE__
     // macOS 26 kills a long GPU command buffer the window server is waiting on
     // ("Impacting Interactivity"). Apple's GPU driver reads this when the first
