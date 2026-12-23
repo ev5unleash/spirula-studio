@@ -543,9 +543,9 @@ void ColmapRunner::run(ColmapJob job) {
                     record.begin(Step::Masks, masks_fields(p));
                 pj = p;
             };
-            auto done = [&](Stage s, const PrepJob&) {
+            auto done = [&](Stage s, const PrepJob& p) {
                 if (s == Stage::Frames) record.finish(Step::Frames, prep.captures);
-                else record.finish(Step::Masks);
+                else record.finish_masks(plan[Step::Masks], p, prep.mask_dir_cfg);
             };
             pj.recorded_captures = recorded_captures(ws.string(), pj);
             if (!dp.run(pj, prep, err, refresh, done)) return fail(err);
@@ -620,12 +620,15 @@ void ColmapRunner::run(ColmapJob job) {
             // COLMAP's ImageReader drops every image whose frame size differs
             // from the first in its camera group -- one warning per image, exit
             // code 0, half a capture missing. Split by size here instead.
+            const bool split_cameras = job.camera_mode == 0 || job.camera_mode == 1;
+            const bool list_images = image_discovery::combined_masks_name(mask_dir_cfg) &&
+                                     reads_photos_in_place(pj.inputs, pj.photo_import);
+            const auto sizes = split_cameras || list_images ? DatasetPrep::image_sizes(images, prep.mask_dir)
+                                                           : std::vector<DatasetPrep::ImageSize>{};
             std::vector<SizeGroup> groups;
             size_t folders = 0;
-            if (job.camera_mode == 0 || job.camera_mode == 1) {
-                groups = size_groups(
-                    DatasetPrep::image_sizes(images, prep.mask_dir),
-                    job.camera_mode == 1);
+            if (split_cameras) {
+                groups = size_groups(sizes, job.camera_mode == 1);
                 std::set<std::string> seen;
                 for (const SizeGroup& g : groups) seen.insert(g.folder);
                 folders = seen.size();
@@ -694,6 +697,15 @@ void ColmapRunner::run(ColmapJob job) {
                 } else if (job.camera_mode == 1) {
                     fe.push_back("--ImageReader.single_camera_per_folder");
                     fe.push_back("1");
+                }
+                if (list_images) {
+                    const auto list = ws / ".camera_images.txt";
+                    std::ofstream f(list);
+                    for (const auto& size : sizes) f << size.name << '\n';
+                    f.close();
+                    if (!f) return fail("could not write " + list.string());
+                    fe.push_back("--image_list_path");
+                    fe.push_back(list.string());
                 }
                 passes.push_back(std::move(fe));
             } else {

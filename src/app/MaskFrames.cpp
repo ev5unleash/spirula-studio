@@ -215,6 +215,10 @@ bool run_in_process(const MaskFramesJob& job, const MaskFramesSinks& sinks,
             // link to the user's own file.
             std::error_code ec;
             fs::remove(f.output, ec);
+            if (ec) {
+                error = f.output.string() + ": " + ec.message();
+                return false;
+            }
             WriteJob wj;
             wj.mask = std::move(mask);
             wj.path = f.output.string();

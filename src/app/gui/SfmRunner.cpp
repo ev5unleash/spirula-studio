@@ -1014,7 +1014,8 @@ void SfmRunner::run(SfmJob job) {
             };
             const StepFields asked = frames_fields(job.prep);
             auto done = [&](Stage s, const PrepJob& p) {
-                if (s == Stage::Masks) return record.finish(Step::Masks);
+                if (s == Stage::Masks)
+                    return record.finish_masks(plan[Step::Masks], p, prep.mask_dir_cfg);
                 // A threshold moved while the frames were being looked at.
                 if (makes(plan[Step::Frames].act) && !(frames_fields(p) == asked))
                     record.begin(Step::Frames, frames_fields(p));

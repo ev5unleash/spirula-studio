@@ -31,9 +31,9 @@ GuiApp::DatasetFolders GuiApp::workspace_folders(const WorkspaceState& prior) co
     f.dir = _workspace;
     f.image_dir = planned_image_dir(_sources, _workspace, _photo_import);
     std::error_code ec;
+    f.mask_dir = prior.combined_masks;
+    if (!f.mask_dir.empty()) return f;
     if (prior.masks) {
-        // The run's own masks/, which every branch of DatasetPrep writes in
-        // the app's convention -- only a bundled folder is ever left flipped.
         f.mask_dir = (fs::path(_workspace) / "masks").string();
     } else if (prior.input_masks && _sources.size() == 1 && !_sources[0].is_video &&
                _sources[0].packed_lenses == 0 && !_sources[0].heif) {

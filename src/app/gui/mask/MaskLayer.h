@@ -100,11 +100,12 @@ bool save_frame(const std::string& layer_root, const std::string& mask_root,
 // over it. `found` says what was there; only Regenerated writes anything.
 bool recomposite_frame(const std::string& layer_root, const std::string& mask_root,
                        const std::string& key, LayerIndex& idx, BaseState& found,
-                       std::string& error);
+                       std::string& error, bool retarget = false);
 // Over every entry of the index under `layer_root`. A failing frame does not
 // stop the rest: returns the rebased count, with any per-frame failures
 // named in `error`. -1 only if the index itself could not be loaded.
-int recomposite_all(const std::string& layer_root, std::string& error);
+int recomposite_all(const std::string& layer_root, std::string& error,
+                    const std::string& mask_root = {}, bool combined = false);
 
 // Without a base, only the layers and the index entry are removed.
 bool revert_frame(const std::string& layer_root, const std::string& mask_root,
