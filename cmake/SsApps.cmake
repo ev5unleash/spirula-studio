@@ -624,6 +624,14 @@ ss_add_cpu_test(subprocess_lifecycle_test)
 # Its child-process readiness deadlines assume an otherwise quiet host.
 set_tests_properties(subprocess_lifecycle_test PROPERTIES RUN_SERIAL TRUE)
 
+if(SS_BUILD_SFM)
+    add_executable(sfm_feature_files_test ${SS_SRC}/app/tests/sfm_feature_files_test.cpp)
+    target_include_directories(sfm_feature_files_test PRIVATE ${SS_SRC})
+    target_compile_definitions(sfm_feature_files_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(sfm_feature_files_test PRIVATE ss_inference_worker)
+    ss_add_cpu_test(sfm_feature_files_test SPIRULA)
+endif()
+
 if(SS_BACKEND STREQUAL "vulkan")
     add_executable(eval_blank_render ${SS_SRC}/app/tests/eval_blank_render.cpp)
     add_dependencies(eval_blank_render spirula)
