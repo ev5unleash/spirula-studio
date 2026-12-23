@@ -10,8 +10,8 @@ GPU. The Linux and macOS packages are not tested by hand.
 - Building without `-DSS_BACKEND` now builds the Vulkan backend. CUDA is legacy:
   select it with `-DSS_BACKEND=cuda`.
 - Release binaries have no built-in video decoder or encoder. Video and HEIC
-  import need FFmpeg, and so does exporting a render as video; without it, the
-  render is saved as images. `spirula encode` is not included, and
+  import need FFmpeg, and so does exporting an MP4 or WebM video; without it,
+  export images or a GIF instead. `spirula encode` is not included, and
   `spirula sam video` stops with a message.
 - The web viewer listens on this computer only. From another computer, use an
   SSH tunnel or `--viewer-host 0.0.0.0`, which has no password. Presets, resumed
