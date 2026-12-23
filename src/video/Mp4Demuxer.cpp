@@ -98,11 +98,13 @@ void parse_display_matrix(const uint8_t* p, TrackInfo& info) {
 
 bool Mp4Demuxer::open(const std::string& path, std::string& error) {
     path_ = path;
-    file_.open(path, std::ios::binary);
+    file_.open(path, std::ios::binary | std::ios::ate);
     if (!file_) {
         error = "cannot open '" + path + "'";
         return false;
     }
+    file_size_ = (uint64_t)file_.tellg();
+    uniform_budget_ = file_size_;
 
     // Walk the top-level boxes looking for `moov`; it may follow `mdat`, which
     // is why we scan rather than assume.
@@ -132,7 +134,12 @@ bool Mp4Demuxer::open(const std::string& path, std::string& error) {
                     "equivalent, or feed frames as images.";
             return false;
         }
+        const bool past_end = size > file_size_ - off;
         if (type == fourcc("moov")) {
+            if (past_end) {
+                error = "truncated moov box";
+                return false;
+            }
             moov.resize((size_t)(size - hdr));
             file_.read((char*)moov.data(), (std::streamsize)moov.size());
             if ((uint64_t)file_.gcount() != (uint64_t)moov.size()) {
@@ -141,6 +148,7 @@ bool Mp4Demuxer::open(const std::string& path, std::string& error) {
             }
             break;
         }
+        if (past_end) break;
         off += size;
     }
     if (moov.empty()) {
@@ -265,13 +273,16 @@ bool Mp4Demuxer::parseTrak(const uint8_t* data, size_t size) {
     if (find_box(stbl.payload, stbl.payload_size, fourcc("stsz"), b) &&
         b.payload_size >= 12) {
         const uint32_t uniform = rd32(b.payload + 4);
-        const uint32_t count = rd32(b.payload + 8);
+        uint64_t count = rd32(b.payload + 8);
         if (uniform == 0) {
-            stsz_sizes.resize(count);
-            for (uint32_t i = 0; i < count && 12 + 4 * (size_t)i + 4 <= b.payload_size; ++i)
-                stsz_sizes[i] = rd32(b.payload + 12 + 4 * (size_t)i);
+            count = std::min<uint64_t>(count, (b.payload_size - 12) / 4);
+            stsz_sizes.resize((size_t)count);
+            for (size_t i = 0; i < stsz_sizes.size(); ++i)
+                stsz_sizes[i] = rd32(b.payload + 12 + 4 * i);
         } else {
-            stsz_sizes.assign(count, uniform);
+            count = std::min(count, uniform_budget_ / uniform);
+            uniform_budget_ -= count * uniform;
+            stsz_sizes.assign((size_t)count, uniform);
         }
     }
     if (find_box(stbl.payload, stbl.payload_size, fourcc("stco"), b) &&
@@ -418,6 +429,10 @@ bool Mp4Demuxer::next(Packet& out, std::string& error) {
     if (next_sample_ >= tk.samples.size()) return false;  // end of stream
     const Sample& s = tk.samples[next_sample_];
 
+    if (s.offset > file_size_ || s.size > file_size_ - s.offset) {
+        error = "truncated sample data at sample " + std::to_string(next_sample_);
+        return false;
+    }
     out.data.resize(s.size);
     file_.clear();
     file_.seekg((std::streamoff)s.offset, std::ios::beg);
