@@ -51,6 +51,14 @@ fi
 
 VERSION=$("$EXE" --version 2>/dev/null | tr -d '[:space:]')
 [ -n "$VERSION" ] || VERSION=dev
+case "${GITHUB_REF:-}" in
+    refs/tags/v*)
+        NUMBER=$("$EXE" --version | cut -d' ' -f1)
+        if [ "${GITHUB_REF#refs/tags/v}" != "$NUMBER" ]; then
+            echo "package_macos.sh: $GITHUB_REF does not match --version $NUMBER" >&2
+            exit 1
+        fi ;;
+esac
 # CFBundleVersion must be dotted digits, and "dev" is what an untagged tree
 # reports; the real string still goes in CFBundleGetInfoString below.
 case "$VERSION" in
@@ -73,6 +81,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$EXE" "$APP/Contents/MacOS/spirula"
+cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.txt" "$APP/Contents/Resources/"
 
 # A regional build (SS_FONT_CJK=sc|tc|jp|kr|all) ships its face beside the
 # executable, and inside the bundle that is Contents/MacOS.
@@ -157,6 +166,7 @@ if [ "$MAKE_DMG" = 1 ]; then
 
     cp -R "$APP" "$STAGE/"
     ln -s /Applications "$STAGE/Applications"
+    cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.txt" "$STAGE/"
     rm -f "$DMG"
 
     if ! hdiutil create -volname "Spirula Studio" -srcfolder "$STAGE" \

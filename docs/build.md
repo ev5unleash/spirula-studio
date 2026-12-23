@@ -325,11 +325,28 @@ suppress).
 
 ## Packaging
 
-Only macOS has a packaging step, because only macOS has a form the binary is
-not already in. A Linux or Windows build is one file that runs where it lands;
-a Mac wants an `.app`, or the Dock shows a Terminal icon and Finder has no way
-to launch it. The Linux dock's equivalent is a desktop entry, which the GUI
-writes for itself when it starts (`src/app/gui/DesktopEntry.h`).
+Every package holds the program, `LICENSE` and `THIRD_PARTY_NOTICES.txt`. The
+Linux zip is just those three. The Windows zip adds the Visual C++ and OpenMP
+DLLs the program imports. The macOS disk image holds an `.app`, without which
+the Dock shows a Terminal icon and Finder has no way to launch it. The Linux
+dock's equivalent is a desktop entry, which the GUI writes for itself when it
+starts (`src/app/gui/DesktopEntry.h`).
+
+The version is `SS_VERSION` in `cmake/SsOptions.cmake`. A build with
+`GITHUB_REF=refs/tags/v<number>` in its environment, as CI has on a tag, takes
+the tag's number, and packaging fails if `--version` disagrees with the tag.
+
+On Windows, from the repository root after a build:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\package_windows.ps1  # [-BuildDir DIR] [-Out DIR] [-Tag vX.Y.Z]
+```
+
+It needs the Visual C++ tools, whose `dumpbin` and redistributable folder it
+uses, and it fails on an import that is neither redistributable nor part of
+Windows. `vulkan-1.dll` is not packaged: the GPU driver installs it.
+
+On macOS:
 
 ```bash
 cmake --build build --target macos_app   # build/Spirula Studio.app
@@ -344,9 +361,10 @@ Xcode.
 
 ### Windows: the Visual C++ runtime
 
-The Windows binary links the CRT dynamically, so the machine it lands on needs
-the Microsoft Visual C++ Redistributable (`MSVCP140.dll`, `VCRUNTIME140*.dll`,
-`VCOMP140.dll`). Most machines have one, and it is often years old.
+The Windows binary links the CRT dynamically (`MSVCP140*.dll`,
+`VCRUNTIME140*.dll`, `VCOMP140.dll`). The zip carries these beside the
+executable. A copy of the bare `.exe` instead uses the machine's Microsoft
+Visual C++ Redistributable, which is often years old.
 
 MSVC 14.40 (VS 2022 17.10) made `std::mutex`'s and `condition_variable`'s
 constructors `constexpr`: the storage is zeroed and `_Mtx_init_in_situ` is

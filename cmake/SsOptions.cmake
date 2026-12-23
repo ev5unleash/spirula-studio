@@ -69,7 +69,11 @@ add_compile_definitions(SS_SOURCE_ROOT="${SS_ROOT}")
 
 # The version the apps report with --version. Declared here and nowhere else;
 # it used to be read out of pyproject.toml, back when there was a package.
-set(SS_VERSION "2026.11.27")
+# A CI build of a v* tag takes the tag's number instead.
+set(SS_VERSION "1.0.0")
+if("$ENV{GITHUB_REF}" MATCHES "^refs/tags/v([0-9][0-9A-Za-z.+-]*)$")
+    set(SS_VERSION "${CMAKE_MATCH_1}")
+endif()
 
 # The commit goes in it too, so a crash report names an exact tree without
 # anyone having to bump a string by hand. Read at configure time, which is
