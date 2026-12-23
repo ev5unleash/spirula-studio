@@ -5,6 +5,7 @@
 #include "data/DatasetOwnership.h"
 #include "data/ImageDiscovery.h"
 #include "data/JsonWrite.h"
+#include "i18n/catalog/Log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -27,16 +28,26 @@ std::mutex& record_mutex() {
     return mu;
 }
 
-JsonValue read_root(const std::string& workspace) {
+// Null for a record this version cannot read; a newer one is also reported and flagged.
+JsonValue parse_record(const fs::path& file, bool* newer = nullptr) {
     std::error_code ec;
-    const fs::path file = fs::path(workspace) / kDatasetRecordFile;
-    if (workspace.empty() || !fs::is_regular_file(file, ec)) return {};
+    if (!fs::is_regular_file(file, ec)) return {};
     try {
         JsonValue v = json_parse_file(file.string());
-        if (v.is_object()) return v;
+        if (v.is_object() && v.get_double("version", 1) <= 1) return v;
+        if (v.is_object()) {
+            note_ignored(spirula::i18n::format(
+                spirula::i18n::msg::log::file_from_newer_version, {file.string()}));
+            if (newer) *newer = true;
+        }
     } catch (const std::exception&) {
     }
     return {};
+}
+
+JsonValue read_root(const std::string& workspace) {
+    if (workspace.empty()) return {};
+    return parse_record(fs::path(workspace) / kDatasetRecordFile);
 }
 
 // Through a temporary and a rename, so a run killed mid-write leaves the old
@@ -44,6 +55,9 @@ JsonValue read_root(const std::string& workspace) {
 void write_root(const std::string& workspace, const JsonValue& root) {
     std::error_code ec;
     const fs::path file = fs::path(workspace) / kDatasetRecordFile;
+    bool newer = false;
+    parse_record(file, &newer);
+    if (newer) return;
     fs::create_directories(file.parent_path(), ec);
     JsonWriter w;
     json_write(w, root);

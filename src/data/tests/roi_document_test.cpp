@@ -212,6 +212,31 @@ int main() {
               "recorded absolute when outside the dataset");
     }
 
+    // ---- a file from a newer editor ----
+    {
+        const fs::path file = fs::temp_directory_path() / "spirula_roi_newer.json";
+        const std::string newer = R"({"type":"box","center":[0,0,0],"half":[1,1,1],)"
+                                  R"("editor":{"version":2,"shapes":[]}})";
+        std::ofstream(file, std::ios::binary) << newer;
+        RoiDocument back;
+        std::string err;
+        check(!read_roi_file(file.string(), back, err), "a newer file is not opened");
+        check(!region_from_json(json_parse(newer), "", err), "nor read as a region");
+        auto throws = [](auto action) {
+            try { action(); }
+            catch (const std::runtime_error&) { return true; }
+            return false;
+        };
+        RoiChoice choice;
+        choice.path = file.string();
+        check(throws([&] { read_roi_choice(choice); }), "training refuses it");
+        RoiDocument d;
+        d.shapes = {box(0, 1, RoiOp::Add)};
+        check(throws([&] { write_roi_file(d, file.string()); }) && fs::file_size(file) == newer.size(),
+              "it is not written over");
+        fs::remove(file);
+    }
+
     std::error_code ec;
     fs::remove_all(dir, ec);
     if (g_failures == 0) std::printf("roi_document_test: OK\n");

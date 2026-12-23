@@ -79,6 +79,9 @@ void region_write_json(JsonWriter& w, const Region& r);
 std::unique_ptr<Region> region_from_json(const JsonValue& v, const std::string& base_dir,
                                          std::string& error);
 
+// True when the ROI editor block was written by a newer version.
+bool newer_roi_editor(const JsonValue& v);
+
 // ---- primitives -----------------------------------------------------------
 
 // An oriented box: |R^T (p - c)| <= half, componentwise. R row-major, the

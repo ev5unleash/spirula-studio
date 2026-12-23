@@ -8,6 +8,7 @@
 
 #include "core/HardwareThreads.h"
 #include "data/LabelField.h"
+#include "i18n/catalog/Log.h"
 
 namespace spirula {
 
@@ -78,9 +79,18 @@ std::string region_to_json(const Region& r) {
     return w.str();
 }
 
+bool newer_roi_editor(const JsonValue& v) {
+    const JsonValue* ed = v.find("editor");
+    return ed && ed->get_double("version", 1) > 1;
+}
+
 std::unique_ptr<Region> region_from_json(const JsonValue& v, const std::string& base_dir,
                                          std::string& error) {
     if (!v.is_object()) { error = "region is not an object"; return nullptr; }
+    if (newer_roi_editor(v)) {
+        error = i18n::format(i18n::msg::log::file_from_newer_version, {"roi"});
+        return nullptr;
+    }
     const std::string type = v.find("type") ? v.find("type")->as_string() : "";
     if (type == "box") {
         auto r = std::make_unique<BoxRegion>();

@@ -215,6 +215,9 @@ bool GuiApp::open_render_project(const std::string& path) {
     gui::render::RenderProject p;
     try {
         p = gui::render::load_project(path);
+    } catch (const gui::render::NewerFileError& e) {
+        log(e.what());
+        return true;
     } catch (const std::exception&) {
         return false;
     }

@@ -1171,7 +1171,24 @@ void test_panorama_axes() {
           "an unknown axes name is what the file names");
 }
 
+void test_newer_project() {
+    const fs::path file = fs::temp_directory_path() / "spirula_render_newer.json";
+    const std::string newer = "{\"format\":\"spirula-render\",\"version\":2}";
+    { std::FILE* f = std::fopen(file.string().c_str(), "wb"); std::fputs(newer.c_str(), f); std::fclose(f); }
+    auto refused = [](auto action) {
+        try { action(); }
+        catch (const NewerFileError&) { return true; }
+        return false;
+    };
+    check(refused([&] { load_project(file.string()); }), "a newer project is refused");
+    check(refused([&] { save_project(RenderProject{}, file.string()); }) &&
+              fs::file_size(file) == newer.size(),
+          "a newer project is not written over");
+    fs::remove(file);
+}
+
 int main() {
+    test_newer_project();
     test_panorama_axes();
     test_keys_are_hit();
     test_constant_speed();
