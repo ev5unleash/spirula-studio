@@ -370,6 +370,21 @@ SS_MSG(marker_write_failed,
     RU("Не удалось сохранить markers.json: {0}"),
     TR("markers.json kaydedilemedi: {0}"));
 
+SS_MSG(sparse_write_failed,
+    EN("Could not write the aligned camera model: {0}"),
+    JA("位置合わせ済みのカメラモデルを書き出せませんでした: {0}"),
+    ZH_HANS("无法写出对齐后的相机模型: {0}"),
+    ZH_HANT("無法寫出對齊後的相機模型: {0}"),
+    KO("정렬된 카메라 모델을 쓸 수 없습니다: {0}"),
+    DE("Das ausgerichtete Kameramodell konnte nicht geschrieben werden: {0}"),
+    FR("Écriture du modèle de caméras aligné impossible : {0}"),
+    ES("No se pudo escribir el modelo de cámaras alineado: {0}"),
+    PT("Não foi possível gravar o modelo de câmeras alinhado: {0}"),
+    IT("Impossibile scrivere il modello di camere allineato: {0}"),
+    NL("Kan het uitgelijnde cameramodel niet schrijven: {0}"),
+    RU("Не удалось записать выровненную модель камер: {0}"),
+    TR("Hizalanmış kamera modeli yazılamadı: {0}"));
+
 SS_MSG(marker_detect_failed,
     EN("Marker detection failed: {0}"),
     JA("マーカー検出に失敗: {0}"),
