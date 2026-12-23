@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -140,21 +141,23 @@ std::string lower(std::string s) {
     return s;
 }
 
-// The value of header `name` (lower case), lowercased and trimmed; "" if absent.
-std::string header(const std::string& head, const std::string& name) {
-    for (size_t at = head.find("\r\n"); at != std::string::npos;) {
+// Sets `out` to header `name` (lower case), lowercased and trimmed, if the header
+// section has it. False if it is there but empty, or there twice.
+bool header(const std::string& head, const std::string& name, std::optional<std::string>& out) {
+    const size_t stop = head.find("\r\n\r\n");
+    for (size_t at = head.find("\r\n"); at < stop;) {
         at += 2;
         const size_t end = head.find("\r\n", at);
         const size_t colon = head.find(':', at);
         if (colon < end && lower(head.substr(at, colon - at)) == name) {
             const std::string value = head.substr(colon + 1, end - colon - 1);
             const size_t first = value.find_first_not_of(" \t");
-            if (first == std::string::npos) return "";
-            return lower(value.substr(first, value.find_last_not_of(" \t") - first + 1));
+            if (out || first == std::string::npos) return false;
+            out = lower(value.substr(first, value.find_last_not_of(" \t") - first + 1));
         }
         at = end;
     }
-    return "";
+    return true;
 }
 
 // Whether a lowercased Host ("name[:port]") names this computer.
@@ -166,12 +169,17 @@ bool loopback_host(const std::string& host) {
            (inet_pton(AF_INET, name.c_str(), &a) == 1 && (ntohl(a.s_addr) >> 24) == 127);
 }
 
-// A name that only resolves to this computer, and another site's page, are refused.
-bool allowed_source(const std::string& head, bool loopback) {
-    const std::string host = header(head, "host");
-    if (loopback && !loopback_host(host)) return false;
-    const std::string origin = header(head, "origin");
-    return origin.empty() || origin == "http://" + host || origin == "https://" + host;
+// Refuses a name that only resolves to this computer, and another site's requests
+// other than opening the page. Browsers may omit Origin, not Sec-Fetch-Site.
+bool allowed_source(const std::string& head, bool loopback, bool opens_page) {
+    std::optional<std::string> host, origin, site;
+    if (!header(head, "host", host) || !header(head, "origin", origin) ||
+        !header(head, "sec-fetch-site", site))
+        return false;
+    const std::string name = host.value_or("");
+    if (loopback && !loopback_host(name)) return false;
+    if (origin && *origin != "http://" + name && *origin != "https://" + name) return false;
+    return !site || *site == "same-origin" || *site == "none" || opens_page;
 }
 
 void serve_request(socket_t client, const std::string& head,
@@ -207,7 +215,8 @@ void serve_request(socket_t client, const std::string& head,
         }
 
         auto it = routes.find(req.path);
-        if (!allowed_source(head, loopback)) {
+        const bool opens_page = req.method == "GET" && req.path == "/";
+        if (!allowed_source(head, loopback, opens_page)) {
             resp = HttpResponse::text(403, "forbidden");
         } else if (it == routes.end()) {
             resp = HttpResponse::text(404, "not found");
@@ -253,11 +262,13 @@ void HttpServer::start(const std::string& host, int port) {
     int one = 1;
 #ifdef _WIN32
     // Winsock's SO_REUSEADDR would let another process bind this port too.
-    const int reuse_option = SO_EXCLUSIVEADDRUSE;
+    if (setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&one, sizeof one) != 0) {
+        close_socket(fd);
+        throw std::runtime_error("HttpServer: cannot reserve port " + std::to_string(port));
+    }
 #else
-    const int reuse_option = SO_REUSEADDR;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof one);
 #endif
-    setsockopt(fd, SOL_SOCKET, reuse_option, (const char*)&one, sizeof one);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;

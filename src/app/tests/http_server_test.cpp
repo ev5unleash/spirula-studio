@@ -130,6 +130,7 @@ int main() {
         server.route("/ping", [](const HttpRequest& r) {
             return HttpResponse::text(200, "pong " + r.get("n"));
         });
+        server.route("/", [](const HttpRequest&) { return HttpResponse::text(200, "page"); });
         server.route("/toggle", [&toggles](const HttpRequest&) {
             toggles++;
             return HttpResponse::text(200, "toggled");
@@ -172,6 +173,27 @@ int main() {
                toggles == 1,
            "a foreign page ran a POST route");
 
+    // A browser can leave Origin off a cross-site GET; Sec-Fetch-Site still says.
+    const auto from = [&](const char* site) { return local + "Sec-Fetch-Site: " + site + "\r\n"; };
+    expect(status("GET /ping", from("same-origin")) == 200, "the page's own fetch was refused");
+    expect(status("GET /ping", from("none")) == 200, "a typed address was refused");
+    expect(status("GET /ping", from("cross-site")) == 403, "a cross-site GET was served");
+    expect(status("GET /ping", from("same-site")) == 403, "another port's GET was served");
+    expect(status("GET /", from("cross-site")) == 200, "a link to the page was refused");
+    expect(status("POST /toggle", from("cross-site")) == 403 &&
+               status("POST /", from("cross-site")) == 403 && toggles == 1,
+           "a cross-site POST was served");
+
+    expect(status("GET /ping", local + "Origin:\r\n") == 403, "an empty Origin was served");
+    expect(status("GET /ping", local + "Host: example.com\r\n") == 403,
+           "a repeated Host was served");
+    const std::string own = "Origin: http://127.0.0.1\r\n";
+    expect(status("GET /ping", local + own + "Origin: http://example.com\r\n") == 403,
+           "a repeated Origin was served");
+    expect(status("GET /ping", "\r\n" + local) == 403, "a Host after the headers counted");
+    expect(status("GET /ping", local + "\r\nOrigin: http://example.com\r\n") == 200,
+           "an Origin after the headers counted");
+
     expect(!can_start("127.0.0.1"), "a second server bound the same port");
 
     auto stopped = std::async(std::launch::async, [&] { server.stop(); });
@@ -190,6 +212,7 @@ int main() {
            "an open bind refused its own page");
     expect(status("GET /ping", lan + "Origin: http://example.com\r\n") == 403,
            "an open bind served a foreign Origin");
+    expect(status("GET /ping", "Host:\r\n") == 403, "an open bind served an empty Host");
     expect(!can_start("0.0.0.0"), "a second server bound the same open port");
     open.stop();
 
