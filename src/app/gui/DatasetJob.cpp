@@ -79,7 +79,7 @@ const WorkspaceState& GuiApp::workspace_state() {
         _ws_state_key = std::move(key);
         _ws_state_at = now;
         _ws_state = probe_workspace(_workspace, _sources);
-        _ws_artifacts = workspace_artifacts(_workspace, _sources);
+        _ws_artifacts = workspace_artifacts(_workspace, _sources, false);
         const StencilTable t = stencil_table();
         settle_follow(t.owners, t.rows);
         PrepJob job = _sfm_job.prep;
