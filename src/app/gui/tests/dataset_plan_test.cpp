@@ -6,6 +6,7 @@
 #include "app/gui/ColmapRunner.h"
 #include "app/gui/DatasetPlan.h"
 #include "app/gui/SfmRunner.h"
+#include "data/DatasetOwnership.h"
 #include "data/Json.h"
 #include "sfm/core/Resume.h"
 #include "dense/Artifact.h"
@@ -496,6 +497,36 @@ int main() {
                "model: the same reconstruction, no change" + why);
         expect(p[Step::Geometry].act == Act::Run && !p.ask(),
                "only depth and normals run, and nothing is asked");
+    }
+
+    {
+        const fs::path w = ws.string() + "_combined";
+        fs::remove_all(w);
+        SfmJob j;
+        j.prep.workspace = w.string();
+        j.prep.photo_import = PhotoImport::InPlace;
+        j.prep.flip_found_masks = true;
+        PrepInput input;
+        input.path = (w / "images").string();
+        input.mask_dir = (w / "masks").string();
+        j.prep.inputs = {input};
+        touch(w / "images" / "a.jpg");
+        touch(w / "masks" / "a.png");
+        expect(plan(j)[Step::Masks].act == Act::Run,
+               "flipping adopted masks starts a combination even without an earlier record");
+        touch(w / "masks_combined_2" / "a.png");
+        dataset_ownership::write_marker(w / "masks_combined_2");
+        StepRecorder rec(w.string(), DatasetRecord{});
+        rec.begin(Step::Masks, masks_fields(j.prep));
+        expect(plan(j)[Step::Masks].act == Act::Run,
+               "an incomplete combination is not reused");
+        rec.finish(Step::Masks, {}, "masks_combined_2");
+        expect(plan(j)[Step::Masks].act == Act::Reuse,
+               "a completed and owned suffixed combination is reused");
+        fs::remove(w / "masks_combined_2" / dataset_ownership::kMarker);
+        expect(plan(j)[Step::Masks].act == Act::Run,
+               "an unowned replacement does not satisfy the completed mask record");
+        fs::remove_all(w);
     }
 
     // ---- a dataset made from two videos, dropped back the same way ---------

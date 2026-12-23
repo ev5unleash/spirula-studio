@@ -1142,7 +1142,9 @@ std::map<std::string, std::vector<std::string>> group_frames_by_camera(
 
 int64_t apply_frame_stencil(const FrameStencilRun& run,
                             const FrameStencilSinks& sinks, std::string& error) {
-    const auto groups = group_frames_by_camera(run.image_dir, run.skip_dirs);
+    auto skip = run.skip_dirs;
+    if (!run.merge_dir.empty()) skip.push_back(run.merge_dir);
+    const auto groups = group_frames_by_camera(run.image_dir, skip);
     if (groups.empty()) {
         error = run.image_dir;
         return -1;
@@ -1239,7 +1241,7 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
                 // file. Unlink first, so this only ever adds a file.
                 std::error_code rm;
                 fs::remove(it.dst, rm);
-                if (!stbi_write_png(it.dst.c_str(), it.w, it.h, 1, px.data(), it.w)) {
+                if (rm || !stbi_write_png(it.dst.c_str(), it.w, it.h, 1, px.data(), it.w)) {
                     std::lock_guard<std::mutex> lk(sink_mu);
                     merge_error = it.dst;
                     failed = true;
@@ -1267,6 +1269,10 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
             if (sinks.progress) sinks.progress(++seen, total);
             Sized& s = cache.at({it.w, it.h, it.key_turn});
             fs::remove(it.dst, ec);
+            if (ec) {
+                error = it.dst;
+                return -1;
+            }
             if (!s.first.empty()) {
                 fs::copy_file(s.first, it.dst, fs::copy_options::overwrite_existing, ec);
                 if (!ec) { written++; continue; }

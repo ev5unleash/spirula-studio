@@ -204,7 +204,7 @@ public:
     // finished under its fields (kMade*), which an interrupted run may reuse.
     void note(Step s, const std::string& made);
     // `captures`: the frames step's (StepRecord::captures).
-    void finish(Step s, std::vector<PrepCapture> captures = {});
+    void finish(Step s, std::vector<PrepCapture> captures = {}, std::string mask_dir = {});
     const std::string& id(Step s) const { return _ids[(int)s]; }
 
 private:

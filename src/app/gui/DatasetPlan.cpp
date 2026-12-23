@@ -1291,11 +1291,9 @@ DatasetPlan plan_dataset(const PlanJob& job, const WorkspaceState& ws,
         set(mk, Act::Redo, Why::Requested);
     } else {
         const StepFields now = masks_fields(job.prep);
-        // Masks that came with the input are there already; only a feature
-        // prompt still has something to fold in, which may be over the input's
-        // own folder: its record is what says it was done.
-        const bool features = job.prep.mask_enable && !job.prep.mask_feature_prompt.empty();
-        const bool have = masks_adopted ? (!features || ws.masks || rm.present) : ws.masks;
+        const bool from_video = rm.complete && !rf.captures.empty() && !job.prep.flip_found_masks;
+        const bool combined = masks_adopted && !now.empty() && !from_video;
+        const bool have = !ws.combined_masks.empty() || (!combined && (masks_adopted || ws.masks));
         if (!have) {
             set(mk, Act::Run);
         } else if (!rm.present) {
@@ -1688,11 +1686,12 @@ void StepRecorder::note(Step s, const std::string& made) {
     write_step_record(_ws, s, r);
 }
 
-void StepRecorder::finish(Step s, std::vector<PrepCapture> captures) {
+void StepRecorder::finish(Step s, std::vector<PrepCapture> captures, std::string mask_dir) {
     StepRecord& r = _open[(int)s];
     if (!r.present) return;
     r.complete = true;
     r.captures = std::move(captures);
+    r.mask_dir = std::move(mask_dir);
     write_step_record(_ws, s, r);
     r = StepRecord{};
 }

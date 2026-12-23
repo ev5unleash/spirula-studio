@@ -117,6 +117,193 @@ bool logged(gui::RunProgress& prog, const std::string& line) {
     return false;
 }
 
+std::string mask_hash(const fs::path& path) {
+    std::vector<uint8_t> data;
+    if (!mk::read_file(path.string(), data) || data.empty()) return {};
+    spirula::Sha256 hash;
+    hash.update(data.data(), data.size());
+    return hash.hex();
+}
+
+void test_combined_masks(bool stencil, bool bundled, bool legacy, bool collision,
+                         int edited_polarity = -1, bool cancel_run = false) {
+    const fs::path ws = scratch("combined_masks");
+    const fs::path images = bundled ? ws : ws / "images";
+    const fs::path masks = ws / "masks";
+    const fs::path combined = ws / (collision ? "masks_combined_2" : "masks_combined");
+    const fs::path occupied = ws / "masks_combined" / "my_mask.png";
+    constexpr int w = 64, h = 48;
+    const int count = cancel_run ? 400 : 3;
+    const auto relative = [](int i) {
+        return fs::path(i < 200 ? "cam0" : "cam1") / std::to_string(i);
+    };
+    const auto png = [&](const fs::path& root, int i) {
+        return root / relative(i).replace_extension(".png");
+    };
+    std::vector<uint8_t> input = box(w, h, 0, 0, w / 2, h);
+    if (legacy) mk::flip_polarity(input.data(), input.size());
+    fs::create_directories(masks / "cam0");
+    if (count > 200) fs::create_directories(masks / "cam1");
+    for (int i = 0; i < count; ++i) {
+        write_jpg(images / relative(i).replace_extension(".jpg"), w, h, i);
+        stbi_write_png(png(masks, i).string().c_str(), w, h, 1, input.data(), w);
+    }
+    if (legacy) std::ofstream(masks / ".spirula-mask-convention").close();
+    if (collision) write_png(occupied, w, h, 128);
+    const auto hashes = [&](const fs::path& root) {
+        std::vector<std::string> result;
+        for (int i = 0; i < count; ++i) result.push_back(mask_hash(png(root, i)));
+        return result;
+    };
+    std::string error;
+    const std::string layer_root = (ws / mk::kLayerDirName).string();
+    if (edited_polarity >= 0) {
+        const std::vector<uint8_t> keep = box(w, h, 3, 3, 9, 9);
+        const std::vector<uint8_t> drop = box(w, h, 44, 3, 50, 9);
+        mk::LayerIndex idx;
+        idx.mask_root = masks.string();
+        idx.mask_flipped = edited_polarity != 0;
+        auto base = input;
+        if (idx.mask_flipped) mk::flip_polarity(base.data(), base.size());
+        check(mk::save_frame(layer_root, masks.string(), "cam0/0", w, h, base.data(),
+                            drop.data(), keep.data(), true, idx, error), "saved original hand edits");
+    }
+    const auto originals = hashes(masks);
+    const auto user_hash = mask_hash(occupied);
+    gui::PrepJob job;
+    job.workspace = ws.string();
+    job.photo_import = gui::PhotoImport::InPlace;
+    job.flip_found_masks = true;
+    gui::PrepInput in;
+    in.path = images.string();
+    in.mask_dir = masks.string();
+    if (stencil)
+        check(app::parse_mask_shapes("-rect 0,0.5,1,0.75", in.stencil.mask.shapes, error),
+              "parsed frame mask");
+    job.inputs = {in};
+    if (cancel_run) {
+        gui::RunProgress progress;
+        std::atomic<bool> cancel{false}, finished{false};
+        std::thread watcher([&] {
+            while (!finished) {
+                const auto stage = progress.stage(gui::Stage::Masks);
+                if (stage.done > 0 && stage.done < count) {
+                    cancel = true;
+                    return;
+                }
+                std::this_thread::yield();
+            }
+        });
+        gui::DatasetPrep prep(&progress, {}, cancel);
+        gui::PrepResult out;
+        const bool ran = prep.run(job, out, error);
+        finished = true;
+        watcher.join();
+        check(!ran && cancel, "cancelled during the 400-mask flip");
+        check(hashes(masks) == originals, "cancel leaves all input mask bytes alone");
+        check(!fs::exists(combined), "cancel does not publish combined masks");
+    }
+    std::vector<std::string> first;
+    for (int retry = 0; retry < 2; ++retry) {
+        gui::RunProgress progress;
+        std::atomic<bool> cancel{false};
+        gui::DatasetPrep prep(&progress, {}, cancel);
+        gui::PrepResult out;
+        error.clear();
+        check(prep.run(job, out, error), "prepared combined masks: " + error);
+        check(fs::path(out.mask_dir) == combined && out.mask_dir_cfg == combined.filename().string() &&
+              !out.mask_dir_flipped, "handoff uses a normal-polarity combined folder");
+        check(out.n_images == count, "mask folders do not add views");
+        check(hashes(masks) == originals, "rerun leaves all input mask bytes alone");
+        if (collision) check(mask_hash(occupied) == user_hash, "user's combined folder is untouched");
+        const auto result = hashes(combined);
+        if (retry == 0) first = result;
+        else check(result == first, "rerun produces byte-identical combined masks");
+        bool right = true;
+        for (int i = 0; i < count && right; ++i) {
+            int mw = 0, mh = 0;
+            std::vector<uint8_t> pixels;
+            right = app::load_stencil(png(combined, i).string(), mw, mh, pixels) &&
+                    mw == w && mh == h;
+            for (int y = 0; y < h && right; ++y)
+                for (int x = 0; x < w && right; ++x) {
+                    bool kept = x >= w / 2 && (!stencil || y < 24 || y >= 36);
+                    if (i == 0 && edited_polarity >= 0 && y >= 3 && y < 9) {
+                        if (x >= 3 && x < 9) kept = true;
+                        if (x >= 44 && x < 50) kept = false;
+                    }
+                    right = at(pixels, w, x, y) == (kept ? 255 : 0);
+                }
+        }
+        check(right, "every combined mask has the expected pixels");
+        if (edited_polarity >= 0) {
+            mk::LayerIndex idx;
+            check(idx.load(layer_root, error) && fs::path(idx.mask_root) == combined &&
+                  !idx.mask_flipped, "saved hand-edit index targets normal-polarity masks");
+        }
+    }
+    gui::StepRecord record;
+    record.present = record.complete = true;
+    record.mask_dir = combined.filename().string();
+    gui::write_step_record(job.workspace, gui::Step::Masks, record);
+    check(gui::probe_workspace(job.workspace, job.inputs).combined_masks == record.mask_dir,
+          "workspace reopens the completed combined folder");
+    job.keep_masks = true;
+    {
+        gui::RunProgress progress;
+        std::atomic<bool> cancel{false};
+        gui::DatasetPrep prep(&progress, {}, cancel);
+        gui::PrepResult out;
+        check(prep.run(job, out, error) && fs::path(out.mask_dir) == combined &&
+              hashes(combined) == first, "Keep hands off the completed combined results");
+    }
+    auto artifacts = gui::workspace_artifacts(job.workspace, job.inputs);
+    check(std::find(artifacts.begin(), artifacts.end(), combined.string()) != artifacts.end() &&
+          std::find(artifacts.begin(), artifacts.end(), masks.string()) == artifacts.end() &&
+          (!collision || std::find(artifacts.begin(), artifacts.end(), occupied.parent_path().string()) ==
+                             artifacts.end()), "Clear offers only the generated masks");
+    const sfm::resume::WorkspaceLock lock(job.workspace);
+    gui::clear_workspace_artifacts(lock, job.inputs, artifacts, [](const std::string&) {});
+    check(!fs::exists(combined) && hashes(masks) == originals &&
+          (!collision || mask_hash(occupied) == user_hash), "Clear removes only the generated masks");
+}
+
+void test_keep_completed_standard_masks() {
+    const fs::path ws = scratch("keep_standard_masks");
+    gui::PrepJob job;
+    job.workspace = ws.string();
+    job.photo_import = gui::PhotoImport::InPlace;
+    job.mask_enable = job.keep_masks = true;
+    job.mask_feature_prompt = "sky";
+    gui::PrepInput in;
+    in.path = (ws / "images").string();
+    in.mask_dir = (ws / "masks").string();
+    job.inputs = {in};
+    for (int i = 0; i < 3; ++i) {
+        const std::string name = std::to_string(i);
+        write_jpg(fs::path(in.path) / (name + ".jpg"), 64, 48, i);
+        write_png(fs::path(in.mask_dir) / (name + ".png"), 64, 48, 128);
+    }
+    gui::StepRecord rec;
+    rec.present = rec.complete = true;
+    gui::write_step_record(job.workspace, gui::Step::Masks, rec);
+    gui::RunProgress progress;
+    std::string error;
+    check(run_prep(job, progress, error) && !fs::exists(ws / "masks_combined"),
+          "Keep does not rerun segmentation over a completed standard mask set");
+}
+
+void test_combined_mask_cases() {
+    test_keep_completed_standard_masks();
+    test_combined_masks(false, false, false, false, -1, true);
+    test_combined_masks(true, false, false, false);
+    test_combined_masks(true, true, false, false);
+    test_combined_masks(false, false, true, true);
+    for (bool legacy : {false, true})
+        for (int flipped : {0, 1})
+            test_combined_masks(false, false, legacy, false, flipped);
+}
+
 // The re-mask is DatasetPrep::run's stencil pass, which folds the stencil into
 // the masks already there -- so it re-drops the band a hand "keep" had put
 // back, and only the re-apply after it restores that keep.
@@ -1370,6 +1557,10 @@ void test_redo_preserves_imports() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--combined-masks") {
+        test_combined_mask_cases();
+        return g_failures;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--clear-redo") {
         std::setvbuf(stdout, nullptr, _IONBF, 0);
         test_clear_imports();
@@ -1386,6 +1577,7 @@ int main(int argc, char** argv) {
     test_source_aware_video_resume();
     test_bare_model_is_not_a_dataset();
     test_rerun_reapplies_corrections();
+    test_combined_mask_cases();
     test_camera_scan_skips_mask_edits();
     test_per_camera_stencil();
     test_shared_border();

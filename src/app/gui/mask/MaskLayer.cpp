@@ -193,6 +193,11 @@ bool LayerIndex::load(const std::string& layer_root, std::string& error) {
     const JsonValue* fr = doc.find("frames");
     if (!fr || !fr->is_object()) return true;
     for (const auto& [key, v] : fr->obj) {
+        const auto frame = fs::path(key).lexically_normal();
+        if (frame.empty() || frame == "." || frame.has_root_path() || *frame.begin() == "..") {
+            error = path + ": invalid frame key";
+            return false;
+        }
         if (const JsonValue* m = v.find("mask")) {
             const fs::path rel = fs::path(m->as_string()).lexically_normal();
             if (rel.empty() || rel.is_absolute() || rel.has_root_name() || *rel.begin() == "..") {
@@ -355,8 +360,9 @@ bool save_frame(const std::string& layer_root, const std::string& mask_root,
 
 bool recomposite_frame(const std::string& layer_root, const std::string& mask_root,
                        const std::string& key, LayerIndex& idx, BaseState& found,
-                       std::string& error) {
+                       std::string& error, bool retarget) {
     found = base_state(mask_root, key, idx);
+    if (retarget && found == BaseState::Unchanged) found = BaseState::Regenerated;
     if (found != BaseState::Regenerated) return true;
     const std::string mask_path = mask_file(mask_root, key, idx.mask_paths);
     std::vector<uint8_t> bytes;
@@ -375,7 +381,7 @@ bool recomposite_frame(const std::string& layer_root, const std::string& mask_ro
     // The fingerprint is over FILE BYTES, so oxipng, a different libpng or a
     // metadata strip all read as regenerated. Only a different PICTURE may
     // rebase: .base.png is the only copy of what the run wrote.
-    if (same_picture_as_composite(base_path, layers, base, idx.mask_flipped)) {
+    if (!retarget && same_picture_as_composite(base_path, layers, base, idx.mask_flipped)) {
         idx.frames[key].composite_fp = fnv1a64(bytes.data(), bytes.size());
         found = BaseState::Unchanged;
         return idx.save(layer_root, error);
@@ -384,17 +390,39 @@ bool recomposite_frame(const std::string& layer_root, const std::string& mask_ro
         error = base_path;
         return false;
     }
-    idx.frames[key].base_fp = fnv1a64(bytes.data(), bytes.size());
-    return save_frame(layer_root, mask_root, key, w, h, base.data(), layers.drop.data(),
-                      layers.keep.data(), true, idx, error);
+    auto& entry = idx.frames[key];
+    entry.base_fp = fnv1a64(bytes.data(), bytes.size());
+    size_t kept = 0;
+    for (size_t i = 0; i < base.size(); ++i) {
+        const uint8_t value = layers.keep[i] ? 255 : layers.drop[i] ? 0 : base[i];
+        if (value != base[i])
+            return save_frame(layer_root, mask_root, key, w, h, base.data(), layers.drop.data(),
+                              layers.keep.data(), true, idx, error);
+        kept += value != 0;
+    }
+    entry.composite_fp = entry.base_fp;
+    entry.kept = (float)kept / (float)base.size();
+    return idx.save(layer_root, error);
 }
 
 // -1 only if the index would not load. One bad frame does not withhold the
 // rest of the batch; each failure is named in `error`, "; "-joined.
-int recomposite_all(const std::string& layer_root, std::string& error) {
+int recomposite_all(const std::string& layer_root, std::string& error,
+                    const std::string& mask_root, bool combined) {
     LayerIndex idx;
     if (!idx.load(layer_root, error)) return -1;
     if (idx.mask_root.empty()) return 0;
+    std::error_code ec;
+    const bool different = !mask_root.empty() && !fs::equivalent(idx.mask_root, mask_root, ec);
+    if (different && !combined) return 0;
+    const bool retarget = combined && (idx.mask_flipped || different);
+    const bool flip_old_base = retarget && idx.mask_flipped;
+    if (retarget) {
+        idx.mask_root = mask_root;
+        idx.mask_flipped = false;
+        idx.mask_paths.clear();
+        idx.in_memory = true;
+    }
     std::vector<std::string> keys;
     for (const auto& [k, e] : idx.frames) keys.push_back(k);
     int rebased = 0;
@@ -402,12 +430,33 @@ int recomposite_all(const std::string& layer_root, std::string& error) {
     for (const std::string& k : keys) {
         BaseState st;
         std::string frame_error;
-        if (!recomposite_frame(layer_root, idx.mask_root, k, idx, st, frame_error)) {
+        bool ok = recomposite_frame(layer_root, idx.mask_root, k, idx, st, frame_error, retarget);
+        if (ok && flip_old_base && st == BaseState::Missing) {
+            const auto base = layer_file(layer_root, k, Layer::Base);
+            if (fs::exists(base, ec)) {
+                int w = 0, h = 0;
+                std::vector<uint8_t> px, png;
+                ok = app::load_stencil(base, w, h, px);
+                if (ok) {
+                    flip_polarity(px.data(), px.size());
+                    ok = encode_gray_png(px.data(), w, h, png) &&
+                         spirula::write_file_atomic(base, png.data(), png.size());
+                }
+                if (ok) idx.frames[k].base_fp = fnv1a64(png.data(), png.size());
+                else frame_error = base;
+            }
+        }
+        if (!ok) {
             if (!failures.empty()) failures += "; ";
             failures += k + ": " + frame_error;
             continue;
         }
         if (st == BaseState::Regenerated) rebased++;
+    }
+    idx.in_memory = false;
+    if (retarget && !idx.save(layer_root, error)) {
+        if (!failures.empty()) failures += "; ";
+        failures += error;
     }
     error = failures;
     return rebased;

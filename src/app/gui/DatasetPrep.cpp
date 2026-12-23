@@ -27,6 +27,7 @@
 #include "app/gui/PickSheet.h"
 #include "app/gui/Subprocess.h"
 
+#include "core/AtomicFile.h"
 #include "core/BufferedFile.h"
 #include "core/HardwareThreads.h"
 #include "core/ImageFile.h"
@@ -284,6 +285,7 @@ std::vector<fs::path> own_images(const PrepJob& job, const PrepInput& in,
                                  const std::string& images, const std::string& masks) {
     std::vector<fs::path> skip = nested_inputs(job, in, images);
     skip.push_back(masks);
+    if (!in.mask_dir.empty() && in.mask_dir != masks) skip.push_back(in.mask_dir);
     return walk_images(images, skip);
 }
 
@@ -1117,7 +1119,8 @@ void collect_image_folders(const fs::path& dir, const std::string& rel, int dept
     std::error_code ec;
     for (fs::directory_iterator it(dir, kWalk, ec), end; !ec && it != end;
          it.increment(ec)) {
-        if (image_discovery::generated_cache(it->path()) || image_discovery::is_hidden(it->path())) continue;
+        if (image_discovery::generated_cache(it->path()) || image_discovery::is_hidden(it->path()) ||
+            image_discovery::combined_masks_path(it->path())) continue;
         if (it->is_directory(ec)) {
             if (!is_mask_folder(it->path().string()) &&
                 !is_mask_edits_folder(it->path().string()) &&
@@ -1227,11 +1230,17 @@ bool folder_looks_like_dataset(const std::string& dir) {
 // A folder is the run's leftover only if the run would write it. When images/
 // or masks/ under the output IS an input, it is the capture.
 static bool is_input_folder(const fs::path& dir,
-                            const std::vector<PrepInput>& inputs, bool masks) {
+                            const std::vector<PrepInput>& inputs, bool masks,
+                            bool descendants = false) {
     std::error_code ec;
     for (const PrepInput& in : inputs) {
         const std::string& p = masks ? in.mask_dir : in.path;
-        if (!p.empty() && fs::equivalent(dir, p, ec)) return true;
+        if (p.empty()) continue;
+        for (fs::path input = fs::weakly_canonical(p, ec); !ec; input = input.parent_path()) {
+            std::error_code equivalent_error;
+            if (fs::equivalent(dir, input, equivalent_error)) return true;
+            if (!descendants || input == input.parent_path()) break;
+        }
     }
     return false;
 }
@@ -1257,7 +1266,10 @@ WorkspaceState probe_workspace(const std::string& workspace,
     };
 
     st.frames = has_content(ws / "images") && !is_input(ws / "images", false);
-    st.masks = has_content(ws / "masks") && !is_input(ws / "masks", true);
+    st.combined_masks = recorded_combined_masks(workspace, read_dataset_record(workspace).step(Step::Masks));
+    if (!st.combined_masks.empty() && is_input_folder(ws / st.combined_masks, inputs, true, true))
+        st.combined_masks.clear();
+    st.masks = !st.combined_masks.empty() || (has_content(ws / "masks") && !is_input(ws / "masks", true));
     for (const PrepInput& in : inputs)
         st.input_masks = st.input_masks || (!in.mask_dir.empty() && has_content(in.mask_dir));
     st.features = has_content(ws / "features") || fs::exists(ws / "matches.bin", ec) ||
@@ -1310,7 +1322,7 @@ std::vector<std::string> workspace_artifacts(const std::string& workspace,
         if (fs::is_regular_file(status) || (fs::is_directory(status) && !fs::is_empty(p, ec)))
             out.push_back(p.string());
     };
-    const auto add_owned = [&](const char* name, bool is_input) {
+    const auto add_owned = [&](const fs::path& name, bool is_input) {
         const fs::path p = ws / name;
         if (is_input || !owned::marked(p) || owned::only_marker(p) ||
             (verify_sources && !owned::may_delete(p))) return false;
@@ -1318,6 +1330,11 @@ std::vector<std::string> workspace_artifacts(const std::string& workspace,
         return true;
     };
     add_owned("masks", is_input_folder(ws / "masks", inputs, true));
+    for (fs::directory_iterator it(ws, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& path = it->path();
+        if (image_discovery::combined_masks_path(path))
+            add_owned(path.filename(), is_input_folder(path, inputs, true, true));
+    }
     add_owned("images_skipped", false);
     const bool clearing_images = add_owned("images", is_input_folder(ws / "images", inputs, false));
 
@@ -1360,8 +1377,8 @@ void clear_workspace_artifacts(const sfm::resume::WorkspaceLock& lock,
         const auto name = target.filename();
         std::error_code ec;
         if (std::find(allowed.begin(), allowed.end(), path) == allowed.end() ||
-            ((name == "images" || name == "masks" || name == "images_skipped") &&
-                !owned::may_delete(target)) ||
+            ((name == "images" || name == "masks" || name == "images_skipped" ||
+              image_discovery::combined_masks_path(name)) && !owned::may_delete(target)) ||
             (name == kDatasetRecordFile &&
                 fs::symlink_status(ws / "images", ec).type() != fs::file_type::not_found &&
                 !owned::only_marker(ws / "images"))) {
@@ -1689,6 +1706,16 @@ int64_t DatasetPrep::estimate_frames(const PrepJob& job, const PrepInput& in,
 // Entry point
 // ---------------------------------------------------------------------------
 
+static bool flip_mask_input(const PrepJob& job, const std::string& masks) {
+    std::error_code ec;
+    return job.flip_found_masks && !masks.empty() &&
+        !fs::exists(fs::path(masks) / ".spirula-mask-convention", ec);
+}
+
+static void record_mask_outputs(const fs::path& root, const std::string& images,
+                                const std::string& masks, const std::string& merge_from,
+                                const std::vector<fs::path>& files);
+
 bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error,
                       const RefreshFn& refresh_masks, const DoneFn& done,
                       const RefreshFn& review_frames) {
@@ -1770,19 +1797,10 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
     // Is the dataset's own masks/ this run's, rather than an earlier one's? A
     // stale masks/ from a previous run with masking on must not be picked up by
     // a run that turned it off -- that is what --no-masks exists to say.
-    bool want_masks = job.mask_enable;
-    // A subject model (BiRefNet) finds what to mask by itself, and reads no
-    // words to find the sky with.
-    bool subject = false;
-#ifdef SS_BUILD_SAM
-    subject = job.mask_enable && sam::is_subject_model(job.mask_model_path);
-#endif
-    // The sky goes into masks/ as the segment class, so masks an input
-    // brought are folded into a copy like a stencil.
-    const bool want_features =
-        job.mask_enable && !subject && !job.mask_feature_prompt.empty();
+    bool want_masks = false;
 
-    if (reads_photos_in_place(job.inputs, job.photo_import)) {
+    const bool in_place = reads_photos_in_place(job.inputs, job.photo_import);
+    if (in_place) {
         // Photos are referenced where they are, not copied: a 40 GB folder of
         // raw captures does not want a second copy, and the parsers accept an
         // absolute image_dir.
@@ -1805,23 +1823,8 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
             const std::string bundled = fs::absolute(in.mask_dir, ec).string();
             per[0].have_masks = true;
             log(fmt(lmsg::using_bundled_masks, {bundled}), /*detail=*/false);
-            if (in.stencil.empty() && !want_features) {
-                // Nothing to fold in, so they are read where they lie and keep
-                // whichever convention they arrived in.
-                per[0].masks = out.mask_dir_cfg = bundled;
-                out.mask_dir_flipped = job.flip_found_masks;
-            } else {
-                // The stencil has to go somewhere, and a masks/ under the
-                // images is the one folder every reader already skips -- so
-                // when theirs is there, the combination replaces it.
-                per[0].merge_from = bundled;
-                const bool under_images =
-                    inside(fs::path(bundled), fs::path(out.image_dir));
-                per[0].masks = under_images ? bundled : (ws / "masks").string();
-                out.mask_dir_cfg = under_images ? bundled : std::string("masks");
-            }
-            out.mask_dir = per[0].masks;
-            skip_dir = per[0].masks;
+            per[0].masks = out.mask_dir = out.mask_dir_cfg = bundled;
+            skip_dir = bundled;
         }
     } else {
         out.image_dir = (ws / "images").string();
@@ -1845,11 +1848,6 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
             Prepared& p = per[i];
             p.images = under(out.image_dir, in.subdir).string();
             p.masks = under((ws / "masks").string(), in.subdir).string();
-            // Folded in from where they lie, not from the copies gathered next
-            // to the images: a second run would otherwise fold the fold.
-            if (!in.mask_dir.empty() &&
-                (!in.stencil.empty() || job.flip_found_masks || want_features))
-                p.merge_from = fs::absolute(in.mask_dir, ec).string();
             // Several inputs share one image tree only by living in their own
             // folders, and a folder is what makes them separate cameras.
             if (!in.subdir.empty()) out.per_folder_cameras = true;
@@ -2170,7 +2168,83 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
 
     // The frames exist now, so what masking is asked to do can still be the
     // answer the user gave while watching them go by.
+    const auto recorded_masks = read_dataset_record(job.workspace).step(Step::Masks);
     if (refresh_masks) refresh_masks(job);
+    want_masks = want_masks || job.mask_enable;
+    bool subject = false;
+#ifdef SS_BUILD_SAM
+    subject = job.mask_enable && sam::is_subject_model(job.mask_model_path);
+#endif
+    const bool want_features = job.mask_enable && !subject && !job.mask_feature_prompt.empty();
+    bool combine = false;
+    for (size_t i = 0; i < per.size(); ++i) {
+        const PrepInput& in = job.inputs[i];
+        Prepared& p = per[i];
+        if (!in.mask_dir.empty() && (!in.stencil.empty() || job.flip_found_masks || want_features)) {
+            p.merge_from = fs::absolute(in.mask_dir).string();
+            const auto src = fs::weakly_canonical(p.merge_from);
+            const auto dst = fs::weakly_canonical(p.masks);
+            combine = combine || in_place || inside(src, dst) || inside(dst, src) ||
+                fs::equivalent(src, dst, ec);
+            if (job.photo_import == PhotoImport::Move &&
+                walk_images(p.merge_from).empty() && !walk_images(p.masks).empty()) {
+                p.merge_from = p.masks;
+                combine = true;
+            }
+        }
+        if (!in.stencil.empty() && !job.redo_masks && fs::is_directory(p.masks, ec) &&
+            !owned::marked(p.masks)) {
+            if (p.merge_from.empty()) p.merge_from = p.masks;
+            combine = true;
+        }
+    }
+    fs::path combined, staging;
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { if (!dir.empty()) remove_tree(dir); }
+    } attempt;
+    const std::string recorded_name = recorded_combined_masks(job.workspace, recorded_masks);
+    const fs::path recorded_dir = ws / recorded_name;
+    const bool recorded_combined = !recorded_name.empty() &&
+        !is_input_folder(recorded_dir, job.inputs, true, true);
+    const bool keep_standard = job.keep_masks && recorded_masks.complete &&
+        !job.flip_found_masks &&
+        (recorded_masks.mask_dir.empty() || recorded_masks.mask_dir == "masks");
+    if (job.keep_masks && recorded_combined) {
+        combined = recorded_dir;
+    } else if (combine && !keep_standard) {
+        job.keep_masks = false;
+        if (recorded_combined && owned::may_delete(recorded_dir)) combined = recorded_dir;
+        for (int suffix = 1; combined.empty(); ++suffix) {
+            std::string name(image_discovery::kCombinedMasks);
+            if (suffix > 1) name += "_" + std::to_string(suffix);
+            combined = ws / name;
+            const auto status = fs::symlink_status(combined, ec);
+            if (status.type() == fs::file_type::not_found ||
+                (!is_input_folder(combined, job.inputs, true, true) && owned::may_delete(combined)))
+                break;
+            if (ec) throw fs::filesystem_error("inspect mask destination", combined, ec);
+            combined.clear();
+        }
+        attempt.dir = spirula::reserve_file_directory(ws / ".spirula-masks");
+        staging = attempt.dir / "output";
+        for (size_t i = 0; i < per.size(); ++i) {
+            Prepared& p = per[i];
+            if (p.have_masks && p.merge_from.empty()) p.merge_from = p.masks;
+            p.masks = under(staging.string(), in_place ? "" : job.inputs[i].subdir).string();
+            if (p.have_masks || !job.inputs[i].stencil.empty() || job.mask_enable)
+                record_mask_outputs(staging, p.images, p.masks, p.merge_from,
+                                    own_images(job, job.inputs[i], p.images, p.masks));
+        }
+        log(fmt(lmsg::masks_combined_in_place, {combined.string()}), false);
+    }
+    if (!combined.empty()) {
+        out.mask_dir = combined.string();
+        out.mask_dir_cfg = combined.filename().string();
+        out.mask_dir_flipped = false;
+    } else if (in_place) {
+        out.mask_dir_flipped = flip_mask_input(job, out.mask_dir);
+    }
     if (!job.keep_masks) {
         std::vector<std::string> images, masks;
         for (const Prepared& p : per) {
@@ -2184,7 +2258,8 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
     // Masks kept whole skip both passes below and only name their folders.
     const bool segment = job.mask_enable && !job.keep_masks;
     if (job.keep_masks)
-        log(fmt(lmsg::resume_keep_masks, {(ws / "masks").string()}), /*detail=*/false);
+        log(fmt(lmsg::resume_keep_masks,
+                {out.mask_dir.empty() ? (ws / "masks").string() : out.mask_dir}), /*detail=*/false);
     std::vector<int64_t> mask_planned(job.inputs.size(), 0);
     if (segment) {
         if (!subject && job.mask_prompt.empty() && job.mask_clicks.empty() &&
@@ -2266,6 +2341,36 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
             return false;
         _masks_tally.settle(stencil_planned[i], stencil_planned[i]);
     }
+    if (_cancel.load()) {
+        error = lmsg::err_cancelled.get();
+        return false;
+    }
+    if (!staging.empty()) {
+        const fs::path previous = attempt.dir / "previous";
+        const auto status = fs::symlink_status(combined, ec);
+        const bool had_previous = status.type() != fs::file_type::not_found;
+        if (had_previous) {
+            if (is_input_folder(combined, job.inputs, true, true) || !owned::may_delete(combined)) {
+                error = fmt(lmsg::err_move_folder, {combined.string()});
+                return false;
+            }
+            fs::rename(combined, previous);
+        }
+        fs::rename(staging, combined, ec);
+        if (ec) {
+            if (had_previous) {
+                std::error_code restore;
+                fs::rename(previous, combined, restore);
+                if (restore) {
+                    attempt.dir.clear();
+                    error = fmt(lmsg::err_move_folder, {previous.string()});
+                    return false;
+                }
+            }
+            error = fmt(lmsg::err_move_folder, {combined.string()});
+            return false;
+        }
+    }
     // Masks are whatever ended up in the dataset's own masks/ -- generated
     // here, written by the decoder, or linked in beside gathered photos. The
     // in-place case has already named the folder it reads them from.
@@ -2279,9 +2384,12 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
     // Hand corrections outlive a re-run: whatever wrote masks/ this time, the
     // editor's layers are re-applied over every mask whose bytes changed.
     const fs::path layer_root = ws / gui::mask::kLayerDirName;
-    if (fs::exists(layer_root / gui::mask::kIndexFileName, mec)) {
+    if (!out.mask_dir.empty() && (!staging.empty() || (combined.empty() &&
+        !is_input_folder(out.mask_dir, job.inputs, true))) &&
+        fs::exists(layer_root / gui::mask::kIndexFileName, mec)) {
         std::string rerr;
-        const int n = gui::mask::recomposite_all(layer_root.string(), rerr);
+        const int n = gui::mask::recomposite_all(layer_root.string(), rerr, out.mask_dir,
+                                                !staging.empty());
         // Success and failure are independent: a partial batch, or every frame
         // failing (n == 0 with rerr non-empty), must still say so.
         if (n > 0) log(fmt(mmsg::log_recomposited, {(long long)n}), /*detail=*/false);
@@ -2293,7 +2401,7 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
     }
     if (_films.masks && !out.mask_dir.empty()) {
         std::vector<FilmFrame> listed;
-        for (const fs::path& f : walk_images(out.image_dir, out.mask_dir)) {
+        for (const fs::path& f : walk_images(out.image_dir, std::vector<fs::path>{out.mask_dir, skip_dir})) {
             const fs::path rel = under_root(f, out.image_dir);
             const fs::path mask_rel = rel.parent_path() / (rel.stem().string() + ".png");
             FilmFrame ff;
@@ -2305,10 +2413,6 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
             listed.push_back(std::move(ff));
         }
         _films.masks->relist(std::move(listed));
-    }
-    if (!job.inference_devices.empty() && _cancel.load()) {
-        error = lmsg::err_cancelled.get();
-        return false;
     }
     if (done) done(Stage::Masks, job);
     return true;
@@ -3836,7 +3940,9 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
         // around every edge is exactly what a mask cannot survive.
         const bool convert =
             t.photos && job.photo_import == PhotoImport::ConvertJpeg;
-        const bool move = job.photo_import == PhotoImport::Move;
+        const bool move = job.photo_import == PhotoImport::Move &&
+            (t.photos || (in.stencil.empty() && !job.flip_found_masks &&
+                          (!job.mask_enable || job.mask_feature_prompt.empty())));
         // An alpha channel becomes a mask -- but not over a masks/ the input
         // brought, which is the answer its owner already gave and which this
         // loop fills after the photos.
@@ -4173,19 +4279,10 @@ bool DatasetPrep::split_packed_frames(const PrepJob& job, const PrepInput& in,
 // Masks
 // ---------------------------------------------------------------------------
 
-// Written into the destination when the fold flipped what it read, so a second
-// run over the same folder does not flip an already-flipped mask.
-static const char* kFlippedMarker = ".spirula-mask-convention";
-
-static void record_mask_outputs(const PrepJob& job, const std::string& images,
+static void record_mask_outputs(const fs::path& root, const std::string& images,
                                 const std::string& masks, const std::string& merge_from,
                                 const std::vector<fs::path>& files) {
-    const fs::path root = fs::path(job.workspace) / "masks";
     if (!owned::under(masks, root)) return;
-    if (!merge_from.empty() && fs::path(merge_from) == fs::path(masks)) {
-        owned::drop_on_move(root, masks);
-        return;
-    }
     owned::Sources sources;
     for (const fs::path& file : files) {
         const fs::path rel = under_root(file, images).parent_path();
@@ -4320,13 +4417,7 @@ bool DatasetPrep::generate_masks_builtin(const PrepJob& job, const PrepInput& in
     // Without `train` the masks are the input's own, read from `merge_from`
     // (or the mask itself) and folded with the stencil and the sky here.
     const fs::path mask_root(masks), merge_root(merge_from);
-    bool flip_base = !train && job.flip_found_masks && !merge_from.empty();
-    const bool base_in_place =
-        !merge_from.empty() &&
-        fs::weakly_canonical(masks, ec) == fs::weakly_canonical(merge_from, ec);
-    const fs::path flip_marker = mask_root / kFlippedMarker;
-    if (base_in_place && flip_base && fs::exists(flip_marker, ec)) flip_base = false;
-    if (!train && base_in_place) log(fmt(lmsg::masks_combined_in_place, {masks}), false);
+    const bool flip_base = !train && !in.mask_dir.empty() && flip_mask_input(job, merge_from);
     // The trainer's mask in the model's frame (`turn` from the stored one):
     // the input's own without `train`, then the stencil. mask_frames folds the
     // sky in after this.
@@ -4432,7 +4523,7 @@ bool DatasetPrep::generate_masks_builtin(const PrepJob& job, const PrepInput& in
 
     if (isolated && !pending) return true;
 
-    record_mask_outputs(job, images, masks, merge_from, files);
+    record_mask_outputs(fs::path(job.workspace) / "masks", images, masks, merge_from, files);
     app::MaskFramesJob masking;
     masking.mask = mo;
     const spirula::ImageColor color = in.color.value_or(
@@ -4500,7 +4591,6 @@ bool DatasetPrep::generate_masks_builtin(const PrepJob& job, const PrepInput& in
         error = lmsg::err_cancelled.get();
         return false;
     }
-    if (base_in_place && flip_base) std::ofstream(flip_marker.string());
     return true;
 #endif
 }
@@ -4511,7 +4601,6 @@ bool DatasetPrep::apply_stencil(const PrepJob& job, const PrepInput& in,
                                 const std::string& masks,
                                 const std::string& merge_from,
                                 std::string& error) {
-    std::error_code ec;
     enter(Stage::Masks, lmsg::stage_frame_mask.get());
 
     app::FrameStencilRun run;
@@ -4522,17 +4611,7 @@ bool DatasetPrep::apply_stencil(const PrepJob& job, const PrepInput& in,
         run.skip_dirs.push_back(other.string());
     run.stencil = in.stencil;
     run.merge_dir = merge_from;
-    run.flip_merge = job.flip_found_masks && !merge_from.empty();
-    // Reading and writing one folder cannot be repeated under a flip: the
-    // marker records that it has been done, and travels with the files.
-    const bool in_place =
-        !merge_from.empty() &&
-        fs::weakly_canonical(masks, ec) == fs::weakly_canonical(merge_from, ec);
-    const fs::path marker = fs::path(masks) / kFlippedMarker;
-    if (in_place) {
-        if (run.flip_merge && fs::exists(marker, ec)) run.flip_merge = false;
-        log(fmt(lmsg::masks_combined_in_place, {masks}), /*detail=*/false);
-    }
+    run.flip_merge = !in.mask_dir.empty() && flip_mask_input(job, merge_from);
 
     RateLimitedProgress progress(_prog, Stage::Masks, lmsg::noun_images_masked,
                                  _masks_tally);
@@ -4554,13 +4633,14 @@ bool DatasetPrep::apply_stencil(const PrepJob& job, const PrepInput& in,
         log(fmt(lmsg::frame_mask_border, {name, pct}), /*detail=*/false);
     };
 
-    record_mask_outputs(job, images, masks, merge_from, own_images(job, in, images, masks));
+    const auto root = fs::path(job.workspace) / "masks";
+    if (owned::under(masks, root))
+        record_mask_outputs(root, images, masks, merge_from, own_images(job, in, images, masks));
     if (app::apply_frame_stencil(run, sinks, error) < 0) return false;
     if (_cancel.load()) {
         error = lmsg::err_cancelled.get();
         return false;
     }
-    if (in_place && job.flip_found_masks) std::ofstream(marker.string());
     return true;
 }
 
