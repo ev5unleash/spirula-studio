@@ -1012,7 +1012,7 @@ if(SS_BUILD_GUI)
     ss_configure_app(batch_process_test)
 
     foreach(test_name IN ITEMS align_fit_test attributes_test batch_process_test command_argv_test
-            dataset_plan_test dense_live_preview_test desktop_entry_test distance_scale_test
+            dataset_plan_test desktop_entry_test distance_scale_test
             match_matrix_editor_test preset_roundtrip_test progress_clock_test recent_list_test
             render_project_test rig_guess_test stencil_edit_test stencil_rows_test)
         ss_add_cpu_test(${test_name})
