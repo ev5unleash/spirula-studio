@@ -3,14 +3,16 @@
 ## 1.0.0
 
 Changes since v2026.11.27. Version 1.0 is tested by hand on Windows with an AMD
-GPU; the Linux and macOS packages are built but not tested by hand.
+GPU. The Linux and macOS packages are not tested by hand.
 
 ### Behavior changes
 
 - Building without `-DSS_BACKEND` now builds the Vulkan backend. CUDA is legacy:
   select it with `-DSS_BACKEND=cuda`.
-- Release binaries have no built-in video decoder. Video and HEIC import need
-  FFmpeg.
+- Release binaries have no built-in video decoder or encoder. Video and HEIC
+  import need FFmpeg, and so does exporting a render as video; without it, the
+  render is saved as images. `spirula encode` is not included, and
+  `spirula sam video` stops with a message.
 - The web viewer listens on this computer only. From another computer, use an
   SSH tunnel or `--viewer-host 0.0.0.0`, which has no password. Presets, resumed
   runs and saved settings cannot change the address.
@@ -26,9 +28,12 @@ GPU; the Linux and macOS packages are built but not tested by hand.
 - Combined masks are written to `masks_combined/`; your own masks are never
   changed.
 - Feature extraction removes only Spirula's own feature files from the output
-  folder, and refuses an output folder that contains the input images.
-- Clear deletes only files Spirula made. Re-do moves a folder that holds anything
-  else to `<name>_previous`.
+  folder, and refuses an output folder that contains the input images. A run that
+  is refused leaves earlier results in place.
+- Clear deletes only folders Spirula made, and keeps one that may hold the only
+  copy of a photo or mask. Re-do moves such a folder to `.spirula-before-redo/`
+  in the project. Files you add by hand to a folder Spirula made are deleted with
+  it, so keep your own files elsewhere.
 - `extract_frames.py --mask 1` is removed; use `spirula sam`.
 
 ### Added
@@ -53,6 +58,7 @@ GPU; the Linux and macOS packages are built but not tested by hand.
   memory use in training.
 - Some model weights are no longer downloaded for you: you choose a weights file
   on your disk. `spirula --licenses` prints the model licenses.
+- The Windows zip includes the Visual C++ and OpenMP libraries it needs.
 - Release packages hold `LICENSE` and the third-party notices, and releases
   publish `SHA256SUMS`. `spirula --licenses` prints the full GPLv3 text.
 - A second run on a viewer port that is in use now fails on Windows.
@@ -61,6 +67,7 @@ GPU; the Linux and macOS packages are built but not tested by hand.
 
 - Clearing or redoing a project no longer deletes photos moved into it.
 - Saving an edited point cloud keeps its other columns and double precision.
+  Overwrite refuses a PLY layout it cannot keep, and suggests saving a copy.
 - Damaged PLY files are rejected with a clear error.
 - Crashes on exit and on teardown, on Wayland pointer removal, and with empty
   views in 3DGUT and 2DGS.

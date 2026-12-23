@@ -1,4 +1,4 @@
-# SS_BACKEND=cuda (default): the CUDA kernels and the engine library.
+# SS_BACKEND=cuda (legacy): the CUDA kernels and the engine library.
 #
 # Defines, for the shared app targets in SsApps.cmake:
 #   SS_APP_LIBS     the engine library the apps link

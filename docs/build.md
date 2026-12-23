@@ -233,7 +233,7 @@ its first argument (`src/app/Tools.h`):
 | `spirula train` | the CLI trainer |
 | `spirula sfm` | structure from motion |
 | `spirula sam` | segmentation, tracking and frame extraction |
-| `spirula mesh` | meshing (CUDA backend only) |
+| `spirula mesh` | meshing |
 
 A copy or symlink named `spirula-sfm` runs that tool directly, so scripts
 written against the separate executables keep working; `SS_SEPARATE_TOOLS`

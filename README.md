@@ -60,7 +60,7 @@ Spirula Studio trains 3D Gaussian Splatting models &ndash; from raw photo/video 
 
 Binaries for Windows, Linux, and macOS can be downloaded from [Releases page](https://github.com/harry7557558/spirula-studio/releases/). Select the one for your platform.
 
-v1.0 is tested by hand on Windows with an AMD GPU. The Linux and macOS packages are built but not tested by hand.
+v1.0 is tested by hand on Windows with an AMD GPU. The Linux and macOS packages are not tested by hand.
 
 First launch:
 
