@@ -13,6 +13,7 @@
 
 #ifdef SS_TOOL_GEOMETRY
 #include "app/GeometryModel.h"
+#include "app/FlagValues.h"
 #include "marigold/model/Fetch.h"
 #include "metric3d/model/Variants.h"
 #include "moge/model/Variants.h"
@@ -54,14 +55,14 @@ std::string trim_right(const std::string& s) {
 
 const std::vector<GeometryModel>& geometry_models() {
     static const std::vector<GeometryModel> kModels = {
-        {"moge2-vits", &dmsg::geom_model_moge_s, &dmsg::geom_model_moge_s_blurb, 0},
-        {"moge2-vitb", &dmsg::geom_model_moge_b, &dmsg::geom_model_moge_b_blurb, 0},
-        {"moge2-vitl", &dmsg::geom_model_moge_l, &dmsg::geom_model_moge_l_blurb, 0},
-        {"moge3-vitl", &dmsg::geom_model_moge3_l, &dmsg::geom_model_moge3_l_blurb, 0},
-        {"metric3d-vit-small", &dmsg::geom_model_small, &dmsg::geom_model_small_blurb, 0},
-        {"metric3d-vit-large", &dmsg::geom_model_large, &dmsg::geom_model_large_blurb, 0},
-        {"metric3d-vit-giant2", &dmsg::geom_model_giant, &dmsg::geom_model_giant_blurb, 0},
-        {"marigold-v2", &dmsg::geom_model_marigold, &dmsg::geom_model_marigold_blurb,
+        {kGeometryModelIds[0], &dmsg::geom_model_moge_s, &dmsg::geom_model_moge_s_blurb, 0},
+        {kGeometryModelIds[1], &dmsg::geom_model_moge_b, &dmsg::geom_model_moge_b_blurb, 0},
+        {kGeometryModelIds[2], &dmsg::geom_model_moge_l, &dmsg::geom_model_moge_l_blurb, 0},
+        {kGeometryModelIds[3], &dmsg::geom_model_moge3_l, &dmsg::geom_model_moge3_l_blurb, 0},
+        {kGeometryModelIds[4], &dmsg::geom_model_small, &dmsg::geom_model_small_blurb, 0},
+        {kGeometryModelIds[5], &dmsg::geom_model_large, &dmsg::geom_model_large_blurb, 0},
+        {kGeometryModelIds[6], &dmsg::geom_model_giant, &dmsg::geom_model_giant_blurb, 0},
+        {kGeometryModelIds[7], &dmsg::geom_model_marigold, &dmsg::geom_model_marigold_blurb,
          kMarigoldBytes},
     };
     return kModels;
@@ -210,6 +211,11 @@ bool run_geometry_step(const GeometryJob& job, const std::string& dataset,
     if (!job.image_exposure.empty()) {
         argv.push_back("--image-exposure");
         argv.push_back(job.image_exposure);
+    }
+
+    if (app::has_finish_command(argv)) {
+        error = lmsg::err_finish_command_not_allowed.get();
+        return false;
     }
 
     std::string cmd;

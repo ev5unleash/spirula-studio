@@ -6,6 +6,8 @@
 #include "app/CubeLut.h"
 #include "app/FrameMask.h"
 #include "app/gui/ColmapRunner.h"
+#include "app/gui/DatasetPreset.h"
+#include "app/gui/SharedSettings.h"
 #include "app/gui/SfmOptions.h"
 #include "app/gui/SfmRunner.h"
 #include "core/ColorSpace.h"
@@ -1422,7 +1424,13 @@ DatasetRecord read_legacy_settings(const std::string& workspace, SfmJob& job,
     if (!recon.empty() && recon[0] == "builtin") {
         StepRecord& m = rec.steps[(int)Step::Model];
         m.present = m.complete = true;
+        const std::string lens = job.camera_model;
         apply_legacy_recon(recon, (fs::path(workspace) / "images").string(), job, m.fields);
+        if (!known_camera_model(job.camera_model)) {
+            note_ignored_setting("camera_model", workspace);
+            job.camera_model = lens;
+        }
+        drop_untrusted_sfm(job, workspace);
     }
     return rec;
 }

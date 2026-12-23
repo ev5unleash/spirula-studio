@@ -51,6 +51,12 @@ std::string preset_dir(PresetKind k) {
 }
 
 
+bool is_own_preset(const std::string& path, PresetKind k) {
+    std::error_code ec;
+    const std::filesystem::path file = std::filesystem::canonical(path, ec);
+    return !ec && std::filesystem::equivalent(file.parent_path(), preset_dir(k), ec) && !ec;
+}
+
 std::string preset_file_name(const std::string& name) {
     std::string out;
     bool dash = false;

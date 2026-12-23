@@ -2,6 +2,8 @@
 
 #include "app/AppPaths.h"
 #include "app/gui/Subprocess.h"
+#include "app/FlagValues.h"
+#include "i18n/catalog/Log.h"
 #include "core/Sha256.h"
 #include "dense/ConfigFields.h"
 #include "dense/Artifact.h"
@@ -60,6 +62,10 @@ bool run_dense_step(const DenseJob& job, const std::string& dataset, const std::
         std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&now));
         perf = fs::absolute(root / "perf" / stamp);
         argv.insert(argv.end(), {"--perf-dir", perf.string()});
+    }
+    if (app::has_finish_command(argv)) {
+        error = spirula::i18n::msg::log::err_finish_command_not_allowed.get();
+        return false;
     }
     std::string child_error, phase;
     const int code = run_process(argv, "", [&](const std::string& line) {

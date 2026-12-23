@@ -9,6 +9,8 @@
 #include "app/gui/Subprocess.h"
 #include "app/gui/Layout.h"
 #include "app/gui/Ui.h"
+#include "app/FlagValues.h"
+#include "i18n/catalog/Log.h"
 #include "checkpoint/SplatMerge.h"
 #include "checkpoint/SplatPly.h"
 #include "data/RoiDocument.h"
@@ -28,6 +30,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 namespace gmsg = spirula::i18n::msg::gui;
@@ -197,6 +200,8 @@ void PartitionPanel::run_bench() {
         _dataset, "--devices", "all", "-o", output.string(), "--config", config.string(),
         "--cap-max", std::to_string(budget.full_cap), "--num-iterations", std::to_string(budget.full_steps),
         "--roi-region", _bench_roi};
+    if (app::has_finish_command(argv))
+        throw std::runtime_error(spirula::i18n::msg::log::err_finish_command_not_allowed.get());
     const int rc = run_process(argv, {}, [this](const std::string& line) {
         _log_lines.push_back(line);
     }, _cancel);

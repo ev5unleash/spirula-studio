@@ -987,6 +987,9 @@ if(SS_BUILD_GUI)
     add_executable(dataset_plan_test
         ${SS_SRC}/app/gui/tests/dataset_plan_test.cpp
         ${SS_SRC}/app/gui/DatasetPlan.cpp
+        ${SS_SRC}/app/gui/DatasetPreset.cpp
+        ${SS_SRC}/app/gui/PresetFile.cpp
+        ${SS_SRC}/app/AppPaths.cpp
         ${SS_SRC}/app/gui/LensTable.cpp
         ${SS_SRC}/app/gui/SfmOptions.cpp
         ${SS_SRC}/app/gui/DatasetRecord.cpp
@@ -1036,6 +1039,14 @@ if(SS_BUILD_GUI)
             render_project_test rig_guess_test stencil_edit_test stencil_rows_test)
         ss_add_cpu_test(${test_name})
     endforeach()
+
+    # Loading saved settings is checked against the real `spirula sfm` table.
+    if(SS_BUILD_SFM)
+        foreach(test_name IN ITEMS batch_process_test dataset_plan_test preset_roundtrip_test)
+            target_link_libraries(${test_name} PRIVATE ss_sfm)
+            target_compile_definitions(${test_name} PRIVATE SS_TOOL_SFM=1)
+        endforeach()
+    endif()
 endif()
 
 foreach(test_name IN ITEMS cube_lut_test e57_dataset_test ffmpeg_probe_test frame_mask_test
@@ -1063,6 +1074,9 @@ foreach(test_src IN LISTS SS_SECURITY_TESTS)
     endif()
     get_filename_component(test_name ${test_src} NAME_WE)
     if(test_name STREQUAL "security_bal_observation_domain" AND NOT TARGET ss_sfm)
+        continue()
+    endif()
+    if(test_name STREQUAL "security_tool_lookup" AND NOT SS_BUILD_SAM)
         continue()
     endif()
     if(TARGET ${test_name})

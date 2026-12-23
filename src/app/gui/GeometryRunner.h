@@ -48,6 +48,11 @@ struct GeometryJob {
     std::string image_exposure;
 };
 
+// The ids geometry_models() offers, in its order.
+inline constexpr const char* kGeometryModelIds[] = {
+    "moge2-vits",         "moge2-vitb",         "moge2-vitl",          "moge3-vitl",
+    "metric3d-vit-small", "metric3d-vit-large", "metric3d-vit-giant2", "marigold-v2"};
+
 // One checkpoint the screen offers, MoGe's four first and each family's
 // largest last. Index 1 is the default -- moge2-vitb, which is metric, rejects
 // the sky, and is quicker than Metric3D's large.

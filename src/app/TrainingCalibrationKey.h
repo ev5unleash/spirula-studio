@@ -18,6 +18,7 @@ inline std::string training_calibration_key(const TrainConfig& config, const Par
             name == "cap_max" || name == "cache_images" ||
             name == "output_dir_prefix" || name == "output_dir_name" || name == "finish_command" ||
             name == "log_performance" || name == "disable_viewer" || name == "viewer_port" ||
+            name == "viewer_host" ||
             name == "keep_viewer_alive" || name == "eval_align" || name == "eval_lpips" ||
             name == "save_eval_images" || name == "lpips_checkpoints") continue;
         settings.field_raw(key, value);

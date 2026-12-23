@@ -22,6 +22,7 @@
 #include "app/webviewer/Viewer.h"
 #include "checkpoint/Resume.h"
 #include "i18n/catalog/Cli.h"
+#include "i18n/catalog/Log.h"
 #include "i18n/catalog/Train.h"
 #include "i18n/catalog/TrainFields.h"
 
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <mutex>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -55,6 +57,7 @@ using namespace spirula;
 
 namespace cmsg = spirula::i18n::msg::cli;
 namespace tmsg = spirula::i18n::msg::train;
+namespace lmsg = spirula::i18n::msg::log;
 using spirula::i18n::format;
 
 // Ctrl-C during training stops after the step and saves a resumable checkpoint.
@@ -440,17 +443,20 @@ int spirula_train_main(int argc, char** argv) {
         write_run_settings(run_log, cfg, preset, argc, argv);
 
         // ---- Session -------------------------------------------------------
+        std::mutex log_mutex;   // the viewer's thread logs too
+        const auto log_line = [&run_log, &log_mutex](const std::string& s) {
+            std::lock_guard<std::mutex> lk(log_mutex);
+            std::printf("%s\n", s.c_str());
+            std::fflush(stdout);
+            runlog::write_line(run_log, s);
+        };
         TrainerSession session;
         session.cfg = cfg;
         session.preset = preset;
         session.run_log = log_file.string();
         session.app_version = SS_VERSION;
         session.roi_mask_cache = (std::filesystem::path(app::cache_dir()) / "roi-masks").string();
-        session.log_fn = [&run_log](const std::string& s) {
-            std::printf("%s\n", s.c_str());
-            std::fflush(stdout);
-            runlog::write_line(run_log, s);
-        };
+        session.log_fn = log_line;
 
         session.check_config();
         session.load_dataset();
@@ -470,11 +476,17 @@ int spirula_train_main(int argc, char** argv) {
         ViewerServer viewer;
         bool viewer_on = !cfg.disable_viewer;
         if (viewer_on) {
-            viewer.start("0.0.0.0", cfg.viewer_port,
-                         session.make_viewer_config(), session.make_viewer_hooks(),
-                         session.post);
+            ViewerHooks hooks = session.make_viewer_hooks();
+            hooks.pause_toggle = [toggle = hooks.pause_toggle, &log_line] {
+                const bool paused = toggle();
+                log_line(paused ? lmsg::viewer_paused_training.get()
+                                : lmsg::viewer_resumed_training.get());
+                return paused;
+            };
+            viewer.start(cfg.viewer_host, cfg.viewer_port,
+                         session.make_viewer_config(), std::move(hooks), session.post);
             std::printf("%s\n", format(cmsg::viewer_at,
-                                       {cfg.viewer_port, cfg.viewer_port,
+                                       {cfg.viewer_host, cfg.viewer_port, cfg.viewer_port,
                                         cfg.viewer_port}).c_str());
         }
 
@@ -508,9 +520,7 @@ int spirula_train_main(int argc, char** argv) {
                     std::snprintf(kv, sizeof kv, "  %s=%lld", k, (long long)it->second);
                     line += kv;
                 }
-                std::printf("%s\n", line.c_str());
-                std::fflush(stdout);
-                runlog::write_line(run_log, line);
+                log_line(line);
             }
         };
         const bool stop_on_interrupt = cfg.steps_per_save != 0;
@@ -529,8 +539,7 @@ int spirula_train_main(int argc, char** argv) {
                 format(cmsg::train_stopped_resume,
                        {(long long)session.cur_step.load(), session.cfg.num_iterations,
                         fs::absolute(session.out_dir).string()});
-            std::printf("%s\n", stopped.c_str());
-            runlog::write_line(run_log, stopped);
+            log_line(stopped);
             return 130;   // the shell's convention for SIGINT, 128 + 2
         }
         // Held-out eval. Replaces the engine's DataManager, so nothing may
