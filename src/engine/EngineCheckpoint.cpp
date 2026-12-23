@@ -11,6 +11,7 @@
 #include "checkpoint/Resume.h"
 #include "checkpoint/StagedFiles.h"
 #include "core/CheckpointIO.h"
+#include "data/JsonWrite.h"
 #include "core/HostMemory.h"
 #include "core/SphericalVoronoi.h"
 
@@ -45,7 +46,7 @@ static std::string _build_state_json(EngineState& s, int step, bool full) {
     std::ostringstream j;
     auto b = [](bool v) { return v ? 1 : 0; };
     j << "{\n";
-    j << "  \"format_version\": 1,\n";
+    j << "  \"format_version\": 2,\n";
     j << "  \"full_resume\": " << b(full) << ",\n";
     j << "  \"quant_codec\": \"joint_u_log_sqrt_g2_v1\",\n";
     j << "  \"quant_block_size\": 256,\n";
@@ -471,14 +472,24 @@ static void write_checkpoint(const CheckpointData& d, const std::vector<const vo
         });
     }
     staged.write(root / (basename.empty() ? "state.tar" : basename + ".tar"), [&](std::ostream& tar) {
-        ckpt::tar_write_bytes(tar, "state.json", d.state_json.data(), d.state_json.size());
+        JsonWriter sums;
+        sums.object();
+        spirula::Sha256 state_sha;
+        ckpt::tar_write_bytes(tar, "state.json", d.state_json.data(), d.state_json.size(), &state_sha);
+        sums.field("state.json", state_sha.hex());
         std::vector<char> scratch;
         for (size_t i = 0; i < d.members.size(); ++i) {
             const auto& m = d.members[i];
-            ckpt::tar_write_npy(tar, m.name + ".npy", d.source(i, device), d.ranges[i].bytes,
-                                m.dtype, device ? &scratch : nullptr);
+            const std::string name = m.name + ".npy";
+            spirula::Sha256 sha;
+            ckpt::tar_write_npy(tar, name, d.source(i, device), d.ranges[i].bytes,
+                                m.dtype, device ? &scratch : nullptr, &sha);
             if (device) check_device_copy();
+            sums.field(name.c_str(), sha.hex());
         }
+        sums.end();
+        const std::string list = sums.str();
+        ckpt::tar_write_bytes(tar, "checksums.json", list.data(), list.size());
         ckpt::tar_finish(tar);
     });
     staged.publish();

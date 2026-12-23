@@ -320,6 +320,11 @@ void write_roi_file(const RoiDocument& doc, const std::string& path) {
     w.end();
     std::error_code ec;
     const fs::path target(path);
+    bool newer = false;
+    try { newer = fs::is_regular_file(target, ec) && newer_roi_editor(json_parse_file(path)); }
+    catch (const std::exception&) {}
+    if (newer)
+        throw std::runtime_error(i18n::format(i18n::msg::log::file_from_newer_version, {path}));
     if (target.has_parent_path()) fs::create_directories(target.parent_path(), ec);
     const std::string tmp = path + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
@@ -354,6 +359,10 @@ bool read_roi_file(const std::string& path, RoiDocument& doc, std::string& error
         v = json_parse_file(path);
     } catch (const std::exception& e) {
         error = e.what();
+        return false;
+    }
+    if (newer_roi_editor(v)) {
+        error = i18n::format(i18n::msg::log::file_from_newer_version, {path});
         return false;
     }
     const JsonValue* ed = v.find("editor");
@@ -433,8 +442,12 @@ std::shared_ptr<const Region> read_roi_choice(const RoiChoice& choice) {
     if (!fs::is_regular_file(choice.path, ec))
         throw std::runtime_error(i18n::format(i18n::msg::log::roi_file_missing, {choice.path}));
     std::string err;
-    std::shared_ptr<const Region> r = region_from_json(
-        json_parse_file(choice.path), fs::path(choice.path).parent_path().string(), err);
+    const JsonValue v = json_parse_file(choice.path);
+    if (newer_roi_editor(v))
+        throw std::runtime_error(
+            i18n::format(i18n::msg::log::file_from_newer_version, {choice.path}));
+    std::shared_ptr<const Region> r =
+        region_from_json(v, fs::path(choice.path).parent_path().string(), err);
     if (!r) throw std::runtime_error(choice.path + ": " + err);
     return r;
 }

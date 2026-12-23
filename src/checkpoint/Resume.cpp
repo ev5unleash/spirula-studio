@@ -4,6 +4,7 @@
 
 #include "config/TrainConfigJson.h"
 #include "core/CheckpointIO.h"
+#include "i18n/catalog/Log.h"
 
 #include <algorithm>
 #include <cstring>
@@ -102,6 +103,10 @@ void check_resumable(const fs::path& ckpt_dir) {
     std::string sj = read_member(v, "state.json");
     JsonValue state = sj.empty() ? JsonValue() : json_parse(sj);
 
+    if (state.get_double("format_version", 1) > 2)
+        throw std::runtime_error(spirula::i18n::format(
+            spirula::i18n::msg::log::file_from_newer_version, {ckpt_dir.string()}));
+
     bool has_world = false;
     for (const auto& m : v.members)
         if (m.name == "world.means.npy" || m.name == "world.opacities.npy")
@@ -117,6 +122,50 @@ void check_resumable(const fs::path& ckpt_dir) {
             "Re-run the source training with --save-full-checkpoint 1 so its "
             "checkpoints are resumable; this one is usable for inference and "
             "meshing with its PLY only.");
+}
+
+
+void verify_checkpoint(const fs::path& tar_path) {
+    auto damaged = [&](const std::string& member) {
+        return std::runtime_error(spirula::i18n::format(
+            spirula::i18n::msg::log::checkpoint_damaged, {tar_path.string(), member}));
+    };
+    std::ifstream in(tar_path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + tar_path.string());
+    TarView v{std::move(in), {}};
+    v.members = tar_index(v.in);
+
+    const std::string list = read_member(v, "checksums.json");
+    if (list.empty()) {
+        const std::string sj = read_member(v, "state.json");
+        if (!sj.empty() && json_parse(sj).get_double("format_version", 1) >= 2)
+            throw damaged("checksums.json");
+        return;
+    }
+    JsonValue sums;
+    try { sums = json_parse(list); }
+    catch (const std::runtime_error&) {}
+    if (!sums.is_object()) throw damaged("checksums.json");
+
+    std::vector<char> chunk(spirula::kFileBufferBytes);
+    for (const auto& m : v.members) {
+        if (m.name == "checksums.json") continue;
+        const JsonValue* want = sums.find(m.name);
+        v.in.clear();
+        if (!want || !v.in.seekg((std::streamoff)m.data_offset)) throw damaged(m.name);
+        spirula::Sha256 sha;
+        for (uint64_t left = m.size; left > 0;) {
+            const auto n = (std::streamsize)std::min<uint64_t>(left, chunk.size());
+            if (!v.in.read(chunk.data(), n)) throw damaged(m.name);
+            sha.update(reinterpret_cast<const uint8_t*>(chunk.data()), (size_t)n);
+            left -= (uint64_t)n;
+        }
+        if (sha.hex() != want->as_string()) throw damaged(m.name);
+    }
+    for (const auto& [name, hex] : sums.obj)
+        if (std::none_of(v.members.begin(), v.members.end(),
+                         [&](const TarMember& m) { return m.name == name; }))
+            throw damaged(name);
 }
 
 
