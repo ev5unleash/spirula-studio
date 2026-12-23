@@ -72,9 +72,32 @@ static int pointErrorTest(int, char**) {
     std::ifstream gauge(dir / "1" / "gauge.txt");
     std::string contents((std::istreambuf_iterator<char>(gauge)), {});
     gauge.close();
-    fs::remove_all(dir);
 
     int fails = 0;
+    // A second, smaller result leaves the first one whole beside it.
+    auto bytes = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    std::vector<std::pair<fs::path, std::string>> first;
+    for (const auto& e : fs::recursive_directory_iterator(dir))
+        if (e.is_regular_file())
+            first.push_back({e.path().lexically_relative(dir), bytes(e.path())});
+    const fs::path previous = dir.string() + "_previous";
+    std::vector<Reconstruction> fewer = {models[1]};
+    writeModels(fewer, dir, false);
+    for (const auto& [file, content] : first)
+        if (bytes(previous / file) != content) {
+            std::printf("FAIL: earlier %s is not kept\n", file.string().c_str());
+            fails++;
+        }
+    if (first.empty() || fs::exists(dir / "1") || !fs::exists(dir / "0" / "images.bin") ||
+        fs::exists(dir.string() + "_new")) {
+        std::printf("FAIL: the new model alone is in place\n");
+        fails++;
+    }
+    fs::remove_all(dir);
+    fs::remove_all(previous);
     if (output.points3D.at(1).rgb[0] != 55 || second.points3D.at(1).rgb[0] != 55 ||
         contents.find("point_gamut Rec.709\npoint_linear 1\n") == std::string::npos) {
         std::printf("FAIL: point colors and output encoding metadata survive export\n");

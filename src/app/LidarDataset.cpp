@@ -9,6 +9,7 @@
 #include "app/ScanDepth.h"
 #include "core/CameraModel.h"
 #include "core/HardwareThreads.h"
+#include "core/SetAside.h"
 #include "data/CameraMath.h"
 #include "data/DatasetParser.h"
 #include "data/ImageDiscovery.h"
@@ -18,6 +19,7 @@
 #include "data/PointCloudFile.h"
 #include "external/stb_image.h"
 #include "i18n/Message.h"
+#include "i18n/catalog/Data.h"
 #include "i18n/catalog/Lidar.h"
 
 #include <algorithm>
@@ -1331,6 +1333,14 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
     std::exception_ptr failure;
     int64_t done = 0;
     if (opt.depth_maps) {
+        // Only maps this step wrote on an earlier run are written over.
+        const JsonValue* wrote = last.find("depth_maps");
+        if (!(ours && wrote && wrote->as_bool()))
+            for (const char* name : {"depths", "normals"}) {
+                const fs::path moved = spirula::set_aside(ds / name);
+                if (!moved.empty())
+                    log(format(spirula::i18n::msg::data::kept_previous, {moved.string()}));
+            }
         fs::create_directories(ds / "depths", ec);
         fs::create_directories(ds / "normals", ec);
     }
@@ -1595,6 +1605,7 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
         w.end();
         w.field("residual_m", res.residual_m);
         w.field("signature", sig);
+        w.field("depth_maps", opt.depth_maps);
         w.field("model", model_hash(model_dir));
         w.end();
         std::ofstream f(model_dir / kAlignedMarker, std::ios::trunc);

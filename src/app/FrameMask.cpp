@@ -10,6 +10,8 @@
 #include "core/PolygonFill.h"
 
 #include "external/stb_image.h"
+#include "i18n/Message.h"
+#include "i18n/catalog/Cli.h"
 #include "nn/core/Parallel.h"
 #include "sfm/core/Mask.h"
 
@@ -1142,6 +1144,11 @@ std::map<std::string, std::vector<std::string>> group_frames_by_camera(
 
 int64_t apply_frame_stencil(const FrameStencilRun& run,
                             const FrameStencilSinks& sinks, std::string& error) {
+    std::error_code ec;
+    if (!run.dry_run && fs::equivalent(run.mask_dir, run.image_dir, ec)) {
+        error = spirula::i18n::format(spirula::i18n::msg::cli::sam_out_is_input, {run.mask_dir});
+        return -1;
+    }
     auto skip = run.skip_dirs;
     if (!run.merge_dir.empty()) skip.push_back(run.merge_dir);
     const auto groups = group_frames_by_camera(run.image_dir, skip);
@@ -1152,7 +1159,6 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
     int64_t total = 0;
     for (const auto& [rel, files] : groups) total += (int64_t)files.size();
 
-    std::error_code ec;
     const fs::path image_root(run.image_dir), mask_root(run.mask_dir);
     const fs::path merge_root(run.merge_dir);
     int64_t written = 0, seen = 0;

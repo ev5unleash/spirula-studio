@@ -37,6 +37,7 @@
 #include "core/HardwareThreads.h"
 #include "core/ImageFile.h"
 #include "core/RelativePath.h"
+#include "core/SetAside.h"
 #include "sfm/core/Cancel.h"
 #include "sfm/core/Events.h"
 #include "sfm/core/Exif.h"
@@ -76,6 +77,7 @@
 #include "sfm/map/Merge.h"
 
 #include "i18n/TimeFormat.h"
+#include "i18n/catalog/Data.h"
 #include "i18n/catalog/Sfm.h"
 #include "sfm/core/WorkspaceLock.h"
 
@@ -1343,40 +1345,56 @@ RigTable readRigs(const fs::path& dir, Reconstruction& m) {
     return rigs;
 }
 
-// Every reconstruction as <dir>/0, <dir>/1, ... (D41) -- COLMAP's layout for a
-// view graph that is not connected. `sparse/0` has the most 3D points, so a
-// single-model dataset still writes exactly `sparse/0`.
+// Each reconstruction as <dir>/0, /1, ... (D41), COLMAP's layout; 0 has the most
+// points. All are written aside first, then earlier ones move to <dir>_previous.
 void writeModels(std::vector<Reconstruction>& models, const fs::path& dir,
                  bool verbose, const std::vector<ModelGauge>& gauge, const RigTable* rigs,
                  const std::optional<spirula::ImageColor>& point_color) {
+    fs::path out = fs::absolute(dir).lexically_normal();
+    if (!out.has_filename()) out = out.parent_path();
+    fs::path fresh = out;
+    fresh += "_new";
+    spirula::set_aside(fresh);   // may hold a result that could not be moved
     for (size_t i = 0; i < models.size(); i++) {
-        fs::path p = dir / std::to_string(i);
+        fs::path p = fresh / std::to_string(i);
         fs::create_directories(p);
         models[i].updatePointErrors();
         models[i].writeBinary(p.string());
         if (i < gauge.size()) writeGauge(p, gauge[i], point_color);
         writeRigs(p, models[i], rigs);
-        if (verbose)
+    }
+    // Every numbered model there, and anything in the way of a new one.
+    std::set<fs::path> old;
+    if (fs::is_directory(out))
+        for (const auto& e : fs::directory_iterator(out)) {
+            const std::string name = e.path().filename().string();
+            if (name.find_first_not_of("0123456789") == std::string::npos &&
+                fs::exists(e.path() / "images.bin"))
+                old.insert(e.path());
+        }
+    for (size_t i = 0; i < models.size(); i++)
+        if (fs::exists(out / std::to_string(i))) old.insert(out / std::to_string(i));
+    try {
+        if (!old.empty()) {
+            const fs::path previous = spirula::next_previous_path(out);
+            fs::create_directory(previous);
+            for (const fs::path& p : old) fs::rename(p, previous / p.filename());
+            L::out(Tag::Map, spirula::i18n::msg::data::kept_previous, {previous.string()});
+        }
+        fs::create_directories(out);
+        for (size_t i = 0; i < models.size(); i++)
+            fs::rename(fresh / std::to_string(i), out / std::to_string(i));
+    } catch (const fs::filesystem_error& e) {
+        throw std::runtime_error(std::string(e.what()) + "; the new models are in " +
+                                 fresh.string());
+    }
+    std::error_code ec;
+    fs::remove(fresh, ec);
+    if (verbose)
+        for (size_t i = 0; i < models.size(); i++)
             L::err(Tag::Map, M::map_wrote_model,
                    {(long long)i, (long long)models[i].numRegistered(),
-                    (long long)models[i].points3D.size(), p.string()});
-    }
-    // A re-run that produces fewer models than the last one left numbered
-    // directories behind, and `--resume` would read them back as if they were
-    // part of this reconstruction. Remove them.
-    if (!fs::is_directory(dir)) return;
-    for (const auto& e : fs::directory_iterator(dir)) {
-        if (!e.is_directory()) continue;
-        const std::string name = e.path().filename().string();
-        if (name.find_first_not_of("0123456789") != std::string::npos) continue;
-        size_t idx = std::stoull(name);
-        if (idx < models.size()) continue;
-        if (!fs::exists(e.path() / "images.bin")) continue;
-        std::error_code ec;
-        fs::remove_all(e.path(), ec);
-        if (verbose && !ec)
-            L::err(Tag::Map, M::map_removed_stale, {e.path().string()});
-    }
+                    (long long)models[i].points3D.size(), (dir / std::to_string(i)).string()});
 }
 
 // Distinct images covered by any model. Not the sum of the model sizes: models

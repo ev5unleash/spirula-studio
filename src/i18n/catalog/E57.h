@@ -711,32 +711,6 @@ SS_MSG(pick_output,
     IT("Scegli la cartella del set di dati"), NL("Kies de datasetmap"),
     RU("Выберите папку набора данных"), TR("Veri kümesi klasörünü seç"));
 
-SS_MSG(output_not_empty,
-    EN("This folder is not empty. The dataset's own files in it will be "
-       "replaced; nothing else is removed."),
-    JA("このフォルダは空ではありません。中のデータセットのファイルは置き換わりますが、"
-       "それ以外は削除しません。"),
-    ZH_HANS("此文件夹不是空的。其中数据集自己的文件会被替换，其他内容不会删除。"),
-    ZH_HANT("此資料夾不是空的。其中資料集自己的檔案會被取代，其他內容不會刪除。"),
-    KO("이 폴더는 비어 있지 않습니다. 안의 데이터셋 파일은 바뀌지만 다른 것은 "
-       "지우지 않습니다."),
-    DE("Dieser Ordner ist nicht leer. Die Dateien des Datensatzes darin werden "
-       "ersetzt, sonst wird nichts entfernt."),
-    FR("Ce dossier n'est pas vide. Les fichiers du jeu de données qu'il contient "
-       "seront remplacés ; rien d'autre n'est supprimé."),
-    ES("Esta carpeta no está vacía. Los archivos del conjunto que contiene se "
-       "reemplazarán; no se borra nada más."),
-    PT("Esta pasta não está vazia. Os arquivos do conjunto nela serão "
-       "substituídos; nada mais é removido."),
-    IT("Questa cartella non è vuota. I file del set di dati al suo interno "
-       "verranno sostituiti; nient'altro viene rimosso."),
-    NL("Deze map is niet leeg. De bestanden van de dataset erin worden "
-       "vervangen; verder wordt niets verwijderd."),
-    RU("Эта папка не пуста. Файлы набора данных в ней будут заменены, остальное "
-       "не удаляется."),
-    TR("Bu klasör boş değil. İçindeki veri kümesi dosyaları değiştirilecek; "
-       "başka hiçbir şey silinmez."));
-
 SS_MSG(read_failed,
     EN("This file could not be read: {0}"),
     JA("このファイルを読み込めませんでした: {0}"),
