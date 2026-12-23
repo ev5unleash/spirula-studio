@@ -244,7 +244,11 @@ if(SS_BUILD_GUI)
     FetchContent_Declare(glfw
         GIT_REPOSITORY https://github.com/glfw/glfw.git
         GIT_TAG        3.5.1
-        GIT_SHALLOW    TRUE)
+        GIT_SHALLOW    TRUE
+        # Wayland crashed in the cursor timer when the seat lost its pointer.
+        PATCH_COMMAND  ${CMAKE_COMMAND} -DSS_GIT=${GIT_EXECUTABLE}
+                       -DSS_PATCH=${SS_ROOT}/cmake/patches/glfw-wayland-pointer-removal.patch
+                       -P ${SS_ROOT}/cmake/ApplyPatch.cmake)
     FetchContent_Declare(imgui
         GIT_REPOSITORY https://github.com/ocornut/imgui.git
         GIT_TAG        v1.92.8
@@ -484,6 +488,12 @@ foreach(test_src ${SS_CORE_TESTS})
     ss_configure_app(${test_name})
 endforeach()
 
+target_sources(point_save_test PRIVATE
+    ${SS_SRC}/app/gui/edit/EditDoc.cpp
+    ${SS_SRC}/app/gui/edit/PointsDoc.cpp
+    ${SS_SRC}/app/gui/edit/SelectShape.cpp
+    ${SS_SRC}/app/gui/edit/Selection.cpp)
+
 foreach(test_name IN ITEMS
         alpha_mask_test atomic_file_test background_export_test buffered_file_test
         camera_frame_test checkpoint_adapt_stream_test checkpoint_io_test
@@ -493,7 +503,7 @@ foreach(test_name IN ITEMS
         e57_reader_test gauge_georeference_test hash_ledger_test host_memory_test
         image_color_test image_discovery_test marker_align_test marker_detection_test
         mesh_check mesh_format_roundtrip mesh_stages navigation_hint_test
-        random_points_test region_test relative_image_path_test roi_document_test
+        point_save_test random_points_test region_test relative_image_path_test roi_document_test
         scene_center_test scene_partition_test seed_pointcloud_test sh_rotation_test
         sha256_test source_path sparse_transform_test spherical_beta_test
         splat_formats_test train_config_test tsdf_sphere uv_atlas_split
