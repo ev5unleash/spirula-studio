@@ -4,10 +4,15 @@
 
 #include "app/webviewer/HttpServer.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -29,30 +34,50 @@ void require(bool ok, const char* what) {
     std::_Exit(1);
 }
 
-int dial() {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    timeval tv{5, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#ifdef _WIN32
+using Socket = SOCKET;
+void close_socket(Socket fd) { closesocket(fd); }
+#else
+using Socket = int;
+void close_socket(Socket fd) { close(fd); }
+#endif
+
+Socket dial() {
+    Socket fd = socket(AF_INET, SOCK_STREAM, 0);
+#ifdef _WIN32
+    require(fd != INVALID_SOCKET, "socket() failed");
+    const DWORD timeout_ms = 5000;
+    require(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<const char*>(&timeout_ms), sizeof timeout_ms) == 0,
+            "setsockopt() failed");
+#else
+    require(fd >= 0, "socket() failed");
+    const timeval timeout{5, 0};
+    require(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0,
+            "setsockopt() failed");
+#endif
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)g_port);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    require(connect(fd, (sockaddr*)&addr, sizeof addr) == 0, "connect() failed");
+    require(connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0,
+            "connect() failed");
     return fd;
 }
 
 // The reply to a request sent as `first`, then `rest` 200 ms later.
 std::string get(const std::string& first, const std::string& rest = "") {
-    int fd = dial();
-    send(fd, first.data(), first.size(), 0);
+    Socket fd = dial();
+    send(fd, first.data(), static_cast<int>(first.size()), 0);
     if (!rest.empty()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        send(fd, rest.data(), rest.size(), 0);
+        send(fd, rest.data(), static_cast<int>(rest.size()), 0);
     }
     std::string reply;
     char buf[4096];
-    for (ssize_t n; (n = recv(fd, buf, sizeof buf, 0)) > 0;) reply.append(buf, (size_t)n);
-    close(fd);
+    for (auto n = recv(fd, buf, sizeof buf, 0); n > 0; n = recv(fd, buf, sizeof buf, 0))
+        reply.append(buf, static_cast<size_t>(n));
+    close_socket(fd);
     return reply;
 }
 
@@ -74,7 +99,7 @@ int main() {
     }
     require(g_port < 47100, "no free port in 47000-47099");
 
-    int idle = dial();
+    Socket idle = dial();
     require(has(get("GET /ping?n=1 HTTP/1.1\r\n\r\n"), "pong 1"),
             "a request behind an idle connection was not served");
     require(has(get("GET /ping?n=2 HTTP/1.1\r\n", "Host: x\r\n\r\n"), "pong 2"),
@@ -86,7 +111,7 @@ int main() {
             "stop() blocked on an idle connection");
     char c;
     require(recv(idle, &c, 1, 0) == 0, "stop() left the idle connection open");
-    close(idle);
+    close_socket(idle);
 
     std::printf("http_server_test: OK\n");
     return 0;
