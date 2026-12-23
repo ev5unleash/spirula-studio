@@ -2024,7 +2024,12 @@ static int extractDirectoryImpl(const std::string& imagedir, const fs::path& out
         }
         if (!reset) live.insert(outs[k]);
     }
-    sweepStaleFeatures(outdir, live);
+    try {
+        sweepStaleFeatures(outdir, live);
+    } catch (const fs::filesystem_error& e) {
+        L::fail(Tag::Extract, M::extract_failed_file, {e.path1().string(), e.code().message()});
+        return 1;
+    }
     fs::create_directories(outdir);
     if (on_ready) on_ready();
 

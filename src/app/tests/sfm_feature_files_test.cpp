@@ -11,6 +11,12 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -140,6 +146,73 @@ int main(int argc, char** argv) {
               overlap ? "auto rejects an overlapping image folder before resetting caches"
                       : "auto rejects a foreign output file before resetting caches");
     }
+
+    const fs::path prior = features / "shot.bin";
+    fs::remove(features / "shot.ppm");
+    write(prior, magic);
+    run("auto", images, {"-o", workspace.string(), "--reuse-features", "redo"});
+    check(rc == 1 && log.find("VK_ERROR_INCOMPATIBLE_DRIVER") != std::string::npos &&
+          !fs::exists(prior) && !fs::exists(pairs) && !fs::exists(matches) &&
+          !has_bytes(extract_sig, "previous extraction settings"),
+          "forced regeneration discards the old mapped feature only after validation");
+
+    const fs::path linked = root / "linked", linked_store = root / "linked-store";
+    write(linked_store / "nested" / "old.bin", magic);
+    write(linked_store / "notes.txt", foreign);
+    std::error_code link_ec;
+    fs::create_directory_symlink(linked_store, linked, link_ec);
+#ifdef _WIN32
+    if (link_ec && gui::run_process({"cmd.exe", "/d", "/c", "mklink", "/J",
+                                    linked.string(), linked_store.string()},
+                                   root.string(), [](const std::string&) {}, false) == 0)
+        link_ec.clear();
+#endif
+    if (!link_ec) {
+        run("extract", images, {"-o", linked.string()});
+        check(rc == 1 && log.find("VK_ERROR_INCOMPATIBLE_DRIVER") != std::string::npos &&
+              has_bytes(linked_store / "notes.txt", foreign) &&
+              !fs::exists(linked_store / "nested" / "old.bin"),
+              "extract sweeps stale features through a linked output directory");
+        fs::remove_all(linked_store / "nested");
+        fs::remove(linked_store / "notes.txt");
+        run("extract", images, {"-o", linked.string()});
+        check(rc == 1 && fs::equivalent(linked, linked_store, link_ec),
+              "an emptied linked output stays linked to its original directory");
+    } else {
+        std::printf("SKIP linked output: %s\n", link_ec.message().c_str());
+    }
+
+    const fs::path locked = features / "locked.bin";
+    write(locked, magic);
+    write(matches, "previous matches");
+    write(pairs, "previous pairs");
+    write(extract_sig, "previous extraction settings");
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(locked.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot lock stale test feature");
+    const bool deny_removal = true;
+#else
+    const bool deny_removal = geteuid() != 0;
+    if (deny_removal)
+        fs::permissions(features, fs::perms::owner_read | fs::perms::owner_exec);
+#endif
+    if (deny_removal) {
+        run("auto", images, {"-o", workspace.string(), "--reuse-features", "redo"});
+        check(rc == 1 && log.find("locked.bin failed:") != std::string::npos &&
+              log.find("VK_ERROR_INCOMPATIBLE_DRIVER") == std::string::npos &&
+              has_bytes(locked, magic) && has_bytes(matches, "previous matches") &&
+              has_bytes(pairs, "previous pairs") &&
+              has_bytes(extract_sig, "previous extraction settings"),
+              "auto reports failed stale removal without changing resume state");
+    } else {
+        std::puts("SKIP failed removal: filesystem permissions do not restrict root");
+    }
+#ifdef _WIN32
+    CloseHandle(handle);
+#else
+    if (deny_removal) fs::permissions(features, fs::perms::owner_all);
+#endif
 
     const fs::path load = root / "load";
     const std::string feature = magic +

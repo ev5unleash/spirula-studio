@@ -10,18 +10,21 @@ namespace sfm {
 
 inline constexpr char kFeatureMagic[] = "VKFT";
 
-inline bool hasFeatureMagic(const std::filesystem::path& path) {
+inline bool hasFeatureMagic(const std::filesystem::path& path, bool strict = false) {
     std::ifstream file(path, std::ios::binary);
     char magic[sizeof kFeatureMagic - 1];
-    return file.read(magic, sizeof magic) &&
-           std::memcmp(magic, kFeatureMagic, sizeof magic) == 0;
+    file.read(magic, sizeof magic);
+    if (strict && (!file.is_open() || file.bad()))
+        throw std::filesystem::filesystem_error("read feature header", path,
+                                                 std::make_error_code(std::errc::io_error));
+    return file && std::memcmp(magic, kFeatureMagic, sizeof magic) == 0;
 }
 
-inline bool isStoredFeature(const std::filesystem::directory_entry& entry) {
+inline bool isStoredFeature(const std::filesystem::directory_entry& entry, bool strict = false) {
     if (entry.path().extension() != ".bin") return false;
     std::error_code ec;
-    return std::filesystem::is_regular_file(entry.symlink_status(ec)) &&
-           hasFeatureMagic(entry.path());
+    const auto status = strict ? entry.symlink_status() : entry.symlink_status(ec);
+    return std::filesystem::is_regular_file(status) && hasFeatureMagic(entry.path(), strict);
 }
 
 inline bool canWriteFeatureFile(const std::filesystem::path& path) {
@@ -36,15 +39,14 @@ inline bool canWriteFeatureFile(const std::filesystem::path& path) {
 inline void sweepStaleFeatures(const std::filesystem::path& dir,
                                const std::set<std::filesystem::path>& live = {}) {
     namespace fs = std::filesystem;
-    std::error_code walk, ec;
-    if (!fs::is_directory(fs::symlink_status(dir, ec))) return;
+    if (!fs::exists(dir)) return;
     std::vector<fs::path> stale;
-    for (fs::recursive_directory_iterator it(dir, walk), end;
-         !walk && it != end; it.increment(walk)) {
-        if (!live.count(it->path()) && isStoredFeature(*it)) stale.push_back(it->path());
+    for (const auto& entry : fs::recursive_directory_iterator(dir)) {
+        if (!live.count(entry.path()) && isStoredFeature(entry, true))
+            stale.push_back(entry.path());
     }
-    for (const fs::path& path : stale) fs::remove(path, ec);
-    if (fs::is_empty(dir, ec)) fs::remove(dir, ec);
+    for (const fs::path& path : stale) fs::remove(path);
+    if (fs::is_directory(fs::symlink_status(dir)) && fs::is_empty(dir)) fs::remove(dir);
 }
 
 }  // namespace sfm
