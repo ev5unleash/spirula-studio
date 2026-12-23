@@ -338,6 +338,8 @@ target_compile_options(edge_width_test PRIVATE
 # Everything that uses it falls back to an external ffmpeg, so OFF costs a
 # subprocess, not a feature.
 # ---------------------------------------------------------------------------
+include(SsTests)
+
 if(SS_ENABLE_PATENTED)
     ss_nn_shaders(video ${SS_SRC}/video/shaders SS_VIDEO_EMBED)
 
@@ -356,9 +358,7 @@ if(SS_ENABLE_PATENTED)
         add_executable(${test_name} ${test_src})
         if(test_name STREQUAL "hevc_sps_crop_test")
             target_include_directories(${test_name} PRIVATE ${SS_SRC})
-            enable_testing()
-            add_test(NAME ${test_name} COMMAND ${test_name})
-            set_tests_properties(${test_name} PROPERTIES LABELS "cpu;headless")
+            ss_add_cpu_test(${test_name})
         else()
             target_link_libraries(${test_name} PRIVATE ss_video)
         endif()
@@ -403,3 +403,8 @@ endforeach()
 if(TARGET settings_path_test)
     target_sources(settings_path_test PRIVATE ${SS_SRC}/app/AppPaths.cpp)
 endif()
+
+foreach(test_name IN ITEMS fetch_cache_test image_write_test mask_dilate_test resize_rgb_test
+        settings_path_test torch_checkpoint_test)
+    ss_add_cpu_test(${test_name})
+endforeach()

@@ -20,6 +20,8 @@
 # library (cmake/sources.txt), so every app target shares one build of them --
 # there are no source groups to list here.
 
+include(SsTests)
+
 # ---------------------------------------------------------------------------
 # ss_configure_app(<target>)
 #
@@ -181,8 +183,7 @@ if(SS_BUILD_SAM)
         ${SS_SRC}/app/FrameLook.cpp)
     ss_configure_app(mask_worker_parity_test)
     target_link_libraries(mask_worker_parity_test PRIVATE ss_mask_worker)
-    add_test(NAME mask_worker_manifest_test COMMAND mask_worker_parity_test --manifest-check)
-    set_tests_properties(mask_worker_manifest_test PROPERTIES LABELS "cpu;headless" TIMEOUT 30)
+    ss_add_cpu_test(mask_worker_manifest_test TARGET mask_worker_parity_test ARGS --manifest-check)
     # ---- segmentation / frame extraction ----
     # Frame extraction decodes with ffmpeg when the in-process decoder is not
     # built or the device has no video queue (app/FrameDecode.h).
@@ -476,14 +477,35 @@ file(GLOB SS_CORE_TESTS CONFIGURE_DEPENDS
      ${SS_SRC}/core/tests/*.cpp ${SS_SRC}/data/tests/*.cpp
      ${SS_SRC}/dense/tests/*.cpp
      ${SS_SRC}/mesh/tests/*.cpp)
+list(FILTER SS_CORE_TESTS EXCLUDE REGEX "/security_[^/]+\\.cpp$")
 foreach(test_src ${SS_CORE_TESTS})
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} ${test_src})
     ss_configure_app(${test_name})
 endforeach()
 
-add_test(NAME security_colmap_binary_extent COMMAND security_colmap_binary_extent)
-set_tests_properties(security_colmap_binary_extent PROPERTIES LABELS "cpu;headless" TIMEOUT 15)
+foreach(test_name IN ITEMS
+        alpha_mask_test atomic_file_test background_export_test buffered_file_test
+        camera_frame_test checkpoint_adapt_stream_test checkpoint_io_test
+        data_manager_validation_test delaunay_degenerate dense_config_test
+        dense_edit_test dense_geometry_test dense_memory_plan_test
+        dense_pair_selection_test dense_visibility_test dense_worker_pool_test
+        e57_reader_test gauge_georeference_test hash_ledger_test host_memory_test
+        image_color_test image_discovery_test marker_align_test marker_detection_test
+        mesh_check mesh_format_roundtrip mesh_stages navigation_hint_test
+        random_points_test region_test relative_image_path_test roi_document_test
+        scene_center_test scene_partition_test seed_pointcloud_test sh_rotation_test
+        sha256_test source_path sparse_transform_test spherical_beta_test
+        splat_formats_test train_config_test tsdf_sphere uv_atlas_split
+        webp_reader_test webp_writer_test)
+    ss_add_cpu_test(${test_name})
+endforeach()
+
+foreach(test_name IN ITEMS dense_disk_array_test dense_disk_plan_test dense_filter_test
+        dense_fusion_test dense_panorama_test dense_reconstruction_test dense_resume_test
+        dense_spill_test)
+    ss_add_cpu_test(${test_name} RESOURCE_LOCK dense_test_disk)
+endforeach()
 
 # Optional independent codec for tests; the application has no WebP dependency.
 find_path(SS_TEST_WEBP_INCLUDE_DIR webp/decode.h)
@@ -533,7 +555,7 @@ ss_configure_app(mesh_preview_test)
 # The PPISP exposure the luminance-matched background reads: no device.
 add_executable(background_luma_test ${SS_SRC}/engine/tests/background_luma_test.cpp)
 ss_configure_app(background_luma_test)
-add_test(NAME background_luma_test COMMAND background_luma_test)
+ss_add_cpu_test(background_luma_test)
 
 # The frame plan: no device, no GUI, and a wrong answer is silent.
 add_executable(frame_motion_test
@@ -551,29 +573,27 @@ ss_configure_app(frame_pick_test)
 # The ffmpeg `select` an adaptive plan becomes, against the clock: no device.
 add_executable(frame_clock_test ${SS_SRC}/app/tests/frame_clock_test.cpp)
 ss_configure_app(frame_clock_test)
-add_test(NAME frame_clock_test COMMAND frame_clock_test)
+ss_add_cpu_test(frame_clock_test)
 
 add_executable(cursor_zoom_test ${SS_SRC}/app/gui/tests/cursor_zoom_test.cpp)
 ss_configure_app(cursor_zoom_test)
-add_test(NAME cursor_zoom_test COMMAND cursor_zoom_test)
+ss_add_cpu_test(cursor_zoom_test)
 
 add_executable(render_worker_stop_test ${SS_SRC}/app/tests/render_worker_stop_test.cpp)
 ss_configure_app(render_worker_stop_test)
-add_test(NAME render_worker_stop_test COMMAND render_worker_stop_test)
-set_tests_properties(render_worker_stop_test PROPERTIES TIMEOUT 15)
+ss_add_cpu_test(render_worker_stop_test)
 
 add_executable(frame_sink_cancel_test
     ${SS_SRC}/app/tests/frame_sink_cancel_test.cpp
     ${SS_SRC}/app/gui/render/FrameSink.cpp
     ${SS_SRC}/app/gui/render/GifWriter.cpp)
 ss_configure_app(frame_sink_cancel_test)
-add_test(NAME frame_sink_cancel_test COMMAND frame_sink_cancel_test)
-set_tests_properties(frame_sink_cancel_test PROPERTIES TIMEOUT 40)
+ss_add_cpu_test(frame_sink_cancel_test)
 
 # "Run name" wildcards against the folder names they expand to.
 add_executable(run_name_test ${SS_SRC}/app/tests/run_name_test.cpp)
 ss_configure_app(run_name_test)
-add_test(NAME run_name_test COMMAND run_name_test)
+ss_add_cpu_test(run_name_test)
 
 # Where the CPU thread limit comes from, and the counts it holds.
 add_executable(cpu_threads_test
@@ -581,7 +601,7 @@ add_executable(cpu_threads_test
     ${SS_SRC}/app/CpuThreads.cpp)
 ss_configure_app(cpu_threads_test)
 target_link_libraries(cpu_threads_test PRIVATE ss_license ss_i18n)
-add_test(NAME cpu_threads_test COMMAND cpu_threads_test)
+ss_add_cpu_test(cpu_threads_test)
 
 add_executable(model_download_test
     ${SS_SRC}/app/tests/model_download_test.cpp
@@ -600,13 +620,17 @@ target_link_libraries(subprocess_lifecycle_test PRIVATE Threads::Threads)
 set_property(TARGET subprocess_lifecycle_test PROPERTY CXX_STANDARD 17)
 target_compile_options(subprocess_lifecycle_test PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
-enable_testing()
-add_test(NAME security_exr_offset_table_budget COMMAND security_exr_offset_table_budget)
-set_tests_properties(security_exr_offset_table_budget PROPERTIES LABELS "cpu;headless" TIMEOUT 15)
+ss_add_cpu_test(subprocess_lifecycle_test)
+# Its child-process readiness deadlines assume an otherwise quiet host.
+set_tests_properties(subprocess_lifecycle_test PROPERTIES RUN_SERIAL TRUE)
 
-add_test(NAME data_manager_validation_test COMMAND data_manager_validation_test)
-set_tests_properties(data_manager_validation_test PROPERTIES
-    LABELS "cpu;headless" TIMEOUT 15)
+if(SS_BUILD_SFM)
+    add_executable(sfm_feature_files_test ${SS_SRC}/app/tests/sfm_feature_files_test.cpp)
+    target_include_directories(sfm_feature_files_test PRIVATE ${SS_SRC})
+    target_compile_definitions(sfm_feature_files_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(sfm_feature_files_test PRIVATE ss_inference_worker)
+    ss_add_cpu_test(sfm_feature_files_test SPIRULA)
+endif()
 
 if(SS_BACKEND STREQUAL "vulkan")
     add_executable(eval_blank_render ${SS_SRC}/app/tests/eval_blank_render.cpp)
@@ -631,49 +655,39 @@ if(NOT WIN32)
     set_property(TARGET crash_log_test PROPERTY CXX_STANDARD 17)
     # ELF: dladdr names only exported symbols.
     set_property(TARGET crash_log_test PROPERTY ENABLE_EXPORTS ON)
-    add_test(NAME crash_log_test COMMAND crash_log_test)
-    set_tests_properties(crash_log_test PROPERTIES LABELS "cpu;headless" TIMEOUT 30)
+    ss_add_cpu_test(crash_log_test)
 endif()
-
-add_test(NAME subprocess_lifecycle_test COMMAND subprocess_lifecycle_test)
-set_tests_properties(subprocess_lifecycle_test PROPERTIES
-    LABELS "cpu;headless" TIMEOUT 600)
 
 add_executable(early_stopping_test ${SS_SRC}/app/tests/early_stopping_test.cpp)
 target_include_directories(early_stopping_test PRIVATE ${SS_SRC})
 set_property(TARGET early_stopping_test PROPERTY CXX_STANDARD 17)
 target_compile_options(early_stopping_test PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
-add_test(NAME early_stopping_test COMMAND early_stopping_test)
-set_tests_properties(early_stopping_test PROPERTIES
-    LABELS "cpu;headless" TIMEOUT 15)
+ss_add_cpu_test(early_stopping_test)
 
-if(NOT WIN32)
-    add_executable(http_server_test
-        ${SS_SRC}/app/tests/http_server_test.cpp
-        ${SS_SRC}/app/webviewer/HttpServer.cpp)
-    target_include_directories(http_server_test PRIVATE ${SS_SRC})
-    target_link_libraries(http_server_test PRIVATE Threads::Threads)
-    set_property(TARGET http_server_test PROPERTY CXX_STANDARD 17)
-    add_test(NAME http_server_test COMMAND http_server_test)
-    set_tests_properties(http_server_test PROPERTIES LABELS "cpu;headless" TIMEOUT 60)
+add_executable(http_server_test
+    ${SS_SRC}/app/tests/http_server_test.cpp
+    ${SS_SRC}/app/webviewer/HttpServer.cpp)
+target_include_directories(http_server_test PRIVATE ${SS_SRC})
+target_link_libraries(http_server_test PRIVATE Threads::Threads)
+if(WIN32)
+    target_link_libraries(http_server_test PRIVATE ws2_32)
 endif()
+set_property(TARGET http_server_test PROPERTY CXX_STANDARD 17)
+ss_add_cpu_test(http_server_test)
 
 add_executable(inference_worker_test ${SS_SRC}/app/tests/inference_worker_test.cpp)
 target_include_directories(inference_worker_test PRIVATE ${SS_SRC})
 target_link_libraries(inference_worker_test PRIVATE ss_inference_worker)
 set_property(TARGET inference_worker_test PROPERTY CXX_STANDARD 17)
-add_test(NAME inference_worker_test COMMAND inference_worker_test)
-set_tests_properties(inference_worker_test PROPERTIES LABELS "cpu;headless" TIMEOUT 60)
+ss_add_cpu_test(inference_worker_test)
 
 add_executable(inference_worker_devices_test ${SS_SRC}/app/tests/inference_worker_devices_test.cpp)
 target_include_directories(inference_worker_devices_test PRIVATE ${SS_SRC})
 set_property(TARGET inference_worker_devices_test PROPERTY CXX_STANDARD 17)
-add_test(NAME inference_worker_devices_test COMMAND inference_worker_devices_test)
-set_tests_properties(inference_worker_devices_test PROPERTIES LABELS "cpu;headless" TIMEOUT 60)
+ss_add_cpu_test(inference_worker_devices_test)
 if(SS_BUILD_SAM)
-    add_test(NAME geometry_model_budget_test COMMAND geometry_model_budget_test)
-    set_tests_properties(geometry_model_budget_test PROPERTIES LABELS "cpu;headless" TIMEOUT 60)
+    ss_add_cpu_test(geometry_model_budget_test)
 endif()
 
 add_executable(packed_lens_test
@@ -685,8 +699,7 @@ ss_configure_app(packed_lens_test)
 add_executable(pano360_test ${SS_SRC}/app/tests/pano360_test.cpp ${SS_SRC}/app/Pano360.cpp
                ${SS_SRC}/app/SphereLenses.cpp)
 ss_configure_app(pano360_test)
-add_test(NAME pano360_test COMMAND pano360_test)
-set_tests_properties(pano360_test PROPERTIES LABELS "cpu;headless" TIMEOUT 60)
+ss_add_cpu_test(pano360_test)
 
 # A scan written out as a dataset, then read back by the trainer's parser.
 add_executable(e57_dataset_test
@@ -709,8 +722,7 @@ add_executable(lidar_align_test
     ${SS_SRC}/app/ScanDepth.cpp
     ${SS_SRC}/app/DepthPng.cpp)
 ss_configure_app(lidar_align_test)
-add_test(NAME lidar_align_test COMMAND lidar_align_test)
-set_tests_properties(lidar_align_test PROPERTIES LABELS "cpu;headless" TIMEOUT 120)
+ss_add_cpu_test(lidar_align_test)
 
 add_executable(system_recorder_test
     ${SS_SRC}/app/tests/system_recorder_test.cpp)
@@ -770,8 +782,8 @@ if(SS_BUILD_GUI)
         ss_configure_app(sfm_options_test)
         target_link_libraries(sfm_options_test PRIVATE ss_sfm)
         target_compile_definitions(sfm_options_test PRIVATE SS_TOOL_SFM=1)
-        add_test(NAME sfm_options_test COMMAND sfm_options_test $<TARGET_FILE:spirula>)
-        set_tests_properties(sfm_options_test PROPERTIES LABELS "cpu;headless" TIMEOUT 30)
+        ss_add_cpu_test(sfm_options_test SPIRULA)
+        ss_add_cpu_test(sfm_live_preview_test)
     endif()
 
     add_executable(align_fit_test
@@ -935,6 +947,7 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/Pano360.cpp
         ${SS_FILM_REEL_SOURCES})
     ss_configure_app(dataset_prep_test)
+    ss_add_cpu_test(dataset_prep_test)
 
     if(SS_BUILD_SAM)
         get_target_property(SS_DATASET_PREP_TEST_SOURCES dataset_prep_test SOURCES)
@@ -950,8 +963,8 @@ if(SS_BUILD_GUI)
         target_compile_definitions(dataset_prep_streaming_test PRIVATE
             SS_BUILD_SAM=1 SS_HAVE_BLUR_GPU=1)
         target_link_libraries(dataset_prep_streaming_test PRIVATE ss_mask_worker ss_sam ss_blur)
-        add_test(NAME dataset_mask_resume_complete_test COMMAND dataset_prep_streaming_test --complete-only)
-        set_tests_properties(dataset_mask_resume_complete_test PROPERTIES LABELS "cpu;headless" TIMEOUT 30)
+        ss_add_cpu_test(dataset_mask_resume_complete_test TARGET dataset_prep_streaming_test
+                        ARGS --complete-only)
         if(SS_ENABLE_PATENTED)
             target_sources(dataset_prep_streaming_test PRIVATE
                 ${SS_SRC}/app/FrameDecodeVulkan.cpp)
@@ -1006,7 +1019,20 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/PresetFile.cpp
         ${SS_SRC}/app/AppPaths.cpp)
     ss_configure_app(batch_process_test)
+
+    foreach(test_name IN ITEMS align_fit_test attributes_test batch_process_test command_argv_test
+            dataset_plan_test desktop_entry_test distance_scale_test
+            match_matrix_editor_test preset_roundtrip_test progress_clock_test recent_list_test
+            render_project_test rig_guess_test stencil_edit_test stencil_rows_test)
+        ss_add_cpu_test(${test_name})
+    endforeach()
 endif()
+
+foreach(test_name IN ITEMS cube_lut_test e57_dataset_test ffmpeg_probe_test frame_mask_test
+        frame_motion_test frame_pick_test mesh_preview_test model_download_test
+        packed_lens_test scan_depth_test)
+    ss_add_cpu_test(${test_name})
+endforeach()
 
 # `--licenses` through the real binary (Main.cpp), not a stand-in for it.
 if(SS_BUILD_SAM)
@@ -1019,6 +1045,24 @@ if(SS_BUILD_SAM)
     target_compile_options(licenses_cli_test PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
 endif()
+
+file(GLOB_RECURSE SS_SECURITY_TESTS CONFIGURE_DEPENDS ${SS_SRC}/security_*.cpp)
+foreach(test_src IN LISTS SS_SECURITY_TESTS)
+    if(NOT test_src MATCHES "/tests/[^/]+\\.cpp$")
+        continue()
+    endif()
+    get_filename_component(test_name ${test_src} NAME_WE)
+    if(test_name STREQUAL "security_bal_observation_domain" AND NOT TARGET ss_sfm)
+        continue()
+    endif()
+    if(TARGET ${test_name})
+        target_link_libraries(${test_name} PRIVATE ${SS_APP_LIBS})
+    else()
+        add_executable(${test_name} ${test_src})
+        ss_configure_app(${test_name})
+    endif()
+    ss_add_cpu_test(${test_name} SPIRULA)
+endforeach()
 
 # ---------------------------------------------------------------------------
 # One copy of each source per executable: a file also archived in a static
