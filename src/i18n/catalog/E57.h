@@ -120,30 +120,30 @@ SS_MSG(opt_no_panoramas,
     TR("Küresel panoramaları dışarıda bırak."));
 
 SS_MSG(opt_overwrite,
-    EN("Write into a folder that is not empty. The dataset's own files are "
-       "replaced; nothing else is removed."),
-    JA("空でないフォルダにも書き込みます。データセットのファイルは置き換えますが、"
-       "それ以外は削除しません。"),
-    ZH_HANS("允许写入非空文件夹。数据集自己的文件会被替换，其他内容不会删除。"),
-    ZH_HANT("允許寫入非空資料夾。資料集自己的檔案會被取代，其他內容不會刪除。"),
-    KO("비어 있지 않은 폴더에도 씁니다. 데이터셋 자체의 파일은 바꾸고, 다른 것은 "
-       "지우지 않습니다."),
-    DE("In einen nicht leeren Ordner schreiben. Die Dateien des Datensatzes "
-       "werden ersetzt, sonst wird nichts entfernt."),
-    FR("Écrire dans un dossier qui n'est pas vide. Les fichiers du jeu de "
-       "données sont remplacés ; rien d'autre n'est supprimé."),
-    ES("Escribir en una carpeta que no está vacía. Los archivos del conjunto se "
-       "reemplazan; no se borra nada más."),
-    PT("Gravar numa pasta que não está vazia. Os arquivos do conjunto são "
-       "substituídos; nada mais é removido."),
-    IT("Scrivere in una cartella non vuota. I file del set di dati vengono "
-       "sostituiti; nient'altro viene rimosso."),
-    NL("In een map schrijven die niet leeg is. De bestanden van de dataset "
-       "worden vervangen; verder wordt niets verwijderd."),
-    RU("Писать в непустую папку. Файлы набора данных заменяются, остальное не "
-       "удаляется."),
-    TR("Boş olmayan bir klasöre yaz. Veri kümesinin kendi dosyaları değiştirilir; "
-       "başka hiçbir şey silinmez."));
+    EN("Write into a folder that is not empty. Earlier images, masks and "
+       "maps move to *_previous folders."),
+    JA("空でないフォルダにも書き込みます。以前の画像、マスク、マップは "
+       "*_previous フォルダに移します。"),
+    ZH_HANS("允许写入非空文件夹。之前的图像、掩码和图会移到 *_previous 文件夹。"),
+    ZH_HANT("允許寫入非空資料夾。之前的影像、遮罩和圖會移到 *_previous 資料夾。"),
+    KO("비어 있지 않은 폴더에도 씁니다. 이전 이미지, 마스크, 맵은 "
+       "*_previous 폴더로 옮깁니다."),
+    DE("In einen nicht leeren Ordner schreiben. Frühere Bilder, Masken und "
+       "Maps kommen in *_previous-Ordner."),
+    FR("Écrire dans un dossier non vide. Les anciennes images, masques et "
+       "cartes vont dans des dossiers *_previous."),
+    ES("Escribir en una carpeta no vacía. Las imágenes, máscaras y mapas "
+       "anteriores pasan a carpetas *_previous."),
+    PT("Gravar numa pasta não vazia. Imagens, máscaras e mapas anteriores "
+       "vão para pastas *_previous."),
+    IT("Scrivere in una cartella non vuota. Immagini, maschere e mappe "
+       "precedenti vanno in cartelle *_previous."),
+    NL("In een niet-lege map schrijven. Eerdere beelden, maskers en kaarten "
+       "gaan naar *_previous-mappen."),
+    RU("Писать в непустую папку. Прежние изображения, маски и карты "
+       "переносятся в папки *_previous."),
+    TR("Boş olmayan klasöre yaz. Önceki görüntü, maske ve haritalar "
+       "*_previous klasörlerine taşınır."));
 
 SS_MSG(opt_info,
     EN("List what the file holds and write nothing."),
