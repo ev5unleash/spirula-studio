@@ -8,7 +8,7 @@
 // ours to rewrite, so the edit lands beside it as a Nerfstudio dataset, which
 // parse_dataset reads first from then on.
 
-#include "core/BufferedFile.h"
+#include "core/AtomicFile.h"
 #include "core/Similarity.h"
 #include "data/DatasetParser.h"
 
@@ -114,7 +114,7 @@ public:
     void finish();
     uint64_t count() const { return count_; }
 private:
-    BufferedOutputFile file_;
+    AtomicOutputFile file_;
     std::string path_;
     PlyCoordinates coordinates_;
     std::streampos count_position_;
@@ -124,5 +124,23 @@ private:
 void write_ply_points(const std::string& path, const double* xyz,
                       const uint8_t* rgb, int64_t n, const uint8_t* keep,
                       const Sim3* moved = nullptr, PlyCoordinates coordinates = PlyCoordinates::Float32);
+
+class LoosePointSave {
+public:
+    // False means the layout cannot be filtered without data loss.
+    bool write(const std::string& source, const std::string& path,
+               const std::vector<uint8_t>& keep, const Sim3& placement, bool over_source);
+private:
+    struct DeletedRow {
+        std::string bytes;
+        size_t frame;
+    };
+    // Undo indexes the original IDs; the disk contains only its last keep mask.
+    std::vector<uint8_t> on_disk_;
+    std::map<size_t, DeletedRow> deleted_;
+    std::vector<Sim3> deleted_frames_;
+    std::string header_shape_;
+    Sim3 saved_;
+};
 
 }  // namespace spirula
