@@ -70,6 +70,7 @@ int main() {
           ply("ascii", "element junk 2\nproperty float a\nelement vertex 2\n" + kXyz,
               "7\n8\n1 2 3\n4 5 6"),
           digits);
+    loads("count with a plus sign", ply("ascii", "element vertex +2\n" + kXyz, "1 2 3\n4 5 6"), digits);
     loads("empty cloud", ply("ascii", "element vertex 0\n" + kXyz, ""), {});
 
     rejected("overflowing count",

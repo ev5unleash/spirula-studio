@@ -140,7 +140,8 @@ PlyVertexReader::PlyVertexReader(std::string bytes, std::string what)
             PlyElement e;
             e.name = tok[1];
             const char* last = tok[2].data() + tok[2].size();
-            const auto parsed = std::from_chars(tok[2].data(), last, e.count);
+            const char* first = tok[2].data() + (tok[2][0] == '+');
+            const auto parsed = std::from_chars(first, last, e.count);
             if (parsed.ec != std::errc() || parsed.ptr != last || e.count < 0)
                 throw std::runtime_error("PLY: bad element count in " + what_);
             elements.push_back(std::move(e));
