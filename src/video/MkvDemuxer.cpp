@@ -240,6 +240,11 @@ bool MkvDemuxer::parseTrackEntry(uint64_t end) {
     std::string codec_id;
     double default_duration = 0.0;
 
+    // Inside this entry too, so entries cannot share bytes and total at most the file.
+    const auto payload_fits = [&](uint64_t n) {
+        return pos_ <= end && n <= end - pos_ && pos_ <= file_size_ && n <= file_size_ - pos_;
+    };
+
     while (pos_ < end) {
         uint32_t id;
         uint64_t size;
@@ -251,14 +256,14 @@ bool MkvDemuxer::parseTrackEntry(uint64_t end) {
             case kTrackType:   track_type = readUInt(size); break;
             case kDefaultDuration: default_duration = (double)readUInt(size) * 1e-9; break;
             case kCodecID: {
-                if (pos_ > file_size_ || size > file_size_ - pos_) return false;
+                if (!payload_fits(size)) return false;
                 codec_id.resize((size_t)size);
                 readBytes(codec_id.data(), size);
                 while (!codec_id.empty() && codec_id.back() == '\0') codec_id.pop_back();
                 break;
             }
             case kCodecPrivate:
-                if (pos_ > file_size_ || size > file_size_ - pos_) return false;
+                if (!payload_fits(size)) return false;
                 tk.info.codec_config.resize((size_t)size);
                 readBytes(tk.info.codec_config.data(), size);
                 break;

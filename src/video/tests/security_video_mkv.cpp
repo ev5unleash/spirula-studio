@@ -100,6 +100,16 @@ int main() {
 
     rejected("CodecPrivate of 2^50", file(kCodecId + head(0x63A2, uint64_t(1) << 50), kCluster));
     rejected("CodecID of 2^50", file(head(0x86, uint64_t(1) << 50), kCluster));
+    // Each of the first two claims bytes of the entries after it.
+    const Bytes head_of = element(0xD7, {1}) + element(0x83, {1}) + element(0x86, text("V_AV1"));
+    const Bytes over = element(0xAE, head_of + head(0x63A2, 30));
+    const Bytes own = element(0xAE, head_of);
+    run("CodecPrivate past its track entry",
+        element(0x1A45DFA3, {}) +
+            element(0x18538067, element(0x1654AE6B, over + over + own) + kCluster),
+        [](video::Demuxer* d, const std::string& error) {
+            check("CodecPrivate past its track entry", d && d->tracks().size() == 1, error);
+        });
     truncated("block shorter than its header",
               file(kCodecId, element(0x1F43B675, head(0xA3, 2) + kBlockHeader)));
     truncated("block past the end of the file",
