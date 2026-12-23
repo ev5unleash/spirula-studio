@@ -138,10 +138,10 @@ option(SS_CUDA_EMBED_PTX "Embed PTX in the CUDA fatbin for forward-compatible JI
 # ---------------------------------------------------------------------------
 # Compute backend selection
 #
-# cuda (default): CUDA kernels + the app targets. vulkan: the portable engine
-# layer on the Vulkan runtime (src/backend/vulkan/README.md), no CUDA toolkit.
+# vulkan (default): the portable engine layer on the Vulkan runtime, no CUDA
+# toolkit (src/backend/vulkan/README.md). cuda: legacy CUDA kernels.
 # ---------------------------------------------------------------------------
-set(SS_BACKEND "cuda" CACHE STRING "Compute backend: cuda | vulkan")
+set(SS_BACKEND "vulkan" CACHE STRING "Compute backend: vulkan | cuda (legacy)")
 set_property(CACHE SS_BACKEND PROPERTY STRINGS cuda vulkan)
 
 if(NOT SS_BACKEND STREQUAL "cuda" AND NOT SS_BACKEND STREQUAL "vulkan")
