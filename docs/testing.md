@@ -261,6 +261,27 @@ Its job has not gone away, though, and nothing covers it today:
 Both are `src/backend/tests/`-shaped work: deterministic input, committed
 expectation, one executable. Neither exists yet.
 
+## Headless CPU tests
+
+After building, run the native CPU tests without a display or GPU:
+
+```sh
+ctest --test-dir build_vulkan -L cpu --output-on-failure --no-tests=error
+```
+
+Use `build` on macOS. Linux, macOS, and Windows CI all run this test selection.
+To check repeatability and parallel execution locally, add `-j 8 --repeat until-fail:3`.
+
+Register a CPU test with `ss_add_cpu_test(test_target)`. Registered tests
+carry the `cpu` and `headless` labels, time out after 120 seconds, and can
+return 77 to report a skip. Use the same `RESOURCE_LOCK` for tests that share
+a scratch directory, and `SPIRULA` if a test needs the path to the built
+`spirula` as its first argument.
+
+A standalone `security_*.cpp` under any `src/**/tests/` directory is built
+and registered automatically. It links the engine (including the dataset
+parsers), depends on `spirula`, and receives its path as `argv[1]`.
+
 ## What to run before calling a change done
 
 `train_config_test` checks built-in training presets, loading older configs,
@@ -293,7 +314,7 @@ as GPU image caching. It runs without a GPU on either backend.
 | H.265 encode dimensions or HEIF image correctness | `hevc_sps_crop_test` (CPU) and `heif_test` (non-NVIDIA Vulkan encode/decode); fixtures are generated at runtime |
 | what a crash report names its frames (`app/CrashLog.cpp`) | `crash_log_test` (CPU, not Windows): a child dies three known ways and the parent reads its report |
 | `run_process`, `ProcessPipe`, `ProcessReader` or `ProcessDuplex` | `subprocess_lifecycle_test` (CPU): cancellation and owner death stop nested children too |
-| the web viewer's `HttpServer` | `http_server_test` (CPU, not Windows): a connection that never sends stalls neither other requests nor `stop()` |
+| the web viewer's `HttpServer` | `http_server_test` (CPU): a connection that never sends stalls neither other requests nor `stop()` |
 | how masking or depth/normal work is split across GPUs | `inference_worker_test`, `inference_worker_devices_test`, `mask_worker_manifest_test`, `geometry_model_budget_test` (CPU); `mask_worker_parity_test` with a cached model on one GPU, then two |
 | anything | one short training run per backend on a public scene |
 
