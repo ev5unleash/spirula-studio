@@ -3,6 +3,8 @@
 #include "app/gui/DatasetRecord.h"
 #include "app/gui/SourceList.h"
 #include "app/gui/TrainPreset.h"
+#include "checkpoint/Resume.h"
+#include "core/CheckpointIO.h"
 #include "data/Json.h"
 #include "app/AppPaths.h"
 #include "core/SourcePath.h"
@@ -133,6 +135,29 @@ static void finish_command_not_loaded(const fs::path& root) {
     SS_CHECK(p.cfg.sh_degree == 2);
     SS_CHECK(p.cfg.finish_command.empty());
     SS_CHECK(!p.touched.count("finish_command"));
+}
+
+// A shared preset or a run folder from elsewhere must not open the viewer up.
+static void viewer_host_not_loaded(const fs::path& root) {
+    const fs::path path = root / "config.json";
+    std::ofstream(path) << R"({"preset": "3dgs", "viewer_host": "0.0.0.0"})";
+    SS_CHECK(gui::load_preset(path.string()).cfg.viewer_host == "127.0.0.1");
+
+    TrainConfig cli;
+    cli.resume = (root / "state.tar").string();
+    {
+        std::ofstream tar(cli.resume, std::ios::binary);
+        const std::string state = R"({"step":300,"full_resume":true})";
+        ckpt::tar_write_bytes(tar, "state.json", state.data(), state.size());
+        const float opacity = -4.0f;
+        auto npy = ckpt::npy_header("<f4", 1);
+        npy.append(reinterpret_cast<const char*>(&opacity), sizeof(opacity));
+        ckpt::tar_write_bytes(tar, "world.opacities.npy", npy.data(), npy.size());
+        ckpt::tar_finish(tar);
+    }
+    SS_CHECK(ckpt::build_resume_config(cli, "", {}).viewer_host == "127.0.0.1");
+    cli.viewer_host = "0.0.0.0";   // named on this command line
+    SS_CHECK(ckpt::build_resume_config(cli, "", {"viewer_host"}).viewer_host == "0.0.0.0");
 }
 
 // Each run of one row trains in its own region; a region since deleted is
@@ -451,6 +476,7 @@ int main() {
 #endif
     training_overrides(root);
     finish_command_not_loaded(root);
+    viewer_host_not_loaded(root);
     region_per_run(root);
     queue_roundtrip(root);
     queue_save_denial();

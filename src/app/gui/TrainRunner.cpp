@@ -235,12 +235,18 @@ void TrainRunner::start_training(const TrainConfig& cfg, const std::string& pres
             // Optional web viewer alongside the native viewport.
             if (!s->cfg.disable_viewer) {
                 _web_viewer.reset(new ViewerServer());
-                _web_viewer->start("0.0.0.0", s->cfg.viewer_port,
-                                   s->make_viewer_config(),
-                                   s->make_viewer_hooks(), s->post);
+                ViewerHooks hooks = s->make_viewer_hooks();
+                hooks.pause_toggle = [this, toggle = hooks.pause_toggle] {
+                    const bool paused = toggle();
+                    push_log((paused ? spirula::i18n::msg::log::viewer_paused_training
+                                     : spirula::i18n::msg::log::viewer_resumed_training).get());
+                    return paused;
+                };
+                _web_viewer->start(s->cfg.viewer_host, s->cfg.viewer_port,
+                                   s->make_viewer_config(), std::move(hooks), s->post);
                 push_log(spirula::i18n::format(
                     spirula::i18n::msg::log::web_viewer_at,
-                    {(long long)s->cfg.viewer_port}));
+                    {s->cfg.viewer_host, (long long)s->cfg.viewer_port}));
             }
 
             _phase = Phase::Training;
