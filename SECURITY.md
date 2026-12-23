@@ -1,8 +1,8 @@
 # Security
 
-Report a security problem to the repository owner through the
-[GitHub profile](https://github.com/ev5unleash). This fork has no issue tracker
-and private vulnerability reporting is not enabled.
+Report a security problem privately through
+[Report a vulnerability](https://github.com/ev5unleash/spirula-studio/security/advisories/new).
+You need a GitHub account.
 
-Ask for a private way to send the details; do not post them publicly, for
-example in a pull request. Fixes go into the latest release only.
+Do not post details publicly, for example in a pull request. Fixes go into the
+latest release only.
