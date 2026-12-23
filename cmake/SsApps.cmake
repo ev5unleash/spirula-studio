@@ -1079,13 +1079,24 @@ if(SS_PYTHON)
         ARGS "${SS_ROOT}/tools/third_party_notices_test.py")
 endif()
 
+add_executable(security_media_pano360 ${SS_SRC}/app/tests/security_media_pano360.cpp
+               ${SS_SRC}/app/Pano360.cpp ${SS_SRC}/app/SphereLenses.cpp)
+ss_configure_app(security_media_pano360)
+add_executable(security_media_svg
+    ${SS_SRC}/app/tests/security_media_svg.cpp
+    ${SS_SRC}/app/FrameMask.cpp
+    ${SS_SRC}/app/SphereLenses.cpp
+    ${SS_SRC}/app/FrameMaskSvg.cpp
+    ${SS_SRC}/app/FrameLook.cpp)
+ss_configure_app(security_media_svg)
+
 file(GLOB_RECURSE SS_SECURITY_TESTS CONFIGURE_DEPENDS ${SS_SRC}/security_*.cpp)
 foreach(test_src IN LISTS SS_SECURITY_TESTS)
     if(NOT test_src MATCHES "/tests/[^/]+\\.cpp$")
         continue()
     endif()
     get_filename_component(test_name ${test_src} NAME_WE)
-    if(test_name STREQUAL "security_bal_observation_domain" AND NOT TARGET ss_sfm)
+    if(test_name MATCHES "^security_(bal_observation_domain|media_telemetry)$" AND NOT TARGET ss_sfm)
         continue()
     endif()
     if(test_name STREQUAL "security_tool_lookup" AND NOT SS_BUILD_SAM)
@@ -1098,6 +1109,9 @@ foreach(test_src IN LISTS SS_SECURITY_TESTS)
         ss_configure_app(${test_name})
     endif()
     ss_add_cpu_test(${test_name} SPIRULA)
+    if(test_name MATCHES "^security_media_")
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 15)
+    endif()
 endforeach()
 
 # ---------------------------------------------------------------------------
