@@ -1938,11 +1938,26 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
                     std::string error;
                     bool ok = false, streamed = false;
                 };
+                struct ReleaseFirstWaiter {
+                    bool first;
+                    std::mutex& mutex;
+                    std::condition_variable& cv;
+                    bool& started;
+                    ~ReleaseFirstWaiter() {
+                        if (!first) return;
+                        const std::lock_guard<std::mutex> lock(mutex);
+                        if (!started) {
+                            started = true;
+                            cv.notify_all();
+                        }
+                    }
+                };
                 std::future<VideoResult> pending[2];
                 for (size_t k = 0; k < 2; ++k) {
                     const size_t row = i + k;
                     pending[k] = std::async(std::launch::async,
                         [&, row, k, plan = std::move(_plans[row])]() mutable {
+                            const ReleaseFirstWaiter release{k == 0, progress_mu, first_cv, first_started};
                             DatasetPrep child(_prog, _films, _cancel);
                             child._plans.resize(job.inputs.size());
                             child._plans[row] = std::move(plan);
@@ -1982,16 +1997,16 @@ bool DatasetPrep::run(const PrepJob& job_in, PrepResult& out, std::string& error
                                 first_cv.wait(lock, [&] { return first_started; });
                             }
                             VideoResult result;
-                            result.ok = child.extract_video(job, job.inputs[row],
-                                per[row].images, result.output, result.error);
+                            try {
+                                result.ok = child.extract_video(job, job.inputs[row],
+                                    per[row].images, result.output, result.error);
+                            } catch (const fs::filesystem_error& e) {
+                                result.error = e.what();
+                            }
                             {
                                 // One that kept its frames never read its clip.
                                 std::lock_guard<std::mutex> lock(progress_mu);
                                 clip_read(k);
-                                if (k == 0) {
-                                    first_started = true;
-                                    first_cv.notify_all();
-                                }
                             }
                             result.streamed = child._streamed[row];
                             return result;
@@ -3280,6 +3295,11 @@ bool heif_to_jpeg(const fs::path& from, const fs::path& to, bool builtin,
     return true;
 }
 
+bool jpeg_input_info(const std::string& src, int& w, int& h, int& ch) {
+    return stbi_info(src.c_str(), &w, &h, &ch) && ch >= 1 && ch <= 4 &&
+           !stbi_is_16_bit(src.c_str());
+}
+
 // Decode, turn by `orientation`, then JPEG. Alpha is a cut-out, not decoration,
 // so it becomes `mask_to` gated at 128 (opaque = keep). The mask is written
 // FIRST: a resumed run reads the photo's existence as proof the pair is complete.
@@ -3288,8 +3308,7 @@ bool convert_to_jpeg(const fs::path& from, const fs::path& to,
     wrote_mask = false;
     const std::string src = from.string();
     int w = 0, h = 0, ch = 0;
-    if (!stbi_info(src.c_str(), &w, &h, &ch)) return false;
-    if (ch < 1 || ch > 4 || stbi_is_16_bit(src.c_str())) return false;
+    if (!jpeg_input_info(src, w, h, ch)) return false;
     const bool alpha = ch == 2 || ch == 4;
     // Nowhere to put the cut-out: copying keeps it, re-encoding would lose it.
     if (alpha && mask_to.empty()) return false;
@@ -3969,8 +3988,9 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
         const fs::path root = fs::path(job.workspace) / (t.photos ? "images" : "masks");
         owned::Sources copied_sources, alpha_sources;
         std::set<fs::path> moved_dirs;
+        bool alpha_conflict = false;
         for (const PhotoMove& m : plan) {
-            if (fs::exists(m.to, ec) || (m.convert && fs::exists(m.fallback, ec))) continue;
+            if (fs::exists(m.to, ec)) continue;
             if (!m.split.empty()) {
                 for (const auto& dst : m.split)
                     if (!dst.empty()) copied_sources[dst.parent_path()].push_back(m.from);
@@ -3979,8 +3999,19 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
             } else {
                 moved_dirs.insert(m.to.parent_path());
             }
-            if (!m.mask_to.empty()) alpha_sources[m.mask_to.parent_path()].push_back(m.from);
+            if (!m.mask_to.empty()) {
+                alpha_sources[m.mask_to.parent_path()].push_back(m.from);
+                if (!alpha_conflict &&
+                    fs::symlink_status(m.mask_to, ec).type() != fs::file_type::not_found) {
+                    int w = 0, h = 0, ch = 0;
+                    alpha_conflict = jpeg_input_info(m.from.string(), w, h, ch) && (ch == 2 || ch == 4);
+                }
+            }
         }
+        if (alpha_conflict && !owned::may_delete(derived_masks) &&
+            !clear_generated(derived_masks, job.workspace,
+                             [this](const std::string& line) { log(line); }, error))
+            return false;
         owned::add_sources(root, copied_sources);
         owned::add_sources(fs::path(job.workspace) / "masks", alpha_sources);
         for (const fs::path& dir : moved_dirs) owned::drop_on_move(root, dir);

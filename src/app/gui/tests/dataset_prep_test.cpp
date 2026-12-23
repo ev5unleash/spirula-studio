@@ -1556,6 +1556,80 @@ void test_redo_preserves_imports() {
     }
 }
 
+void test_jpeg_conversion_with_existing_png() {
+    const fs::path root = scratch("clear_jpeg_with_fallback");
+    const fs::path ws = root / "dataset", from = root / "original", replacement = root / "replacement";
+    for (int i = 0; i < 3; ++i) {
+        const std::string name = "p" + std::to_string(i) + ".png";
+        write_png(from / name, 32, 24, 0);
+        write_png(replacement / name, 32, 24, 255);
+    }
+    gui::PrepJob job;
+    job.workspace = ws.string();
+    job.photo_import = gui::PhotoImport::Copy;
+    gui::PrepInput input;
+    input.path = from.string();
+    job.inputs = {input};
+    gui::RunProgress prog;
+    std::string error;
+    check(run_prep(job, prog, error), "Copy creates PNGs before JPEG conversion");
+
+    job.photo_import = gui::PhotoImport::ConvertJpeg;
+    job.inputs.front().path = replacement.string();
+    const fs::path jpeg = ws / "images" / "p0.jpg";
+    check(run_prep(job, prog, error) && fs::exists(jpeg),
+          "JPEG conversion writes a new photo even when its fallback already exists");
+    fs::remove_all(replacement);
+    const sfm::resume::WorkspaceLock lock(job.workspace);
+    gui::clear_workspace_artifacts(lock, job.inputs, gui::workspace_artifacts(job.workspace, job.inputs),
+                                   [](const std::string&) {});
+    check(fs::exists(jpeg), "Clear keeps the JPEG whose distinct source has gone");
+}
+
+void test_alpha_conversion_preserves_masks() {
+    const fs::path root = scratch("redo_alpha_masks");
+    const fs::path ws = root / "dataset", photos = root / "photos", masks = root / "masks";
+    for (int i = 0; i < 3; ++i) {
+        const std::string stem = "p" + std::to_string(i);
+        write_png(photos / (stem + ".png"), 32, 24, (uint8_t)i);
+        write_png(masks / (stem + ".png"), 32, 24, 255);
+    }
+    gui::PrepJob job;
+    job.workspace = ws.string();
+    job.photo_import = gui::PhotoImport::Move;
+    gui::PrepInput input;
+    input.path = photos.string();
+    input.mask_dir = masks.string();
+    job.inputs = {input};
+    gui::RunProgress prog;
+    std::string error;
+    check(run_prep(job, prog, error) && !fs::exists(masks / "p0.png"),
+          "Import moves the original white masks");
+
+    const fs::path alpha = root / "alpha";
+    fs::create_directories(alpha);
+    const std::vector<uint8_t> rgba(32 * 24 * 4, 0);
+    for (int i = 0; i < 3; ++i) {
+        const fs::path p = alpha / ("p" + std::to_string(i) + ".png");
+        stbi_write_png(p.string().c_str(), 32, 24, 4, rgba.data(), 32 * 4);
+    }
+    job.inputs.front().path = alpha.string();
+    job.inputs.front().mask_dir.clear();
+    job.photo_import = gui::PhotoImport::ConvertJpeg;
+    job.redo_frames = job.redo_masks = true;
+    check(run_prep(job, prog, error), "Redo converts photos with alpha and no bundled masks");
+
+    int w = 0, h = 0;
+    std::vector<uint8_t> pixels;
+    const auto mask_is = [&](const fs::path& path, uint8_t value) {
+        return app::load_stencil(path.string(), w, h, pixels) && pixels.size() == 32 * 24 &&
+               std::all_of(pixels.begin(), pixels.end(), [value](uint8_t p) { return p == value; });
+    };
+    check(mask_is(ws / "masks" / "p0.png", 0) &&
+          mask_is(ws / ".spirula-before-redo" / "masks" / "p0.png", 255),
+          "Redo writes the new alpha mask and keeps the moved mask unchanged");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--combined-masks") {
         test_combined_mask_cases();
@@ -1565,10 +1639,14 @@ int main(int argc, char** argv) {
         std::setvbuf(stdout, nullptr, _IONBF, 0);
         test_clear_imports();
         test_redo_preserves_imports();
+        test_jpeg_conversion_with_existing_png();
+        test_alpha_conversion_preserves_masks();
         return g_failures;
     }
     test_clear_imports();
     test_redo_preserves_imports();
+    test_jpeg_conversion_with_existing_png();
+    test_alpha_conversion_preserves_masks();
     test_hidden_dotfiles_ignored();
     test_photo_folder_sequences();
     test_geometry_reel_outputs();
