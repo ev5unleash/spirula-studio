@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [main, master]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -109,6 +109,9 @@ jobs:
       - name: Smoke
         run: ./build_vulkan/spirula train --help
 
+      - name: CPU tests
+        run: ctest --test-dir build_vulkan -L cpu --output-on-failure --no-tests=error
+
       - name: Package
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -197,6 +200,9 @@ jobs:
       - name: Smoke
         run: ./build/spirula train --help
 
+      - name: CPU tests
+        run: ctest --test-dir build -L cpu --output-on-failure --no-tests=error
+
       - name: Package
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -237,6 +243,9 @@ jobs:
       - name: Smoke
         shell: cmd
         run: build_vulkan\spirula.exe train --help
+
+      - name: CPU tests
+        run: ctest --test-dir build_vulkan -L cpu --output-on-failure --no-tests=error
 
       - name: Package
         shell: pwsh
