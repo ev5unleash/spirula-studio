@@ -18,7 +18,7 @@ Always build through the dev scripts.
 
 `spirula --licenses` prints the project's source address, the GNU GPLv3,
 and the full [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt), including
-the components used only on macOS. The GPLv3 is also in [`LICENSE`](../LICENSE).
+the components used only on macOS or Linux. The GPLv3 is also in [`LICENSE`](../LICENSE).
 Builds with the inference layer also print the terms for the three model
 weights it can download: SAM 2.1, Grounding DINO and BiRefNet.
 
