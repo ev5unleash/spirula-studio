@@ -28,6 +28,9 @@ JsonValue read_state_json(const std::filesystem::path& ckpt_dir);
 // save_full_checkpoint -- and so cannot restore training.
 void check_resumable(const std::filesystem::path& ckpt_dir);
 
+// Throws when a version-2 archive has a missing, altered or unlisted member.
+void verify_checkpoint(const std::filesystem::path& tar_path);
+
 // A run's config.json -> TrainConfig. Missing keys keep the given defaults,
 // except old runs without a scene_center setting load uncentred.
 TrainConfig config_from_json(const std::filesystem::path& config_json, TrainConfig defaults = {});

@@ -80,6 +80,30 @@ inline std::filesystem::path resolve_output_symlink(const std::filesystem::path&
     return path;
 }
 
+// Flushes a closed file's bytes to disk, so a rename after it cannot publish a torn file.
+inline void sync_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD error = 0;
+    if (file == INVALID_HANDLE_VALUE || !FlushFileBuffers(file)) error = GetLastError();
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (error)
+        throw std::filesystem::filesystem_error("cannot flush", path,
+            std::error_code(static_cast<int>(error), std::system_category()));
+#else
+    const int fd = ::open(path.c_str(), O_WRONLY);
+    int error = 0;
+    // EINVAL and ENOTSUP: a file system with nothing to flush.
+    if (fd < 0 || (::fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP)) error = errno;
+    if (fd >= 0) ::close(fd);
+    if (error)
+        throw std::filesystem::filesystem_error("cannot flush", path,
+                                                std::error_code(error, std::generic_category()));
+#endif
+}
+
 inline void close_checked(BufferedOutputFile& stream, const std::filesystem::path& path) {
     stream.flush();
     stream.close();
@@ -163,6 +187,7 @@ public:
     void commit() {
         if (!closed_ || staging_.path.empty() || stream_.is_open())
             throw std::logic_error("cannot publish output without a successful checked close");
+        sync_file(staging_.path);
         replace_file(staging_.path, destination_);
         staging_.path.clear();
     }

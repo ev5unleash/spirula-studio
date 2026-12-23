@@ -11,6 +11,7 @@
 
 #include "core/Similarity.h"
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -275,6 +276,11 @@ void settle_shots(RenderProject& p);
 // The output path's extension made to match what is written: none for a
 // folder of frames, .mp4 / .webm / .gif for a video, .png / .jpg for a photo.
 void fit_output_path(Output& o);
+
+// A project a newer version saved: reported, never loaded or written over.
+struct NewerFileError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 std::string project_to_json(const RenderProject& p);
 // Throws std::runtime_error on a file that is not a project.

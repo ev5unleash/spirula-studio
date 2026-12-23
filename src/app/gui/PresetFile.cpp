@@ -4,6 +4,7 @@
 
 #include "app/AppPaths.h"
 #include "core/AtomicFile.h"
+#include "i18n/catalog/Log.h"
 
 #include <cctype>
 #include <cstdint>
@@ -28,6 +29,13 @@ std::optional<PresetKind> kind_of(const JsonValue& root) {
     if (s == "dataset") return PresetKind::Dataset;
     if (s == "mesh") return PresetKind::Mesh;
     return std::nullopt;
+}
+
+// Refuses a preset a newer version wrote; one without the key is version 1.
+void refuse_newer(const JsonValue& root, const std::string& path) {
+    if (root.get_double("spirula_preset", 1) > 1)
+        throw std::runtime_error(spirula::i18n::format(
+            spirula::i18n::msg::log::file_from_newer_version, {path}));
 }
 
 }  // namespace
@@ -90,6 +98,7 @@ JsonValue read_preset_file(const std::string& path, PresetKind kind,
     JsonValue root = json_parse_file(path);   // throws on unreadable / not JSON
     if (!root.is_object())
         throw std::runtime_error(path + " is not a preset file");
+    refuse_newer(root, path);
     const std::optional<PresetKind> got = kind_of(root);
     if (!got || *got != kind)
         throw std::runtime_error(path + " is not a " +
@@ -126,6 +135,9 @@ JsonWriter preset_writer(PresetKind kind, const PresetHeader& head) {
 
 
 void write_preset_file(const std::string& path, const std::string& text) {
+    JsonValue old;
+    try { old = json_parse_file(path); } catch (const std::exception&) {}
+    refuse_newer(old, path);
     if (!spirula::write_file_atomic(spirula::resolve_output_symlink(path), text.data(), text.size()))
         throw std::runtime_error("cannot write " + path);
 }

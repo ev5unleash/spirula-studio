@@ -7,6 +7,7 @@
 #include "data/CameraMath.h"
 #include "data/Json.h"
 #include "data/JsonWrite.h"
+#include "i18n/catalog/Log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -677,6 +678,9 @@ RenderProject project_from_json(const std::string& text) {
     const JsonValue root = json_parse(text);
     if (!root.is_object() || get_str(root, "format") != kFormat)
         throw std::runtime_error("not a render project");
+    if (get_num(root, "version", 1) > kVersion)
+        throw NewerFileError(spirula::i18n::format(
+            spirula::i18n::msg::log::file_from_newer_version, {kFormat}));
     RenderProject p;
     read_vec(root, "up", p.up, 3);
     read_vecf(root, "background", p.background, 3);
@@ -828,13 +832,27 @@ RenderProject load_project(const std::string& path) {
     if (!f) throw std::runtime_error("cannot open " + path);
     std::string text((std::istreambuf_iterator<char>(f)),
                      std::istreambuf_iterator<char>());
-    return project_from_json(text);
+    try {
+        return project_from_json(text);
+    } catch (const NewerFileError&) {
+        throw NewerFileError(spirula::i18n::format(
+            spirula::i18n::msg::log::file_from_newer_version, {path}));
+    }
 }
 
 void save_project(const RenderProject& p, const std::string& path) {
+    const fs::path target = fs::u8path(path);
+    std::error_code ec;
+    if (fs::is_regular_file(target, ec)) {
+        try {
+            load_project(path);
+        } catch (const NewerFileError&) {
+            throw;
+        } catch (const std::exception&) {
+        }
+    }
     const std::string text = project_to_json(p);
-    if (!spirula::write_file_atomic(spirula::resolve_output_symlink(fs::u8path(path)),
-                                    text.data(), text.size()))
+    if (!spirula::write_file_atomic(spirula::resolve_output_symlink(target), text.data(), text.size()))
         throw std::runtime_error("cannot write " + path);
 }
 

@@ -183,7 +183,24 @@ void test_masks_remade_over_a_keep(const fs::path& root, bool recorded) {
     fs::remove_all(root);
 }
 
+void test_newer_record() {
+    const fs::path ws = fs::temp_directory_path() / "spirula_dataset_newer_record";
+    fs::create_directories(ws);
+    const std::string newer = R"({"version":2,"steps":{"frames":{"id":"a","complete":true}}})";
+    const fs::path file = ws / kDatasetRecordFile;
+    std::ofstream(file, std::ios::binary) << newer;
+    expect(!read_dataset_record(ws.string()).present, "a newer record reads as no record");
+    write_step_record(ws.string(), Step::Frames, StepRecord{});
+    const bool makes[kNumSteps] = {true};
+    write_record_settings(ws.string(), "{}", "{}", makes);
+    std::ifstream in(file, std::ios::binary);
+    expect(std::string{std::istreambuf_iterator<char>(in), {}} == newer, "a newer record is left as it is");
+    in.close();
+    fs::remove_all(ws);
+}
+
 int main() {
+    test_newer_record();
     const fs::path ws = fs::temp_directory_path() / "spirula_dataset_plan_test";
     for (bool recorded : {false, true})
         test_masks_remade_over_a_keep(ws.string() + "_combine", recorded);
