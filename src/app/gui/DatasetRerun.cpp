@@ -145,7 +145,7 @@ void GuiApp::draw_dataset_reset() {
     ImGui::BeginDisabled(_ws_artifacts.empty() && !_ws_state.frames);
     if (ui::Button(dmsg::clear_project)) {
         _clear_targets = workspace_artifacts(_workspace, _sources);
-        _clear_open = true;
+        _clear_open = !_clear_targets.empty() || _ws_state.frames;
     }
     ImGui::EndDisabled();
     ui::help_on_hover(dmsg::clear_project_help);
@@ -171,23 +171,26 @@ void GuiApp::draw_clear_project_modal() {
         _clear_shown = false;
         return;
     }
-    const std::string workspace = _clear_targets.empty() ? _workspace
-        : fs::path(_clear_targets.front()).parent_path().string();
+    const bool has_targets = !_clear_targets.empty();
+    const std::string workspace = has_targets
+        ? fs::path(_clear_targets.front()).parent_path().string() : _workspace;
     const fs::path images = fs::path(workspace) / "images";
     std::error_code ec;
     const bool kept_images = fs::is_directory(images, ec) && !fs::is_empty(images, ec) &&
         !dataset_ownership::only_marker(images) &&
         std::find(_clear_targets.begin(), _clear_targets.end(), images.string()) == _clear_targets.end();
-    ImGui::PushTextWrapPos(px(kModalWrapW));
-    ui::Text(dmsg::clear_project_confirm, {workspace});
-    ImGui::PopTextWrapPos();
-    ImGui::Spacing();
+    if (has_targets) {
+        ImGui::PushTextWrapPos(px(kModalWrapW));
+        ui::Text(dmsg::clear_project_confirm, {workspace});
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+    }
     for (const std::string& path : _clear_targets) ui::TextDisabledRaw(path);
     if (kept_images) { ImGui::Spacing(); ImGui::PushTextWrapPos(px(kModalWrapW)); ui::Text(dmsg::clear_project_kept_images); ImGui::PopTextWrapPos(); }
     ImGui::Spacing();
 
-    if (ui::Button(dmsg::clear_project_button, ImVec2(px(kModalButtonW), 0)) &&
-        !native_work_busy() && !_clear_targets.empty()) {
+    if (has_targets && ui::Button(dmsg::clear_project_button, ImVec2(px(kModalButtonW), 0)) &&
+        !native_work_busy()) {
         try {
             const sfm::resume::WorkspaceLock workspace_lock(workspace);
             reset_dataset_preview(false);
@@ -203,7 +206,7 @@ void GuiApp::draw_clear_project_modal() {
             log(e.what());
         }
     }
-    ImGui::SameLine();
+    if (has_targets) ImGui::SameLine();
     if (ui::Button(dmsg::cancel, ImVec2(px(kModalButtonW), 0))) {
         _clear_shown = false;
         ImGui::CloseCurrentPopup();
