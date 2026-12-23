@@ -155,8 +155,9 @@ TrainConfig build_resume_config(const TrainConfig& cli,
     TrainConfig base;
     restore_fields(root, base);
     base.resume = cli.resume;
-    // This invocation's alone: a run folder from elsewhere must not run one.
+    // This invocation's alone: a run folder from elsewhere sets neither.
     base.finish_command = cli.finish_command;
+    base.viewer_host = cli.viewer_host;
 
     // Continue writing into the checkpoint's own run folder, so new
     // checkpoints, eval images and logs land beside the old ones. An explicit

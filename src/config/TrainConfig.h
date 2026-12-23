@@ -120,6 +120,7 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(bool, eval_on_faces, false, "run", "advanced", "")                     \
     X(std::string, lpips_checkpoints, "", "run", "advanced", "<folder>")     \
     X(bool, log_performance, false, "run", "advanced", "")                   \
+    X(std::string, viewer_host, "127.0.0.1", "run", "advanced", "")          \
     X(int, viewer_port, 7007, "run", "advanced", "")                         \
     X(bool, disable_viewer, false, "run", "advanced", "")                    \
     X(bool, keep_viewer_alive, true, "run", "advanced", "")                  \

@@ -2,13 +2,10 @@
 
 // HttpServer -- minimal dependency-free HTTP/1.0 server for the CLI viewer.
 //
-// Deliberately tiny: GET only, serial request handling on one background
+// Deliberately tiny: one method per route, serial requests on one background
 // thread (the viewer protocol is polling + latest-wins, so serialization is
 // part of the contract), Connection: close per request. Handlers run on the
 // server thread; anything slow (rendering) hands off and waits.
-//
-// POSIX sockets on Linux/macOS; winsock on Windows (compiles, untested --
-// cloud training boxes are Linux).
 
 #include <atomic>
 #include <cstdint>
@@ -54,11 +51,18 @@ class HttpServer {
 public:
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
-    // Exact-path routes; unmatched paths get a 404.
-    void route(const std::string& path, Handler h) { _routes[path] = std::move(h); }
+    struct Route {
+        Handler handler;
+        std::string method;
+    };
+
+    // Exact-path routes; unmatched paths get a 404, another method a 405.
+    void route(const std::string& path, Handler h, const std::string& method = "GET") {
+        _routes[path] = {std::move(h), method};
+    }
 
     // Bind + start the accept loop on a background thread. Throws on bind
-    // failure (port in use etc.).
+    // failure (port in use etc.). A loopback bind answers loopback Hosts only.
     void start(const std::string& host, int port);
     void stop();
 
@@ -66,7 +70,8 @@ public:
 
 private:
     void serve_loop();
-    std::map<std::string, Handler> _routes;
+    std::map<std::string, Route> _routes;
+    bool _loopback = false;
     std::atomic<bool> _running{false};
     std::thread _thread;
     intptr_t _listen_fd = -1;

@@ -1,20 +1,12 @@
 #pragma once
 
-// Viewer -- the web viewer server. Serves the single-file viewer.html
-// (embedded at build time) over a dependency-free HTTP server -- ssh
-// port-forward the viewer port from a headless cloud box and open
-// http://localhost:<port>/.
+// Viewer -- the web viewer: viewer.html (embedded at build time) over HttpServer.
 //
-// Endpoints:
-//   GET /              viewer.html
-//   GET /render?...    JPEG of the requested buffer from the requested camera
-//   GET /buffers       JSON list of viewable buffer keys
-//   GET /progress      JSON training progress (step / eta / latency / paused)
-//   GET /pause-toggle  toggle training pause, returns {"paused": bool}
+//   GET /, /render, /pick, /buffers, /scene, /progress
+//   POST /pause-toggle   returns {"paused": bool}
 //
-// The actual render path (latest-wins worker thread + engine render +
-// annotation blit) lives in RenderWorker.h -- shared with the native GUI
-// viewport. This file adds only the HTTP layer + JPEG encode.
+// The render path is RenderWorker.h, shared with the native GUI viewport;
+// this file adds the HTTP layer and JPEG encode.
 
 #include "data/DatasetParser.h"
 #include "app/webviewer/RenderWorker.h"

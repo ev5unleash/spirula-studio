@@ -2,6 +2,7 @@
 
 #include "app/webviewer/HttpServer.h"
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -126,14 +127,55 @@ const char* status_text(int code) {
     switch (code) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
         case 500: return "Internal Server Error";
         default:  return "";
     }
 }
 
+std::string lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+// The value of header `name` (lower case), lowercased and trimmed; "" if absent.
+std::string header(const std::string& head, const std::string& name) {
+    for (size_t at = head.find("\r\n"); at != std::string::npos;) {
+        at += 2;
+        const size_t end = head.find("\r\n", at);
+        const size_t colon = head.find(':', at);
+        if (colon < end && lower(head.substr(at, colon - at)) == name) {
+            const std::string value = head.substr(colon + 1, end - colon - 1);
+            const size_t first = value.find_first_not_of(" \t");
+            if (first == std::string::npos) return "";
+            return lower(value.substr(first, value.find_last_not_of(" \t") - first + 1));
+        }
+        at = end;
+    }
+    return "";
+}
+
+// Whether a lowercased Host ("name[:port]") names this computer.
+bool loopback_host(const std::string& host) {
+    if (host.rfind("[::1]", 0) == 0) return host.size() == 5 || host[5] == ':';
+    const std::string name = host.substr(0, host.find(':'));
+    in_addr a{};
+    return name == "localhost" ||
+           (inet_pton(AF_INET, name.c_str(), &a) == 1 && (ntohl(a.s_addr) >> 24) == 127);
+}
+
+// A name that only resolves to this computer, and another site's page, are refused.
+bool allowed_source(const std::string& head, bool loopback) {
+    const std::string host = header(head, "host");
+    if (loopback && !loopback_host(host)) return false;
+    const std::string origin = header(head, "origin");
+    return origin.empty() || origin == "http://" + host || origin == "https://" + host;
+}
+
 void serve_request(socket_t client, const std::string& head,
-                   const std::map<std::string, HttpServer::Handler>& routes) {
+                   const std::map<std::string, HttpServer::Route>& routes, bool loopback) {
     HttpResponse resp;
     // Request line: METHOD SP target SP version.
     size_t eol = head.find("\r\n");
@@ -165,13 +207,15 @@ void serve_request(socket_t client, const std::string& head,
         }
 
         auto it = routes.find(req.path);
-        if (req.method != "GET") {
-            resp = HttpResponse::text(400, "GET only");
+        if (!allowed_source(head, loopback)) {
+            resp = HttpResponse::text(403, "forbidden");
         } else if (it == routes.end()) {
             resp = HttpResponse::text(404, "not found");
+        } else if (req.method != it->second.method) {
+            resp = HttpResponse::text(405, "method not allowed");
         } else {
             try {
-                resp = it->second(req);
+                resp = it->second.handler(req);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[viewer] handler error: %s\n", e.what());
                 resp = HttpResponse::text(500, e.what());
@@ -182,7 +226,7 @@ void serve_request(socket_t client, const std::string& head,
     char hdr[256];
     int n = std::snprintf(hdr, sizeof hdr,
         "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "Connection: close\r\n\r\n",
         resp.status, status_text(resp.status),
         resp.content_type.c_str(), resp.body.size());
     // A client that hangs up mid-response (tab refresh, latest-wins drop) is
@@ -207,12 +251,18 @@ void HttpServer::start(const std::string& host, int port) {
         throw std::runtime_error("HttpServer: socket() failed");
 
     int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof one);
+#ifdef _WIN32
+    // Winsock's SO_REUSEADDR would let another process bind this port too.
+    const int reuse_option = SO_EXCLUSIVEADDRUSE;
+#else
+    const int reuse_option = SO_REUSEADDR;
+#endif
+    setsockopt(fd, SOL_SOCKET, reuse_option, (const char*)&one, sizeof one);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (host.empty() || host == "0.0.0.0") addr.sin_addr.s_addr = INADDR_ANY;
+    if (host == "0.0.0.0") addr.sin_addr.s_addr = INADDR_ANY;
     else if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
         close_socket(fd);
         throw std::runtime_error("HttpServer: bad host " + host);
@@ -227,6 +277,7 @@ void HttpServer::start(const std::string& host, int port) {
     }
 
     _listen_fd = (intptr_t)fd;
+    _loopback = (ntohl(addr.sin_addr.s_addr) >> 24) == 127;
     _running = true;
     _thread = std::thread(&HttpServer::serve_loop, this);
 }
@@ -271,7 +322,7 @@ void HttpServer::serve_loop() {
             bool done = now > p.deadline;
             if (fds[i + 1].revents) {
                 Head h = read_head(p.fd, p.head);
-                if (h == Head::Complete) serve_request(p.fd, p.head, _routes);
+                if (h == Head::Complete) serve_request(p.fd, p.head, _routes, _loopback);
                 done = h != Head::Partial;
             }
             if (done) {

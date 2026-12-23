@@ -242,7 +242,7 @@ void ViewerServer::start(const std::string& host, int port,
         bool paused = im.hooks.pause_toggle();
         return HttpResponse::json(std::string("{\"paused\": ") +
                                   (paused ? "true" : "false") + "}");
-    });
+    }, "POST");
     im.http.start(host, port);
 }
 
