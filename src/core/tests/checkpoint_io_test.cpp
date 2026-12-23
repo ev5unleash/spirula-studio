@@ -15,6 +15,7 @@
 #include "checkpoint/BackgroundExport.h"
 #include "checkpoint/Resume.h"
 #include "core/CheckpointIO.h"
+#include "core/Sha256.h"
 
 #include <chrono>
 #include <cstdio>
@@ -60,6 +61,60 @@ void write_file(const fs::path& path, const std::string& data, size_t size) {
     out.write(data.data(), static_cast<std::streamsize>(size));
     out.close();
     require(bool(out), "could not write fixture");
+}
+
+std::string sha(const std::string& bytes) {
+    spirula::Sha256 hash;
+    hash.update(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    return hash.hex();
+}
+
+// state.json, two arrays and the trailing checksums.json of a version-2 save.
+std::string checked_archive(int version, bool sums = true, const std::string& listed_only = "",
+                            const std::string& unlisted = "") {
+    const std::string state = "{\"format_version\":" + std::to_string(version) + ",\"step\":17}";
+    auto npy = ckpt::npy_header("<f4", 2);
+    const float values[]{-4.f, 2.f};
+    npy.append(reinterpret_cast<const char*>(values), sizeof(values));
+    std::ostringstream out;
+    ckpt::tar_write_bytes(out, "state.json", state.data(), state.size());
+    ckpt::tar_write_bytes(out, "world.means.npy", npy.data(), npy.size());
+    ckpt::tar_write_bytes(out, "world.opacities.npy", npy.data(), npy.size());
+    if (!unlisted.empty()) ckpt::tar_write_bytes(out, unlisted, npy.data(), npy.size());
+    std::string list = "{\"state.json\":\"" + sha(state) + "\",\"world.means.npy\":\"" + sha(npy) +
+                       "\",\"world.opacities.npy\":\"" + sha(npy) + "\"";
+    if (!listed_only.empty()) list += ",\"" + listed_only + "\":\"" + sha(npy) + "\"";
+    list += "}";
+    if (sums) ckpt::tar_write_bytes(out, "checksums.json", list.data(), list.size());
+    ckpt::tar_finish(out);
+    return out.str();
+}
+
+void check_integrity(const fs::path& root) {
+    const auto tar = root / "checked.tar";
+    auto load = [&](const std::string& bytes) {
+        write_file(tar, bytes, bytes.size());
+        ckpt::check_resumable(tar);
+        ckpt::verify_checkpoint(tar);
+    };
+    auto refused = [&](const std::string& bytes) { return throws_io_error([&] { load(bytes); }); };
+    const auto good = checked_archive(2);
+    load(good);
+    load(archive());
+
+    auto flipped = good;
+    flipped[good.rfind("\x93NUMPY") + 64] ^= 1;
+    require(refused(flipped), "a flipped payload byte was accepted");
+
+    auto zeroed = good;
+    const auto third = good.find("world.opacities.npy");
+    std::fill(zeroed.begin() + static_cast<std::ptrdiff_t>(third), zeroed.end(), '\0');
+    require(refused(zeroed), "a zeroed tail was accepted");
+
+    require(refused(checked_archive(2, false)), "a missing checksums.json was accepted");
+    require(refused(checked_archive(2, true, "eng.absent.npy")), "a missing member was accepted");
+    require(refused(checked_archive(2, true, "", "eng.extra.npy")), "an unlisted member was accepted");
+    require(refused(checked_archive(3)), "a newer format_version was accepted");
 }
 
 void check_truncation(const fs::path& root, const std::string& data, size_t cut) {
@@ -197,6 +252,7 @@ int main() {
         require(ckpt::export_background_from_checkpoint(src, output, 8, 4), "background rejected a valid TAR");
     });
     check("adaptation output", [&] { check_adaptation(root, data); });
+    check("integrity", [&] { check_integrity(root); });
     fs::remove_all(root);
     if (failures) return 1;
     std::puts("checkpoint_io_test passed");
