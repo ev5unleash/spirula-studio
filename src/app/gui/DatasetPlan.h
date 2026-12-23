@@ -205,6 +205,8 @@ public:
     void note(Step s, const std::string& made);
     // `captures`: the frames step's (StepRecord::captures).
     void finish(Step s, std::vector<PrepCapture> captures = {}, std::string mask_dir = {});
+    // finish() for the masks step, which the run may have made over `plan`'s keep.
+    void finish_masks(const StepPlan& plan, const PrepJob& job, std::string mask_dir);
     const std::string& id(Step s) const { return _ids[(int)s]; }
 
 private:

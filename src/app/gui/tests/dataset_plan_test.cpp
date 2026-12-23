@@ -10,6 +10,7 @@
 #include "data/Json.h"
 #include "sfm/core/Resume.h"
 #include "dense/Artifact.h"
+#include "external/stb_image_write.h"
 #include "data/JsonWrite.h"
 
 #include <algorithm>
@@ -130,8 +131,60 @@ SfmJob dropped_images(const fs::path& ws, const SfmJob& built) {
 
 }  // namespace
 
+// The plan keeps the masks, but the run combines them into a folder of its own.
+void test_masks_remade_over_a_keep(const fs::path& root, bool recorded) {
+    fs::remove_all(root);
+    const fs::path ws = root / "dataset", photos = ws / "images";
+    const std::vector<unsigned char> px(32 * 32 * 3, 128);
+    fs::create_directories(photos);
+    fs::create_directories(ws / "masks");
+    for (const std::string name : {"a", "b", "c"}) {
+        stbi_write_jpg((photos / (name + ".jpg")).string().c_str(), 32, 32, 3, px.data(), 90);
+        stbi_write_png((ws / "masks" / (name + ".png")).string().c_str(), 32, 32, 1, px.data(), 32);
+    }
+    SfmJob job;
+    job.prep.workspace = ws.string();
+    PrepInput in;
+    in.path = photos.string();
+    in.stencil.mask.shapes.resize(1);
+    if (recorded) {
+        in.mask_dir = (root / "own_masks").string();
+        fs::copy(ws / "masks", in.mask_dir);
+        job.prep.flip_found_masks = true;
+    }
+    job.prep.inputs = {in};
+    if (recorded) {
+        StepRecorder old(ws.string(), DatasetRecord{});
+        old.begin(Step::Masks, masks_fields(job.prep));
+        old.finish(Step::Masks, {}, "masks");
+    }
+    const DatasetRecord rec = read_plan_record(ws.string(), job.prep);
+    const DatasetPlan p = plan(job);
+    expect(p[Step::Masks].act == Act::Reuse, "masks on disk are planned as reused");
+    StepRecorder record(ws.string(), rec);
+    RunProgress progress;
+    std::atomic<bool> cancel{false};
+    DatasetPrep prep(&progress, {}, cancel);
+    PrepResult out;
+    std::string error;
+    const bool ran = prep.run(
+        job.prep, out, error,
+        [&](PrepJob& j) { apply_masks_plan(p[Step::Masks], j); },
+        [&](Stage s, const PrepJob& j) {
+            if (s == Stage::Masks) record.finish_masks(p[Step::Masks], j, out.mask_dir_cfg);
+        });
+    expect(ran && out.mask_dir_cfg == "masks_combined", "the run combines the masks: " + error);
+    const StepRecord now = read_dataset_record(ws.string()).step(Step::Masks);
+    expect(now.complete && now.mask_dir == "masks_combined",
+           std::string("the record names masks_combined: ") +
+               (recorded ? "old record" : "no record"));
+    fs::remove_all(root);
+}
+
 int main() {
     const fs::path ws = fs::temp_directory_path() / "spirula_dataset_plan_test";
+    for (bool recorded : {false, true})
+        test_masks_remade_over_a_keep(ws.string() + "_combine", recorded);
     const SfmJob made = video_job(ws);
 
     {

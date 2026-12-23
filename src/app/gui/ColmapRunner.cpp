@@ -543,9 +543,9 @@ void ColmapRunner::run(ColmapJob job) {
                     record.begin(Step::Masks, masks_fields(p));
                 pj = p;
             };
-            auto done = [&](Stage s, const PrepJob&) {
+            auto done = [&](Stage s, const PrepJob& p) {
                 if (s == Stage::Frames) record.finish(Step::Frames, prep.captures);
-                else record.finish(Step::Masks, {}, prep.mask_dir_cfg);
+                else record.finish_masks(plan[Step::Masks], p, prep.mask_dir_cfg);
             };
             pj.recorded_captures = recorded_captures(ws.string(), pj);
             if (!dp.run(pj, prep, err, refresh, done)) return fail(err);

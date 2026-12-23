@@ -1696,4 +1696,10 @@ void StepRecorder::finish(Step s, std::vector<PrepCapture> captures, std::string
     r = StepRecord{};
 }
 
+void StepRecorder::finish_masks(const StepPlan& plan, const PrepJob& job, std::string mask_dir) {
+    if ((plan.act == Act::Reuse || plan.act == Act::Keep) && !job.keep_masks)
+        begin(Step::Masks, masks_fields(job));
+    finish(Step::Masks, {}, std::move(mask_dir));
+}
+
 }  // namespace gui

@@ -406,7 +406,8 @@ bool recomposite_frame(const std::string& layer_root, const std::string& mask_ro
 }
 
 // -1 only if the index would not load. One bad frame does not withhold the
-// rest of the batch; each failure is named in `error`, "; "-joined.
+// rest of the batch; each failure is named in `error`, "; "-joined. A move to
+// another folder is recorded only if every frame succeeds.
 int recomposite_all(const std::string& layer_root, std::string& error,
                     const std::string& mask_root, bool combined) {
     LayerIndex idx;
@@ -427,10 +428,23 @@ int recomposite_all(const std::string& layer_root, std::string& error,
     for (const auto& [k, e] : idx.frames) keys.push_back(k);
     int rebased = 0;
     std::string failures;
+    // Bases change polarity with the index, so a move that fails restores them.
+    std::map<std::string, std::vector<uint8_t>> old_bases;
     for (const std::string& k : keys) {
-        BaseState st;
+        BaseState st = BaseState::Unedited;
         std::string frame_error;
-        bool ok = recomposite_frame(layer_root, idx.mask_root, k, idx, st, frame_error, retarget);
+        bool ok = true;
+        if (retarget) {
+            const std::string base = layer_file(layer_root, k, Layer::Base);
+            std::vector<uint8_t> bytes;
+            if (fs::exists(base, ec) && !read_file(base, bytes)) {
+                ok = false;
+                frame_error = base;
+            } else {
+                old_bases[k] = std::move(bytes);
+            }
+        }
+        ok = ok && recomposite_frame(layer_root, idx.mask_root, k, idx, st, frame_error, retarget);
         if (ok && flip_old_base && st == BaseState::Missing) {
             const auto base = layer_file(layer_root, k, Layer::Base);
             if (fs::exists(base, ec)) {
@@ -454,9 +468,19 @@ int recomposite_all(const std::string& layer_root, std::string& error,
         if (st == BaseState::Regenerated) rebased++;
     }
     idx.in_memory = false;
-    if (retarget && !idx.save(layer_root, error)) {
-        if (!failures.empty()) failures += "; ";
-        failures += error;
+    bool commit = retarget && failures.empty();
+    if (commit && !idx.save(layer_root, error)) {
+        failures = error;
+        commit = false;
+    }
+    if (retarget && !commit) {
+        for (const auto& [k, bytes] : old_bases) {
+            const std::string base = layer_file(layer_root, k, Layer::Base);
+            const bool restored = bytes.empty()
+                ? (fs::remove(base, ec), !ec)
+                : spirula::write_file_atomic(base, bytes.data(), bytes.size());
+            if (!restored) failures += "; " + base;
+        }
     }
     error = failures;
     return rebased;

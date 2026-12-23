@@ -268,6 +268,50 @@ void test_combined_masks(bool stencil, bool bundled, bool legacy, bool collision
           (!collision || mask_hash(occupied) == user_hash), "Clear removes only the generated masks");
 }
 
+// A frame that fails to convert leaves the index, and every base, where they were.
+void test_failed_index_move() {
+    constexpr int w = 64, h = 48;
+    const fs::path ws = scratch("failed_index_move");
+    const fs::path old_root = ws / "masks", new_root = ws / "masks_combined";
+    const std::string layers = (ws / mk::kLayerDirName).string();
+    const std::vector<uint8_t> none = box(w, h, 0, 0, 0, 0);
+    const std::vector<uint8_t> drop = box(w, h, 44, 3, 50, 9);
+    mk::LayerIndex idx;
+    idx.mask_root = old_root.string();
+    idx.mask_flipped = true;
+    std::string error, original;
+    for (const std::string key : {"a", "b", "c"}) {
+        write_png(old_root / (key + ".png"), w, h, 255);
+        if (key == "a") original = mask_hash(old_root / "a.png");
+        const std::vector<uint8_t> base = box(w, h, 0, 0, w / 2, h);
+        check(mk::save_frame(layers, old_root.string(), key, w, h, base.data(), drop.data(),
+                             none.data(), true, idx, error), "failed move: saved " + key);
+    }
+    // "a" converts from the new mask, "c" has none there and flips in place.
+    write_png(new_root / "a.png", w, h, 200);
+    write_png(new_root / "b.png", w, h, 200);
+    write_png(ws / mk::kLayerDirName / "b.drop.png", 8, 8, 255);
+    const auto file = [&](const char* name) {
+        return mask_hash(ws / mk::kLayerDirName / name);
+    };
+    const std::string a_base = file("a.base.png"), c_base = file("c.base.png");
+    mk::recomposite_all(layers, error, new_root.string(), true);
+    check(error.rfind("b: ", 0) == 0, "failed move: names the failed frame: " + error);
+    mk::LayerIndex disk;
+    check(disk.load(layers, error) && disk.mask_flipped &&
+              fs::path(disk.mask_root) == old_root, "failed move: the index stays put");
+    check(file("a.base.png") == a_base && file("c.base.png") == c_base,
+          "failed move: the converted bases are restored");
+    check(mk::revert_frame(layers, disk.mask_root, "a", disk, error),
+          "failed move: a frame reverts: " + error);
+    check(mask_hash(old_root / "a.png") == original,
+          "failed move: a revert restores the old folder's mask");
+    write_png(ws / mk::kLayerDirName / "b.drop.png", w, h, 0);
+    mk::recomposite_all(layers, error, new_root.string(), true);
+    check(error.empty() && disk.load(layers, error) && !disk.mask_flipped &&
+              fs::path(disk.mask_root) == new_root, "failed move: the retry commits it");
+}
+
 void test_keep_completed_standard_masks() {
     const fs::path ws = scratch("keep_standard_masks");
     gui::PrepJob job;
@@ -294,6 +338,7 @@ void test_keep_completed_standard_masks() {
 }
 
 void test_combined_mask_cases() {
+    test_failed_index_move();
     test_keep_completed_standard_masks();
     test_combined_masks(false, false, false, false, -1, true);
     test_combined_masks(true, false, false, false);
