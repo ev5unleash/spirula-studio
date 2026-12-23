@@ -37,14 +37,14 @@ meshing::MeshData load(const fs::path& path) {
     return m;
 }
 
-void write(const fs::path& base, const char* fmt, MeshColorMode mode) {
+void write(const fs::path& base, const char* fmt, MeshColorMode mode, int grey = 128) {
     meshing::MeshData m;
     m.V = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     m.F = {{0, 2, 1}, {0, 1, 3}, {0, 3, 2}, {1, 2, 3}};
     if (mode == MeshColorMode::Texture) {
         m.UV = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
         m.tex_width = m.tex_height = 2;
-        m.texture.assign(2 * 2 * 3, 128);
+        m.texture.assign(2 * 2 * 3, (unsigned char)grey);
     }
     meshing::write_mesh(m, mode, meshing::parse_one_mesh_format(fmt), base.string(), false);
 }
@@ -163,6 +163,99 @@ void test_name_taken(const fs::path& dir) {
     check(load(dir / "third.obj").F.size() == 1, "a chosen mesh may be replaced with its own sidecars");
 }
 
+void replace_all(const fs::path& path, const std::string& from, const std::string& to) {
+    std::string s = bytes_of(path);
+    for (size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size())
+        s.replace(at, from.size(), to);
+    std::ofstream(path, std::ios::binary) << s;
+}
+
+// chair.<fmt> whose sidecars go by other names, then a file of the user's.
+void foreign(const fs::path& dir, const std::string& fmt, const std::string& mine) {
+    fs::create_directories(dir);
+    write(dir / "chair", fmt.c_str(), MeshColorMode::Texture);
+    fs::rename(dir / "chair.png", dir / "wood.png");
+    if (fmt == "obj") {
+        fs::rename(dir / "chair.mtl", dir / "materials.mtl");
+        replace_all(dir / "chair.obj", "chair.mtl", "materials.mtl");
+        replace_all(dir / "materials.mtl", "chair.png", "wood.png");
+    } else {
+        fs::rename(dir / "chair.bin", dir / "data.bin");
+        replace_all(dir / "chair.gltf", "chair.bin", "data.bin");
+        replace_all(dir / "chair.gltf", "chair.png", "wood.png");
+    }
+    std::ofstream(dir / mine, std::ios::binary) << "mine";
+}
+
+void test_foreign_sidecars(const fs::path& dir) {
+    const struct { const char* fmt; const char* mine; int target; } cases[] = {
+        {"obj", "chair.png", kObj}, {"obj", "chair.mtl", kObj},
+        {"gltf", "chair.png", kGltf}, {"gltf", "chair.bin", kGltf}};
+    for (const auto& c : cases) {
+        const fs::path at = dir / (std::string(c.fmt) + c.mine);
+        foreign(at, c.fmt, c.mine);
+        const fs::path chosen = at / (std::string("chair.") + c.fmt);
+        const std::string before = bytes_of(chosen);
+        auto doc = open(chosen);
+        cut(doc);
+        check(refuses(doc, c.target, chosen) && bytes_of(chosen) == before && bytes_of(at / c.mine) == "mine",
+              (std::string(c.fmt) + " in place keeps an unrelated " + c.mine).c_str());
+
+        write(at / "other", "ply", MeshColorMode::None);
+        auto other = open(at / "other.ply");
+        // A PLY source writes no texture: of these files its copy makes only the .bin.
+        if (std::string(c.mine) != "chair.bin") continue;
+        check(refuses(other, c.target, chosen) && bytes_of(chosen) == before && bytes_of(at / c.mine) == "mine",
+              (std::string(c.fmt) + " replaced by a copy keeps an unrelated " + c.mine).c_str());
+    }
+
+    // A textured copy picked over a mesh that names another texture.
+    foreign(dir / "copy", "obj", "chair.png");
+    write(dir / "copy" / "other", "obj", MeshColorMode::Texture);
+    auto other = open(dir / "copy" / "other.obj");
+    const std::string chosen = bytes_of(dir / "copy" / "chair.obj");
+    check(refuses(other, kObj, dir / "copy" / "chair.obj") && bytes_of(dir / "copy" / "chair.obj") == chosen &&
+              bytes_of(dir / "copy" / "chair.png") == "mine",
+          "a textured copy keeps the png beside the chosen obj");
+
+    const Run run(dir / "sibling");
+    fs::rename(run.png, run.obj.parent_path() / "wood.png");
+    replace_all(run.mtl, "m.png", "wood.png");
+    std::ofstream(run.png, std::ios::binary) << "mine";
+    auto doc = open(run.ply);
+    doc.set_siblings({run.ply.string(), run.obj.string()});
+    cut(doc);
+    doc.set_linked(true);
+    const std::string source = bytes_of(run.ply), obj = bytes_of(run.obj);
+    check(refuses(doc, kPly, run.ply) && bytes_of(run.ply) == source && bytes_of(run.obj) == obj &&
+              bytes_of(run.png) == "mine",
+          "a sibling beside an unrelated png: nothing is written");
+}
+
+// An obj+jpg and a gltf+png of one run: m.png belongs to the gltf alone.
+void test_mixed_textures(const fs::path& dir) {
+    fs::create_directories(dir);
+    write(dir / "m", "obj+jpg", MeshColorMode::Texture);
+    write(dir / "m", "gltf", MeshColorMode::Texture, 40);
+    const std::string png = bytes_of(dir / "m.png"), gltf = bytes_of(dir / "m.gltf");
+    auto doc = open(dir / "m.obj");
+    cut(doc);
+    doc.save(kObj, (dir / "m.obj").string(), nullptr);
+    check(load(dir / "m.obj").F.size() == 1 && bytes_of(dir / "m.png") == png &&
+              bytes_of(dir / "m.gltf") == gltf,
+          "saving a jpg obj leaves the gltf's png");
+
+    write(dir / "m", "ply", MeshColorMode::None);
+    auto primary = open(dir / "m.ply");
+    primary.set_siblings({(dir / "m.ply").string(), (dir / "m.obj").string(), (dir / "m.gltf").string()});
+    cut(primary);
+    primary.set_linked(true);
+    primary.save(kPly, (dir / "m.ply").string(), nullptr);
+    check(load(dir / "m.obj").F.size() == 1 && load(dir / "m.gltf").F.size() == 1 &&
+              bytes_of(dir / "m.mtl").find("m.jpg") != std::string::npos,
+          "all files keeps each sibling's texture format");
+}
+
 }  // namespace
 
 int main() {
@@ -173,6 +266,8 @@ int main() {
         test_in_place(dir / "place");
         test_materials(dir / "materials");
         test_name_taken(dir / "name");
+        test_foreign_sidecars(dir / "foreign");
+        test_mixed_textures(dir / "mixed");
     } catch (const std::exception& e) {
         check(false, e.what());
     }

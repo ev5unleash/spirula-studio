@@ -374,11 +374,21 @@ bool read_ply(const std::string& path, MeshData& out, std::string& error) {
 // polygons fan-triangulated, the first map_Kd of the .mtl as the texture.
 // ===========================================================================
 
-// The first map_Kd of an .mtl, resolved against the .mtl's own directory.
-std::string mtl_first_texture(const std::string& mtl_path) {
+// The rest of a line after its keyword, trimmed: a file name may hold spaces.
+std::string line_value(std::istringstream& ls) {
+    std::string rest;
+    std::getline(ls >> std::ws, rest);
+    while (!rest.empty() && (rest.back() == '\r' || rest.back() == ' '))
+        rest.pop_back();
+    return rest;
+}
+
+// Every map_Kd of an .mtl, resolved against the .mtl's own directory.
+std::vector<std::string> mtl_textures(const std::string& mtl_path) {
     bool ok = false;
     const std::string text = read_file(mtl_path, /*binary=*/false, &ok);
-    if (!ok) return {};
+    std::vector<std::string> out;
+    if (!ok) return out;
     std::istringstream in(text);
     std::string line;
     while (std::getline(in, line)) {
@@ -408,9 +418,9 @@ std::string mtl_first_texture(const std::string& mtl_path) {
         }
         while (!rest.empty() && (rest.back() == '\r' || rest.back() == ' '))
             rest.pop_back();
-        if (!rest.empty()) return join_path(dir_of(mtl_path), rest);
+        if (!rest.empty()) out.push_back(join_path(dir_of(mtl_path), rest));
     }
-    return {};
+    return out;
 }
 
 bool read_obj(const std::string& path, MeshData& out, std::string& error) {
@@ -491,15 +501,8 @@ bool read_obj(const std::string& path, MeshData& out, std::string& error) {
             ls >> u >> v;
             uv.push_back({u, v});
         } else if (kw == "mtllib") {
-            std::string rest;
-            std::getline(ls, rest);
-            size_t s = rest.find_first_not_of(" \t");
-            if (s != std::string::npos) {
-                rest = rest.substr(s);
-                while (!rest.empty() && (rest.back() == '\r' || rest.back() == ' '))
-                    rest.pop_back();
-                mtllib = rest;
-            }
+            const std::string name = line_value(ls);
+            if (!name.empty()) mtllib = name;
         } else if (kw == "usemtl") {
             material.clear();
             std::getline(ls >> std::ws, material);
@@ -550,9 +553,9 @@ bool read_obj(const std::string& path, MeshData& out, std::string& error) {
     if (out.UV.size() != out.V.size()) out.UV.clear();
 
     if (!mtllib.empty()) {
-        const std::string tex =
-            mtl_first_texture(join_path(dir_of(path), mtllib));
-        if (!tex.empty()) load_texture_file(tex, out);
+        const std::vector<std::string> tex =
+            mtl_textures(join_path(dir_of(path), mtllib));
+        if (!tex.empty()) load_texture_file(tex.front(), out);
     }
     return true;
 }
@@ -1209,6 +1212,38 @@ bool read_mesh(const std::string& path, MeshData& out, std::string& error) {
     if (out.UV.size() != out.V.size()) out.UV.clear();
     if (out.texture.empty()) { out.tex_width = out.tex_height = 0; }
     return true;
+}
+
+std::vector<std::string> mesh_referenced_files(const std::string& path) {
+    std::vector<std::string> out;
+    bool ok = false;
+    const std::string text = read_file(path, /*binary=*/true, &ok);
+    if (!ok) return out;
+    if (lower_ext(path) == ".obj") {
+        std::istringstream in(text);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::istringstream ls(line);
+            std::string kw;
+            ls >> kw;
+            if (kw != "mtllib") continue;
+            const std::string mtl = join_path(dir_of(path), line_value(ls));
+            out.push_back(mtl);
+            for (std::string& t : mtl_textures(mtl)) out.push_back(std::move(t));
+        }
+    } else if (lower_ext(path) == ".gltf") {
+        try {
+            const JsonValue root = json_parse(text);
+            for (const char* key : {"buffers", "images"})
+                if (const JsonValue* list = root.find(key))
+                    for (const JsonValue& v : list->arr)
+                        if (const JsonValue* uri = v.find("uri"))
+                            out.push_back(gltf_resource_path(path, uri->as_string()));
+        } catch (const std::exception&) {
+            out.clear();
+        }
+    }
+    return out;
 }
 
 void mesh_compute_normals(MeshData& mesh, bool force) {

@@ -139,8 +139,44 @@ void move_mesh(meshing::MeshData& m, const spirula::Sim3& T) {
     }
 }
 
-void filter_sibling(const std::string& path, const meshing::MeshData& m,
-                    const FaceCut& cut, const spirula::Sim3& moved) {
+// Throws before a sidecar that `base`'s main file does not name is replaced,
+// or any sidecar when `shared` with the source. A .jpg it names stays a .jpg.
+void keep_to_own_files(meshing::MeshFormatSpec& spec, meshing::MeshColorMode mode,
+                       const std::string& base, bool shared) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> outputs = meshing::mesh_output_paths(spec, mode, base);
+    if (outputs.size() < 2) return;
+    const std::vector<std::string> named = meshing::mesh_referenced_files(outputs[0]);
+    std::error_code ec;
+    const auto is_named = [&](const std::string& file) {
+        return std::any_of(named.begin(), named.end(), [&](const std::string& n) {
+            return fs::equivalent(n, file, ec);
+        });
+    };
+    if (mode == meshing::MeshColorMode::Texture && is_named(base + ".jpg")) {
+        spec.jpeg = true;
+        outputs = meshing::mesh_output_paths(spec, mode, base);
+    }
+    for (size_t i = 1; i < outputs.size(); i++)
+        if (fs::exists(outputs[i], ec) && (shared || !is_named(outputs[i])))
+            throw std::runtime_error(spirula::i18n::format(
+                msg::save_copy_name_taken, {fs::path(outputs[i]).filename().u8string()}));
+}
+
+// The format a sibling is rewritten in, checked against what is on disk.
+meshing::MeshFormatSpec sibling_format(const std::string& path, const meshing::MeshData& m) {
+    std::string ext = std::filesystem::path(path).extension().string();
+    if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    meshing::MeshFormatSpec spec = meshing::parse_one_mesh_format(ext);
+    const meshing::MeshColorMode mode = !m.UV.empty() && !m.texture.empty()
+        ? meshing::MeshColorMode::Texture : meshing::MeshColorMode::None;
+    keep_to_own_files(spec, mode, meshing::mesh_output_strip_ext(path), false);
+    return spec;
+}
+
+void filter_sibling(const std::string& path, const meshing::MeshData& m, const FaceCut& cut,
+                    const spirula::Sim3& moved, meshing::MeshFormatSpec spec) {
     meshing::MeshData out;
     // Matched in the coordinates the file was written in, moved after.
     mesh_drop_faces(m, cut, out);
@@ -150,30 +186,12 @@ void filter_sibling(const std::string& path, const meshing::MeshData& m,
         mode = meshing::MeshColorMode::Texture;
     else if (!out.C.empty())
         mode = meshing::MeshColorMode::Vertex;
-    std::string ext = std::filesystem::path(path).extension().string();
-    if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
-    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
-    const meshing::MeshFormatSpec spec = meshing::parse_one_mesh_format(ext);
+    if (mode != meshing::MeshColorMode::Texture) spec.jpeg = false;
     if (!meshing::check_export_support(spec, mode).empty())
         mode = out.C.empty() ? meshing::MeshColorMode::None
                              : meshing::MeshColorMode::Vertex;
     meshing::write_mesh(out, mode, spec, meshing::mesh_output_strip_ext(path),
                         false);
-}
-
-// A copy may replace the chosen file and that file's own sidecars, nothing else.
-void require_free_name(const std::string& chosen, const std::vector<std::string>& outputs,
-                       const std::string& source) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const bool replaces = fs::exists(chosen, ec);
-    // Same folder and stem as the source, so its sidecars are these names.
-    const bool beside = fs::equivalent(
-        meshing::mesh_output_strip_ext(chosen) + fs::path(source).extension().string(), source, ec);
-    for (size_t i = 0; i < outputs.size(); i++)
-        if (fs::exists(outputs[i], ec) && (!replaces || (i > 0 && beside)))
-            throw std::runtime_error(spirula::i18n::format(
-                msg::save_copy_name_taken, {fs::path(outputs[i]).filename().u8string()}));
 }
 
 bool textured(const meshing::MeshData& m) {
@@ -410,7 +428,7 @@ void MeshDoc::save(int target, const std::string& path,
         mode = meshing::MeshColorMode::Texture;
     else if (!out.C.empty())
         mode = meshing::MeshColorMode::Vertex;
-    const meshing::MeshFormatSpec spec =
+    meshing::MeshFormatSpec spec =
         meshing::parse_one_mesh_format(targets[(size_t)t].ext);
     if (!meshing::check_export_support(spec, mode).empty()) {
         mode = out.C.empty() ? meshing::MeshColorMode::None
@@ -419,8 +437,10 @@ void MeshDoc::save(int target, const std::string& path,
             mode = meshing::MeshColorMode::None;
     }
     const std::string base = meshing::mesh_output_strip_ext(path);
-    if (!in_place)
-        require_free_name(path, meshing::mesh_output_paths(spec, mode, base), source_path());
+    // A copy with the source's folder and stem would share its sidecars.
+    const bool beside = !in_place && std::filesystem::equivalent(
+        base + std::filesystem::path(source_path()).extension().string(), source_path(), ec);
+    keep_to_own_files(spec, mode, base, beside);
 
     // The run's other formats are the same surface, so what left this one
     // leaves them too. All are read before anything is written.
@@ -437,12 +457,16 @@ void MeshDoc::save(int target, const std::string& path,
         }
         _originals = std::move(read);
     }
+    std::vector<meshing::MeshFormatSpec> formats;
+    if (rewrite)
+        for (size_t i = 0; i < _siblings.size(); i++)
+            formats.push_back(sibling_format(_siblings[i], _originals[i]));
 
     meshing::write_mesh(out, mode, spec, base, false);
     if (progress) (*progress)++;
     if (!rewrite) return;
     for (size_t i = 0; i < _siblings.size(); i++) {
-        filter_sibling(_siblings[i], _originals[i], cut, moved);
+        filter_sibling(_siblings[i], _originals[i], cut, moved, formats[i]);
         if (progress) (*progress)++;
     }
 }
