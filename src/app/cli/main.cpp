@@ -86,15 +86,15 @@ extern "C" void trainOnInterrupt(int sig) {
 }
 
 #ifdef _WIN32
-// Ctrl-Break, window close, logoff and shutdown. Windows ends the process when
-// this returns, so it never does: the run saves and main() returns.
+// Ctrl-Break, window close, logoff and shutdown. The last three end the process
+// when this returns, so for them it never does: the run saves and main() returns.
 static BOOL WINAPI trainOnConsoleEvent(DWORD event) {
     std::atomic<bool>* stop = g_train_stop.load();
     if (event == CTRL_C_EVENT || !stop) return FALSE;   // Ctrl-C is SIGINT
-    g_train_interrupted.store(true);
+    if (g_train_interrupted.exchange(true) && event == CTRL_BREAK_EVENT) return FALSE;
     stop->store(true);
     _write(2, g_train_stopping.data(), (unsigned)g_train_stopping.size());
-    Sleep(INFINITE);
+    if (event != CTRL_BREAK_EVENT) Sleep(INFINITE);
     return TRUE;
 }
 #endif
@@ -119,11 +119,10 @@ public:
     ~TrainStopRequests() {
         std::signal(SIGINT, _int);
         std::signal(SIGTERM, _term);
-#ifdef _WIN32
-        SetConsoleCtrlHandler(trainOnConsoleEvent, FALSE);
-#else
+#ifndef _WIN32
         std::signal(SIGHUP, _hup);
 #endif
+        // The console handler stays: removing it blocks while it is still running.
         g_train_stop.store(nullptr);
     }
     TrainStopRequests(const TrainStopRequests&) = delete;
