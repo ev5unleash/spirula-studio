@@ -12,10 +12,15 @@
 #include <string>
 #include <vector>
 
-// Every input here is under 1 MB, so no honest read needs this much at once.
+// Every input here is under 1 MB, so no honest case asks for this much in all.
+static std::size_t g_allocated = 0;
+
 void* operator new(std::size_t n) {
-    if (n <= (64u << 20))
-        if (void* p = std::malloc(n ? n : 1)) return p;
+    if (n <= (256u << 20) - g_allocated)
+        if (void* p = std::malloc(n ? n : 1)) {
+            g_allocated += n;
+            return p;
+        }
     throw std::bad_alloc();
 }
 void operator delete(void* p) noexcept { std::free(p); }
@@ -100,6 +105,33 @@ void sample_count() {
     expect(true, "a sample count larger than the file is bounded by it");
 }
 
+// Each track claims the whole file, by a constant size or by listed ones.
+void many_tracks() {
+    Bytes stco(4, 0);
+    be(stco, 1, 4);
+    be(stco, 8, 4);
+    Bytes stsc(4, 0);
+    be(stsc, 1, 4);
+    be(stsc, 1, 4);
+    be(stsc, 0xFFFFFFFFu, 4);
+    be(stsc, 1, 4);
+    Bytes traks;
+    for (int i = 0; i < 1400; i++) {
+        Bytes stsz(4, 0);
+        be(stsz, i % 2 ? 0 : 1, 4);
+        be(stsz, i % 2 ? 1 : 0xFFFFFFFFu, 4);
+        if (i % 2) be(stsz, 1, 4);
+        Bytes stbl = box("stsz", stsz);
+        append(stbl, box("stco", stco));
+        append(stbl, box("stsc", stsc));
+        append(traks, box("trak", box("mdia", box("minf", box("stbl", stbl)))));
+    }
+    sfm::Telemetry t;
+    std::string error;
+    read(box("moov", traks), t, error);
+    expect(true, "many tracks share one file's worth of samples");
+}
+
 void nested_klv() {
     constexpr uint32_t kLevels = 60000;
     Bytes data;
@@ -158,11 +190,12 @@ int main(int argc, char** argv) {
     const struct { const char* name; void (*run)(); } cases[] = {
         {"box_size", box_size},           {"chunk_offset", chunk_offset},
         {"sample_count", sample_count},   {"nested_klv", nested_klv},
-        {"repeated_record", repeated_record}};
+        {"repeated_record", repeated_record}, {"many_tracks", many_tracks}};
     for (const auto& c : cases) {
         if (argc > 2 && std::strcmp(argv[2], c.name) != 0) continue;
         std::printf("case %s\n", c.name);
         std::fflush(stdout);
+        g_allocated = 0;
         try {
             c.run();
         } catch (const std::exception& e) {

@@ -226,7 +226,7 @@ struct Movie {
     double unixStart() const { return creation_1904 ? (double)creation_1904 - 2082844800.0 : 0.0; }
 };
 
-bool parse_trak(const uint8_t* data, size_t size, uint64_t file_size, Track& tk) {
+bool parse_trak(const uint8_t* data, size_t size, uint64_t& budget, Track& tk) {
     Box mdia, minf, stbl, b;
     if (!find_box(data, size, fourcc("mdia"), mdia)) return false;
     if (find_box(data, size, fourcc("tkhd"), b) && b.payload_size >= 84) {
@@ -267,11 +267,17 @@ bool parse_trak(const uint8_t* data, size_t size, uint64_t file_size, Track& tk)
         const uint32_t count = be32(b.payload + 8);
         if (const_size == 0) {
             if (b.payload_size < 12 + 4ull * count) return false;
-            sizes.resize(count);
-            for (uint32_t i = 0; i < count; i++) sizes[i] = be32(b.payload + 12 + 4 * i);
+            sizes.reserve(count);
+            for (uint32_t i = 0; i < count; i++) {
+                const uint32_t s = be32(b.payload + 12 + 4 * i);
+                if (s > budget) break;
+                budget -= s;
+                sizes.push_back(s);
+            }
         } else {
             // Clamped, not refused: a truncated recording still loads.
-            sizes.assign((size_t)std::min<uint64_t>(count, file_size / const_size), const_size);
+            sizes.assign((size_t)std::min<uint64_t>(count, budget / const_size), const_size);
+            budget -= sizes.size() * (uint64_t)const_size;
         }
     }
     if (sizes.empty()) return false;
@@ -384,6 +390,8 @@ bool read_movie(const Source& src, Movie& mv, bool& is_mp4, std::string& error) 
     }
     if (moov.empty()) return false;
 
+    // Sample bytes all tracks together may claim: they share one file.
+    uint64_t budget = src.size();
     each_box(moov.data(), moov.size(), [&](const Box& b) {
         if (b.type == fourcc("mvhd") && b.payload_size >= 20) {
             if (b.payload[0] == 1 && b.payload_size >= 32) {
@@ -397,7 +405,7 @@ bool read_movie(const Source& src, Movie& mv, bool& is_mp4, std::string& error) 
             }
         } else if (b.type == fourcc("trak")) {
             Track tk;
-            if (parse_trak(b.payload, b.payload_size, src.size(), tk)) mv.tracks.push_back(std::move(tk));
+            if (parse_trak(b.payload, b.payload_size, budget, tk)) mv.tracks.push_back(std::move(tk));
         } else if (b.type == fourcc("udta")) {
             mv.udta.assign(b.payload, b.payload + b.payload_size);
             Box g;

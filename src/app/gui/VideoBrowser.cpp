@@ -552,6 +552,7 @@ void VideoBrowser::work() {
         probe_video_summary(src, f, _cancel);
     } catch (const std::exception&) {
         f.error = dmsg::preview_frame_unreadable.get();
+        f.done = true;
     }
     f.pictures = f.sizes;
     if (src.look.packed_lenses >= 2 && !f.sizes.empty()) {
