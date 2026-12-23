@@ -196,12 +196,10 @@ int finish_tool(int rc) {
     return rc;
 }
 
-// A licence as published, in the terminal's ASCII spelling (i18n/AsciiPunctuation.inc).
+#ifdef SS_TOOL_SAM
 void print_licence(const char* name, const char* text) {
     std::printf("\n%s\n\n%s", name, spirula::i18n::ascii_copy(text));
 }
-
-#ifdef SS_TOOL_SAM
 // The terms of the weights the inference layer downloads. Shown here, never put
 // to the user to accept: GPLv3 allows no further restrictions, and these ask none.
 void print_model_licenses() {
@@ -217,32 +215,10 @@ void print_model_licenses() {
 }
 #endif
 
-// The notices of third-party code compiled into this build, then the licences
-// of the weights it can download.
 void print_licenses() {
-    namespace lic = spirula::license;
-    std::printf("AprilTag\n\n%s", spirula::i18n::ascii_copy(lic::kAprilTagBsd));
-    std::printf("\nArUco (OpenCV)\nCopyright 2025 OpenCV\n\n%s",
-                spirula::i18n::ascii_copy(lic::kAprilTagOpenCvApache));
-    print_licence("Zstandard", lic::kZstdBsd);
-    print_licence("GP-Log2 LUT generator (GoPro Labs)", lic::kGoProLabsApache);
-#ifdef SS_HAVE_ROMA
-    print_licence("RoMa v2", lic::kRomaV2Mit);
-#endif
-#if defined(SS_HAVE_FLEXGLUE) && SS_HAVE_FLEXGLUE
-    print_licence("FlexGlue", lic::kFlexGlueMit);
-#endif
-#ifdef SS_TOOL_SAM
-    print_licence("libnpy (npy.hpp)", lic::kNpyMit);
-#endif
-#ifdef SS_TOOL_GUI
-    // The fonts' own files carry these notices too; Noto's licence file lacks its line.
-    print_licence("Dear ImGui", lic::kImGuiMit);
-    print_licence("Source Sans 3 (interface font)", lic::kOflSourceSans);
-    print_licence("Source Code Pro (log font)", lic::kOflSourceCodePro);
-    print_licence("Noto Sans CJK (CJK fonts)\nCopyright 2014-2021 Adobe (http://www.adobe.com/).",
-                  lic::kOflNotoSansCjk);
-#endif
+    std::puts("https://github.com/ev5unleash/spirula-studio\n");
+    for (const auto* part = spirula::license::kReleaseLicenses; *part; ++part)
+        std::fputs(spirula::i18n::ascii_copy(*part), stdout);
 #ifdef SS_TOOL_SAM
     print_model_licenses();
 #endif

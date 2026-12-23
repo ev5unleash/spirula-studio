@@ -30,7 +30,7 @@ bool has(const std::string& hay, const std::string& needle) {
 }
 
 std::string slurp(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
+    std::ifstream in(p);
     std::stringstream ss;
     ss << in.rdbuf();
     return ss.str();
@@ -42,6 +42,7 @@ struct Run {
 };
 
 fs::path g_root;
+std::string g_exe;
 
 fs::path gui_conf() { return g_root / "config" / "spirula-studio" / "gui.conf"; }
 
@@ -52,18 +53,20 @@ void fresh() {
     fs::create_directories(g_root / "cache", ec);
 }
 
-Run run(const std::string& args, const std::string& env_prefix = "") {
+Run run(const std::string& args) {
     const fs::path log = g_root / "out.txt";
-    const std::string env = env_prefix.empty()
-        ? "XDG_CONFIG_HOME='" + (g_root / "config").string() + "' XDG_CACHE_HOME='" +
-              (g_root / "cache").string() + "'"
-        : env_prefix;
-    // From an empty directory of its own, so "nothing was written to the working
-    // directory" is a fact about this run and not about wherever ctest started.
     fs::create_directories(g_root / "cwd");
-    const std::string cmd = "cd '" + (g_root / "cwd").string() + "' && " + env + " '" +
-                            SS_SPIRULA_EXE + "' " + args + " < /dev/null > '" +
-                            log.string() + "' 2>&1";
+#ifdef _WIN32
+    _putenv_s("APPDATA", (g_root / "config").string().c_str());
+    _putenv_s("LOCALAPPDATA", (g_root / "cache").string().c_str());
+    const std::string cmd = "cd /d \"" + (g_root / "cwd").string() + "\" && \"" +
+                            g_exe + "\" " + args + " < NUL > \"" + log.string() + "\" 2>&1";
+#else
+    const std::string cmd = "cd '" + (g_root / "cwd").string() + "' && XDG_CONFIG_HOME='" +
+                            (g_root / "config").string() + "' XDG_CACHE_HOME='" +
+                            (g_root / "cache").string() + "' '" + g_exe + "' " + args +
+                            " < /dev/null > '" + log.string() + "' 2>&1";
+#endif
     Run r;
     const int rc = std::system(cmd.c_str());
 #ifndef _WIN32
@@ -77,37 +80,39 @@ Run run(const std::string& args, const std::string& env_prefix = "") {
 
 }  // namespace
 
-int main() {
-#ifdef _WIN32
-    std::printf("SKIP (POSIX shell syntax)\n");
-    return 0;
-#else
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    g_exe = argv[1];
     g_root = fs::temp_directory_path() / "spirula_licenses_cli_test";
 
     fresh();
     Run r = run("--lang en --licenses");
     check(r.code == 0, "--licenses exits 0");
+    check(has(r.out, "GNU GENERAL PUBLIC LICENSE") &&
+              has(r.out, "Version 3, 29 June 2007") && has(r.out, "END OF TERMS AND CONDITIONS"),
+          "the GPLv3 in full");
+    check(has(r.out, "https://github.com/ev5unleash/spirula-studio"), "the fork's source address");
+    for (const char* name : {"PoseLib", "geogram", "OpenEXR", "sam3.cpp", "splat-transform",
+                             "miniz", "gsplat", "PPISP", "MoltenVK (macOS)", "libomp (macOS)"})
+        check(has(r.out, std::string("\n") + name + "\n\n"), std::string("notice for ") + name);
     check(has(r.out, "AprilTag") && has(r.out, "ArUco (OpenCV)"), "the bundled libraries' notices");
     check(has(r.out, "\nZstandard\n") && has(r.out, "Copyright (c) Meta Platforms, Inc."),
           "Zstandard, with its copyright notice");
     check(has(r.out, "\nGP-Log2 LUT generator (GoPro Labs)\n"), "the GoPro Labs curve's licence");
     check(has(r.out, "\nRoMa v2\n") && has(r.out, "Copyright (c) 2025 Johan Edstedt"),
           "the RoMa v2 port's licence");
-    // FlexGlue is part of SfM, which a build may leave out.
-    check(has(r.out, "\nFlexGlue\n") == (SS_EXPECT_FLEXGLUE != 0) &&
-              has(r.out, "Copyright (c) 2026 Computer Vision and Geometry Lab") == (SS_EXPECT_FLEXGLUE != 0),
-          "the FlexGlue port's licence, exactly when SfM is built");
+    check(has(r.out, "\nFlexGlue\n") &&
+              has(r.out, "Copyright (c) 2026 Computer Vision and Geometry Lab"),
+          "the FlexGlue port's licence");
     check(has(r.out, "\nlibnpy (npy.hpp)\n") && has(r.out, "Copyright 2017-2023 Leon Merten Lohse"),
           "npy.hpp's licence");
-    const bool gui = SS_EXPECT_GUI != 0;
-    check(has(r.out, "\nDear ImGui\n") == gui && has(r.out, "Omar Cornut") == gui,
-          "Dear ImGui's licence, exactly when the GUI is built");
-    check(has(r.out, "Source Sans 3 (interface font)") == gui &&
-              has(r.out, "Source Code Pro (log font)") == gui &&
-              has(r.out, "\nNoto Sans CJK (CJK fonts)\nCopyright 2014-2021 Adobe") == gui &&
-              has(r.out, "SIL OPEN FONT LICENSE Version 1.1") == gui &&
-              has(r.out, "(c) 2023 Adobe") == gui,
-          "the three fonts' OFL texts, with Noto's copyright line, exactly when the GUI is built");
+    check(has(r.out, "\nDear ImGui\n") && has(r.out, "Omar Cornut"), "Dear ImGui's licence");
+    check(has(r.out, "Source Sans 3 (interface font)") &&
+              has(r.out, "Source Code Pro (log font)") &&
+              has(r.out, "Copyright 2014-2021 Adobe") &&
+              has(r.out, "SIL OPEN FONT LICENSE Version 1.1") &&
+              has(r.out, "(c) 2023 Adobe"),
+          "the three fonts' OFL texts, with Noto's copyright line");
     for (const char* name : {"SAM 2.1 (Meta)", "Grounding DINO (IDEA Research)", "BiRefNet"})
         check(has(r.out, std::string("\n") + name + "\nhttps://github.com/"),
               std::string("a downloadable model's licence, with its link: ") + name);
@@ -131,5 +136,4 @@ int main() {
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures,
                 g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
-#endif
 }

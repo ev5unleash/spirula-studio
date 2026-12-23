@@ -350,7 +350,7 @@ RTX 3070 Laptop the same Hiera-T run goes 418 → 358 ms/frame (1.17x) rather th
 299 → 246 (1.22x), and its GEMM gains 1.2x where the 5070's gains 2x.
 
 PyTorch's SAM 2 video predictor still does ~10 fps with Hiera-L on comparable
-hardware (`reference/scripts/SAM2-GUI`) where this does 2.1. The rest of that gap is the
+hardware where this does 2.1. The rest of that gap is the
 second attention matmul, which cannot use a cooperative matrix without a
 per-element mapping the KHR extension does not expose.
 
