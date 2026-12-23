@@ -172,14 +172,15 @@ bool loopback_host(const std::string& host) {
 // Refuses a name that only resolves to this computer, and another site's requests
 // other than opening the page. Browsers may omit Origin, not Sec-Fetch-Site.
 bool allowed_source(const std::string& head, bool loopback, bool opens_page) {
-    std::optional<std::string> host, origin, site;
+    std::optional<std::string> host, origin, site, dest;
     if (!header(head, "host", host) || !header(head, "origin", origin) ||
-        !header(head, "sec-fetch-site", site))
+        !header(head, "sec-fetch-site", site) || !header(head, "sec-fetch-dest", dest))
         return false;
     const std::string name = host.value_or("");
     if (loopback && !loopback_host(name)) return false;
     if (origin && *origin != "http://" + name && *origin != "https://" + name) return false;
-    return !site || *site == "same-origin" || *site == "none" || opens_page;
+    return !site || *site == "same-origin" || *site == "none" ||
+           (opens_page && dest == "document");
 }
 
 void serve_request(socket_t client, const std::string& head,
@@ -232,10 +233,11 @@ void serve_request(socket_t client, const std::string& head,
         }
     }
 
-    char hdr[256];
+    // No other page may frame the viewer: its buttons would act on a click there.
+    char hdr[320];
     int n = std::snprintf(hdr, sizeof hdr,
         "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-        "Connection: close\r\n\r\n",
+        "X-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         resp.status, status_text(resp.status),
         resp.content_type.c_str(), resp.body.size());
     // A client that hangs up mid-response (tab refresh, latest-wins drop) is

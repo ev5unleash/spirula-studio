@@ -97,6 +97,7 @@ bool has(const std::string& s, const char* part) { return s.find(part) != std::s
 int status(const std::string& request_line, const std::string& headers) {
     const std::string reply = get(request_line + " HTTP/1.1\r\n" + headers + "\r\n");
     expect(!has(reply, "Access-Control-Allow-Origin"), "a reply allows other origins");
+    expect(has(reply, "X-Frame-Options: DENY"), "a reply may be framed");
     return reply.size() > 12 ? std::atoi(reply.c_str() + 9) : 0;
 }
 
@@ -179,7 +180,11 @@ int main() {
     expect(status("GET /ping", from("none")) == 200, "a typed address was refused");
     expect(status("GET /ping", from("cross-site")) == 403, "a cross-site GET was served");
     expect(status("GET /ping", from("same-site")) == 403, "another port's GET was served");
-    expect(status("GET /", from("cross-site")) == 200, "a link to the page was refused");
+    const std::string dest = "Sec-Fetch-Dest: ";
+    expect(status("GET /", from("cross-site") + dest + "document\r\n") == 200,
+           "a link to the page was refused");
+    expect(status("GET /", from("cross-site") + dest + "iframe\r\n") == 403,
+           "another site framed the page");
     expect(status("POST /toggle", from("cross-site")) == 403 &&
                status("POST /", from("cross-site")) == 403 && toggles == 1,
            "a cross-site POST was served");
