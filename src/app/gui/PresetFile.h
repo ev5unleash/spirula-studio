@@ -29,6 +29,9 @@ enum class PresetKind { Train, Dataset, Mesh };
 const char* preset_kind_name(PresetKind k);
 std::string preset_dir(PresetKind k);
 
+// Whether `path` resolves to a file directly in preset_dir(k).
+bool is_own_preset(const std::string& path, PresetKind k);
+
 // A file name for `name` -- lowercased, spaces and separators folded to '-',
 // always ending in ".json". Never empty (an unnameable name becomes
 // "preset.json"), and never a path: the caller decides the folder.

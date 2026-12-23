@@ -6,6 +6,7 @@
 
 #include "app/AppPaths.h"
 #include "app/gui/Subprocess.h"
+#include "app/FlagValues.h"
 #include "i18n/Locale.h"
 #include "i18n/catalog/Log.h"
 #include "mesh/MeshLog.h"
@@ -275,6 +276,9 @@ void MeshRunner::run(MeshJob job) {
         argv.push_back(std::to_string(job.cuda_device));
     }
 #endif
+
+    if (app::has_finish_command(argv))
+        return fail(lmsg::err_finish_command_not_allowed.get());
 
     std::string cmd;
     for (const auto& a : argv) cmd += (cmd.empty() ? "$ " : " ") + a;

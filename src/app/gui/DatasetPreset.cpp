@@ -2,12 +2,17 @@
 
 #include "app/gui/DatasetPreset.h"
 
+#include "app/gui/GeometryRunner.h"
+#include "app/gui/PresetFile.h"
 #include "app/gui/SfmOptions.h"
+#include "app/gui/SharedSettings.h"
 #include "data/JsonField.h"
 #include "dense/ConfigFields.h"
+#include "roma/model/Variants.h"
 
 #include <algorithm>
 #include <filesystem>
+#include <iterator>
 #include <stdexcept>
 
 namespace json_field {
@@ -32,6 +37,83 @@ inline void assign(gui::SfmOptionMap& out, const JsonValue& v) {
 namespace gui {
 
 namespace {
+
+// The models `spirula sfm` resolves by name rather than as a file.
+constexpr const char* kSfmModelIds[] = {
+    "aliked-n16rot", "aliked-n32",    "aliked-lightglue", "loma-dad", "loma-dedode-b",
+    "loma-dedode-g", "loma-b128",     "loma-b",           "loma-r",   "loma-l",
+    "loma-g",        "flexglue"};
+
+template <size_t N>
+bool listed(const std::string& v, const char* const (&list)[N]) {
+    return std::find(std::begin(list), std::end(list), v) != std::end(list);
+}
+
+// A number, on/off, a listed choice or a built-in model; never a file name.
+bool sfm_value_allowed(const std::string& flag, const std::string& value) {
+    SfmOption row;
+    if (!find_sfm_option(flag, row)) return false;
+    if (row.type != SfmOptionType::Text) return !is_flag_text(value);
+    if (row.choices.empty()) return listed(value, kSfmModelIds);
+    for (const SfmOptionChoice& c : row.choices)
+        if (c.value == value) return true;
+    return false;
+}
+
+// Relative, and no way out of the dataset folder.
+bool stays_inside(const std::string& path) {
+    const std::filesystem::path p = std::filesystem::u8path(path);
+    if (p.has_root_path() || path.find(':') != std::string::npos) return false;
+    const std::filesystem::path n = p.lexically_normal();
+    return n.empty() || *n.begin() != "..";
+}
+
+bool dense_value_allowed(const std::string& key, const std::string& v) {
+    if (v.empty()) return true;
+    if (key == "checkpoint") return v == spirula::roma::kModelId;
+    if (key == "temp_dir") return false;
+    for (const char* path : {"image_dir", "recon_dir", "mask_dir", "pair_list",
+                             "metashape_xml", "metashape_psx"})
+        if (key == path) return stays_inside(v);
+    return true;
+}
+
+// `in` without what an untrusted `source` may not set; each is left at its default.
+JsonValue without_untrusted(const JsonValue& in, const std::string& source) {
+    JsonValue out = in;
+    out.obj.clear();
+    for (const auto& [key, value] : in.obj) {
+        const std::string text = value.type == JsonValue::Type::String ? value.str : "";
+        if (key == "sfm_extra_args") {
+            if (!text.empty())
+                note_ignored(spirula::i18n::format(
+                    spirula::i18n::msg::log::ignored_saved_options, {source}));
+            continue;
+        }
+        if (!text.empty() &&
+            (is_flag_text(text) || key == "colmap_vocab_tree_path" ||
+             (key == "geometry_model" && !listed(text, kGeometryModelIds)) ||
+             (key == "colmap_camera_params" &&
+              text.find_first_not_of("0123456789.,+-eE ") != std::string::npos))) {
+            note_ignored_setting(key, source);
+            continue;
+        }
+        JsonValue kept = value;
+        if ((key == "sfm_options" || key == "dense_config") && value.is_object()) {
+            kept.obj.clear();
+            for (const auto& [name, v] : value.obj) {
+                const bool is_text = v.type == JsonValue::Type::String;
+                const bool ok = key == "sfm_options"
+                                    ? is_text && sfm_value_allowed(name, v.str)
+                                    : !is_text || dense_value_allowed(name, v.str);
+                if (ok) kept.obj.emplace_back(name, v);
+                else note_ignored_setting(name, source);
+            }
+        }
+        out.obj.emplace_back(key, std::move(kept));
+    }
+    return out;
+}
 
 // X(key in the file, member of DatasetSettings). A setting is here or it is
 // context, and context is: the input list, the output folder, the mask
@@ -351,8 +433,10 @@ std::string dataset_settings_json(const DatasetSettings& s) {
     return w.str();
 }
 
-void read_dataset_settings_json(const JsonValue& fields, DatasetSettings& s) {
-    if (!fields.is_object()) return;
+void read_dataset_settings_json(const JsonValue& untrusted, DatasetSettings& s,
+                                const std::string& source) {
+    if (!untrusted.is_object()) return;
+    const JsonValue fields = without_untrusted(untrusted, source);
 #define SS_DS_LOAD(key, member)                                               \
     if (const JsonValue* v = fields.find(key)) json_field::assign(s.member, *v);
     SS_DATASET_PRESET_FIELDS(SS_DS_LOAD)
@@ -374,23 +458,48 @@ void save_dataset_preset(const DatasetPreset& p, const std::string& path) {
 }
 
 
+void drop_untrusted_sfm(SfmJob& job, const std::string& source) {
+    auto drop = [&](std::string& value, const char* name, bool bad) {
+        if (!bad) return;
+        note_ignored_setting(name, source);
+        value.clear();
+    };
+    drop(job.image_gamut, "image_gamut", is_flag_text(job.image_gamut));
+    drop(job.image_exposure, "image_exposure", is_flag_text(job.image_exposure));
+    drop(job.init_distortion, "distortion", is_flag_text(job.init_distortion));
+    for (auto it = job.options.begin(); it != job.options.end();) {
+        if (sfm_value_allowed(it->first, it->second)) {
+            ++it;
+        } else {
+            note_ignored_setting(it->first, source);
+            it = job.options.erase(it);
+        }
+    }
+    sanitize_sfm_options(job.options);
+}
+
+
 DatasetPreset load_dataset_preset(const std::string& path) {
     PresetHeader head;
     const JsonValue root = read_preset_file(path, PresetKind::Dataset, head);
-    const JsonValue* fields = root.find("settings");
-    if (!fields || !fields->is_object())
+    const JsonValue* found = root.find("settings");
+    if (!found || !found->is_object())
         throw std::runtime_error(path + " holds no dataset settings");
+
+    const JsonValue fields = is_own_preset(path, PresetKind::Dataset)
+                                 ? *found
+                                 : without_untrusted(*found, path);
 
     DatasetPreset p;
     p.path = path;
     p.name = head.name;
     p.description = head.description;
 #define SS_DS_LOAD(key, member)                                               \
-    if (const JsonValue* v = fields->find(key))                               \
+    if (const JsonValue* v = fields.find(key))                               \
         json_field::assign(p.s.member, *v);
     SS_DATASET_PRESET_FIELDS(SS_DS_LOAD)
 #undef SS_DS_LOAD
-    read_retired_settings(*fields, p.s);
+    read_retired_settings(fields, p.s);
     sanitize_dataset_settings(p.s);
     if (p.name.empty()) p.name = std::filesystem::path(path).stem().string();
     return p;

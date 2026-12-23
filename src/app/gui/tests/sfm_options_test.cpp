@@ -2,6 +2,7 @@
 // quality and frontend, which overrides reach a run, and that every detector,
 // matcher and mapper row is filed where the panel will find it.
 
+#include "app/FlagValues.h"
 #include "app/gui/SfmInProcess.h"
 #include "app/gui/SfmOptions.h"
 #include "app/gui/Subprocess.h"
@@ -236,6 +237,17 @@ int main(int argc, char** argv) {
             scheduled = scheduled && known;
         }
         expect(scheduled, "every mapper/ row names a schedule the panel offers");
+    }
+
+    // ---- no token a child splits into --finish-command ---------------------
+    {
+        expect(app::has_finish_command({"spirula", "sfm", "--no-masks=--finish-command", "calc"}),
+               "the guard sees the flag a child would split out of another");
+        expect(app::has_finish_command({"spirula", "--finish-command=calc"}) &&
+                   app::has_finish_command({"--finish-command"}),
+               "... and the flag itself");
+        expect(!app::has_finish_command({"spirula", "-o", "a=b", "--camera-model", "c=pinhole"}),
+               "ordinary arguments pass");
     }
 
     if (g_failures) {

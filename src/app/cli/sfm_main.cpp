@@ -8,6 +8,7 @@
 // what the GUI edits. Flags that do not name one scalar field are parsed here
 // first, so a hand-parsed name wins -- `map --audit` (run an audit pass) has to
 // beat the table's `--audit` / `--no-audit` switch.
+#include "app/FlagValues.h"
 #include "app/RunReport.h"
 #include "app/Tools.h"
 #include "app/cli/FinishCommand.h"
@@ -1321,21 +1322,10 @@ int spirula_sfm_main(int argc, char** argv) {
     // that itself contains one (`--camera-model cam0=opencv-fisheye`) is
     // untouched. Every subcommand parses positionally, so this is the one place
     // that has to know.
-    std::vector<std::string> store;
+    std::vector<std::string> store =
+        app::split_flag_values(std::vector<std::string>(argv, argv + argc), 2);
     std::vector<char*> args;
-    store.reserve((size_t)argc * 2);
-    args.reserve((size_t)argc * 2);
-    for (int i = 0; i < argc; i++) {
-        std::string a = argv[i];
-        size_t eq = a.find('=');
-        if (i >= 2 && a.size() > 2 && a[0] == '-' && a[1] == '-' && eq != std::string::npos &&
-            eq > 2) {
-            store.push_back(a.substr(0, eq));
-            store.push_back(a.substr(eq + 1));
-        } else {
-            store.push_back(std::move(a));
-        }
-    }
+    args.reserve(store.size());
     for (std::string& a : store) args.push_back(&a[0]);
     argc = (int)args.size();
     argv = args.data();

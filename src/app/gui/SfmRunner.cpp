@@ -35,6 +35,7 @@
 #include "aliked/model/Fetch.h"
 #include "loma/Loma.h"
 #include "app/gui/FetchSource.h"
+#include "app/FlagValues.h"
 #include "nn/io/Fetch.h"
 #endif
 
@@ -1159,6 +1160,8 @@ void SfmRunner::run(SfmJob job) {
                 if (_prog.stage(Stage::Mapping).status != StageStatus::Pending)
                     record.note(Step::Model, kMadeMatches);
             };
+            if (app::has_finish_command(settings))
+                return fail(lmsg::err_finish_command_not_allowed.get());
             int rc = 0;
             if (job.subprocess) {
                 std::vector<std::string> argv = {
