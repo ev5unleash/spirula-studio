@@ -26,6 +26,19 @@ NOTICES = [
     ("PPISP", "LICENSES/Apache-2.0-PPISP.txt"),
     ("MoltenVK (macOS)", "LICENSES/Apache-2.0-MoltenVK.txt"),
     ("libomp (macOS)", "LICENSES/Apache-2.0-LLVM-libomp.txt"),
+    ("fused-ssim", "LICENSES/MIT-fused-ssim.txt"),
+    ("fused-bilagrid", "LICENSES/MIT-fused-bilagrid.txt"),
+    ("Rounded cone intersection (Inigo Quilez)", "LICENSES/MIT-Inigo-Quilez.txt"),
+    ("Hash without Sine (Dave Hoskins)", "LICENSES/MIT-Hash-without-Sine.txt"),
+    ("COLMAP", "LICENSES/BSD-3-Clause-COLMAP.txt"),
+    ("ALIKED", "LICENSES/BSD-3-Clause-ALIKED.txt"),
+    ("GLFW", "LICENSES/Zlib-GLFW.txt"),
+    ("Wayland protocols (Linux)", "LICENSES/MIT-Wayland-protocols.txt"),
+    ("ProggyClean (Dear ImGui default font)", "LICENSES/MIT-ProggyClean.txt"),
+    ("ProggyForever (Dear ImGui default font)", "LICENSES/MIT-ProggyForever.txt"),
+    ("cereal (macOS)", "LICENSES/BSD-3-Clause-cereal.txt"),
+    ("SPIRV-Cross (macOS)", "LICENSES/Apache-2.0-SPIRV-Cross.txt"),
+    ("SPIRV-Tools (macOS)", "LICENSES/Apache-2.0-SPIRV-Tools.txt"),
 ]
 ATTRIBUTIONS = {
     "ArUco (OpenCV)": "Copyright 2025 OpenCV",
@@ -33,6 +46,8 @@ ATTRIBUTIONS = {
     "gsplat": "Copyright 2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.",
     "PPISP": "Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
     "MoltenVK (macOS)": "Copyright (c) 2015-2026 The Brenwill Workshop Ltd. (http://www.brenwill.com)",
+    "SPIRV-Cross (macOS)": "Copyright 2015-2021 Arm Limited",
+    "SPIRV-Tools (macOS)": "Copyright (c) 2015-2020 The Khronos Group Inc.",
 }
 MODEL_LICENSES = [
     ("kSam2Apache", "LICENSES/Apache-2.0-SAM2.txt"),
