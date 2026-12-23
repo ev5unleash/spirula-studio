@@ -798,6 +798,34 @@ SS_MSG(loading_images,
     RU("Загрузка изображений {0}/{1}"),
     TR("Görüntüler yükleniyor {0}/{1}"));
 
+SS_MSG(cpu_cache_needs_ram,
+    EN("cache_images=cpu needs {0} MiB of RAM, {1} MiB free. Use "
+       "--cache-images disk."),
+    JA("cache_images=cpu には {0} MiB の RAM が必要ですが、空きは {1} MiB "
+       "です。--cache-images disk を使ってください。"),
+    ZH_HANS("cache_images=cpu 需要 {0} MiB 内存，可用 {1} MiB。请使用 "
+       "--cache-images disk。"),
+    ZH_HANT("cache_images=cpu 需要 {0} MiB 記憶體，可用 {1} MiB。請使用 "
+       "--cache-images disk。"),
+    KO("cache_images=cpu에는 RAM {0} MiB가 필요하지만 여유는 {1} MiB입니다. "
+       "--cache-images disk를 사용하세요."),
+    DE("cache_images=cpu braucht {0} MiB RAM, {1} MiB frei. Nutzen Sie "
+       "--cache-images disk."),
+    FR("cache_images=cpu demande {0} MiB de RAM, {1} MiB libres. Utilisez "
+       "--cache-images disk."),
+    ES("cache_images=cpu necesita {0} MiB de RAM, hay {1} MiB libres. Use "
+       "--cache-images disk."),
+    PT("cache_images=cpu precisa de {0} MiB de RAM, {1} MiB livres. Use "
+       "--cache-images disk."),
+    IT("cache_images=cpu richiede {0} MiB di RAM, {1} MiB liberi. Usare "
+       "--cache-images disk."),
+    NL("cache_images=cpu vraagt {0} MiB RAM, {1} MiB vrij. Gebruik "
+       "--cache-images disk."),
+    RU("cache_images=cpu требует {0} МиБ ОЗУ, свободно {1} МиБ. Используйте "
+       "--cache-images disk."),
+    TR("cache_images=cpu için {0} MiB RAM gerekiyor, {1} MiB boş. "
+       "--cache-images disk kullanın."));
+
 // ===========================================================================
 // Preparing a dataset from a video: the timing table
 // ===========================================================================
