@@ -1743,21 +1743,51 @@ SS_MSG(photos_referenced_in_place,
        "sonra yeniden açarsanız, veri kümesi seçeneklerinde image_dir değerini "
        "{0} yapın."));
 
-// {0} the port.
+SS_MSG(viewer_paused_training,
+    EN("Training paused from the viewer."),
+    JA("ビューアから学習を一時停止しました。"),
+    ZH_HANS("已通过查看器暂停训练。"),
+    ZH_HANT("已透過檢視器暫停訓練。"),
+    KO("뷰어에서 학습을 일시 중지했습니다."),
+    DE("Training über den Viewer angehalten."),
+    FR("Entraînement mis en pause depuis la visionneuse."),
+    ES("Entrenamiento en pausa desde el visor."),
+    PT("Treinamento pausado pelo visualizador."),
+    IT("Addestramento messo in pausa dal visualizzatore."),
+    NL("Training gepauzeerd via de viewer."),
+    RU("Обучение приостановлено из просмотрщика."),
+    TR("Eğitim görüntüleyiciden duraklatıldı."));
+
+SS_MSG(viewer_resumed_training,
+    EN("Training resumed from the viewer."),
+    JA("ビューアから学習を再開しました。"),
+    ZH_HANS("已通过查看器恢复训练。"),
+    ZH_HANT("已透過檢視器繼續訓練。"),
+    KO("뷰어에서 학습을 재개했습니다."),
+    DE("Training über den Viewer fortgesetzt."),
+    FR("Entraînement repris depuis la visionneuse."),
+    ES("Entrenamiento reanudado desde el visor."),
+    PT("Treinamento retomado pelo visualizador."),
+    IT("Addestramento ripreso dal visualizzatore."),
+    NL("Training hervat via de viewer."),
+    RU("Обучение возобновлено из просмотрщика."),
+    TR("Eğitim görüntüleyiciden devam ettirildi."));
+
+// {0} the address, {1} the port.
 SS_MSG(web_viewer_at,
-    EN("Web viewer at http://localhost:{0}/"),
-    JA("ウェブビューア: http://localhost:{0}/"),
-    ZH_HANS("网页查看器：http://localhost:{0}/"),
-    ZH_HANT("網頁檢視器：http://localhost:{0}/"),
-    KO("웹 뷰어: http://localhost:{0}/"),
-    DE("Web-Betrachter unter http://localhost:{0}/"),
-    FR("Visionneuse web sur http://localhost:{0}/"),
-    ES("Visor web en http://localhost:{0}/"),
-    PT("Visualizador web em http://localhost:{0}/"),
-    IT("Visualizzatore web su http://localhost:{0}/"),
-    NL("Webviewer op http://localhost:{0}/"),
-    RU("Веб-просмотрщик: http://localhost:{0}/"),
-    TR("Web görüntüleyici: http://localhost:{0}/"));
+    EN("Web viewer at http://{0}:{1}/"),
+    JA("ウェブビューア: http://{0}:{1}/"),
+    ZH_HANS("网页查看器：http://{0}:{1}/"),
+    ZH_HANT("網頁檢視器：http://{0}:{1}/"),
+    KO("웹 뷰어: http://{0}:{1}/"),
+    DE("Web-Betrachter unter http://{0}:{1}/"),
+    FR("Visionneuse web sur http://{0}:{1}/"),
+    ES("Visor web en http://{0}:{1}/"),
+    PT("Visualizador web em http://{0}:{1}/"),
+    IT("Visualizzatore web su http://{0}:{1}/"),
+    NL("Webviewer op http://{0}:{1}/"),
+    RU("Веб-просмотрщик: http://{0}:{1}/"),
+    TR("Web görüntüleyici: http://{0}:{1}/"));
 
 // ---- training ------------------------------------------------------------
 //

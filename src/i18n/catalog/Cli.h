@@ -646,32 +646,32 @@ SS_MSG(resume_target,
     RU("Продолжение с: {0}"),
     TR("Şuradan devam ediliyor: {0}"));
 SS_MSG(viewer_at,
-    EN("Viewer at http://0.0.0.0:{0}/ (forward the port for remote boxes: "
-       "ssh -L {1}:localhost:{2} <host>)"),
-    JA("ビューアは http://0.0.0.0:{0}/ です（リモートのマシンならポートを転送"
-       "してください: ssh -L {1}:localhost:{2} <host>）"),
-    ZH_HANS("查看器在 http://0.0.0.0:{0}/（远程机器请转发端口："
-            "ssh -L {1}:localhost:{2} <host>）"),
-    ZH_HANT("檢視器在 http://0.0.0.0:{0}/（遠端機器請轉送連接埠："
-            "ssh -L {1}:localhost:{2} <host>）"),
-    KO("뷰어 주소는 http://0.0.0.0:{0}/ 입니다(원격 장비라면 포트를 전달하세요: "
-       "ssh -L {1}:localhost:{2} <host>)"),
-    DE("Betrachter unter http://0.0.0.0:{0}/ (bei entfernten Rechnern den Port "
-       "weiterleiten: ssh -L {1}:localhost:{2} <host>)"),
-    FR("Visionneuse sur http://0.0.0.0:{0}/ (sur une machine distante, "
-       "rediriger le port : ssh -L {1}:localhost:{2} <host>)"),
-    ES("Visor en http://0.0.0.0:{0}/ (en máquinas remotas, redirige el puerto: "
-       "ssh -L {1}:localhost:{2} <host>)"),
-    PT("Visualizador em http://0.0.0.0:{0}/ (em máquinas remotas, encaminhe a "
-       "porta: ssh -L {1}:localhost:{2} <host>)"),
-    IT("Visualizzatore su http://0.0.0.0:{0}/ (su macchine remote inoltra la "
-       "porta: ssh -L {1}:localhost:{2} <host>)"),
-    NL("Viewer op http://0.0.0.0:{0}/ (op machines op afstand: stuur de poort "
-       "door met ssh -L {1}:localhost:{2} <host>)"),
-    RU("Просмотр по адресу http://0.0.0.0:{0}/ (для удалённых машин пробросьте "
-       "порт: ssh -L {1}:localhost:{2} <host>)"),
-    TR("Görüntüleyici http://0.0.0.0:{0}/ adresinde (uzak makinelerde bağlantı "
-       "noktasını yönlendirin: ssh -L {1}:localhost:{2} <host>)"));
+    EN("Viewer at http://{0}:{1}/ (forward the port for remote boxes: "
+       "ssh -L {2}:localhost:{3} <host>)"),
+    JA("ビューアは http://{0}:{1}/ です（リモートのマシンならポートを転送"
+       "してください: ssh -L {2}:localhost:{3} <host>）"),
+    ZH_HANS("查看器在 http://{0}:{1}/（远程机器请转发端口："
+            "ssh -L {2}:localhost:{3} <host>）"),
+    ZH_HANT("檢視器在 http://{0}:{1}/（遠端機器請轉送連接埠："
+            "ssh -L {2}:localhost:{3} <host>）"),
+    KO("뷰어 주소는 http://{0}:{1}/ 입니다(원격 장비라면 포트를 전달하세요: "
+       "ssh -L {2}:localhost:{3} <host>)"),
+    DE("Betrachter unter http://{0}:{1}/ (bei entfernten Rechnern den Port "
+       "weiterleiten: ssh -L {2}:localhost:{3} <host>)"),
+    FR("Visionneuse sur http://{0}:{1}/ (sur une machine distante, "
+       "rediriger le port : ssh -L {2}:localhost:{3} <host>)"),
+    ES("Visor en http://{0}:{1}/ (en máquinas remotas, redirige el puerto: "
+       "ssh -L {2}:localhost:{3} <host>)"),
+    PT("Visualizador em http://{0}:{1}/ (em máquinas remotas, encaminhe a "
+       "porta: ssh -L {2}:localhost:{3} <host>)"),
+    IT("Visualizzatore su http://{0}:{1}/ (su macchine remote inoltra la "
+       "porta: ssh -L {2}:localhost:{3} <host>)"),
+    NL("Viewer op http://{0}:{1}/ (op machines op afstand: stuur de poort "
+       "door met ssh -L {2}:localhost:{3} <host>)"),
+    RU("Просмотр по адресу http://{0}:{1}/ (для удалённых машин пробросьте "
+       "порт: ssh -L {2}:localhost:{3} <host>)"),
+    TR("Görüntüleyici http://{0}:{1}/ adresinde (uzak makinelerde bağlantı "
+       "noktasını yönlendirin: ssh -L {2}:localhost:{3} <host>)"));
 // {0} and {2} are already padded to a fixed width by the caller, so the
 // numbers stay in a column while the words around them change length.
 // {4}|{5} is elapsed|remaining, in the same words as the GUI status strip.
