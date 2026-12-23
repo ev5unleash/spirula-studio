@@ -5,13 +5,13 @@
 # Spirula Studio
 
 ![GPLv3 License](https://img.shields.io/badge/License-GPLv3-blue.svg)&nbsp;
-![GitHub Releases](https://img.shields.io/github/v/release/harry7557558/spirula-studio)&nbsp;
+![GitHub Releases](https://img.shields.io/github/v/release/ev5unleash/spirula-studio)&nbsp;
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
 
-[**Download**](https://github.com/harry7557558/spirula-studio/releases/) &#8226;
+[**Download**](https://github.com/ev5unleash/spirula-studio/releases/) &#8226;
 [**Build from Source**](#build-from-source) &#8226;
 [**Gallery**](#gallery) &#8226;
-[**Web Viewer**](https://harry7557558.github.io/spirula-studio/viewer/)
+[**Web Viewer**](https://harry7557558.github.io/spirula-studio/viewer/) (original project)
 
 </div>
 
@@ -51,14 +51,14 @@ Spirula Studio trains 3D Gaussian Splatting models &ndash; from raw photo/video 
 
 - **September 3, 2026: LoMa feature support** &ndash; The SfM module now supports [LoMa](https://github.com/davnords/LoMa) for feature detection and matching on difficult datasets.
 
-- **August 14, 2026: macOS support** &ndash; Support for training on macOS/Apple Silicon has been validated. The app can now be downloaded from [Releases page](https://github.com/harry7557558/spirula-studio/releases/).
+- **August 14, 2026: macOS support** &ndash; Support for training on macOS/Apple Silicon has been validated. The app can now be downloaded from [Releases page](https://github.com/ev5unleash/spirula-studio/releases/).
 
 - **August 8, 2026: Multilingual support** &ndash; Multilingual support has been added, available to both GUI and CLI. Supported languages: English, 日本語, 简体中文, 繁體中文, 한국어, Deutsch, Français, Español, Português, Italiano, Nederlands, Русский, Türkçe. -->
 
 
 ## Download
 
-Binaries for Windows, Linux, and macOS can be downloaded from [Releases page](https://github.com/harry7557558/spirula-studio/releases/). Select the one for your platform.
+Binaries for Windows, Linux, and macOS can be downloaded from [Releases page](https://github.com/ev5unleash/spirula-studio/releases/). Select the one for your platform.
 
 v1.0 is tested by hand on Windows with an AMD GPU. The Linux and macOS packages are not tested by hand.
 
@@ -190,6 +190,10 @@ Some splats created by the author of Spirula Studio can also be found on my [Sup
 
 Spirula Studio (formerly spirulae-splat) is named after the now-inactive project [spirulae](https://github.com/harry7557558/spirulae), which was named after the [deep-ocean cephalopod mollusk](https://en.wikipedia.org/wiki/Spirula).
 
-Spirula Studio is maintained almost entirely by one person. Issues and PRs welcome &ndash; I sometimes respond late, but rest assured that I do review them all.
+This repository is a fork of [Spirula Studio](https://github.com/harry7557558/spirula-studio), which harry7557558 maintains almost entirely alone. The fork has no issue tracker; reach its owner through the [GitHub profile](https://github.com/ev5unleash). To report a security problem, see [SECURITY.md](SECURITY.md).
+
+## License
+
+[GNU GPL version 3](LICENSE). Copyright (C) 2024-2026 harry7557558 and contributors; changes in this fork are copyright (C) 2026 ev5unleash. Notices for bundled components are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 
 <!-- If you want to sponsor Spirula Studio, you may use [GitHub sponsor](https://github.com/sponsors/harry7557558) for voluntary donation. For custom arrangements, please reach out to me. -->
