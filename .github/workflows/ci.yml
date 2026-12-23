@@ -322,7 +322,11 @@ jobs:
           Expand-Archive vulkan_rt.zip vulkan_rt
           Copy-Item vulkan_rt\*\x64\vulkan-1.dll "$env:SystemRoot\System32"
           Expand-Archive (Get-Item assets\spirula-*.zip) unpacked
-          if (-not (Test-Path unpacked\LICENSE) -or -not (Test-Path unpacked\THIRD_PARTY_NOTICES.txt)) { throw 'licence files missing' }
+          # The runner has its own Visual C++ runtime, so --version cannot miss these.
+          foreach ($file in 'LICENSE', 'THIRD_PARTY_NOTICES.txt', 'msvcp140.dll', 'msvcp140_2.dll',
+                            'vcomp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+              if (-not (Test-Path "unpacked\$file")) { throw "$file is missing from the zip" }
+          }
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           .\unpacked\spirula.exe --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -352,8 +356,9 @@ jobs:
           (cd assets && sha256sum spirula-* > SHA256SUMS)
           ls -l assets
           cat assets/SHA256SUMS
-          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null) ||
-            { gh release create "$TAG" --draft --title "$TAG" --notes ""; draft=true; }
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --draft --title "$TAG" --notes ""
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
           [ "$draft" = true ] ||
             { echo "::error::release $TAG is already published"; exit 1; }
           gh release upload "$TAG" assets/* --clobber
