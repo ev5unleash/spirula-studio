@@ -8,18 +8,30 @@
 #
 # Usage:  bash tools/check_private_paths.sh
 
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")/.." || exit 2
 
-PATTERN='/mnt/[a-z]/|/home/[a-z][a-z0-9_-]*/|/Users/[A-Za-z][A-Za-z0-9._-]*/|[A-Za-z]:\\\\[Uu]sers|/media/[a-z][a-z0-9_-]*/'
+# One backslash, two (a quoted string) or a forward slash.
+SEP='(\\{1,2}|/)'
+PATTERN="[A-Za-z]:$SEP([Uu]sers|[Cc]aptures|[Dd]atasets|[Dd]ocuments)"
+PATTERN+='|/mnt/[A-Za-z0-9._-]+/|(^|[^A-Za-z0-9_])/(home/[A-Za-z0-9._-]+|root/)'
+PATTERN+='|/Users/[A-Za-z][A-Za-z0-9._-]*/|/media/[a-z][a-z0-9_-]*/'
+
+# Placeholders, and emscripten's virtual home. Removed before a line is judged.
+ALLOW="[A-Za-z]:${SEP}Users$SEP(\.\.\.|<[^>]*>|%USERNAME%)"
+ALLOW+='|/home/(\.\.\.|web_user([^A-Za-z0-9._-]|$))|/mnt/\.\.\./'
 
 # Exclusions:
 #   viewer/js/ssv_wasm.js  - emscripten build output (single minified line)
-#   docs/                  - the restructure proposal quotes the offenders it fixed
 #   tools/check_private_paths.sh   - this file's own pattern
 hits=$(git grep -nIE "$PATTERN" -- \
     ':!viewer/js/ssv_wasm.js' \
-    ':!docs/' \
     ':!tools/check_private_paths.sh')
+status=$?
+if [ "$status" -gt 1 ]; then
+    echo "git grep failed; nothing was checked."
+    exit 2
+fi
+hits=$(printf '%s\n' "$hits" | LC_ALL=C sed -E "h; s#$ALLOW##g; \\#$PATTERN#!d; g") || exit 2
 
 if [ -n "$hits" ]; then
     echo "Machine-local paths found in tracked files:"

@@ -10,3 +10,6 @@ src/app/tests/log_lut_checks.h linguist-generated
 LICENSES/* text eol=lf
 # git apply needs LF patches (cmake/ApplyPatch.cmake)
 cmake/patches/* text eol=lf
+# A CRLF checkout cannot run these.
+*.sh text eol=lf
+*.bash text eol=lf
