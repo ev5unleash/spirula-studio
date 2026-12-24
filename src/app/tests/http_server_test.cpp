@@ -17,6 +17,7 @@
 #endif
 
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -126,6 +127,9 @@ bool can_start(const std::string& host) {
 }  // namespace
 
 int main() {
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);   // one case sends after the server has closed
+#endif
     int toggles = 0;
     auto routes = [&](HttpServer& server) {
         server.route("/ping", [](const HttpRequest& r) {

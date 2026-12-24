@@ -265,8 +265,12 @@ Its mask-discovery case writes both `e.jpg.jpeg` and `e.jpg.JPEG` and asserts
 which one is resolved. On a case-insensitive filesystem those are the same
 file, so the assertion cannot hold — and a real Windows dataset cannot contain
 both spellings either, so this is the test's assumption failing, not the
-lookup. Every other `sfm_*_test`, `nn_ops_test` and `sam_pipeline_test` passes
-on Windows.
+lookup. Every other `sfm_*_test` and `nn_ops_test` passes on Windows.
+
+### Known: `sam_pipeline_test` fails on Windows
+
+Its text-only and mixed phrase-batch cases do not match sequential concept
+segmentation (seen on an AMD Radeon AI PRO R9700); the cause is unresolved.
 
 ## Backend specifics
 
