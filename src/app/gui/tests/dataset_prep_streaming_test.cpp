@@ -30,14 +30,15 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++failures;
 }
 
-void extract(const fs::path& video, const fs::path& workspace, bool block_write) {
+// `clip` > 0 extracts every frame of a video that long.
+void extract(const fs::path& video, const fs::path& workspace, bool block_write, int clip = 0) {
     gui::PrepJob job;
     job.workspace = workspace.string();
     job.resume = false;
     job.force_external_decode = true;
     job.video_fps = gui::kFpsEveryFrame;
     job.sharp_window = 1;
-    job.max_frames = 4;
+    job.max_frames = clip ? 0 : 4;
     gui::PrepInput input;
     input.path = video.string();
     input.is_video = true;
@@ -57,7 +58,11 @@ void extract(const fs::path& video, const fs::path& workspace, bool block_write)
         });
     const int saved = gui::DatasetPrep::count_images((workspace / "images").string());
     if (block_write) {
-        check(saved == 3, "one blocked write leaves three successfully saved frames");
+        if (clip)
+            check(saved < clip / 2, "a failed write stops extraction: " + std::to_string(saved) +
+                                        " of " + std::to_string(clip) + " frames saved");
+        else
+            check(saved <= 3, "no more than the three unblocked frames are saved");
         check(!ok, "a partial write failure fails preparation");
         check(!frames_done, "a partial extraction does not complete the frames step");
         check(error == spirula::i18n::format(spirula::i18n::msg::data::write_failures, {1}),
@@ -387,12 +392,12 @@ int main(int argc, char** argv) {
     }
     if (!gui::command_exists("ffmpeg")) {
         std::puts("SKIP: ffmpeg is unavailable");
-        return 0;
+        return 77;
     }
     const auto devices = nn::list_devices();
     if (std::none_of(devices.begin(), devices.end(), [](const auto& d) { return d.usable; })) {
         std::puts("SKIP: no usable Vulkan device");
-        return 0;
+        return 77;
     }
     const fs::path root = fs::temp_directory_path() / "spirula_dataset_prep_streaming_test";
     fs::remove_all(root);
@@ -400,13 +405,21 @@ int main(int argc, char** argv) {
     const fs::path video = root / "frames.mkv";
     const std::atomic<bool> cancel{false};
     std::string output;
-    const int rc = gui::run_process(
-        {"ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-         "-i", "testsrc2=size=256x256:rate=30", "-frames:v", "60", "-c:v", "ffv1",
-         video.string()},
-        "", [&](const std::string& line) { output += line + "\n"; }, cancel);
-    check(rc == 0, "create a 60-frame software video: " + output);
-    if (rc == 0) {
+    auto make_video = [&](const fs::path& path, int frames) {
+        const int rc = gui::run_process(
+            {"ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "testsrc2=size=256x256:rate=30", "-frames:v", std::to_string(frames),
+             "-c:v", "ffv1", path.string()},
+            "", [&](const std::string& line) { output += line + "\n"; }, cancel);
+        check(rc == 0, "create a " + std::to_string(frames) + "-frame software video: " + output);
+        return rc == 0;
+    };
+    // Longer than the writer queue holds on any host this runs on.
+    const int long_frames = 600;
+    const fs::path long_video = root / "long.mkv";
+    if (make_video(long_video, long_frames))
+        extract(long_video, root / "blocked_long", true, long_frames);
+    if (make_video(video, 60)) {
         extract(video, root / "blocked", true);
         extract(video, root / "complete", false);
         one_packed_lens(video, root / "one_lens");

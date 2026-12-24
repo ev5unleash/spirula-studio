@@ -988,6 +988,7 @@ if(SS_BUILD_GUI)
         target_link_libraries(dataset_prep_streaming_test PRIVATE ss_mask_worker ss_sam ss_blur)
         ss_add_cpu_test(dataset_mask_resume_complete_test TARGET dataset_prep_streaming_test
                         ARGS --complete-only)
+        ss_add_cpu_test(dataset_prep_streaming_test)
         if(SS_ENABLE_PATENTED)
             target_sources(dataset_prep_streaming_test PRIVATE
                 ${SS_SRC}/app/FrameDecodeVulkan.cpp)

@@ -389,6 +389,7 @@ bool decode_lockstep_ffmpeg(const FrameExtractJob& o, const FrameExtractSinks& s
             error = "cancelled";
             return false;
         }
+        if (sinks.halted && sinks.halted()) return false;
         int64_t next = i + 1;
         if (filtered)
             while (!past(next) && !clock.candidate(next)) ++next;
