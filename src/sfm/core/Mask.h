@@ -40,6 +40,7 @@
 #include <string>
 #include <vector>
 
+#include "core/Ascii.h"
 #include "data/ImageDiscovery.h"
 #include "sfm/core/Features.h"
 
@@ -153,7 +154,7 @@ inline void intersectMask(Mask& a, const Mask& b) {
 namespace detail {
 
 inline std::string lowerStr(std::string s) {
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    for (char& c : s) c = spirula::ascii_lower(c);
     return s;
 }
 

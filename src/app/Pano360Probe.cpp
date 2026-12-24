@@ -1,6 +1,7 @@
 // Pano360Probe.cpp -- see app/Pano360Probe.h.
 
 #include "app/Pano360Probe.h"
+#include "core/Ascii.h"
 
 #include "app/FfmpegVideo.h"
 #ifdef SS_HAVE_VIDEO
@@ -29,7 +30,7 @@ constexpr float kScale = 0.5f;   // the half size those frames are decoded at
 
 std::string lower_ext(const std::string& path) {
     std::string e = std::filesystem::path(path).extension().string();
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e;
 }
 

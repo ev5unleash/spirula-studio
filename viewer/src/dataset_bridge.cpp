@@ -12,6 +12,7 @@
 // point wraps them and degrades gracefully so a partial drop (only sparse/, only
 // a transforms.json, only a pointcloud.ply, ...) still shows what is available.
 
+#include "core/Ascii.h"
 #include "data/DatasetParser.h"
 #include "data/FrustumSize.h"
 #include "data/Json.h"
@@ -218,7 +219,7 @@ static std::vector<Component> enumerate_components() {
         } else if (fs::is_regular_file(p, fec)) {
             std::string name = p.filename().string();
             std::string ext = p.extension().string();
-            for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+            for (char& c : ext) c = spirula::ascii_lower(c);
             if (name == "transforms.json") {
                 Component comp;
                 comp.type = "nerfstudio";
@@ -342,7 +343,7 @@ KEEP int ssv_ds_parse(const char* token_c) {
             std::vector<fs::path> plys, psxs;
             for (auto& e : fs::directory_iterator(dir, ec)) {
                 std::string ext = e.path().extension().string();
-                for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+                for (char& c : ext) c = spirula::ascii_lower(c);
                 if (ext == ".ply") plys.push_back(e.path());
                 else if (ext == ".psx") psxs.push_back(e.path());
             }

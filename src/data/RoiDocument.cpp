@@ -1,5 +1,6 @@
 // RoiDocument.cpp -- see RoiDocument.h.
 
+#include "core/Ascii.h"
 #include "data/RoiDocument.h"
 
 #include "data/ImageDiscovery.h"
@@ -169,7 +170,8 @@ bool unfold(const JsonValue& v, RoiDocument& doc) {
 bool less_ignoring_case(const std::string& a, const std::string& b) {
     const size_t n = std::min(a.size(), b.size());
     for (size_t i = 0; i < n; i++) {
-        const int x = std::tolower((unsigned char)a[i]), y = std::tolower((unsigned char)b[i]);
+        const int x = (unsigned char)spirula::ascii_lower(a[i]),
+                  y = (unsigned char)spirula::ascii_lower(b[i]);
         if (x != y) return x < y;
     }
     return a.size() != b.size() ? a.size() < b.size() : a < b;
@@ -389,7 +391,7 @@ std::vector<std::string> list_roi_files(const std::string& dataset_dir) {
     for (const fs::directory_entry& e : fs::directory_iterator(roi_folder(dataset_dir), ec)) {
         if (!e.is_regular_file(ec) || image_discovery::is_hidden(e.path())) continue;
         std::string ext = e.path().extension().string();
-        for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+        for (char& c : ext) c = spirula::ascii_lower(c);
         if (ext == ".json") out.push_back(e.path().lexically_normal().string());
     }
     std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) {
@@ -401,7 +403,7 @@ std::vector<std::string> list_roi_files(const std::string& dataset_dir) {
 RoiChoice resolve_roi_setting(const std::string& setting, const std::string& dataset_dir) {
     RoiChoice c;
     std::string low = setting;
-    for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+    for (char& ch : low) ch = spirula::ascii_lower(ch);
     // Not "none": the command line reads that as unset.
     if (low == "off") {
         c.off = true;

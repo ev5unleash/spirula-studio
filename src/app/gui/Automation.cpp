@@ -1,6 +1,7 @@
 // Automation.cpp -- see Automation.h.
 
 #include "app/gui/Automation.h"
+#include "core/Ascii.h"
 
 #include "app/AppPaths.h"
 #include "app/webviewer/HttpServer.h"
@@ -162,7 +163,7 @@ const KeyName kKeys[] = {
 };
 
 std::string lower(std::string s) {
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    for (char& c : s) c = spirula::ascii_lower(c);
     return s;
 }
 

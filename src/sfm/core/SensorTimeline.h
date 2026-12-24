@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "core/Ascii.h"
 #include "sfm/core/Fingerprint.h"
 #include "sfm/core/Pose.h"
 #include "sfm/core/Preintegration.h"
@@ -80,7 +81,7 @@ public:
         if (t.orientation_axes.size() == 3) {
             _P = {0, 0, 0, 0, 0, 0, 0, 0, 0};
             for (int k = 0; k < 3; k++) {
-                const int axis = std::tolower(t.orientation_axes[(size_t)k]) - 'x';
+                const int axis = spirula::ascii_lower(t.orientation_axes[(size_t)k]) - 'x';
                 if (axis >= 0 && axis < 3) _P[3 * k + axis] = 1;
             }
         }

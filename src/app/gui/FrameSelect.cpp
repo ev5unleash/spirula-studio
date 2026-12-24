@@ -1,5 +1,6 @@
 // FrameSelect.cpp -- see FrameSelect.h.
 
+#include "core/Ascii.h"
 #include "data/ImageDiscovery.h"
 #include "app/gui/FrameSelect.h"
 #include "core/BufferedFile.h"
@@ -139,7 +140,7 @@ bool move_file(const fs::path& from, const fs::path& to, bool overwrite = true) 
 bool is_picture(const fs::path& p) {
     if (image_discovery::generated_cache(p) || image_discovery::is_hidden(p)) return false;
     std::string ext = p.extension().string();
-    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    for (char& c : ext) c = spirula::ascii_lower(c);
     return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" || ext == ".tga" ||
            imagefile::handles(p.string());
 }

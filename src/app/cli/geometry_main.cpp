@@ -8,6 +8,7 @@
 
 #include "app/FlagValues.h"
 #include "app/Tools.h"
+#include "core/Ascii.h"
 
 #include "app/AppPaths.h"
 #include "app/InferenceWorker.h"
@@ -1276,7 +1277,7 @@ int spirula_geometry_main(int argc, char** argv) {
                     auto canonical = fs::weakly_canonical(path).generic_string();
 #ifdef _WIN32
                     std::transform(canonical.begin(), canonical.end(), canonical.begin(),
-                        [](unsigned char c) { return (char)std::tolower(c); });
+                        [](char c) { return spirula::ascii_lower(c); });
 #endif
                     NN_CHECK(owned.insert(canonical).second,
                              "multiple images own geometry output %s", path.string().c_str());

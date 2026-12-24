@@ -8,6 +8,7 @@
 // Every stage still reads and writes the same files, so any one of them can
 // still be replaced by COLMAP's equivalent to bisect a failure.
 
+#include "core/Ascii.h"
 #include "sfm/Pipeline.h"
 #include "data/ImageDiscovery.h"
 
@@ -92,7 +93,7 @@ using spirula::i18n::format_duration;
 
 bool isImageExt(const std::string& e) {
     std::string s;
-    for (char c : e) s += (char)std::tolower((unsigned char)c);
+    for (char c : e) s += spirula::ascii_lower(c);
     return s == ".jpg" || s == ".jpeg" || s == ".png" || s == ".bmp" || s == ".tga" ||
            s == ".ppm" || s == ".pgm" || s == ".exr" || s == ".tif" || s == ".tiff";
 }
@@ -568,7 +569,7 @@ static SensorPriorOptions sensorPriorOptions(const SfmConfig& cfg) {
 
 bool isPhoneMake(const std::string& make) {
     std::string m;
-    for (char c : make) m += (char)std::tolower((unsigned char)c);
+    for (char c : make) m += spirula::ascii_lower(c);
     while (!m.empty() && (m.back() == ' ' || m.back() == '\0')) m.pop_back();
     static const char* const phones[] = {"apple",  "google", "samsung", "huawei", "honor",
                                          "xiaomi", "oneplus", "oppo",   "vivo",   "motorola",
@@ -1295,6 +1296,7 @@ void writeRigs(const fs::path& dir, const Reconstruction& m, const RigTable* rig
 RigTable readRigs(const fs::path& dir, Reconstruction& m) {
     std::ifstream f(dir / "rigs.txt");
     if (!f) return {};
+    if (f.peek() == 0xEF) f.ignore(3);  // byte order mark
     struct Row {
         std::string member, ref;
         Quat q;

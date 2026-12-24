@@ -1,5 +1,6 @@
 // FrameMask.cpp -- see FrameMask.h.
 
+#include "core/Ascii.h"
 #include "data/ImageDiscovery.h"
 #include "app/FrameMask.h"
 
@@ -1079,7 +1080,7 @@ namespace fs = std::filesystem;
 bool is_image_file(const fs::path& p) {
     if (image_discovery::generated_cache(p) || image_discovery::is_hidden(p)) return false;
     std::string e = p.extension().string();
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".bmp" ||
            e == ".tif" || e == ".tiff" || e == ".webp" || e == ".exr";
 }

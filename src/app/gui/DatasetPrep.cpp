@@ -1,5 +1,6 @@
 // DatasetPrep.cpp -- see DatasetPrep.h.
 
+#include "core/Ascii.h"
 #include "data/ImageDiscovery.h"
 #include "app/gui/DatasetPrep.h"
 
@@ -120,7 +121,7 @@ const char* const kVideoExtensions[kNumVideoExtensions] = {
 bool is_image_file(const fs::path& p) {
     if (image_discovery::generated_cache(p) || image_discovery::is_hidden(p)) return false;
     std::string e = p.extension().string();
-    for (auto& c : e) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : e) c = spirula::ascii_lower(c);
     return e == ".jpg" || e == ".jpeg" || e == ".png" || e == ".webp" ||
            e == ".tif" || e == ".tiff" || e == ".bmp" || e == ".exr" ||
            e == ".insp" || is_heif_path(p.string());
@@ -533,7 +534,7 @@ private:
 
 std::string lower_ext(const std::string& path) {
     std::string e = fs::path(path).extension().string();
-    for (auto& c : e) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : e) c = spirula::ascii_lower(c);
     return e;
 }
 
@@ -1076,7 +1077,7 @@ std::string leaf_name(const fs::path& p) {
 
 bool named(const fs::path& p, const char* what) {
     std::string n = leaf_name(p);
-    for (auto& c : n) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : n) c = spirula::ascii_lower(c);
     return n == what;
 }
 
@@ -1191,7 +1192,7 @@ static bool metashape_export_here(const fs::path& p) {
          it.increment(ec)) {
         if (!it->is_regular_file(ec) || image_discovery::is_hidden(it->path())) continue;
         std::string e = it->path().extension().string();
-        for (auto& c : e) c = (char)std::tolower((unsigned char)c);
+        for (auto& c : e) c = spirula::ascii_lower(c);
         if (e == ".psx") return true;
         has_xml = has_xml || e == ".xml";
         has_ply = has_ply || e == ".ply";
@@ -3211,13 +3212,13 @@ namespace {
 // JPEG and is re-encoded only to bake in an orientation (photo_exif_turn).
 bool jpeg_candidate_ext(const fs::path& f) {
     std::string e = f.extension().string();
-    for (auto& c : e) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : e) c = spirula::ascii_lower(c);
     return e == ".png" || e == ".bmp";
 }
 
 bool is_jpeg_ext(const fs::path& f) {
     std::string e = f.extension().string();
-    for (auto& c : e) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : e) c = spirula::ascii_lower(c);
     return e == ".jpg" || e == ".jpeg";
 }
 

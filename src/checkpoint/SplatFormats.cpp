@@ -2,6 +2,7 @@
 // row loop over a decoder.
 
 #include "checkpoint/SplatFormats.h"
+#include "core/Ascii.h"
 
 #include "checkpoint/SplatCodecs.h"
 #include "checkpoint/SplatYUp.h"
@@ -21,7 +22,7 @@ namespace spirula {
 namespace {
 
 std::string lower(std::string s) {
-    for (char& c : s) c = char(std::tolower((unsigned char)c));
+    for (char& c : s) c = spirula::ascii_lower(c);
     return s;
 }
 

@@ -1,5 +1,6 @@
 // CubeLut.cpp -- see CubeLut.h.
 
+#include "core/Ascii.h"
 #include "core/BufferedFile.h"
 #include "app/CubeLut.h"
 
@@ -78,7 +79,10 @@ bool load_cube_lut(const std::string& path, CubeLut& out, std::string& error) {
     bool has_1d = false;
     size_t want = 0;
     std::string line;
+    bool first = true;
     while (std::getline(f, line)) {
+        if (first) line.erase(0, line.size() - spirula::skip_bom(line).size());
+        first = false;
         const size_t hash = line.find('#');
         if (hash != std::string::npos) line.resize(hash);
         const size_t a = line.find_first_not_of(" \t\r");

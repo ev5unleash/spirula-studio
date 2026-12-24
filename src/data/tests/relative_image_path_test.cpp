@@ -2,8 +2,10 @@
 // images.bin, transforms.json file_path) must resolve to the same image, and
 // to that image's mask, as the plain name does.
 
+#include "core/Ascii.h"
 #include "data/DatasetParser.h"
 #include "data/Json.h"
+#include "data/Yaml.h"
 
 #include <algorithm>
 #include <array>
@@ -357,9 +359,51 @@ void test_metashape_poses(const fs::path& root) {
           "Metashape preserves a missing absolute declaration and its pose");
 }
 
+// Files saved as "UTF-8 with BOM", and a name from a legacy code page.
+void test_foreign_text(const fs::path& root, const DatasetParserConfig& cfg) {
+    const std::string bom = "\xEF\xBB\xBF";
+    const fs::path model = root / "sparse/0";
+    fs::create_directories(model);
+    for (const char* name : {"a.png", "b.png"}) touch(root / "images" / name);
+    std::ofstream(model / "cameras.txt") << bom << "1 PINHOLE 640 480 500 500 320 240\n";
+    std::ofstream(model / "images.txt") << bom << "# images\n"
+        << "1 1 0 0 0 0 0 5 1 a.png\n\n2 1 0 0 0 1 0 5 1 b.png\n\n";
+    std::ofstream(model / "points3D.txt") << bom << "# points\n1 0 0 1 9 9 9 0.5\n";
+    try {
+        const auto ds = parse_colmap_dataset(root.string(), cfg);
+        check(ds.num_cameras == 2 && ds.image_filenames.size() == 2,
+              "BOM model: camera and image counts");
+        check(ds.points.xyz.size() == 3, "BOM model: point count");
+    } catch (const std::exception& e) {
+        check(false, std::string("BOM model: ") + e.what());
+    }
+
+    try {
+        const auto map = yaml_parse(bom + "{\"a\": 1}");
+        check(map.find("a") != nullptr, "BOM flow YAML");
+        check(yaml_parse(bom + "a: 1\n").find("a") != nullptr, "BOM block YAML");
+    } catch (const std::exception& e) {
+        check(false, std::string("BOM YAML: ") + e.what());
+    }
+
+#ifdef _WIN32
+    std::ofstream(model / "images.txt") << "1 1 0 0 0 0 0 5 1 caf\xE9.png\n\n";
+    std::string said;
+    try {
+        parse_colmap_dataset(root.string(), cfg);
+    } catch (const std::exception& e) {
+        said = e.what();
+    }
+    check(said.find("not UTF-8") != std::string::npos &&
+              said.find("caf?.png") != std::string::npos,
+          "name that is not UTF-8 is refused by name: " + said);
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 2) {
         std::fprintf(stderr, "Usage: relative_image_path_test [example-transforms.json]\n");
         return 2;
@@ -484,6 +528,9 @@ int main(int argc, char** argv) {
         check(find("00003.jpg").empty(), "an image without a mask finds none");
         check(find("IMG_7.jpg").empty(), "IMG_7.jpg does not take IMG_7_2's mask");
     }
+
+    check(spirula::ascii_lower("IMG.TIF") == "img.tif", "ASCII lower case");
+    test_foreign_text(base / "foreign_text", cfg);
 
     fs::remove_all(base, ec);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

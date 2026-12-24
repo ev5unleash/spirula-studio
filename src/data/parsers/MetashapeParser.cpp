@@ -7,6 +7,7 @@
 // same <chunk> an export writes, and its tie points are the cloud.
 // The cameras become a transforms.json-shaped meta for parse_nerfstudio_meta.
 
+#include "core/Ascii.h"
 #include "data/ImageDiscovery.h"
 #include "data/DatasetParser.h"
 #include "i18n/catalog/Data.h"
@@ -190,7 +191,7 @@ bool ends_with_ci(const std::string& s, const char* suffix) {
     size_t n = std::strlen(suffix);
     if (s.size() < n) return false;
     for (size_t i = 0; i < n; i++)
-        if (std::tolower((unsigned char)s[s.size()-n+i]) != suffix[i]) return false;
+        if (spirula::ascii_lower(s[s.size()-n+i]) != suffix[i]) return false;
     return true;
 }
 

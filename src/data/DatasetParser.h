@@ -420,6 +420,8 @@ inline bool is_network_path(const std::string& p) {
 }
 // Throws when a path listed inside a file is one; call before any join or probe.
 void require_local_path(const std::string& listed);
+// Throws where an image name cannot become a path (Windows, not UTF-8).
+void require_utf8_name(std::string_view name);
 
 ColmapPoints3D read_seed_pointcloud(const std::string& dataset_dir,
                                    const std::string& path);

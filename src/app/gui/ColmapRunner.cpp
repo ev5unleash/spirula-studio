@@ -2,6 +2,7 @@
 // reference/scripts/run_colmap.bash (COLMAP >= 4.x; use_gpu-style flags are
 // gone).
 
+#include "core/Ascii.h"
 #include "data/ImageDiscovery.h"
 #include "app/gui/ColmapRunner.h"
 
@@ -180,7 +181,7 @@ void write_unregistered_list(const fs::path& ws, const std::string& images_dir) 
         if (image_discovery::skip_ignored(it)) continue;
         if (!it->is_regular_file()) continue;
         std::string ext = it->path().extension().string();
-        for (char& c : ext) c = char(std::tolower((unsigned char)c));
+        for (char& c : ext) c = spirula::ascii_lower(c);
         static const char* const exts[] = {".jpg", ".jpeg", ".png",  ".bmp",
                                            ".tif", ".tiff", ".webp"};
         bool image = false;

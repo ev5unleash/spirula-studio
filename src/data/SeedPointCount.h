@@ -25,6 +25,7 @@ inline int64_t seed_point_count(const std::filesystem::path& seed) {
             ? static_cast<int64_t>(count) : -1;
     }
     if (path.filename() == "points3D.txt") {
+        if (in.peek() == 0xEF) in.ignore(3);  // byte order mark
         int64_t count = 0;
         for (std::string line; std::getline(in, line);) {
             const auto first = line.find_first_not_of(" \t\r");

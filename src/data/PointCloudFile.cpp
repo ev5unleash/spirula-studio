@@ -1,3 +1,4 @@
+#include "core/Ascii.h"
 #include "core/BufferedFile.h"
 #include "data/PointCloudFile.h"
 
@@ -24,7 +25,7 @@ std::string lower_ext(const std::string& path) {
     const size_t slash = path.find_last_of("/\\");
     if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return "";
     std::string e = path.substr(dot);
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e;
 }
 

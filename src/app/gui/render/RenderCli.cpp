@@ -13,6 +13,7 @@
 #include "app/gui/render/RenderProject.h"
 #include "app/gui/render/ShotFrames.h"
 #include "app/gui/render/Trajectory.h"
+#include "core/Ascii.h"
 #include "engine/Engine.h"
 #include "i18n/catalog/Render.h"
 
@@ -132,7 +133,7 @@ std::string resolve_model(const std::string& path, const std::string& project) {
 // image format, the container. Before fit_output_path, which would rename it.
 void follow_extension(Output& o, const Options& opt) {
     std::string ext = fs::u8path(opt.output).extension().string();
-    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    for (char& c : ext) c = spirula::ascii_lower(c);
     const bool jpeg = ext == ".jpg" || ext == ".jpeg";
     const bool image = jpeg || ext == ".png";
     const bool video = ext == ".mp4" || ext == ".gif" || ext == ".webm";

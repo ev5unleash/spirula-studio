@@ -1,6 +1,7 @@
 // SourcePreview.cpp -- see SourcePreview.h.
 
 #include "app/gui/SourcePreview.h"
+#include "core/Ascii.h"
 
 #include "app/E57Dataset.h"
 #include "app/FrameLook.h"
@@ -59,7 +60,7 @@ std::string fixed(double v, int decimals) {
 
 std::string lower_ext(const fs::path& p) {
     std::string e = p.extension().string();
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e;
 }
 

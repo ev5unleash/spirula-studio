@@ -1,6 +1,7 @@
 // HeifPhoto.cpp -- see HeifPhoto.h.
 
 #include "app/gui/HeifPhoto.h"
+#include "core/Ascii.h"
 
 #include "app/FrameMask.h"
 #include "app/gui/Subprocess.h"
@@ -70,7 +71,7 @@ std::string ffmpeg_version(const std::string& exe, const std::atomic<bool>& canc
 bool is_heif_path(const std::string& path) {
     if (image_discovery::is_hidden(path)) return false;
     std::string e = fs::path(path).extension().string();
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e == ".heic" || e == ".heif" || e == ".hif";
 }
 

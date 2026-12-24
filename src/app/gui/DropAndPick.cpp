@@ -2,6 +2,7 @@
 // that takes them.
 
 #include "app/gui/GuiApp.h"
+#include "core/Ascii.h"
 
 #include "app/gui/GuiAppShared.h"
 #include "checkpoint/SplatFormats.h"
@@ -35,7 +36,7 @@ static const std::vector<std::string> kViewableExtensions = {".ply", ".obj", ".g
 // A path's extension, lowercased, for the tables that list them.
 static std::string lower_ext(const fs::path& p) {
     std::string e = p.extension().string();
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e;
 }
 
@@ -51,7 +52,7 @@ static bool is_viewable_file(const std::string& path) {
 static bool is_image_ext(const fs::path& p) {
     if (image_discovery::is_hidden(p)) return false;
     std::string e = p.extension().string();
-    for (auto& c : e) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : e) c = spirula::ascii_lower(c);
     return e == ".jpg" || e == ".jpeg" || e == ".png" || e == ".webp" ||
            e == ".tif" || e == ".tiff" || e == ".bmp";
 }
@@ -157,7 +158,7 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
     if (_screen == Screen::Mesh && !native_work_busy() && paths.size() == 1) {
         const fs::path p(paths[0]);
         std::string ext = p.extension().string();
-        for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+        for (char& c : ext) c = spirula::ascii_lower(c);
         const bool is_file = fs::is_regular_file(p, ec);
         const bool is_dir = fs::is_directory(p, ec);
         // A splat .ply or a *.ckpt / run folder is the model; a dataset-only
@@ -305,7 +306,7 @@ void GuiApp::handle_drop(const std::vector<std::string>& paths) {
         // it belongs to.
         const fs::path p(paths[0]);
         std::string ext = p.extension().string();
-        for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
+        for (auto& c : ext) c = spirula::ascii_lower(c);
         // A .ply is a model to look at -- Gaussians, a point cloud or a mesh,
         // which the viewer works out for itself. (A Metashape dataset FOLDER is
         // caught above, so dropping one still opens the dataset.)
