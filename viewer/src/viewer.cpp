@@ -1052,7 +1052,7 @@ static bool parse_stl(const uint8_t* data, size_t len) {
 bool ssv::splat_begin(uint64_t n, int sh_degree, int primitive, bool y_up) {
     static const int K_OF_DEG[5] = {0, 3, 8, 15, 24};
     g_last_kind = 0;
-    g_splat.clear();
+    release_model();
     if (!splat_fits(n, K_OF_DEG[sh_degree], 0)) return false;
     g_splat.primitive = primitive;
     g_splat.y_up = y_up;
