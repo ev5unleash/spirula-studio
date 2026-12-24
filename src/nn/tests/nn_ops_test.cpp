@@ -2848,8 +2848,9 @@ void test_quantized(vk::Arena& arena) {
                 if (with_extra) v = (v + res[e]) * scale[n];
                 want[e] = half_to_float(float_to_half(v));
             }
+        // The residual and gate round one fp16 step (2^-10) apart from the host.
         check(with_extra ? "dequant_nf4 + lora + gate" : "dequant_nf4", readback(to), want,
-              1e-6f);
+              with_extra ? 1e-3f : 1e-6f);
     }
     {
         vk::ArenaScope scope(arena);

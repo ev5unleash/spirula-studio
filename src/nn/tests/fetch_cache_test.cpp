@@ -136,6 +136,23 @@ void test_cached_checksums() {
           "a new time is hashed again, and the mismatch is dropped for a fresh download");
 }
 
+// A download whose hash does not match is deleted and reported, from a file:// source.
+void test_bad_hash() {
+    reset_dirs();
+    const fs::path src = g_root / "served.bin";
+    { std::ofstream o(src, std::ios::binary); o << "abc"; }
+    const std::string path = src.generic_string();
+    const std::string url = (path.front() == '/' ? "file://" : "file:///") + path;
+    nn::FetchFile f = never_file();
+    f.url = url.c_str();
+    f.mirror = url.c_str();
+    f.bytes = 3;
+    const fs::path dst = nn::cached_path(f);
+    const std::string m = message_of([&] { nn::ensure_file(f, "test"); });
+    check(has(m, "SHA-256") && !fs::exists(dst) && !fs::exists(dst.string() + ".part"),
+          "a download with the wrong hash is refused and leaves no file");
+}
+
 // Every route a download takes resolves its fallback through spirula::mirror_for.
 void test_mirror_paths() {
     const nn::FetchFile f = never_file();
@@ -167,6 +184,7 @@ int main() {
         test_download_not_gated();
         test_no_auto_fetch();
         test_cached_checksums();
+        test_bad_hash();
         test_mirror_paths();
         test_scratch_path();
     } catch (const std::exception& e) {

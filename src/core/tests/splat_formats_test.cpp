@@ -520,6 +520,17 @@ int main() {
         check(bytes(link) == old && bytes(target) != old, "ply save replaces the file");
     }
 
+    {
+        const fs::path path = dir / "short.ply";
+        write_splat_ply(cloud, path.string());
+        fs::resize_file(path, fs::file_size(path) - 100);
+        check(throws([&] { read_splat(path.string()); }), "a PLY with a cut payload is refused");
+        check(throws([&] {
+                  read_splat_ply_chunks(path.string(), 777, [](const SplatCloud&, int64_t, int64_t) {});
+              }),
+              "a PLY with a cut payload is refused in chunks");
+    }
+
     std::error_code ec;
     fs::remove_all(dir, ec);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

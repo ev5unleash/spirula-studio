@@ -506,13 +506,13 @@ ss_add_cpu_test(mesh_save_test)
 foreach(test_name IN ITEMS
         alpha_mask_test atomic_file_test background_export_test buffered_file_test
         camera_frame_test checkpoint_adapt_stream_test checkpoint_io_test
-        data_manager_validation_test delaunay_degenerate dense_config_test
+        data_manager_validation_test delaunay_degenerate dense_artifact_test dense_config_test
         dense_edit_test dense_geometry_test dense_memory_plan_test
         dense_pair_selection_test dense_visibility_test dense_worker_pool_test
-        e57_reader_test gauge_georeference_test hash_ledger_test host_memory_test
+        downscale_cache_test e57_reader_test gauge_georeference_test hash_ledger_test host_memory_test
         image_color_test image_discovery_test marker_align_test marker_detection_test
         mesh_check mesh_format_roundtrip mesh_stages navigation_hint_test
-        point_save_test random_points_test region_test relative_image_path_test roi_document_test
+        point_save_test progressive_resolution_test random_points_test region_test relative_image_path_test roi_document_test
         scene_center_test scene_partition_test seed_pointcloud_test sh_rotation_test
         sha256_test source_path sparse_transform_test spherical_beta_test
         splat_formats_test train_config_test tsdf_sphere uv_atlas_split
@@ -773,6 +773,9 @@ if(SS_BUILD_GUI)
     add_executable(command_argv_test
         ${SS_SRC}/app/gui/tests/command_argv_test.cpp)
     ss_configure_app(command_argv_test)
+    if(WIN32)   # arguments are UTF-8, as in spirula itself
+        target_sources(command_argv_test PRIVATE ${SS_SRC}/app/utf8.manifest)
+    endif()
 
     add_executable(hardware_splat_test
         ${SS_SRC}/app/gui/tests/hardware_splat_test.cpp

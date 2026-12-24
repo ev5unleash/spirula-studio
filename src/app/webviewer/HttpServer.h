@@ -13,6 +13,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 struct HttpRequest {
@@ -76,3 +77,13 @@ private:
     std::thread _thread;
     intptr_t _listen_fd = -1;
 };
+
+// 403 unless the request's token= matches; an empty token refuses nothing.
+inline HttpServer::Handler token_guard(std::string token, HttpServer::Handler h) {
+    return [token = std::move(token), h = std::move(h)](const HttpRequest& r) {
+        if (!token.empty() && r.get("token") != token)
+            return HttpResponse::text(403, R"({"ok":false,"error":"bad or missing token="})",
+                                      "application/json");
+        return h(r);
+    };
+}

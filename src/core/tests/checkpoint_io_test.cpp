@@ -208,6 +208,24 @@ void check_adaptation(const fs::path& root, const std::string& data) {
 }
 }  // namespace
 
+// A run folder's config.json may come from elsewhere: it names no command to run, and
+// a cut one is refused.
+void check_resume_config(const fs::path& root) {
+    const auto run = root / "run";
+    fs::create_directory(run);
+    const auto tar = archive();
+    write_file(run / "state.tar", tar, tar.size());
+    const std::string config = R"({"finish_command":"from the run folder"})";
+    write_file(run / "config.json", config, config.size());
+    TrainConfig cli;
+    cli.resume = run.string();
+    require(ckpt::build_resume_config(cli, "", {}).finish_command.empty(),
+            "resume took finish_command from the run folder");
+    write_file(run / "config.json", config, config.size() - 4);
+    require(throws_io_error([&] { ckpt::build_resume_config(cli, "", {}); }),
+            "a cut config.json was accepted");
+}
+
 int main() {
     const auto root = fs::temp_directory_path() / ("ss-checkpoint-io-" + std::to_string(
         static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count())));
@@ -253,6 +271,7 @@ int main() {
     });
     check("adaptation output", [&] { check_adaptation(root, data); });
     check("integrity", [&] { check_integrity(root); });
+    check("resume config", [&] { check_resume_config(root); });
     fs::remove_all(root);
     if (failures) return 1;
     std::puts("checkpoint_io_test passed");

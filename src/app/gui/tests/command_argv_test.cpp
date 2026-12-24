@@ -9,11 +9,18 @@
 
 #include "app/gui/Subprocess.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 using gui::command_argv;
 using gui::safe_arg;
@@ -147,13 +154,61 @@ void test_command_exists() {
 #endif
 }
 
+std::string hex(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        out += "0123456789abcdef"[c >> 4];
+        out += "0123456789abcdef"[c & 15];
+    }
+    return out;
+}
+
+// The child of the round trip: one line of hex per argument it received, as UTF-8.
+int echo_args(int argc, char** argv) {
+#ifdef _WIN32
+    (void)argv;
+    wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wide) return 1;
+    for (int i = 2; i < argc; i++) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string arg(n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, arg.data(), n, nullptr, nullptr);
+        arg.resize(n - 1);
+        std::printf("=%s\n", hex(arg).c_str());
+    }
+    LocalFree(wide);
+#else
+    for (int i = 2; i < argc; i++) std::printf("=%s\n", hex(argv[i]).c_str());
+#endif
+    return 0;
+}
+
+// Arguments reach a child of run_process exactly as given, never re-split or expanded.
+void test_quoting_round_trip(const std::string& self) {
+    const std::vector<std::string> sent = {
+        "plain", "two words", "", "say \"hi\"", "trailing\\", "slashes\\\\\"then quote",
+        "a & b | c > d ^ e %PATH% $HOME;`x`", "tab\there", "批处理"};
+    std::vector<std::string> argv = {self, "--echo"};
+    argv.insert(argv.end(), sent.begin(), sent.end());
+    std::vector<std::string> got;
+    const std::atomic<bool> cancel{false};
+    const int code = gui::run_process(argv, "", [&](const std::string& line) {
+        if (!line.empty() && line[0] == '=') got.push_back(line.substr(1));
+    }, cancel);
+    check(code == 0 && got.size() == sent.size(), "the child received every argument");
+    for (size_t i = 0; i < got.size() && i < sent.size(); i++)
+        eq(got[i], hex(sent[i]), "argument " + std::to_string(i) + " round trips");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--echo") == 0) return echo_args(argc, argv);
     test_safe_arg();
     test_command_argv();
     test_multiline();
     test_command_exists();
+    test_quoting_round_trip(std::filesystem::absolute(argv[0]).string());
     if (g_failed) {
         std::printf("\n%d failed\n", g_failed);
         return 1;
