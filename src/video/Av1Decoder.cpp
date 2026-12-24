@@ -248,12 +248,16 @@ bool Av1Decoder::readObu(const uint8_t* p, size_t avail, ObuInfo& out) {
         br.u(8);
         out.header = 2;
     }
-    out.payload = avail - out.header;
+    uint64_t sz = 0;
     if (has_size) {
         int used = 0;
-        const uint64_t sz = br.leb128(&used);
+        sz = br.leb128(&used);
         out.header += (size_t)used;
-        if (out.header > avail || sz > avail - out.header) return false;
+    }
+    if (out.header > avail) return false;
+    out.payload = avail - out.header;
+    if (has_size) {
+        if (sz > out.payload) return false;
         out.payload = (size_t)sz;
     }
     return true;
@@ -1389,31 +1393,13 @@ bool Av1Decoder::init(const TrackInfo& track, std::string& error) {
     if (cfg.size() > 4) {
         const uint8_t* p = cfg.data() + 4;
         size_t remain = cfg.size() - 4;
-        while (remain >= 1) {
-            BitReader hb(p, remain);
-            hb.bit();
-            const uint32_t type = hb.u(4);
-            const bool ext = hb.flag();
-            const bool has_size = hb.flag();
-            hb.bit();
-            size_t header = 1;
-            if (ext) {
-                hb.u(8);
-                header = 2;
-            }
-            size_t payload = remain - header;
-            if (has_size) {
-                int used = 0;
-                const uint64_t sz = hb.leb128(&used);
-                header += (size_t)used;
-                payload = (size_t)sz;
-            }
-            if (header + payload > remain) break;
-            if (type == kObuSequenceHeader &&
-                !parseSequenceHeader(p + header, payload, error))
+        ObuInfo obu;
+        while (readObu(p, remain, obu)) {
+            if (obu.type == kObuSequenceHeader &&
+                !parseSequenceHeader(p + obu.header, obu.payload, error))
                 return false;
-            p += header + payload;
-            remain -= header + payload;
+            p += obu.header + obu.payload;
+            remain -= obu.header + obu.payload;
         }
     }
     if (!seq_valid_) {
