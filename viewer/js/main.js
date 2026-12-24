@@ -2,7 +2,7 @@
 // and the UI panel together.
 
 import { dsNavigation, initWasm, loadModel, sortSplats, freeSplatSh, freeSplat, freeMesh, reduceSh, splatHistogram, meshHistogram, meshEdgeCount, fitSphere, raycastMesh, dsFree, dsFitSphere, dsPickPoint } from './wasm.js';
-import { loadDatasetFiles, parseDatasetComponent } from './dataset.js';
+import { loadDatasetFiles, switchDatasetComponent } from './dataset.js';
 import { Renderer } from './renderer.js';
 import { Camera, Nav } from './camera.js';
 import { v3, mat3, quat } from './linalg.js';
@@ -85,16 +85,18 @@ async function boot() {
   // model or for automated testing).
   const params = new URLSearchParams(location.search);
   const url = params.get('model');
+  const request = url ? ++requests : 0;
+  const wanted = () => request >= newest;   // no later load has replaced ?model=
   if (url) {
-    try { await load(await fetchModelFiles(url)); }
-    catch (e) { setStatus('Auto-load failed: ' + e.message, 'err'); }
+    try { await load(await fetchModelFiles(url), request); }
+    catch (e) { if (wanted()) setStatus('Auto-load failed: ' + e.message, 'err'); }
   }
   // ?background=<url>, else the model's own sky beside a ?model= URL
   const bgUrl = params.get('background');
   const bgFrame = params.get('bgframe');
   try {
     if (bgUrl) await fetchBackground(bgUrl, bgFrame, 'user', false);
-    else if (url && model) await fetchBackground(url.slice(0, url.lastIndexOf('/') + 1) + MODEL_SKY, null, 'model', true);
+    else if (url && model && wanted()) await fetchBackground(url.slice(0, url.lastIndexOf('/') + 1) + MODEL_SKY, null, 'model', true, wanted);
   } catch (e) { showToast('Background image: ' + e.message); }
 }
 
@@ -358,28 +360,45 @@ function looksLikeDataset(entries) {
   });
 }
 
-async function load(input) {
+// Loads share the WASM globals and MEMFS, so they queue. Each is numbered at
+// the user's action; a superseded one stops at its next await, changing nothing.
+let requests = 0, newest = 0, queue = Promise.resolve();
+
+function enqueue(request, run, failed) {
+  if (request < newest) return queue;
+  newest = request;
   clearTimeout(toastTimer);
   $('toast').style.display = 'none';
-  const entries = toEntries(input);
-  try {
-    if (looksLikeDataset(entries)) { await loadDataset(entries); return; }
+  const current = () => request === newest;
+  const live = () => { if (!current()) throw new Error('superseded'); };
+  return queue = queue.then(async () => {
+    try { live(); await run(live, current); }
+    catch (e) { if (current()) failed(e); }
+  });
+}
+
+function reportLoadError(e) {
+  console.error(e);
+  setStatus('Load error: ' + e.message, 'err');
+  showToast('Load error: ' + e.message);
+}
+
+function load(input, request = ++requests) {
+  return enqueue(request, async (live, current) => {
+    const entries = toEntries(input);
+    if (looksLikeDataset(entries)) { await loadDataset(entries, undefined, live); return; }
     try {
-      await loadSingleModel(entries);
+      await loadSingleModel(entries, live, current);
     } catch (e) {
+      live();
       // A bare XYZ(RGB) point-cloud .ply is not a splat/mesh — try the dataset
       // path (the bridge shows it as a point cloud).
       if (entries.some(x => /\.ply$/i.test(x.path))) {
-        try { await loadDataset(entries); return; } catch {}
+        try { await loadDataset(entries, undefined, live); return; } catch {}
       }
       throw e;
     }
-  } catch (e) {
-    clearLoadedModel();
-    console.error(e);
-    setStatus('Load error: ' + e.message, 'err');
-    showToast('Load error: ' + e.message);
-  }
+  }, (e) => { clearLoadedModel(); reportLoadError(e); });
 }
 
 function clearLoadedModel() {
@@ -399,7 +418,7 @@ function clearLoadedModel() {
   dirty = true;
 }
 
-async function loadSingleModel(entries) {
+async function loadSingleModel(entries, live, current) {
   setStatus('Loading model…', '');
   // Materialize only files a model load can use: the model itself, plus
   // external resources (.bin/.mtl/images) when a .gltf/.obj needs siblings —
@@ -411,7 +430,8 @@ async function loadSingleModel(entries) {
     (needsSiblings && /\.(bin|mtl|png|jpg|jpeg|webp)$/i.test(e.path)));
   if (!wanted.length) wanted = entries;
   const files = await Promise.all(wanted.map(e => e.getFile()));
-  const res = await loadModel(files);
+  live();
+  const res = await loadModel(files, live);
   const firstModel = !model;
   if (dataset) { try { dsFree(); } catch {} }   // release the retained point cloud
   dataset = null;
@@ -454,31 +474,33 @@ async function loadSingleModel(entries) {
   const name = files.find(f=>/\.(ply|obj|gltf|glb|stl|spz|sog)$|(^|\/)meta\.json$/i.test(f.name))?.name || '';
   $('st-file').textContent = name.length>22 ? '…'+name.slice(-21) : name;
   setStatus(model.type==='splat' ? 'Splat model loaded' : 'Mesh loaded', 'ok');
-  await modelBackground(entries);
+  await modelBackground(entries, current);
   dirty = true;
 }
 
 // Spirula writes the model's trained sky beside it as background.webp. One
 // found this way is replaced by the next model's, or dropped if it has none;
 // an image the user chose stays.
-async function modelBackground(entries) {
+async function modelBackground(entries, current) {
   const m = entries.find(e => /\.(ply|obj|gltf|glb|stl)$/i.test(e.path));
   const dir = m ? m.path.slice(0, m.path.lastIndexOf('/') + 1).toLowerCase() : '';
   const sky = entries.find(e => e.path.toLowerCase() === dir + MODEL_SKY);
   try {
-    if (sky) await setBackgroundFile(await sky.getFile(), null, 'model');
-    else if (sphereSource === 'model') clearBackground();
-  } catch (e) { showToast('Background image: ' + e.message); }
+    if (sky) {
+      const file = await sky.getFile();
+      if (current()) await setBackgroundFile(file, null, 'model', current);
+    } else if (sphereSource === 'model') clearBackground();
+  } catch (e) { if (current()) showToast('Background image: ' + e.message); }
 }
 
 // Load a COLMAP / Nerfstudio / Metashape dataset (or bare point cloud).
-// `token` selects a component of an already-mounted dataset (picker switch);
-// omit it to mount `entries` and auto-select the first component.
-async function loadDataset(entries, token) {
+// `token` selects a component of the loaded dataset (picker switch); omit it to
+// mount `entries` and auto-select the first component.
+async function loadDataset(entries, token, live) {
   setStatus(token ? 'Loading component…' : 'Loading dataset…', '');
   const res = token
-    ? { ...parseDatasetComponent(token), components: dataset.components, selectedToken: token }
-    : await loadDatasetFiles(entries);
+    ? { ...await switchDatasetComponent(dataset.entries, token, live), components: dataset.components, selectedToken: token }
+    : await loadDatasetFiles(entries, live);
 
   renderer.setDataset({ points: res.points, frustum: res.frustum });
   // Keep the wasm-side dataset resident so double-click point picking
@@ -489,6 +511,7 @@ async function loadDataset(entries, token) {
   const frustumMult = dataset ? dataset.frustumMult : 1.0;
   opts.frustumScale = frustumBase * frustumMult;
   dataset = {
+    entries: entries || dataset.entries,
     cameras: res.cameras,
     components: res.components || (dataset && dataset.components) || [],
     token: res.selectedToken || token,
@@ -705,8 +728,9 @@ function wireInput() {
   vp.addEventListener('dragleave', () => vp.classList.remove('dragover'));
   vp.addEventListener('drop', async (e) => {
     e.preventDefault(); vp.classList.remove('dragover');
-    const entries = await gatherEntries(e.dataTransfer);
-    if (entries.length) load(entries);
+    const request = ++requests;
+    const entries = await gatherEntries(e.dataTransfer, request);
+    if (entries.length) load(entries, request);
   });
   $('file-input').addEventListener('change', (e) => {
     const files = Array.from(e.target.files);
@@ -726,6 +750,7 @@ function wireInput() {
     let dir;
     try { dir = await window.showDirectoryPicker({ mode: 'read' }); }
     catch (err) { if (err.name !== 'AbortError') showToast(err.message, true); return; }
+    const request = ++requests;
     const out = [];
     const walk = async (h, prefix) => {
       for await (const en of h.values()) {
@@ -735,7 +760,7 @@ function wireInput() {
     };
     setStatus('Scanning folder…');
     await walk(dir, dir.name + '/');
-    if (out.length) load(out);
+    if (out.length) load(out, request);
   });
 }
 
@@ -745,7 +770,7 @@ function wireInput() {
 // stat + File creation per file, the expensive part for folders with
 // thousands of images) is deferred into getFile() and only ever runs for the
 // files a load path actually reads.
-async function gatherEntries(dt) {
+async function gatherEntries(dt, request) {
   const items = dt.items ? Array.from(dt.items) : [];
   const roots = [];
   for (const it of items) {
@@ -754,7 +779,7 @@ async function gatherEntries(dt) {
   if (!roots.length)
     return Array.from(dt.files || []).map(f => ({ path: f.webkitRelativePath || f.name, getFile: async () => f }));
   const out = [];
-  const progress = () => { if (out.length % 500 === 0) setStatus(`Scanning folder… (${out.length.toLocaleString()} files)`); };
+  const progress = () => { if (out.length % 500 === 0 && request >= newest) setStatus(`Scanning folder… (${out.length.toLocaleString()} files)`); };
   const walk = (entry, prefix) => new Promise((resolve) => {
     if (entry.isFile) {
       out.push({
@@ -1034,6 +1059,7 @@ function pinchState(pointers) {
 }
 
 const MODEL_SKY = 'background.webp';
+let skyRequests = 0;   // the newest background image wins
 const SKY_FRAMES = ['model', 'supersplat', 'upright'];
 let sphereSource = null;   // 'user' | 'model' | null
 
@@ -1062,10 +1088,22 @@ async function sphereFrame(file, frame) {
   return file.name.toLowerCase() === MODEL_SKY ? 'model' : 'upright';
 }
 
-async function setBackgroundFile(file, frame, source) {
-  const sky = await sphereFrame(file, frame);
-  const bitmap = await loadEquiBitmap(file, renderer.maxTex);
-  try { renderer.setSphereImage(bitmap, sky); } finally { bitmap.close(); }
+// `current` turns false when what asked for the image has been replaced.
+async function setBackgroundFile(file, frame, source, current = () => true) {
+  const request = ++skyRequests;
+  const wanted = () => request === skyRequests && current();
+  try {
+    const sky = await sphereFrame(file, frame);
+    if (!wanted()) return;
+    const bitmap = await loadEquiBitmap(file, renderer.maxTex);
+    try {
+      if (!wanted()) return;
+      renderer.setSphereImage(bitmap, sky);
+    } finally { bitmap.close(); }
+  } catch (e) {
+    if (wanted()) throw e;
+    return;
+  }
   sphereSource = source;
   setBGFileSilently(file);
   showSphere(true);
@@ -1087,14 +1125,17 @@ function clearBackground() {
 }
 
 // `quiet`: a missing file is no error (the optional sky beside a model).
-async function fetchBackground(url, frame, source, quiet) {
+async function fetchBackground(url, frame, source, quiet, current = () => true) {
+  const request = ++skyRequests;
   const r = await fetch(url);
   if (!r.ok) {
     if (quiet) return;
     throw new Error(`${r.status} ${r.statusText} (${url})`);
   }
   const name = decodeURIComponent(url.split('/').pop().split('?')[0]);
-  await setBackgroundFile(new File([await r.blob()], name), frame, source);
+  const blob = await r.blob();
+  if (request !== skyRequests || !current()) return;
+  await setBackgroundFile(new File([blob], name), frame, source, current);
 }
 
 // An equirectangular image (2:1, within a pixel), at most `maxWidth` wide.
@@ -1200,10 +1241,10 @@ function wireControls() {
   });
 
   // dataset controls
-  bind('ds-component','change', async e => {
+  bind('ds-component','change', e => {
     if (!dataset) return;
-    try { await loadDataset(null, e.target.value); }
-    catch (err) { console.error(err); setStatus('Load error: ' + err.message, 'err'); showToast('Load error: ' + err.message); }
+    const token = e.target.value;
+    enqueue(++requests, async (live) => { if (dataset) await loadDataset(null, token, live); }, reportLoadError);
   });
   bind('point-size','input', e => { opts.pointSize = +e.target.value; $('v-point-size').textContent = (+e.target.value).toFixed(1); dirty=true; });
   bind('frustum-size','input', e => {

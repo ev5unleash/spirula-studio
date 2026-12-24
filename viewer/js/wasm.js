@@ -26,19 +26,28 @@ function u16(ptr, n) { return new Uint16Array(Module.HEAPU16.buffer, ptr >>> 0, 
 function u8(ptr, n)  { return new Uint8Array(Module.HEAPU8.buffer, ptr >>> 0, n); }
 function i8(ptr, n)  { return new Int8Array(Module.HEAPU8.buffer, ptr >>> 0, n); }
 
+// The loaders take `live`, which throws once a newer load has been requested;
+// it follows each await that precedes a change to the module's state.
+
 // ---- stream a File into the WASM heap; returns {ptr, len} ----
-async function fileToHeap(file) {
+async function fileToHeap(file, live) {
   const len = file.size;
   const ptr = C.alloc(len);
   if (!ptr) throw new Error(`out of memory allocating ${len} bytes`);
   const reader = file.stream().getReader();
   let off = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    // HEAPU8 view may change if the heap grows elsewhere; re-fetch each chunk
-    new Uint8Array(Module.HEAPU8.buffer).set(value, ptr + off);
-    off += value.length;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      live();
+      if (done) break;
+      // HEAPU8 view may change if the heap grows elsewhere; re-fetch each chunk
+      new Uint8Array(Module.HEAPU8.buffer).set(value, ptr + off);
+      off += value.length;
+    }
+  } catch (e) {
+    C.free(ptr);
+    throw e;
   }
   return { ptr, len };
 }
@@ -86,7 +95,7 @@ function readMesh() {
 // fallback (not a PLY, ascii PLY, ...) — in that case the rest reader has
 // not been touched. getRestReader() supplies the bytes AFTER headBuf (or
 // null if headBuf already holds the whole file). ----
-async function tryStreamPlyParts(headBuf, getRestReader) {
+async function tryStreamPlyParts(headBuf, getRestReader, live) {
   if (headBuf.length < 16 || headBuf[0]!==0x70 || headBuf[1]!==0x6c || headBuf[2]!==0x79) return null; // 'ply'
   const text = new TextDecoder('latin1').decode(headBuf);
   const m = text.indexOf('end_header');
@@ -100,67 +109,78 @@ async function tryStreamPlyParts(headBuf, getRestReader) {
   C.free(hp);
   if (mode !== 1 && mode !== 2) return null;   // unsupported for streaming -> fallback
 
-  let buf = 0, cap = 0, err = 0;
+  let buf = 0, cap = 0, err = 0, kind = 0;
   const feed = (bytes) => {
     if (!bytes.length) return 0;
     if (bytes.length > cap) { if (buf) C.free(buf); cap = bytes.length; buf = C.alloc(cap); }
     new Uint8Array(Module.HEAPU8.buffer).set(bytes, buf);
     return call('ssv_stream_chunk','number',['number','number'],[buf, bytes.length]);
   };
-  err = feed(headBuf.subarray(hdrEnd));
-  const reader = err ? null : await getRestReader();
-  if (reader) {
-    while (!err) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      err = feed(value);
+  try {
+    err = feed(headBuf.subarray(hdrEnd));
+    const reader = err ? null : await getRestReader();
+    if (reader) {
+      while (!err) {
+        const { done, value } = await reader.read();
+        live();
+        if (done) break;
+        err = feed(value);
+      }
     }
+  } finally {
+    if (buf) C.free(buf);
+    kind = call('ssv_stream_end');
   }
-  if (buf) C.free(buf);
-  const kind = call('ssv_stream_end');
   if (err) throw new Error('failed to parse PLY (bad face data)');
   if (kind === 1) return { kind:'splat', data: readSplat() };
   if (kind === 2) return { kind:'mesh', data: readMesh() };
   throw new Error('failed to parse PLY (truncated file?)');
 }
 
-async function tryStreamPly(file) {
+async function tryStreamPly(file, live) {
   const headBuf = new Uint8Array(await file.slice(0, 1<<20).arrayBuffer());
+  live();
   return tryStreamPlyParts(headBuf, async () =>
-    file.size > headBuf.length ? file.slice(headBuf.length).stream().getReader() : null);
+    file.size > headBuf.length ? file.slice(headBuf.length).stream().getReader() : null, live);
 }
 
 // ---- streaming load from a URL (deep-linked models): the response body is
 // fed straight into the streaming parser, so a multi-GB hosted PLY is never
 // buffered as a Blob/File (Chrome's fetch().blob() fails outright on files
 // this large). Non-streamable payloads fall back to a (small) buffered File.
-export async function loadModelFromUrl(url, name) {
+async function loadModelFromUrl(url, name, live) {
   const resp = await fetch(url);
   if (!resp.ok || !resp.body) throw new Error(`fetch failed (${resp.status})`);
   const reader = resp.body.getReader();
-  let head = new Uint8Array(0), exhausted = false;
-  while (head.length < (1<<20)) {
-    const { done, value } = await reader.read();
-    if (done) { exhausted = true; break; }
-    const nh = new Uint8Array(head.length + value.length);
-    nh.set(head); nh.set(value, head.length); head = nh;
+  let head = new Uint8Array(0), exhausted = false, compressed;
+  try {
+    live();
+    while (head.length < (1<<20)) {
+      const { done, value } = await reader.read();
+      live();
+      if (done) { exhausted = true; break; }
+      const nh = new Uint8Array(head.length + value.length);
+      nh.set(head); nh.set(value, head.length); head = nh;
+    }
+    compressed = isCompressedPlyHead(head);
+    const res = compressed ? null : await tryStreamPlyParts(head, async () => exhausted ? null : reader, live);
+    if (res) return res;
+  } finally {
+    reader.cancel().catch(() => {});
   }
-  const compressed = isCompressedPlyHead(head);
-  const res = compressed ? null : await tryStreamPlyParts(head, async () => exhausted ? null : reader);
-  if (res) return res;
-  try { reader.cancel(); } catch {}
   const file = new File([await (await fetch(url)).blob()], name);
-  if (compressed) return await loadSplatFiles(file, [], 'compressed');
-  return await loadNative(file, 0);
+  live();
+  if (compressed) return await loadSplatFiles(file, [], 'compressed', live);
+  return await loadNative(file, 0, live);
 }
 
 // ---- public: parse a PLY / OBJ file via WASM ----
-async function loadNative(file, hint) {
+async function loadNative(file, hint, live) {
   if (hint === 0) {
-    const res = await tryStreamPly(file);
+    const res = await tryStreamPly(file, live);
     if (res) return res;
   }
-  const { ptr, len } = await fileToHeap(file);
+  const { ptr, len } = await fileToHeap(file, live);
   const kind = C.parse(ptr, len, hint);
   C.free(ptr);
   if (kind === 1) return { kind:'splat', data: readSplat() };
@@ -306,7 +326,7 @@ function parseGLB(buffer) {
   return { json, bin };
 }
 
-async function loadGLTFFromFiles(mainFile, siblings) {
+async function loadGLTFFromFiles(mainFile, siblings, live) {
   const name = mainFile.name.toLowerCase();
   const findSibling = (uri) => {
     const base = decodeURIComponent(uri.split('/').pop());
@@ -316,7 +336,7 @@ async function loadGLTFFromFiles(mainFile, siblings) {
   if (name.endsWith('.glb')) {
     const { json, bin } = parseGLB(await mainFile.arrayBuffer());
     if ((json.extensionsUsed || []).includes('KHR_gaussian_splatting'))
-      return await loadSplatFiles(mainFile, [], 'glb');
+      return await loadSplatFiles(mainFile, [], 'glb', live);
     gltf = json; glbBin = bin;
     for (const b of gltf.buffers||[]) {
       if (b.uri == null) buffers.push(glbBin);
@@ -340,6 +360,7 @@ async function loadGLTFFromFiles(mainFile, siblings) {
     catch { return null; }
   };
   const { mesh, image } = await parseGLTF(gltf, buffers, resolveImage);
+  live();
   registerMesh(mesh);
   return { kind:'mesh', data: mesh, image };
 }
@@ -388,7 +409,7 @@ async function isCompressedPly(file) {
 
 // format: "compressed", "spz", "glb" or "sog". A loose SOG's meta.json takes
 // the WebP images it names from `siblings`.
-async function loadSplatFiles(main, siblings, format) {
+async function loadSplatFiles(main, siblings, format, live) {
   fsRmrf('/splat');
   fsMkdirp('/splat');
   const put = async (f) => {
@@ -400,6 +421,7 @@ async function loadSplatFiles(main, siblings, format) {
     const path = await put(main);
     if (format === 'sog' && /meta\.json$/i.test(main.name))
       for (const f of siblings) if (/\.webp$/i.test(f.name)) await put(f);
+    live();
     const ok = Module.ccall('ssv_load_splat', 'number', ['string', 'string'], [path, format]);
     if (!ok) throw new Error(Module.ccall('ssv_splat_error', 'string', [], []));
   } finally {
@@ -414,19 +436,19 @@ async function loadSplatFiles(main, siblings, format) {
 // ---------------------------------------------------------------------------
 // Top-level: given the dropped/selected FileList, load a model.
 // ---------------------------------------------------------------------------
-export async function loadModel(files) {
+export async function loadModel(files, live) {
   const list = Array.from(files);
   // pick the main model file; a loose SOG is its meta.json
   const exts = ['.ply','.glb','.gltf','.obj','.stl','.spz','.sog'];
   const main = list.find(f => exts.some(e => f.name.toLowerCase().endsWith(e))) ||
                list.find(f => /(^|\/)meta\.json$/i.test(f.name));
   if (!main) throw new Error('no supported model file found (.ply/.spz/.sog/.obj/.gltf/.glb/.stl)');
-  if (main.urlStream) return await loadModelFromUrl(main.urlStream, main.name);
+  if (main.urlStream) return await loadModelFromUrl(main.urlStream, main.name, live);
   const lname = main.name.toLowerCase();
-  if (lname.endsWith('.spz')) return await loadSplatFiles(main, list, 'spz');
-  if (lname.endsWith('.sog') || lname.endsWith('meta.json')) return await loadSplatFiles(main, list, 'sog');
+  if (lname.endsWith('.spz')) return await loadSplatFiles(main, list, 'spz', live);
+  if (lname.endsWith('.sog') || lname.endsWith('meta.json')) return await loadSplatFiles(main, list, 'sog', live);
   if (lname.endsWith('.gltf') || lname.endsWith('.glb')) {
-    return await loadGLTFFromFiles(main, list);
+    return await loadGLTFFromFiles(main, list, live);
   }
   if (lname.endsWith('.obj')) {
     // mtllib sits in the file header — decoding the entire (possibly 100+ MB)
@@ -434,14 +456,16 @@ export async function loadModel(files) {
     const head = await main.slice(0, 1 << 18).text();
     const image = await loadOBJTexture(main, head, list);
     // parse geometry via WASM (needs raw bytes)
-    const res = await loadNative(main, 1);
+    const res = await loadNative(main, 1, live);
     res.image = image;
     return res;
   }
-  if (lname.endsWith('.stl')) return await loadNative(main, 2);
-  if (await isCompressedPly(main)) return await loadSplatFiles(main, [], 'compressed');
+  if (lname.endsWith('.stl')) return await loadNative(main, 2, live);
+  const compressed = await isCompressedPly(main);
+  live();
+  if (compressed) return await loadSplatFiles(main, [], 'compressed', live);
   // PLY (splat or mesh, auto-detected)
-  return await loadNative(main, 0);
+  return await loadNative(main, 0, live);
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +543,10 @@ function fsMkdirp(path) {
 // materializes the File lazily). Extension-filters BEFORE materializing, so a
 // dataset folder full of high-resolution images never stats or reads them.
 // Returns #mounted.
-export async function dsMount(entries) {
+let mounted = null;   // the entries /data holds in full
+export function dsMounted() { return mounted; }
+export async function dsMount(entries, live) {
+  mounted = null;
   fsRmrf('/data');
   try { Module.FS.mkdir('/data'); } catch {}
   let n = 0;
@@ -528,13 +555,16 @@ export async function dsMount(entries) {
     const ext = (rel.split('.').pop() || '').toLowerCase();
     if (!DS_META_EXT.has(ext)) continue;
     const file = await entry.getFile();
+    live();
     const dst = '/data/' + rel;
     const slash = dst.lastIndexOf('/');
     if (slash > 0) fsMkdirp(dst.slice(0, slash));
     const buf = new Uint8Array(await file.arrayBuffer());
+    live();
     Module.FS.writeFile(dst, buf);
     n++;
   }
+  mounted = entries;
   return n;
 }
 

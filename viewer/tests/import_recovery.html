@@ -70,7 +70,82 @@ try {
   check(doc.getElementById('toast').style.display==='none','Recovered viewer must not show the rejected file error');
   const gl=doc.getElementById('glcanvas').getContext('webgl2');
   check(gl.getError()===gl.NO_ERROR,'Recovery must leave valid WebGL buffers');
-  result.textContent='PASS: original, replacement, 2DGS tag, explicit primitive, damaged refusal, stale-frame cleanup, unsupported refusal and valid recovery';
+  // Overlapping loads: whatever finishes late, the last request stands.
+  const gate=()=>{let open;const wait=new Promise(r=>open=r);return [wait,open];};
+  const later=(ms)=>new Promise(r=>setTimeout(r,ms));
+  const entry=(file,wait,reached)=>({path:file.name,getFile:async()=>{reached?.();await wait;return file;}});
+  const many=(n=4096)=>fixture('many.ply','default',n);
+  async function overlap(first,started,open,second) {
+    const a=v.load(first);
+    await started;
+    const b=v.load(second);
+    await Promise.race([b,later(500)]);
+    open();
+    await Promise.all([a,b]);
+  }
+  function newestOnly(what) {
+    check(v.model?.count===512 && doc.getElementById('st-file').textContent==='classic.ply', what+': '+v.model?.count+' '+status.textContent);
+    check(status.textContent==='Splat model loaded' && doc.getElementById('toast').style.display==='none', what+' status: '+status.textContent);
+    check(v.snapshot().nonBlack>0, what+' must still draw');
+  }
+
+  let [wait,open]=gate();
+  await overlap([entry(many(),wait)],null,open,[entry(classic)]);
+  newestOnly('slow first load');
+
+  [wait,open]=gate();
+  await overlap([entry(bad,wait)],null,open,[entry(classic)]);
+  newestOnly('late failure');
+
+  // Superseded while its bytes are still streaming into the parser.
+  [wait,open]=gate();
+  let [started,reached]=gate();
+  const big=many(8192), slice=big.slice.bind(big);
+  big.slice=(from,to)=>{
+    const part=slice(from,to);
+    if (from) {
+      const stream=part.stream.bind(part);
+      part.stream=()=>({getReader(){const r=stream().getReader();
+        return {read:async()=>{reached();await wait;return r.read();},cancel:()=>r.cancel()};}});
+    }
+    return part;
+  };
+  await overlap([entry(big)],started,open,[entry(classic)]);
+  newestOnly('superseded stream');
+
+  [wait,open]=gate();
+  [started,reached]=gate();
+  const canvas=doc.createElement('canvas');canvas.width=64;canvas.height=32;
+  const sky=new File([await new Promise(r=>canvas.toBlob(r,'image/webp'))],'background.webp');
+  await overlap([entry(mip),entry(sky,wait,reached)],started,open,[entry(classic)]);
+  newestOnly('superseded sky');
+  check(!doc.getElementById('bg-show-image').checked,'A replaced model must not bring its sky');
+
+  // A folder still being listed loses to a later drop; an empty drop cancels nothing.
+  const fileEntry=(f)=>({isFile:true,name:f.name,file:(res)=>res(f)});
+  const slowFolder=(f,wait)=>({isDirectory:true,name:'slow',createReader(){let done=false;
+    return {readEntries:(res)=>{if(done)res([]);else{done=true;wait.then(()=>res([fileEntry(f)]));}}};}});
+  function drop(entries) {
+    const event=new win.DragEvent('drop',{bubbles:true,cancelable:true});
+    Object.defineProperty(event,'dataTransfer',{value:{items:entries.map(e=>({kind:'file',webkitGetAsEntry:()=>e})),files:[]}});
+    doc.getElementById('viewport').dispatchEvent(event);
+  }
+  [wait,open]=gate();
+  await v.load([entry(mip)]);
+  drop([slowFolder(many(),wait)]);
+  drop([fileEntry(classic)]);
+  await later(500);
+  open();
+  await later(500);
+  newestOnly('slow folder scan');
+  [wait,open]=gate();
+  drop([slowFolder(many(),wait)]);
+  drop([]);
+  open();
+  await later(1000);
+  check(v.model?.count===4096,'An empty drop must not cancel the load before it: '+v.model?.count);
+
+  result.textContent='PASS: original, replacement, 2DGS tag, explicit primitive, damaged refusal, stale-frame cleanup, unsupported refusal, valid recovery and newest-load-wins';
 } catch (e) {
   result.textContent='FAIL: '+e.message;
   throw e;

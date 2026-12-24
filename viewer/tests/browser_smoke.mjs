@@ -9,6 +9,7 @@ import { checkImportControls } from './import_controls.mjs';
 import { checkImportLabels } from './import_labels.mjs';
 import { checkCameraCenters } from './camera_centers.mjs';
 import { checkLinearOpacity } from './linear_opacity.mjs';
+import { checkTelemetryBasemap } from './telemetry_basemap.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const evidence = process.env.SS_VIEWER_EVIDENCE || await mkdtemp(resolve(tmpdir(), 'spirula-viewer-test-'));
@@ -36,7 +37,7 @@ try {
   browser = await chromium.launch(process.env.SS_VIEWER_CHROME === '1'
     ? {channel:'chrome', headless:true}
     : {args:['--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
-  for (const name of ['shader_smoke', 'import_recovery', 'import_controls', 'camera_centers', 'import_labels', 'linear_opacity']) {
+  for (const name of ['shader_smoke', 'import_recovery', 'import_controls', 'camera_centers', 'import_labels', 'linear_opacity', 'telemetry_basemap']) {
     const page = await browser.newPage({viewport:{width:1280,height:850}});
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -57,6 +58,7 @@ try {
       else if (name === 'camera_centers') text = await checkCameraCenters(page, origin, evidence);
       else if (name === 'import_labels') text = await checkImportLabels(page, origin);
       else if (name === 'linear_opacity') text = await checkLinearOpacity(page, origin);
+      else if (name === 'telemetry_basemap') text = await checkTelemetryBasemap(page, origin);
       else {
         await page.goto(`${origin}/viewer/tests/${name}.html`);
         await page.waitForFunction(() => /^(PASS|FAIL|ERROR)/.test(document.getElementById('result').textContent));
