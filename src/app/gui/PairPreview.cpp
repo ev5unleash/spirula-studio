@@ -7,6 +7,7 @@
 #include "app/gui/SfmProgress.h"
 #include "app/gui/Ui.h"
 #include "data/ImageDiscovery.h"
+#include "sfm/core/FeatureFiles.h"
 #include "i18n/catalog/Dataset.h"
 
 #ifdef SS_TOOL_SFM
@@ -30,13 +31,14 @@ constexpr size_t kMaxDots = 500;
 constexpr size_t kMaxLines = 160;
 constexpr size_t kFewLines = 40;
 
-// The image a feature stem names. The stem carries the folder it came from, so
-// only the extension is unknown -- and the run's own extractor found the file
-// by walking, which is what makes probing the list here the cheap way back.
+// The image a feature set is named after: its full name where stems collide,
+// else a stem whose extension probing the list finds cheaply.
 std::string image_for_stem(const std::string& dir, const std::string& stem) {
     static const char* const kExt[] = {".jpg", ".JPG", ".jpeg", ".png", ".PNG",
                                        ".webp", ".tif", ".tiff", ".bmp", ".exr"};
     std::error_code ec;
+    const fs::path full = fs::path(dir) / stem;
+    if (fs::is_regular_file(full, ec)) return full.string();
     for (const char* e : kExt) {
         const fs::path p = fs::path(dir) / (stem + e);
         if (fs::exists(p, ec)) return p.string();
@@ -65,13 +67,15 @@ std::vector<std::string> stems_from_images(const std::string& dir) {
             files.push_back(it->path());
     }
     std::sort(files.begin(), files.end());
-    std::vector<std::string> stems;
-    stems.reserve(files.size());
-    for (const fs::path& f : files) {
+    for (fs::path& f : files) {
         fs::path rel = f.lexically_relative(root);
         if (rel.empty() || *rel.begin() == "..") rel = f.filename();
-        stems.push_back((rel.parent_path() / rel.stem()).generic_string());
+        f = std::move(rel);
     }
+    std::vector<std::string> stems;
+    stems.reserve(files.size());
+    for (fs::path& name : sfm::featureFileNames(files))
+        stems.push_back(name.replace_extension().generic_string());
     return stems;
 }
 

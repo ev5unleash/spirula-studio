@@ -66,6 +66,8 @@ struct FeatureSet {
     // so 1 once `--exif-orientation apply` has turned them (sfm/core/Exif.h).
     // The gauge fix reads it: a portrait capture's up is not the image's.
     uint8_t exif_orientation = 1;
+    // What this set was extracted from, written by v7 and not read back.
+    FileStamp image_stamp, mask_stamp;
     uint32_t dim = 128;
     DType dtype = DType::U8;
     std::vector<Keypoint> keypoints;
@@ -157,7 +159,7 @@ inline void writeFeatures(const std::string& path, const FeatureSet& fs) {
     {
     std::ofstream f(tmp, std::ios::binary);
     if (!f) throw std::runtime_error("cannot write " + path);
-    uint32_t version = 6, count = fs.count(), dtype = (uint32_t)fs.dtype;
+    uint32_t version = 7, count = fs.count(), dtype = (uint32_t)fs.dtype;
     f.write(kFeatureMagic, 4);
     f.write((const char*)&version, 4);
     f.write((const char*)&fs.width, 4);
@@ -184,6 +186,8 @@ inline void writeFeatures(const std::string& path, const FeatureSet& fs) {
     if (has_scores)
         for (const Keypoint& k : fs.keypoints) f.write((const char*)&k.response, 4);
     f.write((const char*)&fs.exif_orientation, 1);
+    f.write((const char*)&fs.image_stamp, sizeof fs.image_stamp);
+    f.write((const char*)&fs.mask_stamp, sizeof fs.mask_stamp);
     if (!f) throw std::runtime_error("cannot write " + path);
     }
     std::error_code ec;
@@ -202,7 +206,7 @@ inline void writeFeatures(const std::string& path, const FeatureSet& fs) {
 }
 
 // Is there a whole feature file at `path`, and how many keypoints does it hold?
-// Sized against the header without reading a gigabyte of descriptors: v6 to the
+// Sized against the header without reading a gigabyte of descriptors: v6 on to the
 // exact byte, so an oversize file is refused too; older versions for truncation.
 inline bool peekFeatures(const std::string& path, uint32_t& count) {
     std::error_code ec;
@@ -241,6 +245,7 @@ inline bool peekFeatures(const std::string& path, uint32_t& count) {
     f.read((char*)&flag, 1);                        // has_scores
     if (!f || flag > 1) return false;
     size += 1 + (flag ? (uint64_t)n * 4 : 0) + 1;   // scores, exif_orientation
+    if (version >= 7) size += kStampBytes;
     if (bytes != size) return false;
     count = n;
     return true;
