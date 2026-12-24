@@ -4,12 +4,20 @@
 # edge per blob, see src/backend/vulkan/shaders/SpirvShaders.cmake) and embedded into the
 # binary. No Python is required for the Vulkan build.
 
+include(SsDownload)
+
 set(SS_SLANG_VERSION "2026.12.0.1")
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
     # 2026.12.0.1 ships no macOS release assets; use the nearest release
     # that does (upstream publishes macos-aarch64/x86_64 for 2026.12.1).
     set(SS_SLANG_VERSION "2026.12.1")
 endif()
+# The release assets' SHA-256, one per version and platform fetched below.
+set(_ss_slang_sha_2026.12.0.1_windows-x86_64 d7ed90e979266ccf438a66465b95f251af5f8bd8c8fc209da16536d57089a804)
+set(_ss_slang_sha_2026.12.0.1_linux-x86_64 bbd36968b5aefdf91c2ede0d2e131f8b552cba6ed2444da59f1a0bc0bfc6792d)
+set(_ss_slang_sha_2026.12.0.1_linux-aarch64 8ad6a8449e18d183aa3b75cb3c8421fd5eb5396ee4b095eba69aec75c022f5d3)
+set(_ss_slang_sha_2026.12.1_macos-aarch64 18461d1f772b68d962c5a3508f1aa7e22b0a740da0b6c7ac948833d86641d870)
+set(_ss_slang_sha_2026.12.1_macos-x86_64 7c53cbaaa0163244a12ac89d06adf71d627739e1c33b82e5b20b94d94b94387e)
 set(SS_SLANGC "" CACHE FILEPATH
     "slangc to use (empty = find in PATH, fetch on miss/mismatch)")
 
@@ -76,12 +84,12 @@ function(ss_find_slangc out_var)
             set(_slang_url "https://github.com/shader-slang/slang/releases/download/v${SS_SLANG_VERSION}/${_slang_name}.${_slang_ext}")
             set(_slang_archive ${CMAKE_CURRENT_BINARY_DIR}/${_slang_name}.${_slang_ext})
             message(STATUS "Downloading ${_slang_url}")
-            file(DOWNLOAD ${_slang_url} ${_slang_archive}
-                SHOW_PROGRESS STATUS _dl_status)
-            list(GET _dl_status 0 _dl_code)
-            if(NOT _dl_code EQUAL 0)
+            ss_download(${_slang_url} ${_slang_archive}
+                "${_ss_slang_sha_${SS_SLANG_VERSION}_${_slang_plat}}" _dl_error
+                SHOW_PROGRESS)
+            if(_dl_error)
                 message(FATAL_ERROR "Failed to download slang release: "
-                    "${_dl_status}. Install slang-${SS_SLANG_VERSION} "
+                    "${_dl_error}. Install slang-${SS_SLANG_VERSION} "
                     "and pass -DSS_SLANGC=/path/to/slangc.")
             endif()
             file(ARCHIVE_EXTRACT INPUT ${_slang_archive}

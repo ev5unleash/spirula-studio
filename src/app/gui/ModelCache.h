@@ -31,6 +31,7 @@ struct ExtraFile {
     const char* url;
     const char* mirror;
     uint64_t    bytes;
+    const char* sha256;
 };
 
 // A checkpoint the GUI can offer to fetch.

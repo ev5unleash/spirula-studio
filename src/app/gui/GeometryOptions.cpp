@@ -1,5 +1,6 @@
 // Depth and normal estimation options on the dataset screen.
 
+#include "app/GeometryModel.h"
 #include "app/gui/GuiApp.h"
 
 #include "app/gui/ProgressView.h"
@@ -107,6 +108,8 @@ void GuiApp::draw_geometry_options() {
         ImGui::EndCombo();
     }
     ui::TextDisabledWrapped(*catalog[(size_t)model_idx].blurb);
+    if (app::geometry_id_uses_moge(_geometry.model))
+        ui::TextDisabledWrapped(gmsg::moge_noncommercial);
 
     FileDownload& geom_dl = _geom_download.current();
     if (_geom_download.running()) {

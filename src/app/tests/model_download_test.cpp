@@ -1,4 +1,7 @@
 #include "app/gui/ModelCache.h"
+#ifdef SS_TEST_FETCH_SOURCE
+#include "app/gui/FetchSource.h"
+#endif
 #include "core/Sha256.h"
 
 #include <chrono>
@@ -43,10 +46,41 @@ gui::PendingDownload verified(std::string url, std::string dest, uint64_t bytes,
     download.sha256 = std::move(sha256);
     return download;
 }
+
+bool is_digest(const char* sha) {
+    const std::string s = sha ? sha : "";
+    return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+// Everything the app may fetch by itself names the bytes it expects.
+void require_pinned_downloads() {
+    int missing = 0;
+    const auto need = [&](const char* file, const char* sha) {
+        if (!is_digest(sha)) { std::fprintf(stderr, "no SHA-256 for %s\n", file); missing++; }
+    };
+    for (const gui::ModelEntry& e : gui::model_catalog())
+        if (!e.own_weights) need(e.file, e.sha256);
+    for (const gui::TextDetector& d : gui::text_detectors()) {
+        need(d.weights->file, d.weights->sha256);
+        need(d.vocab->file, d.vocab->sha256);
+    }
+#ifdef SS_TEST_FETCH_SOURCE
+    nn::FetchFile f;
+    f.file = "x.bin";
+    f.url = "https://example.invalid/x.bin";
+    f.sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    if (gui::pending_download(f).sha256 != f.sha256) {
+        std::fprintf(stderr, "pending_download drops the SHA-256\n");
+        missing++;
+    }
+#endif
+    require(missing == 0, "a download is not pinned");
+}
 }
 
 int main() {
     try {
+        require_pinned_downloads();
         Fixture fixture;
         const auto source = fixture.root / "source.bin", destination = fixture.root / "verified.bin";
         { std::ofstream output(source,std::ios::binary); output << "verified fixture bytes"; }
@@ -61,6 +95,11 @@ int main() {
         require(download.state() == gui::FileDownload::State::Failed &&
                 spirula::sha256_file(destination.string()) == digest && !fs::exists(destination.string() + ".part"),
                 "checksum failure replaced a verified file or retained corrupt partial bytes");
+        const auto fresh = fixture.root / "fresh.bin";
+        download.start(verified(file_url(source),fresh.string(),fs::file_size(source),std::string(64,'0')));
+        wait(download);
+        require(download.state() == gui::FileDownload::State::Failed && !fs::exists(fresh) &&
+                !fs::exists(fresh.string() + ".part"),"a file with the wrong checksum was published");
         download.start(verified(file_url(source),destination.string(),fs::file_size(source),digest));
         download.cancel(); wait(download);
         require(download.state() == gui::FileDownload::State::Cancelled &&

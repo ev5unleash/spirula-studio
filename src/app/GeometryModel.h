@@ -102,6 +102,11 @@ private:
     Impl* impl_ = nullptr;
 };
 
+// Whether `id` runs MoGe weights, Marigold's anchor included.
+inline bool geometry_id_uses_moge(const std::string& id) {
+    return id.rfind("moge", 0) == 0 || id.rfind("marigold", 0) == 0;
+}
+
 // Every model id `--model` accepts, MoGe's first, for a usage message.
 std::string geometry_model_ids();
 

@@ -1,0 +1,21 @@
+include_guard(GLOBAL)
+
+# ss_download(<url> <dst> <sha256> <error_var> [SHOW_PROGRESS]): <error_var> is
+# empty on success, else <dst> is removed. EXPECTED_HASH aborts before that.
+function(ss_download url dst sha error_var)
+    file(DOWNLOAD ${url} ${dst} STATUS _status ${ARGN})
+    list(GET _status 0 _code)
+    set(_error "")
+    if(NOT _code EQUAL 0)
+        list(GET _status 1 _error)
+    else()
+        file(SHA256 ${dst} _got)
+        if(NOT _got STREQUAL sha)
+            set(_error "SHA-256 did not match, so the file was deleted")
+        endif()
+    endif()
+    if(NOT _error STREQUAL "")
+        file(REMOVE ${dst})
+    endif()
+    set(${error_var} "${_error}" PARENT_SCOPE)
+endfunction()
