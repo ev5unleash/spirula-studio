@@ -327,8 +327,9 @@ points at `--help`; it always exits 1, because `auto` spends exit codes 2 and 3
 on *the reconstruction* being absent or partial.
 
 `auto`, `map` and `merge` never delete an earlier result. Numbered models
-already in the output folder move to `<folder>_previous` (then `_previous_2`,
-...) once the new ones are written; delete those to get the space back.
+already in the output folder move to `models_previous/` inside it (then
+`models_previous_2/`, ...) once the new ones are written; delete those to get
+the space back.
 
 `auto` locks `.resume/run.lock` for extraction, matching and mapping. Another
 `auto` for the same workspace fails immediately; the OS releases the lock

@@ -83,7 +83,38 @@ static int pointErrorTest(int, char**) {
     for (const auto& e : fs::recursive_directory_iterator(dir))
         if (e.is_regular_file())
             first.push_back({e.path().lexically_relative(dir), bytes(e.path())});
-    const fs::path previous = dir.string() + "_previous";
+    // A move that fails part way leaves every earlier model where it was.
+    {
+#ifdef _WIN32
+        std::ifstream held(dir / "1" / "images.bin", std::ios::binary);
+#else
+        fs::permissions(dir / "1", fs::perms::owner_write, fs::perm_options::remove);
+#endif
+        std::string error;
+        std::vector<Reconstruction> again = models;
+        try {
+            writeModels(again, dir, false);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+#ifndef _WIN32
+        fs::permissions(dir / "1", fs::perms::owner_write, fs::perm_options::add);
+#endif
+        for (const auto& [file, content] : first)
+            if (bytes(dir / file) != content) {
+                std::printf("FAIL: a failed move left %s changed\n", file.string().c_str());
+                fails++;
+            }
+        if (error.find((dir / "models_new").string()) == std::string::npos ||
+            error.find("earlier ones in " + dir.string()) == std::string::npos ||
+            fs::exists(dir / "models_previous") ||
+            !fs::exists(dir / "models_new" / "0" / "images.bin")) {
+            std::printf("FAIL: a failed move is rolled back and named: %s\n", error.c_str());
+            fails++;
+        }
+        fs::remove_all(dir / "models_new");
+    }
+    const fs::path previous = dir / "models_previous";
     std::vector<Reconstruction> fewer = {models[1]};
     writeModels(fewer, dir, false);
     for (const auto& [file, content] : first)
@@ -92,12 +123,11 @@ static int pointErrorTest(int, char**) {
             fails++;
         }
     if (first.empty() || fs::exists(dir / "1") || !fs::exists(dir / "0" / "images.bin") ||
-        fs::exists(dir.string() + "_new")) {
+        fs::exists(dir / "models_new")) {
         std::printf("FAIL: the new model alone is in place\n");
         fails++;
     }
     fs::remove_all(dir);
-    fs::remove_all(previous);
     if (output.points3D.at(1).rgb[0] != 55 || second.points3D.at(1).rgb[0] != 55 ||
         contents.find("point_gamut Rec.709\npoint_linear 1\n") == std::string::npos) {
         std::printf("FAIL: point colors and output encoding metadata survive export\n");
