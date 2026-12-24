@@ -7,6 +7,7 @@
 #include "data/ImageDiscovery.h"
 #include "data/Json.h"
 #include "data/JsonWrite.h"
+#include "i18n/catalog/Data.h"
 #include "data/parsers/ColmapImageText.h"
 
 #include "core/AtomicFile.h"
@@ -1382,6 +1383,17 @@ std::vector<std::string> sparse_write_filtered(const std::string& dataset_dir,
     const SparseBaseline& b = *base;
     const Sim3 to = moved ? *moved : Sim3();
 
+    // The cloud a transforms.json save writes; checked before anything is created.
+    std::string rel;
+    if (b.format == SparseFormat::Nerfstudio || b.format == SparseFormat::Metashape) {
+        rel = b.format == SparseFormat::Nerfstudio ? b.ply_rel : std::string("points3D_edited.ply");
+        if (rel.empty()) rel = "points3D.ply";
+        const fs::path inside = fs::weakly_canonical(fs::path(dataset_dir) / rel)
+            .lexically_relative(fs::weakly_canonical(dataset_dir));
+        if (inside.empty() || *inside.begin() == "..")
+            throw std::runtime_error(i18n::format(i18n::msg::data::save_outside_dataset, {rel}));
+    }
+
     const std::vector<DenseCloud> clouds = dense_follows(b.format)
         ? dense_clouds_of(dataset_dir, b) : std::vector<DenseCloud>();
     std::vector<const DenseCloud*> moving;
@@ -1460,8 +1472,6 @@ std::vector<std::string> sparse_write_filtered(const std::string& dataset_dir,
                 // it as the Nerfstudio dataset the parser reads first from then on.
                 const bool ours = b.format == SparseFormat::Nerfstudio;
                 JsonValue meta = json_parse(b.meta);
-                std::string rel = ours ? b.ply_rel : std::string("points3D_edited.ply");
-                if (rel.empty()) rel = "points3D.ply";
                 Sim3 in_json;
                 if (moved) in_json = to_json_frame(meta, *moved);
                 const fs::path ply = fs::path(dataset_dir) / rel;

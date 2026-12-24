@@ -7,7 +7,9 @@
 #include <cstring>
 
 #include "core/HardwareThreads.h"
+#include "data/DatasetParser.h"
 #include "data/LabelField.h"
+#include "i18n/catalog/Data.h"
 #include "i18n/catalog/Log.h"
 
 namespace spirula {
@@ -182,6 +184,10 @@ std::unique_ptr<Region> region_from_json(const JsonValue& v, const std::string& 
         std::string file;
         if (const JsonValue* f = v.find("file")) {
             file = f->as_string();
+            if (dsparse::is_network_path(file)) {
+                error = i18n::format(i18n::msg::data::listed_path_network, {file});
+                return nullptr;
+            }
             std::string path = file;
             if (!base_dir.empty() && !path.empty() && path[0] != '/' &&
                 !(path.size() > 1 && path[1] == ':'))

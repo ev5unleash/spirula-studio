@@ -838,6 +838,7 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
     std::vector<const ColmapImage*> listed;
     listed.reserve(images.size());
     for (const auto& [id, im] : images) listed.push_back(&im);
+    for (const ColmapImage* im : listed) dsparse::require_local_path(im->name);
     std::vector<fs::path> paths(listed.size());
     std::vector<char> found(listed.size(), 0);
     const int64_t n_listed = (int64_t)listed.size();

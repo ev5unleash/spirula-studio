@@ -3,6 +3,7 @@
 #include "core/BufferedFile.h"
 #include "mesh/MeshImport.h"
 
+#include "data/DatasetParser.h"
 #include "data/Json.h"
 
 #include <algorithm>
@@ -43,7 +44,7 @@ std::string dir_of(const std::string& path) {
 }
 
 std::string join_path(const std::string& dir, const std::string& name) {
-    if (name.empty()) return name;
+    if (name.empty() || dsparse::is_network_path(name)) return {};
     // An absolute (or drive-qualified) reference stands on its own.
     if (name[0] == '/' || name[0] == '\\' ||
         (name.size() > 2 && name[1] == ':'))
@@ -609,6 +610,7 @@ std::string gltf_resource_path(const std::string& model, const std::string& uri)
         }
         decoded += uri[i];
     }
+    if (dsparse::is_network_path(uri) || dsparse::is_network_path(decoded)) return {};
     const std::string dir = std::filesystem::path(model).parent_path().string();
     const std::string legacy = join_path(dir.empty() ? "." : dir, uri);
     if (decoded == uri) return legacy;

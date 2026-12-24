@@ -8,6 +8,7 @@
 #include "core/HardwareThreads.h"
 #include "core/WebpReader.h"
 #include "core/WebpWriter.h"
+#include "data/DatasetParser.h"
 #include "data/Json.h"
 #include "data/JsonWrite.h"
 #include "external/miniz.h"
@@ -86,7 +87,9 @@ auto with_sog_input(const std::string& input, Read read) {
     const std::unique_ptr<mz_zip_archive, decltype(&mz_zip_reader_end)> close_archive(
         bundled ? &archive : nullptr, mz_zip_reader_end);
     auto load = [&](const std::string& name) -> std::vector<uint8_t> {
-        if (name.find("..") != std::string::npos) throw std::runtime_error(where + ": SOG file name '" + name + "' leaves its folder");
+        dsparse::require_local_path(name);
+        if (name.find("..") != std::string::npos || fs::path(name).has_root_path())
+            throw std::runtime_error(where + ": SOG file name '" + name + "' leaves its folder");
         if (!bundled) return read_file(name == "meta.json" ? where : (path.parent_path() / name).string());
         size_t size = 0;
         const std::unique_ptr<void, decltype(&mz_free)> data(

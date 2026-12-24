@@ -675,6 +675,12 @@ std::shared_ptr<const std::vector<std::string>> listed_files(const fs::path& dir
 }
 }  // namespace
 
+void require_local_path(const std::string& listed) {
+    if (is_network_path(listed))
+        throw std::runtime_error(spirula::i18n::format(
+            spirula::i18n::msg::data::listed_path_network, {listed}));
+}
+
 std::vector<std::string> find_aux_files(const std::string& aux_dir,
                                         const std::vector<std::string>& rel_names,
                                         const char* suffix_tag) {
