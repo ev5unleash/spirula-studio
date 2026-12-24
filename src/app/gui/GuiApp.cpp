@@ -70,7 +70,9 @@ GuiApp::GuiApp() {
     _recent.start_probe(classify_recent_model);
     _recent_probed_at = 0.0;
     _source_probe.set_gate(_source_view.gate());
-    _batch = load_batch_list();
+    std::string kept;
+    _batch = load_batch_list(&kept);
+    if (!kept.empty()) log(i18n::format(msg::batch_list_kept, {kept}));
     apply_preset("3dgs");
     // Built-in when it is there, COLMAP when it is not; effective_engine()
     // overrides this anyway if the stored choice is unavailable.
