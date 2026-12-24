@@ -2094,6 +2094,21 @@ SS_MSG(unsaved_note,
        "сохранение."),
     TR("Başka bir şey yazılmadı; {0} içindeki son otomatik kayıttır."));
 
+SS_MSG(training_nothing_saved,
+    EN("No model was saved: the save interval is 0."),
+    JA("モデルは保存されていません。保存間隔が 0 です。"),
+    ZH_HANS("未保存任何模型：保存间隔为 0。"),
+    ZH_HANT("未儲存任何模型：儲存間隔為 0。"),
+    KO("저장된 모델이 없습니다. 저장 간격이 0입니다."),
+    DE("Kein Modell gespeichert: Das Speicherintervall ist 0."),
+    FR("Aucun modèle enregistré : l'intervalle d'enregistrement est 0."),
+    ES("No se guardó ningún modelo: el intervalo de guardado es 0."),
+    PT("Nenhum modelo foi salvo: o intervalo de salvamento é 0."),
+    IT("Nessun modello salvato: l'intervallo di salvataggio è 0."),
+    NL("Er is geen model opgeslagen: het opslaginterval is 0."),
+    RU("Модель не сохранена: интервал сохранения равен 0."),
+    TR("Model kaydedilmedi: kayıt aralığı 0."));
+
 SS_MSG(saved_to,
     EN("Saved to {0}"),  JA("{0} に保存しました"), ZH_HANS("已保存到 {0}"),
     ZH_HANT("已儲存到 {0}"), KO("{0}에 저장했습니다"), DE("Gespeichert unter {0}"),

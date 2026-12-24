@@ -635,9 +635,8 @@ void GuiApp::finish_batch() {
     // The last job's own end can land a frame after this one.
     _batch_quiet_until = ImGui::GetTime() + 2.0;
     if (_batch_save.dirty()) save_batch();
-    run_batch_command(i18n::format(msg::batch_cmd_message,
-                                   {(long long)done, (long long)failed,
-                                    (long long)other}));
+    _batch_cmd_due = i18n::format(msg::batch_cmd_message,
+                                  {(long long)done, (long long)failed, (long long)other});
     // What the queue made last is worth looking at, unless whoever is here
     // is already looking at a model of their own.
     std::string merged;

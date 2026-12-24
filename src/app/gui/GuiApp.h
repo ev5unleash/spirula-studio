@@ -829,6 +829,8 @@ private:
     // Adopt the EXR colour space when the pictures are EXRs, unless the user
     // has already set one by hand.
     void run_pending_if_stopped();
+    // Shows it, and drops what waited for that stop; call only while training is idle.
+    void report_failed_stop_save();
     void append_logs();
     void log(const std::string& s, bool detail = false);
     // The full panel snapshot, written at the top of each run's log file
@@ -1452,6 +1454,7 @@ private:
     // belongs to this machine, not to the rows.
     std::string _batch_cmd;
     CommandRunner _finish_cmd_run;
+    std::string _batch_cmd_due;   // the queue's message, until training is idle
 
     FileDialog _dialog;
     PickAction _pick = PickAction::None;

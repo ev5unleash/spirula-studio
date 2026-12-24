@@ -8,6 +8,7 @@
 
 #include "core/CrashNotes.h"
 #include "core/Env.h"
+#include "core/GpuStall.h"
 #include "i18n/catalog/Brand.h"
 #include "i18n/catalog/Gui.h"
 
@@ -427,6 +428,16 @@ void report_uncaught() {
 #endif
 }
 
+void report_gpu_stall(const char* what) {
+    if (!claim()) return;
+    begin_report();
+    put("cause:   ");
+    put(what);
+    put("\nstack:\n");
+    put_stack_here();
+    end_report();
+}
+
 #ifdef _WIN32
 
 // 0xE06D7363 is an MSVC C++ throw, and this filter -- not std::terminate --
@@ -558,6 +569,7 @@ void install_crash_log(const std::string& dir) {
     std::memcpy(g_path, path.c_str(), path.size() + 1);
 
     std::set_terminate(report_uncaught);
+    spirula::g_gpu_stall_report = report_gpu_stall;
 
 #ifdef _WIN32
     SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);

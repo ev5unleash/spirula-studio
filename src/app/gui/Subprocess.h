@@ -127,7 +127,10 @@ std::vector<std::string> command_argv(const std::string& command,
 // waits for the browser to exit.
 bool open_url(const std::string& url);
 
-// open_url on the folder `path` names, or the one it is in when it is a file.
+// The folder `path` names, or the one it is in when it is a file; empty when
+// neither exists. Ends with a separator, so a shell cannot run `<name>.bat`.
+std::string folder_to_open(const std::string& path);
+// open_url on folder_to_open(path).
 bool show_in_folder(const std::string& path);
 
 }  // namespace gui

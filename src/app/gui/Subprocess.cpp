@@ -1478,10 +1478,17 @@ bool open_url(const std::string& url) {
 
 #endif
 
-bool show_in_folder(const std::string& path) {
+std::string folder_to_open(const std::string& path) {
     std::error_code ec;
-    const fs::path p = fs::u8path(path);
-    return open_url((fs::is_directory(p, ec) ? p : p.parent_path()).u8string());
+    fs::path p = fs::u8path(path);
+    if (!fs::is_directory(p, ec)) p = p.parent_path();
+    if (!fs::is_directory(p, ec)) return {};
+    return (p / "").u8string();
+}
+
+bool show_in_folder(const std::string& path) {
+    const std::string folder = folder_to_open(path);
+    return !folder.empty() && open_url(folder);
 }
 
 ProcessPipe::ProcessPipe() : _impl(new Impl) {}

@@ -113,6 +113,17 @@ void PhotoBrowser::destroy_gl() {
     _big_index = -1;
 }
 
+// A throw on the worker would end the program; it is this picture's error instead.
+static bool guarded_load(const PhotoLoader& load, const PhotoItem& item, int side, bool mask,
+                         Picture& pic, std::string& error, std::atomic<bool>& cancel) {
+    try {
+        return load && load(item, side, mask, pic, error, cancel);
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
 void PhotoBrowser::work() {
     std::unique_lock<std::mutex> lk(_mu);
     while (!_quit) {
@@ -127,7 +138,7 @@ void PhotoBrowser::work() {
             lk.unlock();
             Picture pic;
             std::string error;
-            const bool ok = load && load(item, side, mask, pic, error, _cancel);
+            const bool ok = guarded_load(load, item, side, mask, pic, error, _cancel);
             lk.lock();
             _big_busy = false;
             if (gen != _generation) continue;
@@ -161,7 +172,7 @@ void PhotoBrowser::work() {
         lk.unlock();
         Picture pic;
         std::string error;
-        const bool ok = load && load(item, side, mask, pic, error, _cancel);
+        const bool ok = guarded_load(load, item, side, mask, pic, error, _cancel);
         lk.lock();
         if (gen != _generation) continue;
         auto it = _thumbs.find(pick);

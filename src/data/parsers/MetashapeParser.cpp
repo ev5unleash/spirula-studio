@@ -282,6 +282,7 @@ fs::path psx_project_zip(const fs::path& psx_path) {
     const std::string token = "{projectname}";
     if (size_t pos = expanded.find(token); pos != std::string::npos)
         expanded.replace(pos, token.size(), psx_path.stem().string());
+    dsparse::require_local_path(expanded);
     return psx_path.parent_path() / expanded;
 }
 
@@ -312,6 +313,7 @@ PsxProject read_psx_project(const fs::path& psx_path) {
                                  " has a chunk without a path");
 
     PsxProject out;
+    dsparse::require_local_path(*chunk_rel);
     const fs::path chunk_zip = project_zip.parent_path() / *chunk_rel;
     out.chunk = xml_parse(zip_entry(chunk_zip, "doc.xml"));
 
@@ -321,10 +323,12 @@ PsxProject read_psx_project(const fs::path& psx_path) {
     const XmlNode* frame_ref = frames ? frames->find("frame") : nullptr;
     const std::string* frame_rel = frame_ref ? frame_ref->attr("path") : nullptr;
     if (!frame_rel) return out;
+    dsparse::require_local_path(*frame_rel);
     const fs::path frame_zip = chunk_zip.parent_path() / *frame_rel;
     XmlNode frame = xml_parse(zip_entry(frame_zip, "doc.xml"));
     cameras_dict_from_xml(frame, out.photos);
     if (const std::string* cloud_rel = child_path(frame, "point_cloud")) {
+        dsparse::require_local_path(*cloud_rel);
         out.cloud_zip = frame_zip.parent_path() / *cloud_rel;
         out.cloud = xml_parse(zip_entry(out.cloud_zip, "doc.xml"));
     }
@@ -769,7 +773,10 @@ JsonValue metashape_meta(const std::string& dataset_dir,
         vc.frame = jobj();
         if (resolved.empty()) {
             if (matches.size() == 1) resolved = matches.front();
-            else if (photo != camera_dict.end() && !photo->second.empty()) resolved = photo->second;
+            else if (photo != camera_dict.end() && !photo->second.empty())
+                // Only pose-only reads get here: a photo on a share keeps just its name.
+                resolved = dsparse::is_network_path(photo->second)
+                    ? photo_basename(photo->second) : std::string_view(photo->second);
             else resolved = label_s;
         }
         jset(vc.frame, "file_path", jstr(std::string(resolved)));

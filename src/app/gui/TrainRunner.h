@@ -90,11 +90,13 @@ public:
     void release_engine();
 
     Phase phase() const { return _phase.load(); }
-    // Did the finished run write a final checkpoint? False only after a stop
-    // the user asked not to save.
+    // Did the finished run write a final checkpoint? False after a stop without
+    // saving, and when the save interval is 0.
     bool saved_on_stop() const {
-        return !_session || _session->save_on_stop.load();
+        return _session ? _session->final_saved() : !_released_unsaved;
     }
+    // Once: the last run was stopped with saving and failed before its final save.
+    bool take_stop_save_failure() { return _stop_save_failed.exchange(false); }
     bool engine_ready() const { return _engine_ready.load(); }
     // The engine is a process-global singleton, and something else (a splat
     // file in the viewer, the mesh preview) has just reset it -- which takes
@@ -151,6 +153,8 @@ private:
     std::thread _worker;
     std::atomic<Phase> _phase{Phase::Idle};
     std::atomic<bool> _engine_ready{false};
+    bool _released_unsaved = false;   // saved_on_stop() once the session is gone
+    std::atomic<bool> _stop_save_failed{false};
 
     std::mutex              _data_mu;
     std::condition_variable _data_cv;
