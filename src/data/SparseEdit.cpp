@@ -717,6 +717,7 @@ SparseStats read_sparse_stats(const std::string& dataset_dir) {
         }
     } else {
         BufferedInputFile f(files.images.path);
+        if (f.peek() == 0xEF) f.ignore(3);  // byte order mark
         std::string line, obs;
         while (std::getline(f, line)) {
             if (!is_colmap_image_text_header(line)) continue;
@@ -769,6 +770,7 @@ SparseStats read_sparse_stats(const std::string& dataset_dir) {
         return out;
     }
     BufferedInputFile f(files.points.path);
+    if (f.peek() == 0xEF) f.ignore(3);
     std::string line;
     out.track_beg.push_back(0);
     while (std::getline(f, line)) {
@@ -888,6 +890,10 @@ SparseBaseline load_baseline(const std::string& dataset_dir) {
         case SparseFormat::Colmap: {
             b.images = read_file(b.colmap.images.path);
             b.points = read_file(b.colmap.points.path);
+            // Rows are indexed by line, as the parser counts them.
+            for (auto [text, table] : {std::pair{b.colmap.images.text, &b.images},
+                                       std::pair{b.colmap.points.text, &b.points}})
+                if (text) table->erase(0, table->size() - spirula::skip_bom(*table).size());
             const fs::path frames = b.colmap.images.path.parent_path() / "frames.bin";
             if (fs::exists(frames, ec)) b.frames = read_file(frames);
             break;

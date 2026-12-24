@@ -1296,6 +1296,7 @@ void writeRigs(const fs::path& dir, const Reconstruction& m, const RigTable* rig
 RigTable readRigs(const fs::path& dir, Reconstruction& m) {
     std::ifstream f(dir / "rigs.txt");
     if (!f) return {};
+    if (f.peek() == 0xEF) f.ignore(3);  // byte order mark
     struct Row {
         std::string member, ref;
         Quat q;

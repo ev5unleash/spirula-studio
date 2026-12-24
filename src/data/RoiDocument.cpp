@@ -170,7 +170,8 @@ bool unfold(const JsonValue& v, RoiDocument& doc) {
 bool less_ignoring_case(const std::string& a, const std::string& b) {
     const size_t n = std::min(a.size(), b.size());
     for (size_t i = 0; i < n; i++) {
-        const int x = spirula::ascii_lower(a[i]), y = spirula::ascii_lower(b[i]);
+        const int x = (unsigned char)spirula::ascii_lower(a[i]),
+                  y = (unsigned char)spirula::ascii_lower(b[i]);
         if (x != y) return x < y;
     }
     return a.size() != b.size() ? a.size() < b.size() : a < b;
