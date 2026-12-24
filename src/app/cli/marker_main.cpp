@@ -1,6 +1,7 @@
 // `spirula marker` -- detect AprilTags, align coordinate frame, scale and crop.
 #include "app/Tools.h"
 
+#include "app/FlagValues.h"
 #include "data/DatasetParser.h"
 #include "data/MarkerAlign.h"
 #include "data/MarkerCropBox.h"
@@ -103,18 +104,18 @@ int spirula_marker_main(int argc, char** argv) {
                 std::fprintf(stderr, "unknown marker family '%s'\n", fam.c_str());
                 return 2;
             }
-        } else if (a == "--origin") { origin_id = std::atoi(next()); }
-        else if (a == "--x-axis") { x_axis_id = std::atoi(next()); }
-        else if (a == "--xy-plane") { xy_plane_id = std::atoi(next()); }
-        else if (a == "--dist-x") { dist_x = std::atof(next()); }
-        else if (a == "--pad" || a == "--crop-pad") { pad_xy = std::atof(next()); }
-        else if (a == "--z-min" || a == "--crop-zmin") { z_min = std::atof(next()); }
-        else if (a == "--z-max" || a == "--crop-zmax") { z_max = std::atof(next()); }
+        } else if (a == "--origin") { app::number_flag(origin_id, next(), a); }
+        else if (a == "--x-axis") { app::number_flag(x_axis_id, next(), a); }
+        else if (a == "--xy-plane") { app::number_flag(xy_plane_id, next(), a); }
+        else if (a == "--dist-x") { app::number_flag(dist_x, next(), a); }
+        else if (a == "--pad" || a == "--crop-pad") { app::number_flag(pad_xy, next(), a); }
+        else if (a == "--z-min" || a == "--crop-zmin") { app::number_flag(z_min, next(), a); }
+        else if (a == "--z-max" || a == "--crop-zmax") { app::number_flag(z_max, next(), a); }
         else if (a == "--roi-name") { roi_name = next(); }
         else if (a == "--splat") { splat_in = next(); }
         else if (a == "--out") { splat_out = next(); }
-        else if (a == "--decimate") { decimate = std::atof(next()); }
-        else if (a == "--threads") { nthreads = std::atoi(next()); }
+        else if (a == "--decimate") { app::number_flag(decimate, next(), a); }
+        else if (a == "--threads") { app::number_flag(nthreads, next(), a); }
         else if (!a.empty() && a[0] == '-') {
             std::fprintf(stderr, "unknown option '%s'\n", a.c_str());
             usage();
@@ -205,7 +206,9 @@ int spirula_marker_main(int argc, char** argv) {
 
         std::string err;
         if (!apply_marker_alignment(dataset_dir, T, err)) {
-            std::fprintf(stderr, "warning: could not write sparse alignment: %s\n", err.c_str());
+            std::fprintf(stderr, "%s\n",
+                         spirula::i18n::format(M::sparse_write_failed, {err}).c_str());
+            return 1;
         }
 
         if (!splat_in.empty()) {
@@ -214,6 +217,7 @@ int spirula_marker_main(int argc, char** argv) {
                 std::printf("%s\n", spirula::i18n::format(M::apply_splat_success, {out_path}).c_str());
             } else {
                 std::fprintf(stderr, "error applying alignment to splat: %s\n", err.c_str());
+                return 1;
             }
         }
     }

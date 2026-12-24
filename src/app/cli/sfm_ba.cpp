@@ -10,6 +10,7 @@
 #include <fstream>
 #include <random>
 
+#include "app/FlagValues.h"
 #include "sfm/Pipeline.h"
 #include "sfm/SfmConfig.h"
 #include "sfm/ba/Problem.h"
@@ -188,18 +189,18 @@ int cmdBa(int argc, char** argv) {
                 if (!err.empty()) throw std::runtime_error(err);
                 rig_defs.push_back(std::move(d));
             }
-            else if (a == "--max-iters") opt.max_iters = std::stoi(next());
-            else if (a == "--damping") opt.init_damping = std::stod(next());
-            else if (a == "--rtol") opt.rtol = std::stod(next());
-            else if (a == "--patience") opt.patience = std::stoi(next());
+            else if (a == "--max-iters") app::number_flag(opt.max_iters, next(), a);
+            else if (a == "--damping") app::number_flag(opt.init_damping, next(), a);
+            else if (a == "--rtol") app::number_flag(opt.rtol, next(), a);
+            else if (a == "--patience") app::number_flag(opt.patience, next(), a);
             else if (a == "--solver") {
                 std::string s = next();
                 opt.solver = s == "dense" ? SolverSel::Dense
                            : s == "cg"    ? SolverSel::CG
                                           : SolverSel::Auto;
-            } else if (a == "--vram-budget") opt.vram_budget_mb = std::stod(next());
-            else if (a == "--cg-iters") opt.cg_max_iters = std::stoi(next());
-            else if (a == "--cg-tol") opt.cg_tol = std::stod(next());
+            } else if (a == "--vram-budget") app::number_flag(opt.vram_budget_mb, next(), a);
+            else if (a == "--cg-iters") app::number_flag(opt.cg_max_iters, next(), a);
+            else if (a == "--cg-tol") app::number_flag(opt.cg_tol, next(), a);
             else if (a == "--cg-fallback") {
                 std::string s = next();
                 opt.cg_fallback = s == "on"  ? CgFallback::On

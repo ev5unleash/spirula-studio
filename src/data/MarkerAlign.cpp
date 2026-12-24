@@ -231,7 +231,9 @@ bool apply_marker_alignment(const std::string& dataset_dir,
 
         auto write_gauge = [](const fs::path& p) {
             std::ofstream f(p);
-            if (f) f << "oriented 1\nmetric 1\n";
+            f << "oriented 1\nmetric 1\n";
+            f.close();
+            if (!f) throw std::runtime_error("could not write " + p.string());
         };
 
         const fs::path root(dataset_dir);

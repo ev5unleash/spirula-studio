@@ -4,6 +4,7 @@
 // own beside the engine's. PATENT-GATED.
 
 #include "core/BufferedFile.h"
+#include "app/FlagValues.h"
 #include "app/Tools.h"
 #include "i18n/catalog/Render.h"
 #include "nn/vk/Context.h"
@@ -73,14 +74,20 @@ int spirula_encode_main(int argc, char** argv) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--probe") want_probe = true;
-        else if (a == "--size") std::sscanf(next(), "%dx%d", &o.width, &o.height);
-        else if (a == "--fps") o.fps = std::atof(next());
+        else if (a == "--size") {
+            const std::string v = next();
+            int size[2];
+            if (!app::parse_numbers(v, "x", size, 2)) app::reject_value(v, a);
+            o.width = size[0];
+            o.height = size[1];
+        }
+        else if (a == "--fps") app::number_flag(o.fps, next(), a);
         else if (a == "--codec") {
             const std::string c = next();
             o.codec = c == "h265" ? video::Codec::H265 : c == "av1" ? video::Codec::Av1
                                                                     : video::Codec::H264;
         }
-        else if (a == "--quality") o.quality = std::atoi(next());
+        else if (a == "--quality") app::number_flag(o.quality, next(), a);
         else if (a == "--spherical") spherical = true;
         else if (a == "-o" || a == "--output") out = next();
         else if (a == "-h" || a == "--help") {

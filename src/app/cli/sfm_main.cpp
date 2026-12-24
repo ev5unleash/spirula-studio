@@ -331,6 +331,12 @@ static bool cameraOverride(SfmConfig& cfg, OverrideKind kind, const std::string&
                        : kind == OverrideKind::Distortion     ? "k1,k2,... or PREFIX=k1,k2,..."
                        : kind == OverrideKind::PrincipalPoint ? "CX,CY or PREFIX=CX,CY"
                                                               : "MODEL or PREFIX=MODEL";
+    if (kind == OverrideKind::Focal) {
+        const size_t eq = v.find('=');
+        const std::string value = eq == std::string::npos ? v : v.substr(eq + 1);
+        double focal = 0;
+        if (!app::parse_number(value, focal)) app::reject_value(value, "--focal");
+    }
     if (!parseCameraOverride(v, kind, cfg.camera.overrides)) {
         err = std::string("bad --") + flag + " '" + v + "' (" + form + ")";
         return false;
