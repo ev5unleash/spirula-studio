@@ -1160,6 +1160,22 @@ bool VideoPipeline::Impl::decodeNext(std::string& error) {
         return false;
     more_in_packet = pi.more_in_packet;
 
+    // The session and images keep the opened format; the stream may not leave it.
+    const StreamFormat& now = codec->format();
+    if (now.width != fmt.width || now.height != fmt.height ||
+        now.coded_width != fmt.coded_width || now.coded_height != fmt.coded_height ||
+        now.bit_depth != fmt.bit_depth || now.chroma_format != fmt.chroma_format) {
+        error = "video format changed mid-stream";
+        return false;
+    }
+    const int slots = (int)fmt.max_dpb_slots;
+    bool in_range = pi.setup_slot < slots && pi.show_existing_slot < slots;
+    for (const auto& r : pi.refs) in_range = in_range && r.slot >= 0 && r.slot < slots;
+    if (!in_range) {
+        error = "DPB slot out of range";
+        return false;
+    }
+
     Packet& pkt = packet;
     NN_LOG_DEBUG("[dec] pkt %lld poc %lld setup %d refs %zu show %d out %d more %d\n",
                    (long long)packet.index, (long long)pi.poc, pi.setup_slot, pi.refs.size(),

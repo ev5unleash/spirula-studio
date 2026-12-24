@@ -188,7 +188,7 @@ private:
 
     // Pending marking for the picture just parsed.
     SliceHeader pending_sh_{};
-    const Sps*  pending_sps_ = nullptr;
+    int         pending_sps_id_ = -1;  // an id: a later NAL may replace the SPS
     int         pending_slot_ = -1;
     bool        pending_is_ref_ = false;
     bool        pending_idr_ = false;
@@ -268,6 +268,10 @@ bool H264Decoder::parseSps(const uint8_t* nal, size_t size, std::string& error) 
         s.offset_for_non_ref_pic = br.se();
         s.offset_for_top_to_bottom_field = br.se();
         const uint32_t n = br.ue();
+        if (n > 255) {
+            error = "H.264 SPS POC cycle length out of range";
+            return false;
+        }
         s.num_ref_frames_in_pic_order_cnt_cycle = (uint8_t)n;
         sps->offset_for_ref_frame.resize(n);
         for (uint32_t i = 0; i < n; ++i) sps->offset_for_ref_frame[i] = br.se();
@@ -399,9 +403,8 @@ bool H264Decoder::parseSps(const uint8_t* nal, size_t size, std::string& error) 
     if (sps->max_num_reorder > sps->max_dpb_frames) sps->max_num_reorder = sps->max_dpb_frames;
     sps->valid = true;
 
-    const bool first = !sps_[sps_id];
     sps_[sps_id] = std::move(sps);
-    if (first || sps_id == 0) updateFormat(*sps_[sps_id]);
+    if (!have_sps_) updateFormat(*sps_[sps_id]);
     have_sps_ = true;
     params_dirty_ = true;
     return true;
@@ -520,7 +523,7 @@ bool H264Decoder::parseSliceHeader(const uint8_t* nal, size_t size, int nal_ref_
         return false;
     }
     const Sps& sps = *sps_[sps_id];
-    pending_sps_ = &sps;
+    pending_sps_id_ = (int)sps_id;
 
     if (sps.std.flags.separate_colour_plane_flag) br.u(2);
     sh.frame_num = br.u(sps.std.log2_max_frame_num_minus4 + 4);
@@ -839,6 +842,12 @@ bool H264Decoder::init(const TrackInfo& track, std::string& error) {
                 "without one";
         return false;
     }
+    // The session is sized for the set a picture names, not for an unused one.
+    for (const auto& pps : pps_)
+        if (pps && sps_[pps->std.seq_parameter_set_id]) {
+            updateFormat(*sps_[pps->std.seq_parameter_set_id]);
+            break;
+        }
     return true;
 }
 
@@ -965,7 +974,8 @@ bool H264Decoder::decodeFrame(const uint8_t* data, size_t size, int nal_length_s
         error = "H.264 access unit contains no coded slice";
         return false;
     }
-    const Sps& sps = *pending_sps_;
+    const Sps& sps = *sps_[pending_sps_id_];
+    updateFormat(sps);
 
     prev_mmco5_ = false;
     computePoc(sh, sps, nal_ref_idc, idr);
@@ -1046,8 +1056,8 @@ bool H264Decoder::decodeFrame(const uint8_t* data, size_t size, int nal_length_s
 }
 
 void H264Decoder::commitFrame() {
-    if (pending_slot_ < 0 || !pending_sps_) return;
-    applyMarking(pending_sh_, *pending_sps_);
+    if (pending_slot_ < 0 || pending_sps_id_ < 0) return;
+    applyMarking(pending_sh_, *sps_[pending_sps_id_]);
 
     DpbFrame& f = dpb_[(size_t)pending_slot_];
     f = DpbFrame{};
