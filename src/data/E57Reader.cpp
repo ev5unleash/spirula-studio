@@ -405,6 +405,10 @@ bool Reader::read_points(const Scan& scan,
     if (!cartesian && (idx[Range] < 0 || idx[Azimuth] < 0 || idx[Elevation] < 0))
         fail("scan '" + scan.name + "' has neither cartesian nor spherical coordinates");
     const int invalid = cartesian ? idx[CartInvalid] : idx[SphInvalid];
+    // Records of no bytes are not limited by the packets, only by this.
+    if (std::all_of(scan.fields.begin(), scan.fields.end(), [](const Field& f) { return f.bits == 0; }) &&
+        scan.count > 0 && (uint64_t)scan.count > _length)
+        fail("scan '" + scan.name + "' claims more points than the file could hold");
 
     uint8_t h[32];
     read_logical(scan.section, h, sizeof h);
@@ -432,6 +436,7 @@ bool Reader::read_points(const Scan& scan,
             if (plen < 6 || le16(&packet[4]) != nf)
                 fail("scan '" + scan.name + "': a data packet does not match the prototype");
             size_t at = 6 + 2 * nf;
+            if (at > plen) fail("scan '" + scan.name + "': a data packet is too short for its streams");
             for (size_t k = 0; k < nf; k++) {
                 const size_t len = le16(&packet[6 + 2 * k]);
                 if (at + len > plen) fail("scan '" + scan.name + "': a data packet overruns");

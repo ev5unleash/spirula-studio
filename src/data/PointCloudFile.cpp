@@ -256,7 +256,8 @@ Reader::Reader(const std::string& path) : _path(path) {
                 break;
             }
         }
-        if (!P.f) fail(path, "the PLY header has no end_header");
+        // A last line with no newline sets eof, and tellg() is then -1.
+        if (!P.f || P.f.eof()) fail(path, "the PLY header has no end_header");
         P.body = (uint64_t)P.f.tellg();
         P.f.seekg(0, std::ios::end);
         P.size = (uint64_t)P.f.tellg();

@@ -215,6 +215,33 @@ std::string e57_blob(uint64_t length) {
     return reader.read_blob(blob).size() == 4 ? std::string() : "wrong size";
 }
 
+// Loaded, or refused for another reason than `why`, comes back as loaded.
+std::string refused_as(const std::string& why, const std::function<std::string()>& load) {
+    std::string error;
+    try {
+        error = load();
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    if (error.find(why) != std::string::npos) return error;
+    std::printf("(got: %s) ", error.c_str());
+    return {};
+}
+
+std::string e57_scan(int64_t count, bool zero_width, int packet_length) {
+    e57test::Spec spec;
+    spec.points = {{1, 2, 3, 1, 2, 3, 0}};
+    std::string bytes = e57test::build(spec);
+    if (packet_length) bytes[82] = char(packet_length - 1), bytes[83] = 0;
+    e57::Reader reader(save("scan.e57", bytes));
+    e57::Scan scan = reader.scans().at(0);
+    scan.count = count;
+    if (zero_width)
+        for (e57::Field& f : scan.fields) f.kind = e57::Field::Kind::Integer, f.bits = 0, f.lo = 0;
+    reader.read_points(scan, [](const e57::Point*, size_t) {});
+    return {};
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -323,6 +350,28 @@ int main(int argc, char** argv) {
         e57::Reader reader(save("x.e57", e57_header(uint64_t(1) << 40)));
         return std::string();
     });
+
+    run("mesh_ply_header_no_newline", false, [&] {
+        return refused_as("newline", [&] {
+            std::string h = ply("ascii", "element vertex 1\n" + kXyz, "");
+            h.pop_back();
+            return mesh("a.ply", h);
+        });
+    });
+    run("cloud_ply_header_no_newline", false, [&] {
+        return refused_as("end_header", [&] {
+            std::string h = ply(le, "element junk 1000000000000\nproperty list uchar int v\n" + cv, "");
+            h.pop_back();
+            return cloud_ply(h);
+        });
+    });
+
+    run("e57_scan_valid", true, [&] { return e57_scan(1, false, 0); });
+    run("e57_zero_width_valid", true, [&] { return e57_scan(3, true, 0); });
+    run("e57_short_packet", false, [&] {
+        return refused_as("too short", [&] { return e57_scan(1, false, 8); });
+    });
+    run("e57_zero_width_count", false, [&] { return e57_scan(int64_t(1) << 60, true, 0); });
 
     std::error_code ec;
     fs::remove_all(dir, ec);

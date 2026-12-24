@@ -193,6 +193,7 @@ size_t ply_parse_header(const std::string& buf,
             elements.back().props.push_back(p);
         } else if (kw == "end_header") {
             if (format < 0) { error = "PLY header has no format line"; return 0; }
+            if (in.eof()) { error = "PLY header ends without a newline"; return 0; }
             return (size_t)in.tellg();
         }
     }
