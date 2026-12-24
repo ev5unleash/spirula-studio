@@ -197,10 +197,11 @@ function registerMesh(m) {
   if (m.color)  { cp = C.alloc(nv*3);   new Uint8Array(Module.HEAPU8.buffer, cp, nv*3).set(m.color); }
   if (m.uv)     { up = C.alloc(nv*2*4); new Float32Array(Module.HEAPF32.buffer, up, nv*2).set(m.uv); }
   const ip = C.alloc(nt*3*4); new Uint32Array(Module.HEAPU32.buffer, ip, nt*3).set(m.idx);
-  Module.ccall('ssv_set_mesh', null,
+  const ok = Module.ccall('ssv_set_mesh', 'number',
     ['number','number','number','number','number','number','number'],
     [nv, nt, pp, np, cp, up, ip]);
   C.free(pp); if(np)C.free(np); if(cp)C.free(cp); if(up)C.free(up); C.free(ip);
+  if (!ok) throw new Error('failed to parse mesh (bad face data)');
 }
 
 // ---------------------------------------------------------------------------
