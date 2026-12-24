@@ -4,6 +4,8 @@
 # edge per blob, see src/backend/vulkan/shaders/SpirvShaders.cmake) and embedded into the
 # binary. No Python is required for the Vulkan build.
 
+include(SsDownload)
+
 set(SS_SLANG_VERSION "2026.12.0.1")
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
     # 2026.12.0.1 ships no macOS release assets; use the nearest release
@@ -82,14 +84,12 @@ function(ss_find_slangc out_var)
             set(_slang_url "https://github.com/shader-slang/slang/releases/download/v${SS_SLANG_VERSION}/${_slang_name}.${_slang_ext}")
             set(_slang_archive ${CMAKE_CURRENT_BINARY_DIR}/${_slang_name}.${_slang_ext})
             message(STATUS "Downloading ${_slang_url}")
-            file(DOWNLOAD ${_slang_url} ${_slang_archive}
-                EXPECTED_HASH SHA256=${_ss_slang_sha_${SS_SLANG_VERSION}_${_slang_plat}}
-                SHOW_PROGRESS STATUS _dl_status)
-            list(GET _dl_status 0 _dl_code)
-            if(NOT _dl_code EQUAL 0)
-                file(REMOVE ${_slang_archive})
+            ss_download(${_slang_url} ${_slang_archive}
+                "${_ss_slang_sha_${SS_SLANG_VERSION}_${_slang_plat}}" _dl_error
+                SHOW_PROGRESS)
+            if(_dl_error)
                 message(FATAL_ERROR "Failed to download slang release: "
-                    "${_dl_status}. Install slang-${SS_SLANG_VERSION} "
+                    "${_dl_error}. Install slang-${SS_SLANG_VERSION} "
                     "and pass -DSS_SLANGC=/path/to/slangc.")
             endif()
             file(ARCHIVE_EXTRACT INPUT ${_slang_archive}

@@ -12,6 +12,8 @@
 #
 # Everywhere else this is the platform loader as found by FindVulkan.
 
+include(SsDownload)
+
 set(SS_MOLTENVK_VERSION "1.4.2")
 set(SS_MOLTENVK_SHA256 f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e)
 set(SS_MOLTENVK_DIR "" CACHE PATH
@@ -33,11 +35,8 @@ function(_ss_fetch_moltenvk lib_var include_var)
             set(_url "https://github.com/KhronosGroup/MoltenVK/releases/download/v${SS_MOLTENVK_VERSION}/MoltenVK-macos.tar")
             set(_tar ${CMAKE_BINARY_DIR}/${_name}.tar)
             message(STATUS "Downloading ${_url} (~60 MB, once)")
-            file(DOWNLOAD ${_url} ${_tar}
-                EXPECTED_HASH SHA256=${SS_MOLTENVK_SHA256} SHOW_PROGRESS STATUS _dl)
-            list(GET _dl 0 _dl_code)
-            if(NOT _dl_code EQUAL 0)
-                file(REMOVE ${_tar})
+            ss_download(${_url} ${_tar} ${SS_MOLTENVK_SHA256} _dl SHOW_PROGRESS)
+            if(_dl)
                 message(FATAL_ERROR "Failed to download MoltenVK "
                     "${SS_MOLTENVK_VERSION}: ${_dl}. Unpack the release by "
                     "hand and pass -DSS_MOLTENVK_DIR=/path/to/MoltenVK, or "
@@ -96,11 +95,8 @@ function(_ss_fetch_vulkan_headers out_var)
         set(_url "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${SS_VULKAN_HEADERS_VERSION}.tar.gz")
         set(_tar ${CMAKE_BINARY_DIR}/${_name}.tar.gz)
         message(STATUS "Downloading ${_url}")
-        file(DOWNLOAD ${_url} ${_tar}
-            EXPECTED_HASH SHA256=${SS_VULKAN_HEADERS_SHA256} STATUS _dl)
-        list(GET _dl 0 _dl_code)
-        if(NOT _dl_code EQUAL 0)
-            file(REMOVE ${_tar})
+        ss_download(${_url} ${_tar} ${SS_VULKAN_HEADERS_SHA256} _dl)
+        if(_dl)
             message(FATAL_ERROR "Failed to download Vulkan-Headers "
                 "${SS_VULKAN_HEADERS_VERSION}: ${_dl}. Install a Vulkan SDK "
                 "with headers >= ${SS_VULKAN_HEADERS_MIN}.")
