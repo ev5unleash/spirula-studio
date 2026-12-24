@@ -2,6 +2,7 @@
 #include "app/Tools.h"
 
 #include "app/FlagValues.h"
+#include "checkpoint/SplatPly.h"
 #include "data/DatasetParser.h"
 #include "data/MarkerAlign.h"
 #include "data/MarkerCropBox.h"
@@ -205,6 +206,16 @@ int spirula_marker_main(int argc, char** argv) {
         std::printf("%s\n", spirula::i18n::format(M::align_success, {scale_buf, tx, ty, tz}).c_str());
 
         std::string err;
+        // Read first: with the cameras moved, a rerun solves an identity and leaves the splat.
+        if (!splat_in.empty()) {
+            try {
+                spirula::read_splat_ply(splat_in, true);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "error applying alignment to splat: %s\n", e.what());
+                return 1;
+            }
+        }
+
         if (!apply_marker_alignment(dataset_dir, T, err)) {
             std::fprintf(stderr, "%s\n",
                          spirula::i18n::format(M::sparse_write_failed, {err}).c_str());

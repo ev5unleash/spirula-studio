@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -159,6 +160,9 @@ int main(int argc, char** argv) {
     expect_bad_value({"marker", "detect", data.string(), "--threads", "99999999999"});
     expect_bad_value({"partition", "split", data.string(), "--ring", "3x"});
     expect_bad_value({"partition", "split", data.string(), "--max-images", "1e3"});
+    Run range = run({"partition", "split", data.string(), "--max-images", "0"});
+    check(range.code == 2 && range.out.find("0: not a valid value") != std::string::npos,
+          "a value out of range is named", range);
     expect_bad_value({"partition", "merge", "p.json", "--part", "1x", "run"});
     expect_bad_value({"render", "none.json", "--fps", "1,5"});
     expect_bad_value({"render", "none.json", "--size", "640x480x"});
@@ -177,14 +181,25 @@ int main(int argc, char** argv) {
     make_splat(splat);
     make_tag_dataset(g_root / "locked");
     set_writable(g_root / "locked" / "sparse" / "0", false);
-    r = run(align_args(g_root / "locked", splat, moved));
-    check(r.code == 1 && r.out.find("aligned camera model") != std::string::npos &&
-              !fs::exists(moved),
-          "a model that cannot be written exits 1 and moves no splat", r);
+    // Root ignores the read-only bits, and then there is no failed write to test.
+    if (!std::ofstream(g_root / "locked" / "sparse" / "0" / "images.txt", std::ios::app)) {
+        r = run(align_args(g_root / "locked", splat, moved));
+        check(r.code == 1 && r.out.find("aligned camera model") != std::string::npos &&
+                  !fs::exists(moved),
+              "a model that cannot be written exits 1 and moves no splat", r);
+    }
     set_writable(g_root / "locked" / "sparse" / "0", true);
 
+    const fs::path images = data / "sparse" / "0" / "images.txt";
+    const auto text = [](const fs::path& p) {
+        std::ostringstream s;
+        s << std::ifstream(p).rdbuf();
+        return s.str();
+    };
+    const std::string before = text(images);
     r = run(align_args(data, g_root / "absent.ply", moved));
-    check(r.code == 1 && !fs::exists(moved), "a splat that cannot be aligned exits 1", r);
+    check(r.code == 1 && !fs::exists(moved) && text(images) == before,
+          "a splat that cannot be read exits 1 and moves no camera", r);
 
     fs::remove_all(g_root, ec);
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures,

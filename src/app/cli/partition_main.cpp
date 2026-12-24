@@ -192,7 +192,7 @@ int run_split(int argc, char** argv) {
         else if (a == "--max-seeds") app::number_flag(opt.max_seeds, next(), a);
         else if (a == "--max-projected-points") {
             app::number_flag(opt.max_projected_points, next(), a);
-            if (opt.max_projected_points < 1) return bad_value("", "--max-projected-points");
+            if (opt.max_projected_points < 1) return bad_value(argv[i], a.c_str());
         }
         else if (a == "--projection-depth-slack") {
             const char* value = next();
@@ -216,15 +216,14 @@ int run_split(int argc, char** argv) {
             return 2;
         } else if (dataset.empty()) dataset = a;
         else { usage(); return 2; }
+        // The defaults pass, so a failure here belongs to the value just read.
+        if (opt.parts < 0 || opt.max_images < 1 || opt.max_seeds < 1000 || opt.ring_fraction < 0)
+            return bad_value(argv[i], a.c_str());
     }
     if (dataset.empty()) {
         std::fprintf(stderr, "%s\n", format(P::err_usage, {app::program_name()}).c_str());
         return 2;
     }
-    if (opt.parts < 0 || opt.max_images < 1 || opt.max_seeds < 1000 || opt.ring_fraction < 0)
-        return bad_value("", opt.parts < 0 ? "--parts" : opt.max_images < 1 ? "--max-images"
-                                          : opt.max_seeds < 1000 ? "--max-seeds" : "--ring");
-
     if (!history_loader.empty() && speed_paths.empty()) return bad_value(history_loader.c_str(), "--history-loader");
     if (opt.budget) {
         auto& b = *opt.budget;
