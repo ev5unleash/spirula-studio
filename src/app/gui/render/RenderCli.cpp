@@ -2,6 +2,7 @@
 // outside Spirula, rendered with no window through the same frames, renderers
 // and sinks as Render mode's export (docs/notes/render-video.md).
 
+#include "app/FlagValues.h"
 #include "app/Tools.h"
 #include "app/gui/SplatViewer.h"
 #include "app/gui/Subprocess.h"
@@ -86,11 +87,13 @@ int parse(int argc, char** argv, Options& o) {
                        : s == "frames" ? (int)OutputKind::Frames : -1;
                 if (o.kind < 0) return bad(a + " " + s);
             } else if (a == "--size") {
-                if (std::sscanf(s.c_str(), "%dx%d", &o.width, &o.height) != 2 || o.width < 16 ||
-                    o.height < 16)
-                    return bad(a + " " + s);
+                int size[2];
+                if (!app::parse_numbers(s, "x", size, 2)) app::reject_value(s, a);
+                o.width = size[0];
+                o.height = size[1];
+                if (o.width < 16 || o.height < 16) return bad(a + " " + s);
             } else if (a == "--fps") {
-                o.fps = std::atof(s.c_str());
+                app::number_flag(o.fps, s, a);
                 if (o.fps <= 0.0) return bad(a + " " + s);
             } else if (a == "--codec") {
                 o.codec = s == "h264" ? (int)Codec::H264 : s == "h265" ? (int)Codec::H265
@@ -98,10 +101,10 @@ int parse(int argc, char** argv, Options& o) {
                         : s == "av1-webm" || s == "av1_webm" ? (int)Codec::Av1Webm : -1;
                 if (o.codec < 0) return bad(a + " " + s);
             } else if (a == "--quality") {
-                o.quality = std::atoi(s.c_str());
+                app::number_flag(o.quality, s, a);
                 if (o.quality < 0 || o.quality > 2 || s.size() != 1) return bad(a + " " + s);
             } else {
-                o.time = std::atof(s.c_str());
+                app::number_flag(o.time, s, a);
             }
         } else if (!a.empty() && a[0] != '-' && o.project.empty()) {
             o.project = a;

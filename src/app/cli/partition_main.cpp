@@ -4,6 +4,7 @@
 
 #include "app/Tools.h"
 
+#include "app/FlagValues.h"
 #include "checkpoint/SplatMerge.h"
 #include "checkpoint/SplatPly.h"
 #include "data/DatasetParser.h"
@@ -185,13 +186,13 @@ int run_split(int argc, char** argv) {
             if (end == value || *end || !(b.keep_fraction > 0 && b.keep_fraction <= 1))
                 return bad_value(value, a.c_str());
         }
-        else if (a == "--max-images") opt.max_images = std::atoi(next());
-        else if (a == "--ring") opt.ring_fraction = (float)std::atof(next());
-        else if (a == "--ring-min-points") opt.ring_min_points = std::atoi(next());
-        else if (a == "--max-seeds") opt.max_seeds = std::atoi(next());
+        else if (a == "--max-images") app::number_flag(opt.max_images, next(), a);
+        else if (a == "--ring") app::number_flag(opt.ring_fraction, next(), a);
+        else if (a == "--ring-min-points") app::number_flag(opt.ring_min_points, next(), a);
+        else if (a == "--max-seeds") app::number_flag(opt.max_seeds, next(), a);
         else if (a == "--max-projected-points") {
-            opt.max_projected_points = std::atoi(next());
-            if (opt.max_projected_points < 1) return bad_value("", "--max-projected-points");
+            app::number_flag(opt.max_projected_points, next(), a);
+            if (opt.max_projected_points < 1) return bad_value(argv[i], a.c_str());
         }
         else if (a == "--projection-depth-slack") {
             const char* value = next();
@@ -215,15 +216,14 @@ int run_split(int argc, char** argv) {
             return 2;
         } else if (dataset.empty()) dataset = a;
         else { usage(); return 2; }
+        // The defaults pass, so a failure here belongs to the value just read.
+        if (opt.parts < 0 || opt.max_images < 1 || opt.max_seeds < 1000 || opt.ring_fraction < 0)
+            return bad_value(argv[i], a.c_str());
     }
     if (dataset.empty()) {
         std::fprintf(stderr, "%s\n", format(P::err_usage, {app::program_name()}).c_str());
         return 2;
     }
-    if (opt.parts < 0 || opt.max_images < 1 || opt.max_seeds < 1000 || opt.ring_fraction < 0)
-        return bad_value("", opt.parts < 0 ? "--parts" : opt.max_images < 1 ? "--max-images"
-                                          : opt.max_seeds < 1000 ? "--max-seeds" : "--ring");
-
     if (!history_loader.empty() && speed_paths.empty()) return bad_value(history_loader.c_str(), "--history-loader");
     if (opt.budget) {
         auto& b = *opt.budget;
@@ -362,8 +362,8 @@ int run_merge(int argc, char** argv) {
         else if (a == "--runs") runs = next();
         else if (a == "--part") {
             const char* k = next();
-            const int part = std::atoi(k);
-            if (part < 0 || (part == 0 && std::strcmp(k, "0") != 0)) return bad_value(k, "--part");
+            int part = 0;
+            if (!app::parse_number(k, part) || part < 0) return bad_value(k, "--part");
             given.emplace_back(part, next());
         } else if (a == "-o" || a == "--output") output = next();
         else if (!a.empty() && a[0] == '-') {

@@ -9,6 +9,7 @@
 // falls back to ffmpeg. Diagnostics go to stderr, the result table to stdout:
 //   spirula-sam segment ... 2>/dev/null > detections.tsv
 
+#include "app/FlagValues.h"
 #include "app/Tools.h"
 #include "i18n/catalog/Cli.h"
 #include "i18n/catalog/MaskEdit.h"
@@ -169,18 +170,8 @@ void usage() {
                  H::label_environment.get());
 }
 
-bool parse_floats(const char* s, float* out, int n) {
-    for (int i = 0; i < n; ++i) {
-        char* end = nullptr;
-        out[i] = std::strtof(s, &end);
-        if (end == s) return false;
-        s = end;
-        if (i + 1 < n) {
-            while (*s == ' ') ++s;
-            if (*s != ',' && *s != 'x') return false;
-            ++s;
-        }
-    }
+bool parse_floats(const char* s, float* out, int n, const std::string& flag) {
+    if (!app::parse_numbers(s, ",x", out, n)) app::reject_value(s, flag);
     return true;
 }
 
@@ -264,55 +255,55 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--feature-text") o.feature_text = next("--feature-text");
         else if (a == "--worker-devices") o.worker_devices = next("--worker-devices");
         else if (a == "--mask-mode") o.mask_mode = next("--mask-mode");
-        else if (a == "--detect-every") o.detect_every = std::atoi(next("--detect-every"));
-        else if (a == "--memory-frames") o.memory_frames = std::atoi(next("--memory-frames"));
-        else if (a == "--max-size") o.max_size = std::atoi(next("--max-size"));
+        else if (a == "--detect-every") app::number_flag(o.detect_every, next("--detect-every"), a);
+        else if (a == "--memory-frames") app::number_flag(o.memory_frames, next("--memory-frames"), a);
+        else if (a == "--max-size") app::number_flag(o.max_size, next("--max-size"), a);
         else if (a == "--keep-prompted") o.keep = true;
         else if (a == "--remove-prompted") o.keep = false;
         else if (a == "--detector") o.detector = next("--detector");
         else if (a == "--detector-threshold")
-            o.detector_threshold = std::strtof(next("--detector-threshold"), nullptr);
+            app::number_flag(o.detector_threshold, next("--detector-threshold"), a);
         else if (a == "--info") o.video_path = next("--info");
         else if (a == "--device") o.device = next("--device");
-        else if (a == "--threshold") o.threshold = std::strtof(next("--threshold"), nullptr);
-        else if (a == "--nms") o.nms = std::strtof(next("--nms"), nullptr);
+        else if (a == "--threshold") app::number_flag(o.threshold, next("--threshold"), a);
+        else if (a == "--nms") app::number_flag(o.nms, next("--nms"), a);
         else if (a == "--dilate-ratio")
-            o.dilate_ratio = std::strtof(next("--dilate-ratio"), nullptr);
-        else if (a == "--max-frames") o.max_frames = std::atoi(next("--max-frames"));
-        else if (a == "--img-size") o.img_size = std::atoi(next("--img-size"));
+            app::number_flag(o.dilate_ratio, next("--dilate-ratio"), a);
+        else if (a == "--max-frames") app::number_flag(o.max_frames, next("--max-frames"), a);
+        else if (a == "--img-size") app::number_flag(o.img_size, next("--img-size"), a);
         else if (a == "--shape") o.shape_spec = next("--shape");
         else if (a == "--mask-image") o.mask_image = next("--mask-image");
         else if (a == "--preview") o.preview = next("--preview");
         else if (a == "--print") o.print_only = true;
         else if (a == "--replace") o.replace = true;
-        else if (a == "--shrink") o.border.shrink = std::strtof(next("--shrink"), nullptr);
-        else if (a == "--samples") o.border.samples = std::atoi(next("--samples"));
-        else if (a == "--dark") o.border.dark = std::atoi(next("--dark"));
+        else if (a == "--shrink") app::number_flag(o.border.shrink, next("--shrink"), a);
+        else if (a == "--samples") app::number_flag(o.border.samples, next("--samples"), a);
+        else if (a == "--dark") app::number_flag(o.border.dark, next("--dark"), a);
         else if (a == "--multimask") o.multimask = true;
         else if (a == "--overlay") o.overlay = true;
         else if (a == "--vram") o.show_vram = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--validate") o.validate = true;
-        else if (a == "--box" && parse_floats(next("--box"), v, 4))
+        else if (a == "--box" && parse_floats(next("--box"), v, 4, a))
             o.pos_boxes.push_back({v[0], v[1], v[2], v[3]});
-        else if (a == "--neg-box" && parse_floats(next("--neg-box"), v, 4))
+        else if (a == "--neg-box" && parse_floats(next("--neg-box"), v, 4, a))
             o.neg_boxes.push_back({v[0], v[1], v[2], v[3]});
         else if (a == "--object") {
             // Objects are numbered from 0, so the first --object opens the
             // SECOND one and a command line that never says it still works.
             ++o.cur_object;
             o.cur_frame = 0;
-        } else if (a == "--at-frame") o.cur_frame = std::atoll(next("--at-frame"));
-        else if (a == "--prompt-box" && parse_floats(next("--prompt-box"), v, 4)) {
+        } else if (a == "--at-frame") app::number_flag(o.cur_frame, next("--at-frame"), a);
+        else if (a == "--prompt-box" && parse_floats(next("--prompt-box"), v, 4, a)) {
             o.prompt_box = {v[0], v[1], v[2], v[3]};
             o.use_prompt_box = true;
             sam::SeedPrompt& s = current_seed(o);
             s.prompt.box = o.prompt_box;
             s.prompt.use_box = true;
-        } else if (a == "--point" && parse_floats(next("--point"), v, 2)) {
+        } else if (a == "--point" && parse_floats(next("--point"), v, 2, a)) {
             o.pos_points.push_back({v[0], v[1]});
             current_seed(o).prompt.pos_points.push_back({v[0], v[1]});
-        } else if (a == "--neg-point" && parse_floats(next("--neg-point"), v, 2)) {
+        } else if (a == "--neg-point" && parse_floats(next("--neg-point"), v, 2, a)) {
             o.neg_points.push_back({v[0], v[1]});
             current_seed(o).prompt.neg_points.push_back({v[0], v[1]});
         } else if (a[0] != '-' && o.command == "mask" && o.frames.empty()) {
