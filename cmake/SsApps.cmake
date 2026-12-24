@@ -988,6 +988,7 @@ if(SS_BUILD_GUI)
         target_link_libraries(dataset_prep_streaming_test PRIVATE ss_mask_worker ss_sam ss_blur)
         ss_add_cpu_test(dataset_mask_resume_complete_test TARGET dataset_prep_streaming_test
                         ARGS --complete-only)
+        ss_add_cpu_test(dataset_prep_streaming_test)
         if(SS_ENABLE_PATENTED)
             target_sources(dataset_prep_streaming_test PRIVATE
                 ${SS_SRC}/app/FrameDecodeVulkan.cpp)
@@ -1024,6 +1025,8 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/CubeLut.cpp
         ${SS_SRC}/app/LogLuts.cpp
         ${SS_SRC}/app/Pano360.cpp
+        ${SS_SRC}/app/gui/SourceList.cpp
+        ${SS_SRC}/app/gui/RigGuess.cpp
         ${SS_FILM_REEL_SOURCES})
     ss_configure_app(dataset_plan_test)
 
@@ -1034,8 +1037,6 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/tests/batch_process_test.cpp
         ${SS_BATCH_TEST_SOURCES}
         ${SS_SRC}/app/gui/BatchProcess.cpp
-        ${SS_SRC}/app/gui/SourceList.cpp
-        ${SS_SRC}/app/gui/RigGuess.cpp
         ${SS_SRC}/app/gui/DatasetPreset.cpp
         ${SS_SRC}/app/gui/TrainPreset.cpp
         ${SS_SRC}/app/gui/MeshPreset.cpp

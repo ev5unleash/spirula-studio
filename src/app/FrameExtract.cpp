@@ -734,6 +734,7 @@ bool extract_frames(const FrameExtractJob& job_in, const FrameExtractSinks& sink
         job.threads > 0 ? spirula::limit_threads(job.threads)
                         : std::max(1, (int)spirula::hardware_threads() - 1);
     WriterPool pool(stats.encoder_threads);
+    sinks.halted = [&pool] { return pool.failures() > 0; };
 
     const fs::path base(job.image_dir);
     const fs::path mask_base(job.mask_dir.empty() ? (base.parent_path() / "masks")
@@ -795,7 +796,7 @@ bool extract_frames(const FrameExtractJob& job_in, const FrameExtractSinks& sink
 #endif
     const Decode decode = [&](const std::vector<int>& tr, bool convert,
                               const InstantSink& on_frame) {
-        if (cancelled(sinks, error)) return false;
+        if (cancelled(sinks, error) || sinks.halted()) return false;
 #ifdef SS_HAVE_VIDEO
         if (dec.builtin) {
             const bool may_retry = first_decode;
@@ -843,6 +844,12 @@ bool extract_frames(const FrameExtractJob& job_in, const FrameExtractSinks& sink
     stats.total = nn::now_ms() - t_start;
     stats.encode_cpu = pool.busyMs();
     stats.write_failures = pool.failures();
+    if (stats.write_failures) {
+        if (!error.empty()) log_line(sinks, error);
+        error = spirula::i18n::format(spirula::i18n::msg::data::write_failures,
+                                      {stats.write_failures});
+        ok = false;
+    }
     if (stats.blurry > 0)
         log_line(sinks, spirula::i18n::format(lmsg::blurry_skipped,
                                               {(long long)stats.blurry}));

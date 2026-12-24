@@ -5,6 +5,7 @@
 #include "app/FrameMask.h"          // app::load_rgb, app::load_stencil
 #include "app/gui/SfmProgress.h"
 #include "data/ImageDiscovery.h"
+#include "sfm/core/FeatureFiles.h"
 
 #include <algorithm>
 #include <chrono>
@@ -128,17 +129,24 @@ void FeatureWatcher::run(std::string image_dir, std::string mask_dir,
         fs::path rel;
         std::string rel_stem, feat;
     };
-    std::vector<Pending> pending;
-    pending.reserve(files.size());
+    // The feature files mirror the image tree, so a camera folder is part of
+    // the name. Lexical: fs::relative resolves symlinks, and an images/ of
+    // links into a raw capture would relativize right out of the tree.
+    std::vector<fs::path> rels;
+    rels.reserve(files.size());
     for (const fs::path& f : files) {
-        // The feature files mirror the image tree, so a camera folder is part
-        // of the name. Lexical: fs::relative resolves symlinks, and an images/
-        // of links into a raw capture would relativize right out of the tree.
         fs::path rel = f.lexically_relative(root);
         if (rel.empty() || *rel.begin() == "..") rel = f.filename();
+        rels.push_back(std::move(rel));
+    }
+    const std::vector<fs::path> names = sfm::featureFileNames(rels);
+    std::vector<Pending> pending;
+    pending.reserve(files.size());
+    for (size_t i = 0; i < files.size(); i++) {
+        const fs::path& rel = rels[i];
         std::string rel_stem = (rel.parent_path() / rel.stem()).generic_string();
-        std::string feat = (fs::path(features_dir) / (rel_stem + ".bin")).string();
-        pending.push_back({&f, std::move(rel), std::move(rel_stem), std::move(feat)});
+        std::string feat = (fs::path(features_dir) / names[i]).string();
+        pending.push_back({&files[i], rel, std::move(rel_stem), std::move(feat)});
     }
 
     // Whatever is ready, not one name at a time: the extractor goes largest

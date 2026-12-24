@@ -7,6 +7,7 @@
 
 #include "app/CubeLut.h"
 #include "data/DatasetOwnership.h"
+#include "core/SetAside.h"
 #include "core/LongPath.h"
 #include "sfm/core/FeatureFiles.h"
 #include "app/FfmpegVideo.h"
@@ -2810,12 +2811,10 @@ bool DatasetPrep::extract_video_streaming(const PrepJob& job, const PrepInput& i
     }
 
     app::FrameExtractStats stats;
-    if (!app::extract_frames(fx, sinks, stats, error)) return false;
-    log(app::format_extract_stats(stats, images, /*masked=*/false));
-    if (stats.write_failures > 0) {
-        error = fmt(spirula::i18n::msg::data::write_failures, {stats.write_failures});
-        return false;
-    }
+    const bool extracted = app::extract_frames(fx, sinks, stats, error);
+    if (extracted || stats.write_failures)
+        log(app::format_extract_stats(stats, images, /*masked=*/false));
+    if (!extracted) return false;
     if (stats.written == 0) {
         error = lmsg::err_no_frames_extracted.get();
         return false;
@@ -3229,6 +3228,68 @@ int photo_exif_turn(const fs::path& f) {
     return is_jpeg_ext(f) ? sfm::exifOrientation(f.string()) : 1;
 }
 
+// Every file the import writes is made whole beside its name, then moved over it.
+// The old part is removed: it may be a link to a photo.
+fs::path part_of(const fs::path& to) {
+    fs::path part = to;
+    part += ".part";
+    std::error_code ec;
+    fs::remove(part, ec);
+    return part;
+}
+
+bool publish(const fs::path& part, const fs::path& to, std::error_code& ec) {
+    try {
+        spirula::replace_file(part, to);
+        ec.clear();
+        return true;
+    } catch (const fs::filesystem_error& e) {
+        ec = e.code();
+        std::error_code rm_ec;
+        fs::remove(part, rm_ec);
+        return false;
+    }
+}
+
+bool write_png(const fs::path& to, const stbi_uc* px, int w, int h, int channels) {
+    const fs::path part = part_of(to);
+    std::error_code ec;
+    return spirula::write_image_checked(part, px, w, h, channels) && publish(part, to, ec);
+}
+
+// Moves a file about to be written over into .spirula-before-redo, under its project path.
+bool move_aside(const fs::path& file, const fs::path& ws, std::error_code& ec) {
+    if (!fs::exists(file, ec)) return !ec || ec == std::errc::no_such_file_or_directory;
+    fs::path to = ws / ".spirula-before-redo" / file.lexically_relative(ws);
+    fs::create_directories(to.parent_path(), ec);
+    if (ec) return false;
+    if (fs::exists(to, ec)) to = spirula::next_previous_path(to);
+    fs::rename(spirula::long_path(file), spirula::long_path(to), ec);
+    return !ec;
+}
+
+// Whether `to` already is `from`: the same file, or equal size with equal date or bytes.
+bool same_content(const fs::path& from, const fs::path& to) {
+    std::error_code ec, to_ec;
+    if (fs::equivalent(from, to, ec)) return true;
+    const auto size = fs::file_size(from, ec);
+    if (ec || size != fs::file_size(to, to_ec) || to_ec) return false;
+    const auto date = fs::last_write_time(from, ec);
+    if (!ec && date == fs::last_write_time(to, to_ec) && !to_ec) return true;
+    std::ifstream a(from, std::ios::binary), b(to, std::ios::binary);
+    if (!a || !b) return false;
+    const size_t chunk = (size_t)std::clamp<uintmax_t>(size, 1, spirula::kFileBufferBytes);
+    std::vector<char> left(chunk), right(chunk);
+    for (uintmax_t done = 0; done < size;) {
+        const auto n = (std::streamsize)std::min<uintmax_t>(chunk, size - done);
+        if (!a.read(left.data(), n) || !b.read(right.data(), n) ||
+            std::memcmp(left.data(), right.data(), (size_t)n) != 0)
+            return false;
+        done += (uintmax_t)n;
+    }
+    return true;
+}
+
 // JPEG bytes plus the source's own EXIF, with the orientation flattened out of
 // it. stb writes no metadata, so the segment is spliced in behind the SOI --
 // without it a re-encode would drop the focal-length prior and the GPS.
@@ -3250,45 +3311,37 @@ bool write_jpeg_with_exif(const fs::path& to, int w, int h, int channels,
         if (drop_focal) sfm::exifClearFocal(exif.data() + 6, exif.size() - 6);
         sfm::jpegInsertApp1(jpeg, exif);
     }
-    return spirula::write_bytes_checked(to, jpeg.data(), jpeg.size());
+    const fs::path part = part_of(to);
+    std::error_code ec;
+    return spirula::write_bytes_checked(part, jpeg.data(), jpeg.size()) && publish(part, to, ec);
 }
 
-// A HEIC photo as the JPEG at `to`, through a temporary name so an interrupted
-// run leaves nothing a resumed one would keep. The in-process decoder carries
+// A HEIC photo as the JPEG at `to`. The in-process decoder carries
 // the EXIF across; ffmpeg, where it has to stand in, does not (`via_ffmpeg`).
 bool heif_to_jpeg(const fs::path& from, const fs::path& to, bool builtin,
                   const std::string& ffmpeg_exe, const std::atomic<bool>& cancel,
                   bool& via_ffmpeg, std::string& note, std::string& error) {
     via_ffmpeg = false;
-    fs::path part = to;
-    part += ".part";
     std::error_code ec;
-    bool done = false;
     if (builtin) {
         int w = 0, h = 0;
         std::vector<uint8_t> rgb, exif;
         std::string why;
         if (decode_heif_builtin(from.string(), w, h, rgb, &exif, why)) {
-            if (!write_jpeg_with_exif(part, w, h, 3, rgb.data(), std::move(exif))) {
-                fs::remove(part, ec);
-                error = fmt(lmsg::err_heif_convert_failed,
-                            {from.string(), "cannot write " + part.string()});
-                return false;
-            }
-            done = true;
+            if (write_jpeg_with_exif(to, w, h, 3, rgb.data(), std::move(exif))) return true;
+            error = fmt(lmsg::err_heif_convert_failed,
+                        {from.string(), "cannot write " + to.string()});
+            return false;
         } else {
             note = fmt(lmsg::decode_fallback_ffmpeg, {why});
         }
     }
-    if (!done) {
-        via_ffmpeg = true;
-        if (!ffmpeg_heif_to_jpeg(ffmpeg_exe, from.string(), part.string(), cancel, error))
-            return false;
-    }
-    fs::rename(part, to, ec);
-    if (ec) {
+    via_ffmpeg = true;
+    const fs::path part = part_of(to);
+    if (!ffmpeg_heif_to_jpeg(ffmpeg_exe, from.string(), part.string(), cancel, error))
+        return false;
+    if (!publish(part, to, ec)) {
         error = fmt(lmsg::err_heif_convert_failed, {from.string(), ec.message()});
-        fs::remove(part, ec);
         return false;
     }
     return true;
@@ -3351,7 +3404,7 @@ bool convert_to_jpeg(const fs::path& from, const fs::path& to,
 
     if (alpha) {
         fs::create_directories(mask_to.parent_path(), ec);
-        ok = spirula::write_image_checked(mask_to, mask.data(), dw, dh, 1);
+        ok = write_png(mask_to, mask.data(), dw, dh, 1);
     }
     if (ok)
         ok = write_jpeg_with_exif(to, dw, dh, color, rgb,
@@ -3390,7 +3443,7 @@ bool split_packed_image(const fs::path& from, const std::vector<fs::path>& to,
         ok = is_jpeg_ext(to[k])
                  ? write_jpeg_with_exif(to[k], lw, lh, 3, lens.data(), exif,
                                         /*drop_focal=*/true)
-                 : spirula::write_image_checked(to[k], lens.data(), lw, lh, 3);
+                 : write_png(to[k], lens.data(), lw, lh, 3);
     }
     stbi_image_free(px);
     if (!ok)
@@ -3957,9 +4010,12 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
         // around every edge is exactly what a mask cannot survive.
         const bool convert =
             t.photos && job.photo_import == PhotoImport::ConvertJpeg;
-        const bool move = job.photo_import == PhotoImport::Move &&
-            (t.photos || (in.stencil.empty() && !job.flip_found_masks &&
-                          (!job.mask_enable || job.mask_feature_prompt.empty())));
+        // Masks the masks step processes differ from their source by design.
+        const bool raw_masks = in.stencil.empty() && !job.flip_found_masks &&
+                               (!job.mask_enable || job.mask_feature_prompt.empty());
+        const bool move = job.photo_import == PhotoImport::Move && (t.photos || raw_masks);
+        const bool keep_existing = !t.photos && (job.keep_masks || !raw_masks);
+        const bool redo = job.redo_frames || (!t.photos && job.redo_masks);
         // An alpha channel becomes a mask -- but not over a masks/ the input
         // brought, which is the answer its owner already gave and which this
         // loop fills after the photos.
@@ -3984,11 +4040,55 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
             any_heif = any_heif || m.heif;
         }
         const fs::path root = fs::path(job.workspace) / (t.photos ? "images" : "masks");
+        // What becomes of each photo, decided before this pass's own records:
+        // a file is replaced only where this program may delete.
+        enum class Fate { Write, Keep, Refuse };
+        std::vector<Fate> fate(plan.size(), Fate::Write);
+        std::map<fs::path, bool> replaceable;
+        const auto may_replace = [&](const fs::path& file) {
+            const auto [it, added] = replaceable.try_emplace(file.parent_path(), false);
+            if (added) it->second = owned::may_delete(it->first);
+            return it->second;
+        };
+        const auto classify = [&] {
+            bool refused = false;
+            for (size_t i = 0; i < plan.size() && !_cancel.load(); i++) {
+                const PhotoMove& m = plan[i];
+                const bool made = !m.split.empty() || m.heif || m.convert;
+                fate[i] = Fate::Write;
+                if (fs::exists(m.to, ec) &&
+                    (keep_existing || (made ? !job.redo_frames : same_content(m.from, m.to)))) {
+                    fate[i] = Fate::Keep;
+                    continue;
+                }
+                std::vector<fs::path> outputs = m.split;
+                if (outputs.empty()) outputs.push_back(m.to);
+                for (const fs::path& out : outputs)
+                    if (!out.empty() && fs::exists(out, ec) && !may_replace(out)) fate[i] = Fate::Refuse;
+                // Asked now too, for where a failed re-encode would put the original.
+                if (m.convert && fs::exists(m.fallback, ec)) may_replace(m.fallback);
+                refused = refused || fate[i] == Fate::Refuse;
+            }
+            return refused;
+        };
+        // A Redo after a source changed moves the whole folder aside instead of refusing.
+        if (classify() && redo && !_cancel.load() && !owned::may_delete(t.to)) {
+            if (!clear_generated(t.to, job.workspace,
+                                 [this](const std::string& line) { log(line); }, error))
+                return false;
+            replaceable.clear();
+            classify();
+        }
+        if (_cancel.load()) {
+            error = lmsg::err_cancelled.get();
+            return false;
+        }
         owned::Sources copied_sources, alpha_sources;
         std::set<fs::path> moved_dirs;
         bool alpha_conflict = false;
-        for (const PhotoMove& m : plan) {
-            if (fs::exists(m.to, ec)) continue;
+        for (size_t i = 0; i < plan.size(); i++) {
+            const PhotoMove& m = plan[i];
+            if (fate[i] != Fate::Write) continue;
             if (!m.split.empty()) {
                 for (const auto& dst : m.split)
                     if (!dst.empty()) copied_sources[dst.parent_path()].push_back(m.from);
@@ -4030,7 +4130,32 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
         auto step = [&](size_t i) {
             const PhotoMove& m = plan[i];
             std::error_code probe_ec;
-            if (fs::exists(m.to, probe_ec)) { tally.kept++; return true; }
+            if (fate[i] == Fate::Keep) { tally.kept++; return true; }
+            const auto refuse = [&](const fs::path& at) {
+                std::lock_guard<std::mutex> lk(notes_mu);
+                if (failure.empty())
+                    failure = fmt(lmsg::err_copy_failed,
+                                  {m.from.string(), at.string(),
+                                   std::make_error_code(std::errc::file_exists).message()});
+                return false;
+            };
+            if (fate[i] == Fate::Refuse) return refuse(m.to);
+            const auto aside = [&](const fs::path& at) {
+                std::error_code move_ec;
+                if (at.empty() || move_aside(at, job.workspace, move_ec)) return true;
+                std::lock_guard<std::mutex> lk(notes_mu);
+                if (failure.empty())
+                    failure = fmt(lmsg::err_copy_failed,
+                                  {m.from.string(), at.string(), move_ec.message()});
+                return false;
+            };
+            for (const fs::path& at : m.split)
+                if (!aside(at)) return false;
+            if (m.split.empty() && !aside(m.to)) return false;
+            int w = 0, h = 0, channels = 0;
+            if (!m.mask_to.empty() && jpeg_input_info(m.from.string(), w, h, channels) &&
+                (channels == 2 || channels == 4) && !aside(m.mask_to))
+                return false;
             std::error_code dir_ec;
             fs::create_directories(m.to.parent_path(), dir_ec);
             if (dir_ec && !fs::is_directory(m.to.parent_path(), dir_ec)) {
@@ -4091,7 +4216,12 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
                                         {m.from.string()}));
             }
             const fs::path& dst = m.convert ? m.fallback : m.to;
-            if (m.convert && fs::exists(dst, probe_ec)) { tally.kept++; return true; }
+            if (m.convert && fs::exists(dst, probe_ec)) {
+                if (same_content(m.from, dst)) { tally.kept++; return true; }
+                const auto it = replaceable.find(dst.parent_path());
+                if (it == replaceable.end() || !it->second) return refuse(dst);
+                if (!aside(dst)) return false;
+            }
             std::error_code op_ec;
             if (move) {
                 fs::rename(m.from, dst, op_ec);
@@ -4102,8 +4232,11 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
                 op_ec.clear();
                 SourceStamp before, after;
                 const bool stamped = stamp_source(m.from, before);
-                fs::copy_file(m.from, dst, op_ec);
-                if (!op_ec) {
+                const fs::path part = part_of(dst);
+                fs::copy_file(m.from, part, op_ec);
+                if (!op_ec && fs::file_size(part, op_ec) != before.size && !op_ec)
+                    op_ec = std::make_error_code(std::errc::io_error);
+                if (!op_ec && publish(part, dst, op_ec)) {
                     if (stamped && stamp_source(m.from, after) && after.size == before.size &&
                         after.time == before.time) {
                         std::error_code rm_ec;
@@ -4114,11 +4247,24 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
                     return true;
                 }
             } else {
-                fs::create_hard_link(m.from, dst, op_ec);
-                if (!op_ec) { tally.linked++; return true; }
-                op_ec.clear();
-                fs::copy_file(m.from, dst, op_ec);
-                if (!op_ec) { tally.copied++; return true; }
+                const fs::path part = part_of(dst);
+                fs::create_hard_link(m.from, part, op_ec);
+                const bool linked = !op_ec;
+                if (!linked) {
+                    op_ec.clear();
+                    fs::copy_file(m.from, part, op_ec);
+                    // The date is what lets a rerun skip reading both.
+                    std::error_code date_ec;
+                    const auto date = fs::last_write_time(m.from, date_ec);
+                    if (!op_ec && !date_ec) fs::last_write_time(part, date, date_ec);
+                    std::error_code size_ec;
+                    if (!op_ec && fs::file_size(part, op_ec) != fs::file_size(m.from, size_ec))
+                        op_ec = std::make_error_code(std::errc::io_error);
+                }
+                if (!op_ec && publish(part, dst, op_ec)) {
+                    (linked ? tally.linked : tally.copied)++;
+                    return true;
+                }
             }
             std::lock_guard<std::mutex> lk(notes_mu);
             if (failure.empty())
@@ -4279,7 +4425,7 @@ bool DatasetPrep::split_packed_frames(const PrepJob& job, const PrepInput& in,
                                     f.filename();
             const fs::path& last = in.active_lens < 0 ? to.back() : to[(size_t)in.active_lens];
             std::error_code fec;
-            if (fs::exists(last, fec) || split_packed_image(f, to, 1)) {
+            if ((!job.redo_frames && fs::exists(last, fec)) || split_packed_image(f, to, 1)) {
                 fs::remove(f, fec);
                 continue;
             }

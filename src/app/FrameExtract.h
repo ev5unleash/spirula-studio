@@ -156,6 +156,8 @@ struct FrameExtractSinks {
     TrackLive* tracking = nullptr;
     // Polled between frames; set it to stop early. Frames already written stay.
     const std::atomic<bool>* cancel = nullptr;
+    // Set by extract_frames; the decode loops end once it says so.
+    std::function<bool()> halted;
 };
 
 // Runs the whole thing. False with `error` set on failure; a cancellation

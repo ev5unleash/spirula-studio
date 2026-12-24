@@ -425,7 +425,10 @@ void invert3x3d(const double m[3][3], double out[3][3]) {
 
 
 std::string dsparse::nerfstudio_ply_path(const JsonValue& meta, const fs::path& root) {
-    if (const JsonValue* v = meta.find("ply_file_path")) return v->as_string();
+    if (const JsonValue* v = meta.find("ply_file_path")) {
+        require_local_path(v->as_string());
+        return v->as_string();
+    }
     for (const char* name : {"sparse_pc.ply", "pointcloud.ply"})
         if (fs::exists(root / name)) return name;
     return {};
@@ -464,6 +467,9 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
         const JsonValue* fp = fr.find("file_path");
         if (!fp) continue;
         std::string file_path = fp->as_string();
+        dsparse::require_local_path(file_path);
+        for (const char* key : {"mask_path", "depth_file_path", "normal_file_path"})
+            if (const JsonValue* v = fr.find(key)) dsparse::require_local_path(v->as_string());
         if (cfg.require_image_files && fs::path(file_path).extension() == ".webp") {
             std::fprintf(stderr, "%s %s\n", dmsg::word_warning.get(),
                          spirula::i18n::format(dmsg::image_format_unsupported,
