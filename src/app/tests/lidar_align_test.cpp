@@ -171,6 +171,41 @@ void check_publish(const fs::path& dir, const std::vector<Vec3>& scan) {
     opt.depth_maps = false;
     opt.seed_points = 128;
     const auto log = [](const std::string&) {};
+    // Maps already in the dataset are not this step's to write over, neither on
+    // its first run nor after one that wrote none.
+    const fs::path first_run = dir / "maps_first", later_run = dir / "maps_later";
+    const auto put_maps = [](const fs::path& root) {
+        for (const char* file : {"depths/0.png", "normals/0.png"}) {
+            fs::create_directories((root / file).parent_path());
+            std::ofstream(root / file, std::ios::binary) << "mine";
+        }
+    };
+    const auto kept_maps = [](const fs::path& root) {
+        for (const char* file : {"depths_previous/0.png", "normals_previous/0.png"}) {
+            std::ifstream f(root / file, std::ios::binary);
+            if (std::string(std::istreambuf_iterator<char>(f), {}) != "mine") return false;
+        }
+        return true;
+    };
+    fs::copy(ds, first_run, fs::copy_options::recursive);
+    put_maps(first_run);
+    opt.dataset = first_run.string();
+    opt.depth_maps = true;
+    write_lidar_dataset(opt, log);
+    check(kept_maps(first_run) && fs::exists(first_run / "depths" / "0.png"),
+          "maps: a first run keeps the maps that were there");
+
+    fs::copy(ds, later_run, fs::copy_options::recursive);
+    opt.dataset = later_run.string();
+    opt.depth_maps = false;
+    write_lidar_dataset(opt, log);
+    put_maps(later_run);
+    opt.depth_maps = true;
+    write_lidar_dataset(opt, log);
+    check(kept_maps(later_run), "maps: a run after one without maps keeps the maps that were there");
+    opt.dataset = ds.string();
+    opt.depth_maps = false;
+
     const auto original = snapshot(ds / model);
     const DatasetResult first = write_lidar_dataset(opt, log);
     const auto kept = snapshot(ds / backup);
