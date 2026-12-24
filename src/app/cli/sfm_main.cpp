@@ -1170,7 +1170,7 @@ static int cmdMerge(int argc, char** argv) {
         if (output.empty()) output = inputs[0];
     }
     // Writing merged models where their inputs are moves the inputs to
-    // <dir>_previous, so it has to be asked for.
+    // <dir>/models_previous, so it has to be asked for.
     if (!cfg.in_place)
         for (const fs::path& d : dirs)
             if (fs::exists(output) && fs::equivalent(fs::path(output), d.parent_path())) {
