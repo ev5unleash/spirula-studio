@@ -37,6 +37,21 @@ jobs:
           name: viewer-smoke
           path: ${{ runner.temp }}/viewer-smoke
 
+  viewer-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The image tag is the one viewer/build.sh and viewer/README.md name.
+      - name: Committed viewer modules match their sources
+        run: |
+          mkdir "$RUNNER_TEMP/committed"
+          cp viewer/js/ssv_*.js viewer/js/ssv_*.wasm "$RUNNER_TEMP/committed/"
+          docker run --rm -v "$PWD:/src" -u "$(id -u):$(id -g)" emscripten/emsdk:7.0.5 bash viewer/build.sh
+          for f in "$RUNNER_TEMP"/committed/*; do
+            cmp "$f" "viewer/js/${f##*/}" || { echo "::error::viewer/js/${f##*/} is behind its sources"; exit 1; }
+          done
+
   lint:
     runs-on: ubuntu-24.04
     steps:
@@ -337,7 +352,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [viewer, lint, linux, macos, windows, verify]
+    needs: [viewer, viewer-build, lint, linux, macos, windows, verify]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

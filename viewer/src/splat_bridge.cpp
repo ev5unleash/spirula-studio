@@ -42,7 +42,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE int ssv_load_splat(const char* path, const char*
         rows.opacities.resize(kBlock);
         rows.features_dc.resize(kBlock * 3);
         rows.features_sh.resize(size_t(kBlock) * K * 3);
-        ssv::splat_begin(uint64_t(n), info.sh_degree, ssv::primitive_code(info.primitive), info.y_up);
+        if (!ssv::splat_begin(uint64_t(n), info.sh_degree, ssv::primitive_code(info.primitive), info.y_up))
+            throw std::runtime_error("too many splats to load");
         for (int64_t first = 0; first < n; first += kBlock) {
             const int64_t count = std::min(kBlock, n - first);
             for (int64_t j = 0; j < count; ++j) d->read_row(first + j, rows, j, K > 0);

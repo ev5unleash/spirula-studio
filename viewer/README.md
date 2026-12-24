@@ -166,8 +166,8 @@ the browser sees exactly what the reconstruction pipeline sees —
   workers scan in parallel, each with its own module instance.
 - **3D viewport** in a local metric frame (east / north / up, metres at the
   scene origin) with a **raster basemap** on the ground plane —
-  OpenStreetMap, Esri satellite, CARTO dark, OpenTopoMap, or a custom
-  `{z}/{x}/{y}` template for a keyed provider. Tiles load lazily by view and
+  none (the default), OpenStreetMap, Esri satellite, CARTO dark, OpenTopoMap,
+  or a custom `{z}/{x}/{y}` template for a keyed provider. Tiles load lazily by view and
   zoom, and a tile that has not arrived is drawn from its nearest loaded
   ancestor, so panning never shows holes. Altitude is real (with an
   exaggeration slider and optional drop lines to the ground), and the frame is
@@ -203,7 +203,17 @@ would be overkill.
 
 ## Build
 
-Requires the Emscripten SDK on `PATH` (`emcc`, `emcmake`) and CMake ≥ 3.16.
+The committed modules are built with Emscripten **7.0.5**, and CI rebuilds them
+and compares the bytes. After changing their sources, rebuild with the same
+image from the repository root, with no `viewer/build/` left from another
+toolchain:
+
+```bash
+docker run --rm -v "$PWD:/src" -u "$(id -u):$(id -g)" emscripten/emsdk:7.0.5 bash viewer/build.sh
+```
+
+An activated emsdk on `PATH` (`emcc`, `emcmake`; CMake ≥ 3.16) works for
+development:
 
 ```bash
 source ~/emsdk/emsdk_env.sh      # activate emsdk
@@ -257,12 +267,13 @@ lines up with either export. The Show Image switch flips between the image and
 the background colour without unloading either; loading an image turns it
 on, picking a colour turns it off.
 
-`telemetry.html` is the IMU/GPS page. Its basemap fetches tiles from a public
-provider at view time, so that page needs network access and the provider's
+`telemetry.html` is the IMU/GPS page. Its basemap is off until you choose one;
+a chosen basemap fetches tiles from a public provider at view time, which sends
+the map area to that provider. It then needs network access and the provider's
 usage policy applies (the built-ins are fine for interactive use; for anything
 heavier, pick **Custom URL…** and paste your own `{z}/{x}/{y}` template with a
-key). Choosing **None** — which screenshot-safe mode does anyway — leaves the
-page fully offline.
+key). With **None** — the default, and what screenshot-safe mode uses — no map
+request is made.
 
 ## Test
 

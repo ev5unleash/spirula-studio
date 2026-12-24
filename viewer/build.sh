@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build the WASM modules for the standalone viewers.
-# Requires the Emscripten SDK to be activated (emcc / emcmake on PATH), e.g.:
-#   source ~/emsdk/emsdk_env.sh
+# The committed js/ssv_* come from Emscripten 7.0.5; CI compares them byte for byte
+# with this, run from the repository root:
+#   docker run --rm -v "$PWD:/src" -u "$(id -u):$(id -g)" emscripten/emsdk:7.0.5 bash viewer/build.sh
+# An activated emsdk (emcc / emcmake on PATH) also works.
 #
 # Usage: ./build.sh [ssv_wasm | ssv_telemetry]   (default: both)
 set -euo pipefail

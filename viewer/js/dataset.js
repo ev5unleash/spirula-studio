@@ -11,7 +11,7 @@
 // frame), offset = the size-1 border/anchor point rotated into the native frame.
 
 import {
-  dsMount, dsEnumerate, dsParse, dsReadCameras, dsReadPoints,
+  dsMount, dsMounted, dsEnumerate, dsParse, dsReadCameras, dsReadPoints,
   dsSummary, dsFrustumSize, dsLastError,
 } from './wasm.js';
 
@@ -312,8 +312,8 @@ export function buildFrustums(cameras) {
 // Returns everything main.js needs; caller uploads points/frustum to the GPU
 // then frees the wasm-side dataset.
 // ---------------------------------------------------------------------------
-export async function loadDatasetFiles(entries) {
-  await dsMount(entries);
+export async function loadDatasetFiles(entries, live) {
+  await dsMount(entries, live);
   const components = dsEnumerate();
   if (!components.length) throw new Error('no COLMAP / Nerfstudio / Metashape / point-cloud data found');
   const first = components[0].token;
@@ -321,8 +321,14 @@ export async function loadDatasetFiles(entries) {
   return { components, selectedToken: first, ...res };
 }
 
+// Another component of a loaded dataset; a newer load may have remounted /data.
+export async function switchDatasetComponent(entries, token, live) {
+  if (dsMounted() !== entries) await dsMount(entries, live);
+  return parseDatasetComponent(token);
+}
+
 // Parse (or re-parse) a specific component; the files are already mounted.
-export function parseDatasetComponent(token) {
+function parseDatasetComponent(token) {
   const ok = dsParse(token);
   const error = dsLastError();          // "" = clean; non-empty + ok = partial
   if (!ok) throw new Error(error || 'failed to parse dataset component');

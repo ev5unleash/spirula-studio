@@ -24,7 +24,7 @@ const dom = {
 const opts = {
   colorBy: 'file', connect: true, points: true, stale: false, drops: false,
   circles: false, sigma: 5, lw: 2.5, altScale: 1,
-  basemap: 'osm', customUrl: '', mapAlpha: 1, mapDesat: 0, ground: 'first',
+  basemap: 'none', customUrl: '', mapAlpha: 1, mapDesat: 0, ground: 'first',
   triad: true, accelVec: false, gravVec: false, trail: 0, triadSize: 0.12,
   grid: true, axes: true, follow: false, privacy: false, gyroDeg: true,
   rows: { gyro: true, gyroMag: false, accel: true, accelMag: false, gravity: false,

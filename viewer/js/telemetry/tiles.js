@@ -26,7 +26,7 @@ const MAX_INFLIGHT = 8;
 export class TileLayer {
   constructor(gl) {
     this.gl = gl;
-    this.key = 'osm';
+    this.key = 'none';
     this.customUrl = '';
     this.cache = new Map();      // "z/x/y" -> {tex, w, h} | 'failed'
     this.inflight = new Set();
@@ -35,7 +35,7 @@ export class TileLayer {
     this.needRedraw = false;
   }
 
-  source() { return SOURCES[this.key] || SOURCES.osm; }
+  source() { return SOURCES[this.key] || SOURCES.none; }
   credit() { return this.key === 'none' ? '' : this.source().credit; }
 
   setSource(key, customUrl) {

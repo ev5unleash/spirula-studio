@@ -70,7 +70,188 @@ try {
   check(doc.getElementById('toast').style.display==='none','Recovered viewer must not show the rejected file error');
   const gl=doc.getElementById('glcanvas').getContext('webgl2');
   check(gl.getError()===gl.NO_ERROR,'Recovery must leave valid WebGL buffers');
-  result.textContent='PASS: original, replacement, 2DGS tag, explicit primitive, damaged refusal, stale-frame cleanup, unsupported refusal and valid recovery';
+  // Counts and indices the file's bytes cannot back are refused, and the next load works.
+  const xyz='property float x\nproperty float y\nproperty float z\n';
+  const ply=(format,nv,nf,body,list='uchar int')=>new File([`ply\nformat ${format} 1.0\nelement vertex ${nv}\n${xyz}`
+    +(nf===null?'':`element face ${nf}\nproperty list ${list} vertex_indices\n`)+'end_header\n',body],'mesh.ply');
+  const corners='0 0 0\n1 0 0\n0 1 0\n';
+  const ascii=(face,nf=1,nv=3)=>ply('ascii',nv,nf,corners+face);
+  const binary=(n,indices,nf=1,nv=3)=>{
+    const face=new DataView(new ArrayBuffer(1+4*indices.length));
+    face.setUint8(0,n);indices.forEach((i,k)=>face.setInt32(1+4*k,i,true));
+    return ply('binary_little_endian',nv,nf,new Blob([new Float32Array([0,0,0,1,0,0,0,1,0]),face]));
+  };
+  const splat=(format,count)=>new File([`ply\nformat ${format} 1.0\nelement vertex ${count}\n`
+    +['x','y','z','opacity','scale_0','rot_0'].map(p=>`property float ${p}\n`).join('')+'end_header\n',new Uint8Array(24)],'splat.ply');
+  const gltf=(index)=>{
+    const bytes=new Uint8Array(48),view=new DataView(bytes.buffer);
+    [0,0,0,1,0,0,0,1,0].forEach((c,k)=>view.setFloat32(4*k,c,true));
+    [0,1,index].forEach((i,k)=>view.setUint32(36+4*k,i,true));
+    return new File([JSON.stringify({asset:{version:'2.0'},meshes:[{primitives:[{attributes:{POSITION:0},indices:1}]}],
+      accessors:[{bufferView:0,componentType:5126,count:3,type:'VEC3'},{bufferView:1,componentType:5125,count:3,type:'SCALAR'}],
+      bufferViews:[{buffer:0,byteLength:36},{buffer:0,byteOffset:36,byteLength:12}],
+      buffers:[{byteLength:48,uri:'data:application/octet-stream;base64,'+btoa(String.fromCharCode(...bytes))}]})],'mesh.gltf');
+  };
+  const hostile={
+    'splat count':splat('binary_little_endian',4000000000),
+    'wrapping splat count':splat('binary_little_endian',768614336404564651n),
+    'ascii splat count':splat('ascii',4000000000),
+    'vertex count':ascii('3 0 1 2\n',1,4000000000),
+    'binary vertex count':binary(3,[0,1,2],1,4000000000),
+    'face count':ascii('3 0 1 2\n',4000000000),
+    'binary face count':binary(3,[0,1,2],4000000000),
+    'face index':ascii('3 0 1 1000000000\n'),
+    'negative face index':ascii('3 0 1 -1\n'),
+    'binary face index':binary(3,[0,1,3]),
+    'two-corner face':ascii('2 0 1\n'),
+    'binary two-corner face':binary(2,[0,1]),
+    'face list size':ascii('2000000000 0 1 2\n'),
+    'binary face list size':binary(200,[0,1,2]),
+    'missing faces':binary(3,[0,1,2],2),
+    'gltf face index':gltf(1000000000),
+    'coloured face index':new File(['ply\nformat ascii 1.0\nelement vertex 3\n'+xyz
+      +['red','green','blue'].map(c=>`property uchar ${c}\n`).join('')
+      +'element face 1\nproperty list uchar int vertex_indices\nend_header\n'
+      +'0 0 0 255 0 0\n1 0 0 0 255 0\n0 1 0 0 0 255\n3 0 1 7\n'],'coloured.ply'),
+  };
+  const failed=[];
+  for (const [name,file] of Object.entries(hostile)) {
+    await importFile(file);
+    if (!status.textContent.startsWith('Load error:') || /Aborted/.test(status.textContent) || v.model!==null)
+      failed.push(`${name} -> ${status.textContent}`);
+    await importFile(classic);
+    check(v.model?.count===512,'Load after '+name+': '+status.textContent);
+  }
+  check(!failed.length,'Not refused: '+failed.join(' | '));
+  for (const good of [ascii('4 0 1 2 0\n'),binary(3,[0,1,2]),gltf(2)]) {
+    await importFile(good);
+    check(status.textContent==='Mesh loaded','Good mesh: '+good.name+' '+status.textContent);
+  }
+  await importFile(classic);
+
+  // Header-only files stand for the largest models: the counts that fit are accepted and
+  // run out of bytes; a count that does not is refused without reading the file into memory.
+  const header=(vertices,props,faces)=>`ply\nformat binary_little_endian 1.0\nelement vertex ${vertices}\n`
+    +props.map(p=>`property float ${p}\n`).join('')
+    +(faces?`element face ${faces}\nproperty list uchar int vertex_indices\n`:'')+'end_header\n';
+  const sh3=['x','y','z','opacity','scale_0','scale_1','scale_2','rot_0','rot_1','rot_2','rot_3',
+    'f_dc_0','f_dc_1','f_dc_2',...Array.from({length:45},(_,i)=>'f_rest_'+i)];
+  let wholeReads=0;
+  const huge=(name,head,size)=>{
+    const file=new win.File([head],name),stream=file.stream.bind(file);
+    Object.defineProperty(file,'stream',{value:()=>{wholeReads++;return stream();}});
+    if (size) Object.defineProperty(file,'size',{value:size});
+    return file;
+  };
+  const wrong=[];
+  for (const [name,file,expected] of [
+    ['40M SH3 splats',huge('sh3.ply',header(40000000,sh3)),/truncated/],
+    ['bare 60M/120M mesh',huge('bare.ply',header(60000000,['x','y','z'],120000000)),/truncated/],
+    ['200M splats',huge('over.ply',header(200000000,sh3)),/out of memory/],
+    ['4 GiB file',huge('over.stl','solid',2**32+1024),/out of memory/],
+  ]) {
+    wholeReads=0;
+    await v.load([{path:file.name,getFile:async()=>file}]);
+    if (!expected.test(status.textContent) || wholeReads || v.model!==null)
+      wrong.push(`${name} -> ${status.textContent}, whole reads ${wholeReads}`);
+    await importFile(classic);
+    check(v.model?.count===512,'Load after '+name+': '+status.textContent);
+  }
+  check(!wrong.length,wrong.join(' | '));
+
+  // A newer load cancels a stalled model download instead of waiting behind it.
+  const nativeFetch=win.fetch;
+  let stalled;
+  const asked=new Promise(r=>stalled=r);
+  win.fetch=(url,options)=>url!=='stalled.ply'?nativeFetch.call(win,url,options):Promise.resolve(new win.Response(
+    new win.ReadableStream({start(c){stalled();options?.signal?.addEventListener('abort',()=>c.error(options.signal.reason));}})));
+  const link={path:'stalled.ply',name:'stalled.ply',urlStream:'stalled.ply'};
+  link.getFile=async()=>link;
+  v.load([link]);
+  await asked;
+  await new Promise(r=>setTimeout(r,500));   // the download is now waiting on its body
+  const settled=await Promise.race([v.load([{path:classic.name,getFile:async()=>classic}]).then(()=>true),
+    new Promise(r=>setTimeout(r,10000,false))]);
+  win.fetch=nativeFetch;
+  check(settled && v.model?.count===512 && status.textContent==='Splat model loaded',
+    'A stalled download blocked the next load: '+status.textContent);
+
+  // Overlapping loads: whatever finishes late, the last request stands.
+  const gate=()=>{let open;const wait=new Promise(r=>open=r);return [wait,open];};
+  const later=(ms)=>new Promise(r=>setTimeout(r,ms));
+  const entry=(file,wait,reached)=>({path:file.name,getFile:async()=>{reached?.();await wait;return file;}});
+  const many=(n=4096)=>fixture('many.ply','default',n);
+  async function overlap(first,started,open,second) {
+    const a=v.load(first);
+    await started;
+    const b=v.load(second);
+    await Promise.race([b,later(500)]);
+    open();
+    await Promise.all([a,b]);
+  }
+  function newestOnly(what) {
+    check(v.model?.count===512 && doc.getElementById('st-file').textContent==='classic.ply', what+': '+v.model?.count+' '+status.textContent);
+    check(status.textContent==='Splat model loaded' && doc.getElementById('toast').style.display==='none', what+' status: '+status.textContent);
+    check(v.snapshot().nonBlack>0, what+' must still draw');
+  }
+
+  let [wait,open]=gate();
+  await overlap([entry(many(),wait)],null,open,[entry(classic)]);
+  newestOnly('slow first load');
+
+  [wait,open]=gate();
+  await overlap([entry(bad,wait)],null,open,[entry(classic)]);
+  newestOnly('late failure');
+
+  // Superseded while its bytes are still streaming into the parser.
+  [wait,open]=gate();
+  let [started,reached]=gate();
+  const big=many(8192), slice=big.slice.bind(big);
+  big.slice=(from,to)=>{
+    const part=slice(from,to);
+    if (from) {
+      const stream=part.stream.bind(part);
+      part.stream=()=>({getReader(){const r=stream().getReader();
+        return {read:async()=>{reached();await wait;return r.read();},cancel:()=>r.cancel()};}});
+    }
+    return part;
+  };
+  await overlap([entry(big)],started,open,[entry(classic)]);
+  newestOnly('superseded stream');
+
+  [wait,open]=gate();
+  [started,reached]=gate();
+  const canvas=doc.createElement('canvas');canvas.width=64;canvas.height=32;
+  const sky=new File([await new Promise(r=>canvas.toBlob(r,'image/webp'))],'background.webp');
+  await overlap([entry(mip),entry(sky,wait,reached)],started,open,[entry(classic)]);
+  newestOnly('superseded sky');
+  check(!doc.getElementById('bg-show-image').checked,'A replaced model must not bring its sky');
+
+  // A folder still being listed loses to a later drop; an empty drop cancels nothing.
+  const fileEntry=(f)=>({isFile:true,name:f.name,file:(res)=>res(f)});
+  const slowFolder=(f,wait)=>({isDirectory:true,name:'slow',createReader(){let done=false;
+    return {readEntries:(res)=>{if(done)res([]);else{done=true;wait.then(()=>res([fileEntry(f)]));}}};}});
+  function drop(entries) {
+    const event=new win.DragEvent('drop',{bubbles:true,cancelable:true});
+    Object.defineProperty(event,'dataTransfer',{value:{items:entries.map(e=>({kind:'file',webkitGetAsEntry:()=>e})),files:[]}});
+    doc.getElementById('viewport').dispatchEvent(event);
+  }
+  [wait,open]=gate();
+  await v.load([entry(mip)]);
+  drop([slowFolder(many(),wait)]);
+  drop([fileEntry(classic)]);
+  await later(500);
+  open();
+  await later(500);
+  newestOnly('slow folder scan');
+  [wait,open]=gate();
+  drop([slowFolder(many(),wait)]);
+  drop([]);
+  open();
+  await later(1000);
+  check(v.model?.count===4096,'An empty drop must not cancel the load before it: '+v.model?.count);
+
+  result.textContent='PASS: original, replacement, 2DGS tag, explicit primitive, damaged refusal, stale-frame cleanup, unsupported refusal, valid recovery and newest-load-wins';
 } catch (e) {
   result.textContent='FAIL: '+e.message;
   throw e;
