@@ -55,7 +55,10 @@ class PrivatePathsTest(unittest.TestCase):
                      HOME + 'web_user',
                      'C:' + B + USERS + B + '...',
                      'C:' + B + USERS + B + '<name>' + B + 'x',
-                     B * 2 + 'host' + B + 'share'):
+                     B * 2 + 'host' + B + 'share',
+                     'C:' + B + USERS + B + '%USERNAME%' + B + 'AppData',
+                     'https://example.com' + HOME + 'index.html',
+                     'a tree' + S + 'root' + S + 'leaf'):
             with self.subTest(path=path):
                 self.assertEqual(self.run_check('open ' + path), 0)
 
