@@ -138,6 +138,17 @@ static std::vector<float> g_depths;
 static std::vector<float> g_bins;       // histogram output
 static float g_minmax[2];
 static int g_last_kind = 0;             // 0 none, 1 splat, 2 mesh
+static std::vector<uint16_t> g_keys;     // sort keys
+static bool g_too_large = false;         // the last load exceeded kMaxModelBytes
+
+// Run before parsing, so the previous model and its sort arrays do not shrink the room for the next.
+static void release_model() {
+    g_splat.clear(); g_mesh.clear();
+    std::vector<uint32_t>().swap(g_order);
+    std::vector<float>().swap(g_depths);
+    std::vector<uint16_t>().swap(g_keys);
+    g_too_large = false;
+}
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -280,14 +291,27 @@ static bool parse_ply_header(const uint8_t* data, size_t len, PlyHeader& h) {
 
 // ---------- counts a file claims ----------
 
-// Of wasm32's 4 GiB heap, what one model's parsed arrays may take.
-static constexpr uint64_t kMaxModelBytes = 3ull << 30;
+// Model data plus peak scratch: 4 GiB heap less 256 MiB for the module, stack and allocator.
+static constexpr uint64_t kMaxModelBytes = (4096ull - 256) << 20;
 // True when `count` records of `each` bytes fit in `bytes`; divides, so nothing wraps.
 static bool fits(uint64_t count, uint64_t each, uint64_t bytes) { return each && count <= bytes / each; }
 
-static bool splat_fits(uint64_t n, int k, int lobes) { return fits(n, 38 + k*3 + lobes*16, kMaxModelBytes); }
-static bool mesh_fits(uint64_t nv, uint64_t nf) {
-    return fits(nv, 35, kMaxModelBytes) && fits(nf, 12, kMaxModelBytes - nv*35);
+// Per splat: 38 + SH + lobes held, plus 12 of Morton reorder scratch (more than sorting takes).
+static bool splat_fits(uint64_t n, int k, int lobes) {
+    return fits(n, 50 + k*3 + lobes*16, kMaxModelBytes) || !(g_too_large = true);
+}
+
+struct MeshAttrs { bool normal, color, uv; };
+static MeshAttrs mesh_attrs(const PlyElem& ve) {
+    auto has=[&](const char* n){ for (const auto& p : ve.props) if (p.name == n) return true; return false; };
+    return { has("nx")&&has("ny")&&has("nz"), has("red")&&has("green")&&has("blue"),
+             (has("u")&&has("v"))||(has("s")&&has("t"))||(has("texture_u")&&has("texture_v")) };
+}
+static bool mesh_fits(const PlyElem& ve, uint64_t nf) {
+    const MeshAttrs a = mesh_attrs(ve);
+    const uint64_t each = 12 + (a.normal ? 12 : 0) + (a.color ? 3 : 0) + (a.uv ? 8 : 0);
+    return (fits(ve.count, each, kMaxModelBytes) && fits(nf, 12, kMaxModelBytes - ve.count*each))
+           || !(g_too_large = true);
 }
 
 // True when `len` body bytes can hold ve.count records (ascii: a digit and a separator each).
@@ -564,9 +588,8 @@ static bool mesh_ctx_init(MeshRecCtx& ctx, const PlyElem& ve) {
         stride+=ply_type_size(ve.props[k].type);
     }
     ctx.stride=stride;
-    ctx.has_n = has("nx")&&has("ny")&&has("nz");
-    ctx.has_c = has("red")&&has("green")&&has("blue");
-    ctx.has_uv= (has("u")&&has("v"))||(has("s")&&has("t"))||(has("texture_u")&&has("texture_v"));
+    const MeshAttrs attrs = mesh_attrs(ve);
+    ctx.has_n = attrs.normal; ctx.has_c = attrs.color; ctx.has_uv = attrs.uv;
     const char* un=has("u")?"u":has("s")?"s":"texture_u";
     const char* vn=has("v")?"v":has("t")?"t":"texture_v";
     g_mesh.nv=(uint32_t)N;
@@ -619,7 +642,7 @@ static bool parse_mesh_ply(const uint8_t* data, size_t len, const PlyHeader& h,
     const uint64_t body = len - h.data_offset;
     const PlyProp* list = face_list(fe);
     const uint64_t nf = list ? fe->count : 0;
-    if (!body_holds(ve, h.format, body) || !mesh_fits(N, nf)) return false;
+    if (!body_holds(ve, h.format, body) || !mesh_fits(ve, nf)) return false;
     if (nf && !integer_list(*list)) return false;
     g_mesh.pos.resize(N*3);
 
@@ -627,9 +650,7 @@ static bool parse_mesh_ply(const uint8_t* data, size_t len, const PlyHeader& h,
     for (size_t k=0;k<ve.props.size();k++) idx[ve.props[k].name]=(int)k;
     auto has=[&](const char*n){return idx.count(n)>0;};
     auto gi=[&](const char*n){auto it=idx.find(n);return it==idx.end()?-1:it->second;};
-    bool has_n = has("nx")&&has("ny")&&has("nz");
-    bool has_c = has("red")&&has("green")&&has("blue");
-    bool has_uv= (has("u")&&has("v"))||(has("s")&&has("t"))||(has("texture_u")&&has("texture_v"));
+    const auto [has_n, has_c, has_uv] = mesh_attrs(ve);
     if(has_n) g_mesh.normal.resize(N*3);
     if(has_c) g_mesh.color.resize(N*3);
     if(has_uv) g_mesh.uv.resize(N*2);
@@ -1074,6 +1095,7 @@ void ssv::splat_abandon() {
 // returns kind: 0 error, 1 splat, 2 mesh
 KEEP int ssv_parse(uint8_t* data, uint32_t len, int hint) {
     g_last_kind = 0;
+    release_model();
     if (hint == 1) {
         if (parse_obj(data, len)) { g_last_kind = 2; return 2; }
         return 0;
@@ -1147,6 +1169,7 @@ namespace stream {
 KEEP int ssv_stream_begin(uint8_t* hdr, uint32_t hlen) {
     using namespace stream;
     g_last_kind = 0; kind = 0; ok = true;
+    release_model();
     vdone = fdone = 0; carry.clear();
     if (hlen < 3 || hdr[0]!='p'||hdr[1]!='l'||hdr[2]!='y') return 0;
     PlyHeader h;
@@ -1160,8 +1183,7 @@ KEEP int ssv_stream_begin(uint8_t* hdr, uint32_t hlen) {
     bool looks_splat = vp.count("scale_0") && (vp.count("opacity_linear")||vp.count("opacity")||vp.count("alpha")) && vp.count("rot_0");
     vcount = ve->count;
     if (looks_splat && !fe) {
-        g_splat.clear();
-        if (!splat_ctx_init(sctx, *ve)) return 0;
+        if (!splat_ctx_init(sctx, *ve)) return g_too_large ? 4 : 0;
         g_splat.primitive = h.primitive;
         g_splat.y_up = h.y_up;
         fcount = 0;
@@ -1177,8 +1199,7 @@ KEEP int ssv_stream_begin(uint8_t* hdr, uint32_t hlen) {
             f_cts = ply_type_size(f_ct); f_es = ply_type_size(f_et);
             fcount = fe->count;
         } else fcount = 0;
-        g_mesh.clear();
-        if (!mesh_fits(vcount, fcount) || !mesh_ctx_init(mctx, *ve)) return 0;
+        if (!mesh_fits(*ve, fcount) || !mesh_ctx_init(mctx, *ve)) return g_too_large ? 4 : 0;
         if (fcount) g_mesh.idx.reserve(fcount*3);
         kind = 2;
     }
@@ -1354,7 +1375,7 @@ static uint32_t* sort_positions(const float* P, uint32_t N, int stride,
     float range=mx-mn; if(range<1e-12f)range=1e-12f;
     const int B=65536;
     static std::vector<uint32_t> cnt; cnt.assign(B+1,0);
-    static std::vector<uint16_t> key; if(key.size()!=N) key.resize(N);
+    g_keys.resize(N);
     float scale=(B-1)/range;
     for(uint32_t i=0;i<N;i++){
         float d=g_depths[i];
@@ -1362,12 +1383,12 @@ static uint32_t* sort_positions(const float* P, uint32_t N, int stride,
         if(q<0)q=0; if(q>=B)q=B-1;
         // reverse so that farthest (largest d) comes first
         int r=(B-1)-q;
-        key[i]=(uint16_t)r;
+        g_keys[i]=(uint16_t)r;
         cnt[r+1]++;
     }
     for(int i=0;i<B;i++) cnt[i+1]+=cnt[i];
     for(uint32_t i=0;i<N;i++){
-        uint16_t k=key[i];
+        uint16_t k=g_keys[i];
         g_order[cnt[k]++]=i;
     }
     return g_order.data();

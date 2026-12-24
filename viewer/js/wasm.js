@@ -27,11 +27,13 @@ function u8(ptr, n)  { return new Uint8Array(Module.HEAPU8.buffer, ptr >>> 0, n)
 function i8(ptr, n)  { return new Int8Array(Module.HEAPU8.buffer, ptr >>> 0, n); }
 
 // The loaders take `live`, which throws once a newer load has been requested;
-// it follows each await that precedes a change to the module's state.
+// it follows each await that precedes a change to the module's state. `live.signal` aborts fetches.
 
 // ---- stream a File into the WASM heap; returns {ptr, len} ----
 async function fileToHeap(file, live) {
   const len = file.size;
+  // C.alloc takes 32 bits, so a longer length would wrap to a small buffer.
+  if (len > 0xFFFF0000) throw new Error(`out of memory allocating ${len} bytes`);
   const ptr = C.alloc(len);
   if (!ptr) throw new Error(`out of memory allocating ${len} bytes`);
   const reader = file.stream().getReader();
@@ -107,6 +109,8 @@ async function tryStreamPlyParts(headBuf, getRestReader, live) {
   new Uint8Array(Module.HEAPU8.buffer).set(headBuf.subarray(0, hdrEnd), hp);
   const mode = call('ssv_stream_begin','number',['number','number'],[hp, hdrEnd]);
   C.free(hp);
+  // Final: the fallbacks would read the whole file into a heap it cannot fit.
+  if (mode === 4) throw Object.assign(new Error('out of memory: model too large'), { final: true });
   if (mode !== 1 && mode !== 2) return null;   // unsupported for streaming -> fallback
 
   let buf = 0, cap = 0, err = 0, kind = 0;
@@ -149,7 +153,7 @@ async function tryStreamPly(file, live) {
 // buffered as a Blob/File (Chrome's fetch().blob() fails outright on files
 // this large). Non-streamable payloads fall back to a (small) buffered File.
 async function loadModelFromUrl(url, name, live) {
-  const resp = await fetch(url);
+  const resp = await fetch(url, { signal: live.signal });
   if (!resp.ok || !resp.body) throw new Error(`fetch failed (${resp.status})`);
   const reader = resp.body.getReader();
   let head = new Uint8Array(0), exhausted = false, compressed;
@@ -168,7 +172,7 @@ async function loadModelFromUrl(url, name, live) {
   } finally {
     reader.cancel().catch(() => {});
   }
-  const file = new File([await (await fetch(url)).blob()], name);
+  const file = new File([await (await fetch(url, { signal: live.signal })).blob()], name);
   live();
   if (compressed) return await loadSplatFiles(file, [], 'compressed', live);
   return await loadNative(file, 0, live);

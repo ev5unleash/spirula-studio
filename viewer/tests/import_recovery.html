@@ -109,6 +109,10 @@ try {
     'binary face list size':binary(200,[0,1,2]),
     'missing faces':binary(3,[0,1,2],2),
     'gltf face index':gltf(1000000000),
+    'coloured face index':new File(['ply\nformat ascii 1.0\nelement vertex 3\n'+xyz
+      +['red','green','blue'].map(c=>`property uchar ${c}\n`).join('')
+      +'element face 1\nproperty list uchar int vertex_indices\nend_header\n'
+      +'0 0 0 255 0 0\n1 0 0 0 255 0\n0 1 0 0 0 255\n3 0 1 7\n'],'coloured.ply'),
   };
   const failed=[];
   for (const [name,file] of Object.entries(hostile)) {
@@ -124,6 +128,53 @@ try {
     check(status.textContent==='Mesh loaded','Good mesh: '+good.name+' '+status.textContent);
   }
   await importFile(classic);
+
+  // Header-only files stand for the largest models: the counts that fit are accepted and
+  // run out of bytes; a count that does not is refused without reading the file into memory.
+  const header=(vertices,props,faces)=>`ply\nformat binary_little_endian 1.0\nelement vertex ${vertices}\n`
+    +props.map(p=>`property float ${p}\n`).join('')
+    +(faces?`element face ${faces}\nproperty list uchar int vertex_indices\n`:'')+'end_header\n';
+  const sh3=['x','y','z','opacity','scale_0','scale_1','scale_2','rot_0','rot_1','rot_2','rot_3',
+    'f_dc_0','f_dc_1','f_dc_2',...Array.from({length:45},(_,i)=>'f_rest_'+i)];
+  let wholeReads=0;
+  const huge=(name,head,size)=>{
+    const file=new win.File([head],name),stream=file.stream.bind(file);
+    Object.defineProperty(file,'stream',{value:()=>{wholeReads++;return stream();}});
+    if (size) Object.defineProperty(file,'size',{value:size});
+    return file;
+  };
+  const wrong=[];
+  for (const [name,file,expected] of [
+    ['40M SH3 splats',huge('sh3.ply',header(40000000,sh3)),/truncated/],
+    ['bare 60M/120M mesh',huge('bare.ply',header(60000000,['x','y','z'],120000000)),/truncated/],
+    ['200M splats',huge('over.ply',header(200000000,sh3)),/out of memory/],
+    ['4 GiB file',huge('over.stl','solid',2**32+1024),/out of memory/],
+  ]) {
+    wholeReads=0;
+    await v.load([{path:file.name,getFile:async()=>file}]);
+    if (!expected.test(status.textContent) || wholeReads || v.model!==null)
+      wrong.push(`${name} -> ${status.textContent}, whole reads ${wholeReads}`);
+    await importFile(classic);
+    check(v.model?.count===512,'Load after '+name+': '+status.textContent);
+  }
+  check(!wrong.length,wrong.join(' | '));
+
+  // A newer load cancels a stalled model download instead of waiting behind it.
+  const nativeFetch=win.fetch;
+  let stalled;
+  const asked=new Promise(r=>stalled=r);
+  win.fetch=(url,options)=>url!=='stalled.ply'?nativeFetch.call(win,url,options):Promise.resolve(new win.Response(
+    new win.ReadableStream({start(c){stalled();options?.signal?.addEventListener('abort',()=>c.error(options.signal.reason));}})));
+  const link={path:'stalled.ply',name:'stalled.ply',urlStream:'stalled.ply'};
+  link.getFile=async()=>link;
+  v.load([link]);
+  await asked;
+  await new Promise(r=>setTimeout(r,500));   // the download is now waiting on its body
+  const settled=await Promise.race([v.load([{path:classic.name,getFile:async()=>classic}]).then(()=>true),
+    new Promise(r=>setTimeout(r,10000,false))]);
+  win.fetch=nativeFetch;
+  check(settled && v.model?.count===512 && status.textContent==='Splat model loaded',
+    'A stalled download blocked the next load: '+status.textContent);
 
   // Overlapping loads: whatever finishes late, the last request stands.
   const gate=()=>{let open;const wait=new Promise(r=>open=r);return [wait,open];};

@@ -362,15 +362,18 @@ function looksLikeDataset(entries) {
 
 // Loads share the WASM globals and MEMFS, so they queue. Each is numbered at
 // the user's action; a superseded one stops at its next await, changing nothing.
-let requests = 0, newest = 0, queue = Promise.resolve();
+let requests = 0, newest = 0, queue = Promise.resolve(), downloads;
 
 function enqueue(request, run, failed) {
   if (request < newest) return queue;
   newest = request;
+  downloads?.abort();
+  const { signal } = downloads = new AbortController();
   clearTimeout(toastTimer);
   $('toast').style.display = 'none';
   const current = () => request === newest;
   const live = () => { if (!current()) throw new Error('superseded'); };
+  live.signal = signal;
   return queue = queue.then(async () => {
     try { live(); await run(live, current); }
     catch (e) { if (current()) failed(e); }
@@ -392,13 +395,21 @@ function load(input, request = ++requests) {
     } catch (e) {
       live();
       // A bare XYZ(RGB) point-cloud .ply is not a splat/mesh — try the dataset
-      // path (the bridge shows it as a point cloud).
-      if (entries.some(x => /\.ply$/i.test(x.path))) {
+      // path (the bridge shows it as a point cloud). A refused mesh or oversized model is not one.
+      const ply = entries.find(x => /\.ply$/i.test(x.path));
+      if (!e.final && ply && !await declaresFaces(ply)) {
         try { await loadDataset(entries, undefined, live); return; } catch {}
       }
       throw e;
     }
   }, (e) => { clearLoadedModel(); reportLoadError(e); });
+}
+
+async function declaresFaces(entry) {
+  const file = await entry.getFile();
+  if (!file.slice) return false;   // a URL marker, which the dataset path cannot read either
+  const head = await file.slice(0, 1<<16).text();
+  return /^element face +[1-9]/m.test(head.split('end_header')[0]);
 }
 
 function clearLoadedModel() {
