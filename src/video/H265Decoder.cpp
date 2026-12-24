@@ -155,7 +155,7 @@ void parse_sub_layer_hrd(BitReader& br, uint32_t cpb_cnt, bool sub_pic_present) 
     }
 }
 
-void parse_hrd(BitReader& br, bool common_inf_present, int max_sub_layers_minus1) {
+bool parse_hrd(BitReader& br, bool common_inf_present, int max_sub_layers_minus1) {
     bool nal_hrd = false, vcl_hrd = false, sub_pic = false;
     if (common_inf_present) {
         nal_hrd = br.flag();
@@ -185,9 +185,11 @@ void parse_hrd(BitReader& br, bool common_inf_present, int max_sub_layers_minus1
         else low_delay = br.flag();
         uint32_t cpb_cnt = 1;
         if (!low_delay) cpb_cnt = br.ue() + 1;
+        if (cpb_cnt > 32) return false;
         if (nal_hrd) parse_sub_layer_hrd(br, cpb_cnt, sub_pic);
         if (vcl_hrd) parse_sub_layer_hrd(br, cpb_cnt, sub_pic);
     }
+    return true;
 }
 
 void parse_dpb_mgr(BitReader& br, bool per_sublayer, int max_sub_layers_minus1,
@@ -424,6 +426,10 @@ bool H265Decoder::parseVps(const uint8_t* nal, size_t size, std::string& error) 
     br.u(2);   // vps_base_layer_internal/available flags
     br.u(6);   // vps_max_layers_minus1
     const int max_sub = (int)br.u(3);
+    if (max_sub > 6) {
+        error = "H.265 VPS declares too many sub-layers";
+        return false;
+    }
     v.vps_max_sub_layers_minus1 = (uint8_t)max_sub;
     v.flags.vps_temporal_id_nesting_flag = br.bit();
     br.u(16);  // reserved 0xffff
@@ -450,6 +456,10 @@ bool H265Decoder::parseSps(const uint8_t* nal, size_t size, std::string& error) 
 
     s.sps_video_parameter_set_id = (uint8_t)br.u(4);
     const int max_sub = (int)br.u(3);
+    if (max_sub > 6) {
+        error = "H.265 SPS declares too many sub-layers";
+        return false;
+    }
     s.sps_max_sub_layers_minus1 = (uint8_t)max_sub;
     s.flags.sps_temporal_id_nesting_flag = br.bit();
     parse_ptl(br, true, max_sub, sps->ptl);
@@ -523,8 +533,12 @@ bool H265Decoder::parseSps(const uint8_t* nal, size_t size, std::string& error) 
     s.flags.long_term_ref_pics_present_flag = br.bit();
     if (s.flags.long_term_ref_pics_present_flag) {
         const uint32_t n = br.ue();
+        if (n > STD_VIDEO_H265_MAX_LONG_TERM_REF_PICS_SPS) {
+            error = "H.265 SPS long-term picture count out of range";
+            return false;
+        }
         s.num_long_term_ref_pics_sps = (uint8_t)n;
-        for (uint32_t i = 0; i < n && i < STD_VIDEO_H265_MAX_LONG_TERM_REF_PICS_SPS; ++i) {
+        for (uint32_t i = 0; i < n; ++i) {
             sps->lt.lt_ref_pic_poc_lsb_sps[i] = br.u(s.log2_max_pic_order_cnt_lsb_minus4 + 4);
             if (br.bit()) sps->lt.used_by_curr_pic_lt_sps_flag |= (1u << i);
         }
@@ -579,7 +593,10 @@ bool H265Decoder::parseSps(const uint8_t* nal, size_t size, std::string& error) 
             if (v.flags.vui_poc_proportional_to_timing_flag)
                 v.vui_num_ticks_poc_diff_one_minus1 = br.ue();
             v.flags.vui_hrd_parameters_present_flag = br.bit();
-            if (v.flags.vui_hrd_parameters_present_flag) parse_hrd(br, true, max_sub);
+            if (v.flags.vui_hrd_parameters_present_flag && !parse_hrd(br, true, max_sub)) {
+                error = "H.265 SPS HRD buffer count out of range";
+                return false;
+            }
         }
         v.flags.bitstream_restriction_flag = br.bit();
         if (v.flags.bitstream_restriction_flag) {
@@ -618,7 +635,7 @@ bool H265Decoder::parseSps(const uint8_t* nal, size_t size, std::string& error) 
     sps->valid = true;
 
     sps_[id] = std::move(sps);
-    updateFormat(*sps_[id]);
+    if (!have_sps_) updateFormat(*sps_[id]);
     have_sps_ = true;
     params_dirty_ = true;
     return true;
@@ -786,6 +803,12 @@ bool H265Decoder::init(const TrackInfo& track, std::string& error) {
                 "cannot be sized without one";
         return false;
     }
+    // The session is sized for the set a picture names, not for an unused one.
+    for (const auto& pps : pps_)
+        if (pps && sps_[pps->std.pps_seq_parameter_set_id]) {
+            updateFormat(*sps_[pps->std.pps_seq_parameter_set_id]);
+            break;
+        }
     return true;
 }
 
@@ -974,6 +997,10 @@ bool H265Decoder::decodeFrame(const uint8_t* data, size_t size, int nal_length_s
                                 if (sps.std.num_long_term_ref_pics_sps > 1)
                                     idx = br.u((int)ceil_log2(
                                         sps.std.num_long_term_ref_pics_sps));
+                                if (idx >= sps.std.num_long_term_ref_pics_sps) {
+                                    error = "H.265 slice long-term index out of range";
+                                    return false;
+                                }
                                 e.lsb = sps.lt.lt_ref_pic_poc_lsb_sps[idx];
                                 e.used = ((sps.lt.used_by_curr_pic_lt_sps_flag >> idx) & 1u) != 0;
                             } else {
@@ -1005,7 +1032,14 @@ bool H265Decoder::decodeFrame(const uint8_t* data, size_t size, int nal_length_s
         return false;
     }
     const Pps& pps = *pps_[pps_id];
+    // A PPS later in the access unit can name another SPS, so look again.
+    if (!sps_[pps.std.pps_seq_parameter_set_id]) {
+        error = "H.265 slice references unknown SPS " +
+                std::to_string(pps.std.pps_seq_parameter_set_id);
+        return false;
+    }
     const Sps& sps = *sps_[pps.std.pps_seq_parameter_set_id];
+    updateFormat(sps);
 
     // ---- picture order count (8.3.1) ----
     const bool idr = is_idr(nal_type);
