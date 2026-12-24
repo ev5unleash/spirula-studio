@@ -845,6 +845,7 @@ bool extract_frames(const FrameExtractJob& job_in, const FrameExtractSinks& sink
     stats.encode_cpu = pool.busyMs();
     stats.write_failures = pool.failures();
     if (stats.write_failures) {
+        if (!error.empty()) log_line(sinks, error);
         error = spirula::i18n::format(spirula::i18n::msg::data::write_failures,
                                       {stats.write_failures});
         ok = false;

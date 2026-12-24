@@ -1849,14 +1849,17 @@ void DataManagerImpl::preload_cpu_cache(const std::vector<int32_t>& probe_indice
             need += (uint64_t)_normal_w_per[i] * _normal_h_per[i] * 3;
     }
     // 0 is a reading the host does not give.
-    const uint64_t ram = spirula::availableRamBytes(), commit = spirula::availableCommitBytes();
-    const uint64_t available = ram && commit ? std::min(ram, commit) : std::max(ram, commit);
-    const auto too_large = [&] {
+    const auto free_bytes = [] {
+        const uint64_t ram = spirula::availableRamBytes(), commit = spirula::availableCommitBytes();
+        return ram && commit ? std::min(ram, commit) : std::max(ram, commit);
+    };
+    const auto too_large = [&](uint64_t available) {
         return std::runtime_error(format(dmsg::cpu_cache_needs_ram,
                                          {(long long)((need + (1 << 20) - 1) >> 20),
                                           (long long)(available >> 20)}));
     };
-    if (available && need > available) throw too_large();
+    const uint64_t available = free_bytes();
+    if (available && need > available) throw too_large(available);
 
     _rgb_cache.resize(N);
     if (has_masks())   _mask_cache.resize(N);
@@ -1944,7 +1947,7 @@ void DataManagerImpl::preload_cpu_cache(const std::vector<int32_t>& probe_indice
         try {
             std::rethrow_exception(first_err);
         } catch (const std::bad_alloc&) {
-            throw too_large();
+            throw too_large(free_bytes());
         }
     }
     std::fprintf(stderr, "\n");

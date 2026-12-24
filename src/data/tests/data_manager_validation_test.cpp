@@ -320,7 +320,7 @@ void reused_rows(const ImagePaths& paths, const fs::path& dir, std::atomic<int>&
 void cpu_cache_beyond_ram(const ImagePaths& paths) {
     for (int probe_views : {0, 1}) {
         try {
-            make_manager(paths, CacheMode::CPU, {0, 1}, {}, probe_views, 1, kWidth, 200000);
+            make_manager(paths, CacheMode::CPU, {0, 1}, {}, probe_views, 1, kWidth, 2000000);
         } catch (const std::runtime_error& e) {
             require(std::string(e.what()).rfind("cache_images=cpu needs ", 0) == 0, e.what());
             continue;

@@ -2811,8 +2811,10 @@ bool DatasetPrep::extract_video_streaming(const PrepJob& job, const PrepInput& i
     }
 
     app::FrameExtractStats stats;
-    if (!app::extract_frames(fx, sinks, stats, error)) return false;
-    log(app::format_extract_stats(stats, images, /*masked=*/false));
+    const bool extracted = app::extract_frames(fx, sinks, stats, error);
+    if (extracted || stats.write_failures)
+        log(app::format_extract_stats(stats, images, /*masked=*/false));
+    if (!extracted) return false;
     if (stats.written == 0) {
         error = lmsg::err_no_frames_extracted.get();
         return false;
