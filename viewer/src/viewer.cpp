@@ -278,6 +278,25 @@ static bool parse_ply_header(const uint8_t* data, size_t len, PlyHeader& h) {
     return !h.elems.empty();
 }
 
+// ---------- counts a file claims ----------
+
+// Of wasm32's 4 GiB heap, what one model's parsed arrays may take.
+static constexpr uint64_t kMaxModelBytes = 3ull << 30;
+// True when `count` records of `each` bytes fit in `bytes`; divides, so nothing wraps.
+static bool fits(uint64_t count, uint64_t each, uint64_t bytes) { return each && count <= bytes / each; }
+
+static bool splat_fits(uint64_t n, int k, int lobes) { return fits(n, 38 + k*3 + lobes*16, kMaxModelBytes); }
+static bool mesh_fits(uint64_t nv, uint64_t nf) {
+    return fits(nv, 35, kMaxModelBytes) && fits(nf, 12, kMaxModelBytes - nv*35);
+}
+
+// True when `len` body bytes can hold ve.count records (ascii: a digit and a separator each).
+static bool body_holds(const PlyElem& ve, int format, uint64_t len) {
+    uint64_t each = 0;
+    for (const auto& p : ve.props) each += format == 0 ? 2 : ply_type_size(p.type);
+    return fits(ve.count, each, len + (format == 0));
+}
+
 // ---------- 3DGS splat PLY ----------
 
 // Per-record parsing context for binary-LE splat vertices, shared by the
@@ -327,6 +346,9 @@ static bool splat_ctx_init(SplatRecCtx& ctx, const PlyElem& ve) {
     static const int K_OF_DEG[5]={0,3,8,15,24};
     ctx.K=K_OF_DEG[g_splat.sh_degree];
     g_splat.sh_rest=ctx.K;
+    int sbn=0; while(has(("sb_params_"+std::to_string(sbn)).c_str())) sbn++;
+    ctx.L = splat_sb_lobes(sbn);
+    if (!splat_fits(N, ctx.K, ctx.L)) return false;
     g_splat.posop.resize(N*4); g_splat.quat.resize(N*4);
     g_splat.scale.resize(N*4); g_splat.fdc.resize(N*3);
     if(ctx.K>0) g_splat.sh.assign((size_t)N*ctx.K*3, 0);
@@ -339,8 +361,6 @@ static bool splat_ctx_init(SplatRecCtx& ctx, const PlyElem& ve) {
     ctx.ired=gi("red"); ctx.igrn=gi("green"); ctx.iblu=gi("blue");
     ctx.irest.resize(rest);
     for(int r=0;r<rest;r++) ctx.irest[r]=gi(("f_rest_"+std::to_string(r)).c_str());
-    int sbn=0; while(has(("sb_params_"+std::to_string(sbn)).c_str())) sbn++;
-    ctx.L = splat_sb_lobes(sbn);
     ctx.isb.resize(6*ctx.L);
     for(int r=0;r<6*ctx.L;r++) ctx.isb[r]=gi(("sb_params_"+std::to_string(r)).c_str());
     g_splat.sb_lobes=ctx.L;
@@ -434,10 +454,7 @@ static bool parse_splat_ply(const uint8_t* data, size_t len, const PlyHeader& h,
     g_splat.primitive = h.primitive;
     g_splat.y_up = h.y_up;
     g_splat.count = (uint32_t)N;
-    g_splat.posop.resize(N*4);
-    g_splat.quat.resize(N*4);
-    g_splat.scale.resize(N*4);
-    g_splat.fdc.resize(N*3);
+    if (!body_holds(ve, h.format, len - h.data_offset)) return false;
 
     // Map property name -> index within the vertex record.
     std::unordered_map<std::string,int> idx;
@@ -454,21 +471,24 @@ static bool parse_splat_ply(const uint8_t* data, size_t len, const PlyHeader& h,
     static const int K_OF_DEG[5] = {0, 3, 8, 15, 24};
     int K = K_OF_DEG[g_splat.sh_degree];   // clamped to a complete degree
     g_splat.sh_rest = K;
-    if (K>0) g_splat.sh.assign((size_t)N*K*3, 0);
-
     bool has_fdc = has("f_dc_0");
     bool has_rgb = has("red") && has("green") && has("blue");
     int sbn = 0;
     while (has(("sb_params_"+std::to_string(sbn)).c_str())) sbn++;
     const int L = splat_sb_lobes(sbn);
     g_splat.sb_lobes = L;
+    if (!splat_fits(N, K, L)) return false;
+    g_splat.posop.resize(N*4);
+    g_splat.quat.resize(N*4);
+    g_splat.scale.resize(N*4);
+    g_splat.fdc.resize(N*3);
+    if (K>0) g_splat.sh.assign((size_t)N*K*3, 0);
     if (L>0) g_splat.sb.assign((size_t)N*L*8, 0);
 
     if (h.format == 1) {
         SplatRecCtx ctx;
         if (!splat_ctx_init(ctx, ve)) return false;
         const uint8_t* base = data + h.data_offset;
-        if (h.data_offset + (uint64_t)ctx.stride*N > len) return false;
         for (uint64_t i=0;i<N;i++)
             splat_parse_record(ctx, base + (size_t)i*ctx.stride, i);
         return true;
@@ -570,11 +590,37 @@ static inline void mesh_parse_vertex(const MeshRecCtx& c, const uint8_t* rec, ui
     if(c.has_uv){g_mesh.uv[i*2+0]=(float)c.rd(rec,c.iu);g_mesh.uv[i*2+1]=(float)c.rd(rec,c.iv);}
 }
 
+// The face element's index list, when it has one of integer counts and indices.
+static const PlyProp* face_list(const PlyElem* fe) {
+    if (fe) for (const auto& p : fe->props) if (p.is_list) return &p;
+    return nullptr;
+}
+static bool integer_list(const PlyProp& p) { return p.count_type < PT_F32 && p.type < PT_F32; }
+
+// Fans an n-gon into g_mesh.idx; false when it names a vertex the mesh lacks.
+template <class Corner>
+static bool mesh_add_face(long long n, uint64_t nv, Corner corner) {
+    uint32_t v0 = 0, prev = 0;
+    for (long long t = 0; t < n; t++) {
+        const long long i = corner(t);
+        if (i < 0 || (uint64_t)i >= nv) return false;
+        if (t == 0) v0 = (uint32_t)i;
+        else if (t > 1) { g_mesh.idx.push_back(v0); g_mesh.idx.push_back(prev); g_mesh.idx.push_back((uint32_t)i); }
+        prev = (uint32_t)i;
+    }
+    return true;
+}
+
 static bool parse_mesh_ply(const uint8_t* data, size_t len, const PlyHeader& h,
                            const PlyElem& ve, const PlyElem* fe) {
     uint64_t N = ve.count;
     g_mesh.clear();
     g_mesh.nv = (uint32_t)N;
+    const uint64_t body = len - h.data_offset;
+    const PlyProp* list = face_list(fe);
+    const uint64_t nf = list ? fe->count : 0;
+    if (!body_holds(ve, h.format, body) || !mesh_fits(N, nf)) return false;
+    if (nf && !integer_list(*list)) return false;
     g_mesh.pos.resize(N*3);
 
     std::unordered_map<std::string,int> idx;
@@ -596,34 +642,23 @@ static bool parse_mesh_ply(const uint8_t* data, size_t len, const PlyHeader& h,
         if (!mesh_ctx_init(ctx, ve)) return false;
         const int stride = ctx.stride;
         const uint8_t* base=data+h.data_offset;
-        if(h.data_offset+(uint64_t)stride*N>len) return false;
         for(uint64_t i=0;i<N;i++)
             mesh_parse_vertex(ctx, base+(size_t)i*stride, i);
         // faces
-        if(fe && fe->count>0){
-            // find list prop
-            int lp=-1; for(size_t k=0;k<fe->props.size();k++) if(fe->props[k].is_list){lp=(int)k;break;}
-            if(lp<0) return true;
+        if(nf){
             // face records may have leading/trailing scalar props; we assume single list prop
             const uint8_t* fp = base + (size_t)stride*N;
-            const PlyProp& P=fe->props[lp];
-            int cts=ply_type_size(P.count_type), es=ply_type_size(P.type);
-            g_mesh.idx.reserve(fe->count*3);
-            for(uint64_t f=0; f<fe->count; f++){
-                if(fp+cts>data+len) break;
-                int nverts=(int)read_scalar_le(fp,P.count_type); fp+=cts;
-                if(fp+(size_t)nverts*es>data+len) break;
-                // triangulate fan
-                int v0=(int)read_scalar_le(fp,P.type);
-                int prev=(int)read_scalar_le(fp+es,P.type);
-                for(int t=2;t<nverts;t++){
-                    int cur=(int)read_scalar_le(fp+(size_t)t*es,P.type);
-                    g_mesh.idx.push_back((uint32_t)v0);
-                    g_mesh.idx.push_back((uint32_t)prev);
-                    g_mesh.idx.push_back((uint32_t)cur);
-                    prev=cur;
-                }
-                fp+=(size_t)nverts*es;
+            const uint8_t* end = data + len;
+            const int cts=ply_type_size(list->count_type), es=ply_type_size(list->type);
+            if(!fits(nf, cts+3*es, (uint64_t)(end-fp))) return false;
+            g_mesh.idx.reserve(nf*3);
+            for(uint64_t f=0; f<nf; f++){
+                if(end-fp<cts) return false;
+                const long long n=(long long)read_scalar_le(fp,list->count_type); fp+=cts;
+                if(n<3 || n>(end-fp)/es) return false;
+                if(!mesh_add_face(n, N, [&](long long t){ return (long long)read_scalar_le(fp+(size_t)t*es,list->type); }))
+                    return false;
+                fp+=(size_t)n*es;
             }
             g_mesh.nt=(uint32_t)(g_mesh.idx.size()/3);
         }
@@ -640,13 +675,16 @@ static bool parse_mesh_ply(const uint8_t* data, size_t len, const PlyHeader& h,
             if(has_c){g_mesh.color[i*3+0]=(uint8_t)v("red");g_mesh.color[i*3+1]=(uint8_t)v("green");g_mesh.color[i*3+2]=(uint8_t)v("blue");}
             if(has_uv){g_mesh.uv[i*2+0]=(float)v(un);g_mesh.uv[i*2+1]=(float)v(vn);}
         }
-        if(fe&&fe->count>0){
-            g_mesh.idx.reserve(fe->count*3);
-            for(uint64_t f=0;f<fe->count;f++){
-                char*np;long nverts=(long)fast_strtol(p,&np);if(np==p)break;p=np;
-                std::vector<int> poly(nverts);
-                for(long t=0;t<nverts;t++){poly[t]=(int)fast_strtol(p,&np);p=np;}
-                for(long t=2;t<nverts;t++){g_mesh.idx.push_back(poly[0]);g_mesh.idx.push_back(poly[t-1]);g_mesh.idx.push_back(poly[t]);}
+        if(nf){
+            if(!fits(nf, 8, (uint64_t)(end-p)+1)) return false;   // "3 0 1 2\n"
+            g_mesh.idx.reserve(nf*3);
+            for(uint64_t f=0;f<nf;f++){
+                char*np;
+                const long long n=fast_strtol(p,&np);if(np==p)return false;p=np;
+                if(n<3 || n>(end-p)/2) return false;
+                if(!mesh_add_face(n, N, [&](long long){
+                       const long long i=fast_strtol(p,&np); if(np==p) return -1ll; p=np; return i; }))
+                    return false;
             }
             g_mesh.nt=(uint32_t)(g_mesh.idx.size()/3);
         }
@@ -990,10 +1028,11 @@ static bool parse_stl(const uint8_t* data, size_t len) {
 
 // ---------- rows decoded elsewhere (splat_store.h) ----------
 
-void ssv::splat_begin(uint64_t n, int sh_degree, int primitive, bool y_up) {
+bool ssv::splat_begin(uint64_t n, int sh_degree, int primitive, bool y_up) {
     static const int K_OF_DEG[5] = {0, 3, 8, 15, 24};
     g_last_kind = 0;
     g_splat.clear();
+    if (!splat_fits(n, K_OF_DEG[sh_degree], 0)) return false;
     g_splat.primitive = primitive;
     g_splat.y_up = y_up;
     g_splat.count = (uint32_t)n;
@@ -1002,6 +1041,7 @@ void ssv::splat_begin(uint64_t n, int sh_degree, int primitive, bool y_up) {
     g_splat.posop.resize(n*4); g_splat.quat.resize(n*4);
     g_splat.scale.resize(n*4); g_splat.fdc.resize(n*3);
     if (g_splat.sh_rest > 0) g_splat.sh.assign((size_t)n*g_splat.sh_rest*3, 0);
+    return true;
 }
 
 void ssv::splat_put(uint64_t i, const float* mean, const float* quat, const float* log_scale, float opacity,
@@ -1069,8 +1109,10 @@ KEEP int ssv_parse(uint8_t* data, uint32_t len, int hint) {
 
 // Set mesh data directly from JS (used by GLTF/GLB path). JS provides typed
 // arrays already; we copy into module heap so the same accessors work.
-KEEP void ssv_set_mesh(uint32_t nv, uint32_t nt,
-                       float* pos, float* nrm, uint8_t* col, float* uv, uint32_t* idx) {
+KEEP int ssv_set_mesh(uint32_t nv, uint32_t nt,
+                      float* pos, float* nrm, uint8_t* col, float* uv, uint32_t* idx) {
+    for (size_t i = 0; i < (size_t)nt*3; i++)
+        if (idx[i] >= nv) return 0;
     g_mesh.clear();
     g_mesh.nv=nv; g_mesh.nt=nt;
     g_mesh.pos.assign(pos, pos+(size_t)nv*3);
@@ -1079,6 +1121,7 @@ KEEP void ssv_set_mesh(uint32_t nv, uint32_t nt,
     if(uv)  g_mesh.uv.assign(uv, uv+(size_t)nv*2);
     g_mesh.idx.assign(idx, idx+(size_t)nt*3);
     g_last_kind=2;
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,14 +1170,15 @@ KEEP int ssv_stream_begin(uint8_t* hdr, uint32_t hlen) {
         return 0;                          // plain point cloud: unsupported
     } else {
         if (fe) {
-            int lp=-1; for(size_t k=0;k<fe->props.size();k++) if(fe->props[k].is_list){lp=(int)k;break;}
-            if (lp<0) return 3;
-            f_ct = fe->props[lp].count_type; f_et = fe->props[lp].type;
+            const PlyProp* list = face_list(fe);
+            if (!list) return 3;
+            if (fe->count && !integer_list(*list)) return 0;
+            f_ct = list->count_type; f_et = list->type;
             f_cts = ply_type_size(f_ct); f_es = ply_type_size(f_et);
             fcount = fe->count;
         } else fcount = 0;
         g_mesh.clear();
-        if (!mesh_ctx_init(mctx, *ve)) return 0;
+        if (!mesh_fits(vcount, fcount) || !mesh_ctx_init(mctx, *ve)) return 0;
         if (fcount) g_mesh.idx.reserve(fcount*3);
         kind = 2;
     }
@@ -1160,21 +1204,14 @@ KEEP int ssv_stream_chunk(uint8_t* data, uint32_t len) {
     if (kind==2 && vdone==vcount) {
         while (fdone < fcount) {
             if (avail - used < (size_t)f_cts) break;
-            int nverts=(int)read_scalar_le(p+used, f_ct);
-            size_t recsz = (size_t)f_cts + (size_t)nverts*f_es;
-            if (nverts < 0 || nverts > 1024) { ok=false; return -2; }
+            const double n = read_scalar_le(p+used, f_ct);
+            if (n < 3 || n > 1024) { ok=false; return -2; }
+            const size_t recsz = (size_t)f_cts + (size_t)n*f_es;
             if (avail - used < recsz) break;
             const uint8_t* fp = p+used+f_cts;
-            if (nverts >= 3) {
-                uint32_t v0=(uint32_t)read_scalar_le(fp, f_et);
-                uint32_t prev=(uint32_t)read_scalar_le(fp+f_es, f_et);
-                for(int t=2;t<nverts;t++){
-                    uint32_t cur=(uint32_t)read_scalar_le(fp+(size_t)t*f_es, f_et);
-                    g_mesh.idx.push_back(v0);
-                    g_mesh.idx.push_back(prev);
-                    g_mesh.idx.push_back(cur);
-                    prev=cur;
-                }
+            if (!mesh_add_face((long long)n, vcount,
+                               [&](long long t){ return (long long)read_scalar_le(fp+(size_t)t*f_es, f_et); })) {
+                ok=false; return -2;
             }
             used += recsz; fdone++;
         }
@@ -1187,7 +1224,7 @@ KEEP int ssv_stream_end() {
     using namespace stream;
     carry.clear(); carry.shrink_to_fit();
     if (!kind || !ok) { kind = 0; return 0; }
-    if (vdone < vcount) { kind = 0; return 0; }   // truncated file
+    if (vdone < vcount || (kind==2 && fdone < fcount)) { kind = 0; return 0; }   // truncated file
     if (kind==2) g_mesh.nt = (uint32_t)(g_mesh.idx.size()/3);
     if (kind==1) splat_morton_reorder();
     g_last_kind = kind;

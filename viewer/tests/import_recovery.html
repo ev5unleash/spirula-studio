@@ -70,6 +70,61 @@ try {
   check(doc.getElementById('toast').style.display==='none','Recovered viewer must not show the rejected file error');
   const gl=doc.getElementById('glcanvas').getContext('webgl2');
   check(gl.getError()===gl.NO_ERROR,'Recovery must leave valid WebGL buffers');
+  // Counts and indices the file's bytes cannot back are refused, and the next load works.
+  const xyz='property float x\nproperty float y\nproperty float z\n';
+  const ply=(format,nv,nf,body,list='uchar int')=>new File([`ply\nformat ${format} 1.0\nelement vertex ${nv}\n${xyz}`
+    +(nf===null?'':`element face ${nf}\nproperty list ${list} vertex_indices\n`)+'end_header\n',body],'mesh.ply');
+  const corners='0 0 0\n1 0 0\n0 1 0\n';
+  const ascii=(face,nf=1,nv=3)=>ply('ascii',nv,nf,corners+face);
+  const binary=(n,indices,nf=1,nv=3)=>{
+    const face=new DataView(new ArrayBuffer(1+4*indices.length));
+    face.setUint8(0,n);indices.forEach((i,k)=>face.setInt32(1+4*k,i,true));
+    return ply('binary_little_endian',nv,nf,new Blob([new Float32Array([0,0,0,1,0,0,0,1,0]),face]));
+  };
+  const splat=(format,count)=>new File([`ply\nformat ${format} 1.0\nelement vertex ${count}\n`
+    +['x','y','z','opacity','scale_0','rot_0'].map(p=>`property float ${p}\n`).join('')+'end_header\n',new Uint8Array(24)],'splat.ply');
+  const gltf=(index)=>{
+    const bytes=new Uint8Array(48),view=new DataView(bytes.buffer);
+    [0,0,0,1,0,0,0,1,0].forEach((c,k)=>view.setFloat32(4*k,c,true));
+    [0,1,index].forEach((i,k)=>view.setUint32(36+4*k,i,true));
+    return new File([JSON.stringify({asset:{version:'2.0'},meshes:[{primitives:[{attributes:{POSITION:0},indices:1}]}],
+      accessors:[{bufferView:0,componentType:5126,count:3,type:'VEC3'},{bufferView:1,componentType:5125,count:3,type:'SCALAR'}],
+      bufferViews:[{buffer:0,byteLength:36},{buffer:0,byteOffset:36,byteLength:12}],
+      buffers:[{byteLength:48,uri:'data:application/octet-stream;base64,'+btoa(String.fromCharCode(...bytes))}]})],'mesh.gltf');
+  };
+  const hostile={
+    'splat count':splat('binary_little_endian',4000000000),
+    'wrapping splat count':splat('binary_little_endian',768614336404564651n),
+    'ascii splat count':splat('ascii',4000000000),
+    'vertex count':ascii('3 0 1 2\n',1,4000000000),
+    'binary vertex count':binary(3,[0,1,2],1,4000000000),
+    'face count':ascii('3 0 1 2\n',4000000000),
+    'binary face count':binary(3,[0,1,2],4000000000),
+    'face index':ascii('3 0 1 1000000000\n'),
+    'negative face index':ascii('3 0 1 -1\n'),
+    'binary face index':binary(3,[0,1,3]),
+    'two-corner face':ascii('2 0 1\n'),
+    'binary two-corner face':binary(2,[0,1]),
+    'face list size':ascii('2000000000 0 1 2\n'),
+    'binary face list size':binary(200,[0,1,2]),
+    'missing faces':binary(3,[0,1,2],2),
+    'gltf face index':gltf(1000000000),
+  };
+  const failed=[];
+  for (const [name,file] of Object.entries(hostile)) {
+    await importFile(file);
+    if (!status.textContent.startsWith('Load error:') || /Aborted/.test(status.textContent) || v.model!==null)
+      failed.push(`${name} -> ${status.textContent}`);
+    await importFile(classic);
+    check(v.model?.count===512,'Load after '+name+': '+status.textContent);
+  }
+  check(!failed.length,'Not refused: '+failed.join(' | '));
+  for (const good of [ascii('4 0 1 2 0\n'),binary(3,[0,1,2]),gltf(2)]) {
+    await importFile(good);
+    check(status.textContent==='Mesh loaded','Good mesh: '+good.name+' '+status.textContent);
+  }
+  await importFile(classic);
+
   // Overlapping loads: whatever finishes late, the last request stands.
   const gate=()=>{let open;const wait=new Promise(r=>open=r);return [wait,open];};
   const later=(ms)=>new Promise(r=>setTimeout(r,ms));
