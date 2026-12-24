@@ -6,6 +6,7 @@
 #include "core/DistanceTransform.h"
 #include "core/ExrImage.h"
 #include "core/HardwareThreads.h"
+#include "core/HostMemory.h"
 #include "core/ImageOrient.h"
 #include "core/TiffImage.h"
 #include "data/DownscaleCache.h"
@@ -1825,17 +1826,42 @@ void DataManagerImpl::preload_cpu_cache(const std::vector<int32_t>& probe_indice
     int64_t N = (int64_t)_image_filenames.size();
     const bool probe = _cfg.probe_views > 0;
     const int64_t n_load = probe ? (int64_t)probe_indices.size() : N;
-    _rgb_cache.resize(N);
-    if (has_masks())   _mask_cache.resize(N);
-    if (has_depths())  _depth_cache.resize(N);
-    if (has_normals()) _normal_cache.resize(N);
-
     // Every coarser stage this run will still reach, filtered once here.
     std::vector<int> coarse;
     const auto& stages = _cfg.resolution_stages;
     for (size_t k = 0; k < stages.size(); ++k)
         if (stages[k].second > 1 && (k + 1 == stages.size() || stages[k + 1].first > _cfg.first_step))
             coarse.push_back(stages[k].second);
+
+    // The bytes the loop below will hold, refused before any of them is taken.
+    uint64_t need = 0;
+    for (int64_t job = 0; job < n_load; ++job) {
+        const int64_t i = probe ? probe_indices[(size_t)job] : job;
+        const uint64_t rgb = 3 * pixel_dtype_size(_rgb_dtype[i]);
+        need += (uint64_t)_widths[i] * _heights[i] * rgb;
+        for (int d : coarse)
+            need += (uint64_t)progressive::scaled_extent(_widths[i], d) *
+                    progressive::scaled_extent(_heights[i], d) * rgb;
+        if (has_masks() && mask_present(i)) need += (uint64_t)_mask_w_per[i] * _mask_h_per[i];
+        if (has_depths() && !_depth_filenames[i].empty())
+            need += (uint64_t)_depth_w_per[i] * _depth_h_per[i] * pixel_dtype_size(_depth_dtype[i]);
+        if (has_normals() && !_normal_filenames[i].empty())
+            need += (uint64_t)_normal_w_per[i] * _normal_h_per[i] * 3;
+    }
+    // 0 is a reading the host does not give.
+    const uint64_t ram = spirula::availableRamBytes(), commit = spirula::availableCommitBytes();
+    const uint64_t available = ram && commit ? std::min(ram, commit) : std::max(ram, commit);
+    const auto too_large = [&] {
+        return std::runtime_error(format(dmsg::cpu_cache_needs_ram,
+                                         {(long long)((need + (1 << 20) - 1) >> 20),
+                                          (long long)(available >> 20)}));
+    };
+    if (available && need > available) throw too_large();
+
+    _rgb_cache.resize(N);
+    if (has_masks())   _mask_cache.resize(N);
+    if (has_depths())  _depth_cache.resize(N);
+    if (has_normals()) _normal_cache.resize(N);
     for (int d : coarse) _rgb_cache_scaled[d].resize(N);
 
     const int n_threads = std::min((int)std::max(1u, spirula::hardware_threads()), (int)n_load);
@@ -1914,7 +1940,13 @@ void DataManagerImpl::preload_cpu_cache(const std::vector<int32_t>& probe_indice
         });
     }
     for (auto& th : ts) th.join();
-    if (first_err) std::rethrow_exception(first_err);
+    if (first_err) {
+        try {
+            std::rethrow_exception(first_err);
+        } catch (const std::bad_alloc&) {
+            throw too_large();
+        }
+    }
     std::fprintf(stderr, "\n");
     std::fflush(stderr);
 }

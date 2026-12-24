@@ -39,7 +39,8 @@ void write_image(const std::string& path, int index) {
 
 DataManager make_manager(const ImagePaths& paths, CacheMode mode,
                          std::vector<int32_t> train, std::vector<int32_t> val = {},
-                         int probe_views = 0, int batch_size = 1, int second_width = kWidth) {
+                         int probe_views = 0, int batch_size = 1, int second_width = kWidth,
+                         int extent = 0) {   // declared size of both images, if not 0
     DataManagerConfig cfg;
     cfg.cache_mode = mode;
     cfg.probe_views = probe_views;
@@ -51,7 +52,8 @@ DataManager make_manager(const ImagePaths& paths, CacheMode mode,
     std::vector<float> viewmats(32, 0.0f);
     for (int i = 0; i < 4; ++i) viewmats[i * 5] = viewmats[16 + i * 5] = 1.0f;
     return DataManager(cfg, {0, 0}, {0, 0}, {paths[0], paths[1]}, {}, {}, {},
-        {kWidth, second_width}, {kHeight, kHeight}, {}, {}, std::move(viewmats),
+        {extent ? extent : kWidth, extent ? extent : second_width},
+        {extent ? extent : kHeight, extent ? extent : kHeight}, {}, {}, std::move(viewmats),
         {10, 10, 4, 4, 10, 10, 4, 4}, std::vector<float>(16, 0.0f),
         {}, {}, {}, {}, {}, {}, {}, std::move(train), std::move(val));
 }
@@ -314,6 +316,19 @@ void reused_rows(const ImagePaths& paths, const fs::path& dir, std::atomic<int>&
     require(reused, "no slot went from an image with a normal map to one without");
 }
 
+// The decoded images are what the cache holds, so their declared size alone must refuse.
+void cpu_cache_beyond_ram(const ImagePaths& paths) {
+    for (int probe_views : {0, 1}) {
+        try {
+            make_manager(paths, CacheMode::CPU, {0, 1}, {}, probe_views, 1, kWidth, 200000);
+        } catch (const std::runtime_error& e) {
+            require(std::string(e.what()).rfind("cache_images=cpu needs ", 0) == 0, e.what());
+            continue;
+        }
+        throw std::runtime_error("an oversized CPU cache was accepted");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -326,6 +341,7 @@ int main() {
         const ImagePaths paths{(dir / "train.png").string(), (dir / "holdout.png").string()};
         write_image(paths[0], 0);
         write_image(paths[1], 1);
+        run_watched("CPU cache beyond RAM", [&](auto&) { cpu_cache_beyond_ram(paths); });
         run_watched("CPU with holdout", [&](auto& steps) { train(paths, CacheMode::CPU, true, steps); });
         run_watched("probe skips unsampled decode", [&](auto& steps) { probe_preloads_only_its_sample(paths, steps); });
         run_watched("probe keeps whole step", [&](auto& steps) { probe_keeps_whole_step(paths, steps); });
