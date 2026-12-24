@@ -773,7 +773,10 @@ JsonValue metashape_meta(const std::string& dataset_dir,
         vc.frame = jobj();
         if (resolved.empty()) {
             if (matches.size() == 1) resolved = matches.front();
-            else if (photo != camera_dict.end() && !photo->second.empty()) resolved = photo->second;
+            else if (photo != camera_dict.end() && !photo->second.empty())
+                // Only pose-only reads get here: a photo on a share keeps just its name.
+                resolved = dsparse::is_network_path(photo->second)
+                    ? photo_basename(photo->second) : std::string_view(photo->second);
             else resolved = label_s;
         }
         jset(vc.frame, "file_path", jstr(std::string(resolved)));

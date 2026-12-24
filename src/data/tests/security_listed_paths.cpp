@@ -115,6 +115,14 @@ std::string transforms(const std::map<std::string, std::string>& frame,
     return out + "}]}";
 }
 
+void spellings(const fs::path&) {
+    for (const char* p : {"\\\\host\\a", "//host/a", "/\\host/a", "\\/host/a", "\\\\.\\pipe",
+                          "\\\\?\\C:\\a", "\\??\\C:\\a", "/??/C:/a"})
+        check(dsparse::is_network_path(p), std::string("network: ") + p);
+    for (const char* p : {"", "a.png", "../a", "/tmp/a", "\\a", "C:\\a", "/?/a"})
+        check(!dsparse::is_network_path(p), std::string("local: ") + p);
+}
+
 void nerfstudio(const fs::path& base) {
     const fs::path data = base / "data";
     write(data / "images" / "a.png", "x");
@@ -226,6 +234,14 @@ void metashape(const fs::path& base) {
     photo = kUnc + "a.png";
     build();
     loads("metashape network photo path matched to a local image", read);
+    photo = kUnc + "elsewhere.png";
+    build();
+    cfg.require_image_files = false;
+    loads("metashape pose-only read of an unmatched network photo", [&] {
+        for (const std::string& name : parse_metashape_dataset(data.string(), cfg).image_filenames)
+            if (name.find("spirula-test") != std::string::npos)
+                throw std::runtime_error("network path kept: " + name);
+    });
 }
 
 void sog(const fs::path& base) {
@@ -351,6 +367,8 @@ void mesh(const fs::path& base) {
         check(state("m.gltf") == 0 && none_networked("m.gltf"),
               "gltf image " + value.substr(0, 4) + " ignored");
     }
+    gltf("tri.bin", "/%3F%3F/" + full(data / "tex.png"));
+    check(state("m.gltf") == 0, "gltf percent-encoded device image ignored");
 }
 
 void region(const fs::path& base) {
@@ -421,7 +439,7 @@ int main() {
         ("spirula-listed-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const std::pair<const char*, void (*)(const fs::path&)> cases[] = {
-        {"nerfstudio", nerfstudio}, {"colmap", colmap}, {"metashape", metashape},
+        {"spellings", spellings}, {"nerfstudio", nerfstudio}, {"colmap", colmap}, {"metashape", metashape},
         {"sog", sog},               {"mesh", mesh},     {"region", region},
         {"save", save}};
     for (const auto& [name, run] : cases) {
