@@ -829,6 +829,8 @@ private:
     // Adopt the EXR colour space when the pictures are EXRs, unless the user
     // has already set one by hand.
     void run_pending_if_stopped();
+    // Shows it, and drops what waited for that stop; call only while training is idle.
+    void report_failed_stop_save();
     void append_logs();
     void log(const std::string& s, bool detail = false);
     // The full panel snapshot, written at the top of each run's log file

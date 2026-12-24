@@ -349,6 +349,10 @@ void SegmentPanel::start_detect() {
     if (_worker.joinable()) _worker.join();
     _detect_asked = true;
     _detecting = true;
+    {
+        std::lock_guard<std::mutex> lk(_mu);
+        _error.clear();
+    }
 
     // One camera folder, not the flattened tree. A PortalCam capture is four
     // of them, two not even fisheye: their union leaves no pixel dark in every
@@ -414,18 +418,24 @@ void SegmentPanel::start_livewire() {
             std::atomic<bool>& flag;
             ~Guard() { flag = false; }
         } guard{_livewiring};
-        const auto t0 = std::chrono::steady_clock::now();
-        auto lw = std::make_unique<mask::Livewire>();
-        lw->build(_job->frame.px.data(), _job->frame.w, _job->frame.h,
-                  mask::kLivewireMaxEdge, mask::LivewireWeights{}, &_cancel);
-        if (_cancel.load() || !lw->ready()) return;
-        std::lock_guard<std::mutex> lk(_mu);
-        _livewire_ms = std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - t0).count();
-        _livewire_pending = std::move(lw);
-        _livewire_pending_key = _job->frame_key;
-        _livewire_ready = true;
-        _status.clear();
+        try {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto lw = std::make_unique<mask::Livewire>();
+            lw->build(_job->frame.px.data(), _job->frame.w, _job->frame.h,
+                      mask::kLivewireMaxEdge, mask::LivewireWeights{}, &_cancel);
+            if (_cancel.load() || !lw->ready()) return;
+            std::lock_guard<std::mutex> lk(_mu);
+            _livewire_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0).count();
+            _livewire_pending = std::move(lw);
+            _livewire_pending_key = _job->frame_key;
+            _livewire_ready = true;
+            _status.clear();
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(_mu);
+            _error = e.what();
+            _status.clear();
+        }
     });
 }
 
