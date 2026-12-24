@@ -250,9 +250,9 @@ bool batch_build_mesh_job(const BatchRow& row, const std::string& model,
 // sources exactly as the New Dataset screen derives it.
 std::string batch_dataset_workspace(const BatchRow& row);
 
-// The list lives in <config_dir>/batch.json. An unreadable list comes back
-// empty; a failed save throws without replacing the previous list.
-std::vector<BatchRow> load_batch_list();
+// <config_dir>/batch.json. An unreadable list is renamed to .bad (its path goes to `kept`)
+// and comes back empty; if that fails, every save throws. A failed save replaces nothing.
+std::vector<BatchRow> load_batch_list(std::string* kept = nullptr);
 void save_batch_list(const std::vector<BatchRow>& rows);
 
 class BatchSaveState {

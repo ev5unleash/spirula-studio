@@ -1081,6 +1081,18 @@ if(SS_BUILD_SAM)
         $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
 endif()
 
+# Bad command lines through the real binary; the tools it calls must be in it.
+if(SS_BUILD_GUI AND SS_BUILD_SAM AND SS_BUILD_SFM)
+    add_executable(cli_errors_test ${SS_SRC}/app/tests/cli_errors_test.cpp
+        ${SS_SRC}/app/gui/Subprocess.cpp)
+    target_include_directories(cli_errors_test PRIVATE ${SS_SRC})
+    target_link_libraries(cli_errors_test PRIVATE Threads::Threads)
+    set_property(TARGET cli_errors_test PROPERTY CXX_STANDARD 17)
+    target_compile_options(cli_errors_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
+    ss_add_cpu_test(cli_errors_test SPIRULA)
+endif()
+
 find_program(SS_PYTHON NAMES python3 python)
 if(SS_PYTHON)
     ss_add_cpu_test(third_party_notices_test TARGET "${SS_PYTHON}"

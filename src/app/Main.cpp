@@ -385,6 +385,15 @@ int main(int argc, char** argv) {
     }
 
 #ifdef SS_TOOL_GUI
+    // A word that is neither a flag nor anything on disk is a mistyped tool name.
+    if (argc > 1 && argv[1][0] != '\0' && argv[1][0] != '-') {
+        std::error_code ec;
+        if (!std::filesystem::exists(argv[1], ec)) {
+            std::fprintf(stderr, "%s\n",
+                         spirula::i18n::format(cmsg::err_unknown_command, {argv[1]}).c_str());
+            return 2;
+        }
+    }
     return spirula_gui_main(argc, argv);
 #else
     if (argc > 1)
