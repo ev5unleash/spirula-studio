@@ -26,6 +26,7 @@
 #include "sfm/core/WorkspaceLock.h"
 #include "app/gui/Subprocess.h"
 
+#include <map>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1733,6 +1734,96 @@ void test_existing_destinations() {
     }
 }
 
+// What differs from its source is the user's: it is kept, or moved aside first.
+void test_user_files_kept() {
+    const auto bytes = [](const fs::path& p) {
+        std::vector<uint8_t> data;
+        mk::read_file(p.string(), data);
+        return data;
+    };
+    // A new file under the old name, as an image editor saves it.
+    const auto save = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::remove(p);
+        std::ofstream(p, std::ios::binary).write((const char*)data.data(), (std::streamsize)data.size());
+    };
+    const fs::path root = scratch("user_files");
+    gui::RunProgress prog;
+    std::string error;
+    const auto copy_job = [&](const char* name) {
+        const fs::path from = root / name / "source";
+        for (int i = 0; i < 3; ++i) write_jpg(from / ("p" + std::to_string(i) + ".jpg"), 32, 24, i);
+        gui::PrepJob job;
+        job.workspace = (root / name / "dataset").string();
+        job.photo_import = gui::PhotoImport::Copy;
+        gui::PrepInput in;
+        in.path = from.string();
+        job.inputs = {in};
+        return job;
+    };
+
+    gui::PrepJob job = copy_job("flip");
+    for (int i = 0; i < 3; ++i)
+        write_png(root / "flip" / "masks_in" / ("p" + std::to_string(i) + ".png"), 32, 24, 255);
+    job.inputs.front().mask_dir = (root / "flip" / "masks_in").string();
+    job.flip_found_masks = true;
+    check(run_prep(job, prog, error), "user files: flipped masks import: " + error);
+    const fs::path mask = fs::path(job.workspace) / "masks" / "p0.png";
+    const std::vector<uint8_t> flipped = bytes(mask);
+    job.keep_masks = true;
+    check(run_prep(job, prog, error) && !flipped.empty() && bytes(mask) == flipped,
+          "user files: kept masks stay processed on a rerun: " + error);
+
+    job = copy_job("changed");
+    check(run_prep(job, prog, error), "user files: import: " + error);
+    const fs::path source = fs::path(job.inputs.front().path) / "p0.jpg";
+    const fs::path dest = fs::path(job.workspace) / "images" / "p0.jpg";
+    const fs::path aside = fs::path(job.workspace) / ".spirula-before-redo" / "images" / "p0.jpg";
+    const std::vector<uint8_t> first = bytes(dest);
+    write_jpg(root / "changed" / "new.jpg", 48, 32, 9);
+    save(source, bytes(root / "changed" / "new.jpg"));
+    job.redo_frames = true;
+    check(run_prep(job, prog, error) && bytes(dest) == bytes(source) && bytes(aside) == first,
+          "user files: Redo takes a source changed at its own path: " + error);
+
+    job = copy_job("edited");
+    check(run_prep(job, prog, error), "user files: import: " + error);
+    const fs::path edited = fs::path(job.workspace) / "images" / "p0.jpg";
+    std::vector<uint8_t> retouched = bytes(edited);
+    retouched.push_back(0);
+    save(edited, retouched);
+    check(run_prep(job, prog, error) &&
+              bytes(edited) == bytes(fs::path(job.inputs.front().path) / "p0.jpg") &&
+              bytes(fs::path(job.workspace) / ".spirula-before-redo" / "images" / "p0.jpg") ==
+                  retouched,
+          "user files: an edited photo is moved aside, not written over: " + error);
+
+    job = copy_job("stamped");
+    check(run_prep(job, prog, error), "user files: import: " + error);
+    const fs::path same = fs::path(job.workspace) / "images" / "p0.jpg";
+    const fs::path original = fs::path(job.inputs.front().path) / "p0.jpg";
+    std::vector<uint8_t> other = bytes(same);
+    other.back() ^= 1;
+    save(same, other);
+    fs::last_write_time(same, fs::last_write_time(original));
+    check(run_prep(job, prog, error) && bytes(same) == other,
+          "user files: equal size and date are not read again: " + error);
+
+    job = copy_job("cancelled");
+    check(run_prep(job, prog, error), "user files: import: " + error);
+    const auto tree = [&] {
+        std::map<std::string, std::vector<uint8_t>> out;
+        for (const auto& e : fs::recursive_directory_iterator(job.workspace))
+            if (e.is_regular_file()) out[e.path().string()] = bytes(e.path());
+        return out;
+    };
+    const auto before = tree();
+    std::atomic<bool> cancel{true};
+    gui::DatasetPrep prep(&prog, {}, cancel);
+    gui::PrepResult out;
+    check(!prep.run(job, out, error) && tree() == before,
+          "user files: a cancelled rerun changes nothing: " + error);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--combined-masks") {
         test_combined_mask_cases();
@@ -1751,6 +1842,7 @@ int main(int argc, char** argv) {
     test_jpeg_conversion_with_existing_png();
     test_alpha_conversion_preserves_masks();
     test_existing_destinations();
+    test_user_files_kept();
     test_hidden_dotfiles_ignored();
     test_photo_folder_sequences();
     test_geometry_reel_outputs();

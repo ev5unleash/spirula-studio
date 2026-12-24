@@ -7,6 +7,7 @@
 
 #include "app/CubeLut.h"
 #include "data/DatasetOwnership.h"
+#include "core/SetAside.h"
 #include "core/LongPath.h"
 #include "sfm/core/FeatureFiles.h"
 #include "app/FfmpegVideo.h"
@@ -3258,12 +3259,25 @@ bool write_png(const fs::path& to, const stbi_uc* px, int w, int h, int channels
     return spirula::write_image_checked(part, px, w, h, channels) && publish(part, to, ec);
 }
 
-// Whether `to` already is `from`: the same file, or the same bytes.
+// Moves a file about to be written over into .spirula-before-redo, under its project path.
+bool move_aside(const fs::path& file, const fs::path& ws, std::error_code& ec) {
+    if (!fs::exists(file, ec)) return !ec || ec == std::errc::no_such_file_or_directory;
+    fs::path to = ws / ".spirula-before-redo" / file.lexically_relative(ws);
+    fs::create_directories(to.parent_path(), ec);
+    if (ec) return false;
+    if (fs::exists(to, ec)) to = spirula::next_previous_path(to);
+    fs::rename(spirula::long_path(file), spirula::long_path(to), ec);
+    return !ec;
+}
+
+// Whether `to` already is `from`: the same file, or equal size with equal date or bytes.
 bool same_content(const fs::path& from, const fs::path& to) {
     std::error_code ec, to_ec;
     if (fs::equivalent(from, to, ec)) return true;
     const auto size = fs::file_size(from, ec);
     if (ec || size != fs::file_size(to, to_ec) || to_ec) return false;
+    const auto date = fs::last_write_time(from, ec);
+    if (!ec && date == fs::last_write_time(to, to_ec) && !to_ec) return true;
     std::ifstream a(from, std::ios::binary), b(to, std::ios::binary);
     if (!a || !b) return false;
     const size_t chunk = (size_t)std::clamp<uintmax_t>(size, 1, spirula::kFileBufferBytes);
@@ -3998,9 +4012,12 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
         // around every edge is exactly what a mask cannot survive.
         const bool convert =
             t.photos && job.photo_import == PhotoImport::ConvertJpeg;
-        const bool move = job.photo_import == PhotoImport::Move &&
-            (t.photos || (in.stencil.empty() && !job.flip_found_masks &&
-                          (!job.mask_enable || job.mask_feature_prompt.empty())));
+        // Masks the masks step processes differ from their source by design.
+        const bool raw_masks = in.stencil.empty() && !job.flip_found_masks &&
+                               (!job.mask_enable || job.mask_feature_prompt.empty());
+        const bool move = job.photo_import == PhotoImport::Move && (t.photos || raw_masks);
+        const bool keep_existing = !t.photos && (job.keep_masks || !raw_masks);
+        const bool redo = job.redo_frames || (!t.photos && job.redo_masks);
         // An alpha channel becomes a mask -- but not over a masks/ the input
         // brought, which is the answer its owner already gave and which this
         // loop fills after the photos.
@@ -4035,19 +4052,38 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
             if (added) it->second = owned::may_delete(it->first);
             return it->second;
         };
-        for (size_t i = 0; i < plan.size() && !_cancel.load(); i++) {
-            const PhotoMove& m = plan[i];
-            const bool made = !m.split.empty() || m.heif || m.convert;
-            if (fs::exists(m.to, ec) && (made ? !job.redo_frames : same_content(m.from, m.to))) {
-                fate[i] = Fate::Keep;
-                continue;
+        const auto classify = [&] {
+            bool refused = false;
+            for (size_t i = 0; i < plan.size() && !_cancel.load(); i++) {
+                const PhotoMove& m = plan[i];
+                const bool made = !m.split.empty() || m.heif || m.convert;
+                fate[i] = Fate::Write;
+                if (fs::exists(m.to, ec) &&
+                    (keep_existing || (made ? !job.redo_frames : same_content(m.from, m.to)))) {
+                    fate[i] = Fate::Keep;
+                    continue;
+                }
+                std::vector<fs::path> outputs = m.split;
+                if (outputs.empty()) outputs.push_back(m.to);
+                for (const fs::path& out : outputs)
+                    if (!out.empty() && fs::exists(out, ec) && !may_replace(out)) fate[i] = Fate::Refuse;
+                // Asked now too, for where a failed re-encode would put the original.
+                if (m.convert && fs::exists(m.fallback, ec)) may_replace(m.fallback);
+                refused = refused || fate[i] == Fate::Refuse;
             }
-            std::vector<fs::path> outputs = m.split;
-            if (outputs.empty()) outputs.push_back(m.to);
-            for (const fs::path& out : outputs)
-                if (!out.empty() && fs::exists(out, ec) && !may_replace(out)) fate[i] = Fate::Refuse;
-            // Asked now too, for where a failed re-encode would put the original.
-            if (m.convert && fs::exists(m.fallback, ec)) may_replace(m.fallback);
+            return refused;
+        };
+        // A Redo after a source changed moves the whole folder aside instead of refusing.
+        if (classify() && redo && !_cancel.load() && !owned::may_delete(t.to)) {
+            if (!clear_generated(t.to, job.workspace,
+                                 [this](const std::string& line) { log(line); }, error))
+                return false;
+            replaceable.clear();
+            classify();
+        }
+        if (_cancel.load()) {
+            error = lmsg::err_cancelled.get();
+            return false;
         }
         owned::Sources copied_sources, alpha_sources;
         std::set<fs::path> moved_dirs;
@@ -4106,6 +4142,22 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
                 return false;
             };
             if (fate[i] == Fate::Refuse) return refuse(m.to);
+            const auto aside = [&](const fs::path& at) {
+                std::error_code move_ec;
+                if (at.empty() || move_aside(at, job.workspace, move_ec)) return true;
+                std::lock_guard<std::mutex> lk(notes_mu);
+                if (failure.empty())
+                    failure = fmt(lmsg::err_copy_failed,
+                                  {m.from.string(), at.string(), move_ec.message()});
+                return false;
+            };
+            for (const fs::path& at : m.split)
+                if (!aside(at)) return false;
+            if (m.split.empty() && !aside(m.to)) return false;
+            int w = 0, h = 0, channels = 0;
+            if (!m.mask_to.empty() && jpeg_input_info(m.from.string(), w, h, channels) &&
+                (channels == 2 || channels == 4) && !aside(m.mask_to))
+                return false;
             std::error_code dir_ec;
             fs::create_directories(m.to.parent_path(), dir_ec);
             if (dir_ec && !fs::is_directory(m.to.parent_path(), dir_ec)) {
@@ -4170,6 +4222,7 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
                 if (same_content(m.from, dst)) { tally.kept++; return true; }
                 const auto it = replaceable.find(dst.parent_path());
                 if (it == replaceable.end() || !it->second) return refuse(dst);
+                if (!aside(dst)) return false;
             }
             std::error_code op_ec;
             if (move) {
@@ -4202,6 +4255,10 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
                 if (!linked) {
                     op_ec.clear();
                     fs::copy_file(m.from, part, op_ec);
+                    // The date is what lets a rerun skip reading both.
+                    std::error_code date_ec;
+                    const auto date = fs::last_write_time(m.from, date_ec);
+                    if (!op_ec && !date_ec) fs::last_write_time(part, date, date_ec);
                     std::error_code size_ec;
                     if (!op_ec && fs::file_size(part, op_ec) != fs::file_size(m.from, size_ec))
                         op_ec = std::make_error_code(std::errc::io_error);
