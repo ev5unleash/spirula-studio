@@ -4,6 +4,7 @@
 // one is compiled only with SS_ENABLE_PATENTED and hands out coded pictures,
 // this one must exist in every build and never touches a picture.
 
+#include "core/Ascii.h"
 #include "sfm/core/Telemetry.h"
 
 #include "core/KandaoBox.h"
@@ -627,7 +628,7 @@ void orin_apply(const std::string& orin, const std::vector<double>& row, Telemet
     double out[3] = {0, 0, 0};
     for (int c = 0; c < 3 && c < (int)row.size(); c++) {
         const char ch = o[c];
-        const int axis = std::tolower(ch) - 'x';
+        const int axis = spirula::ascii_lower(ch) - 'x';
         if (axis < 0 || axis > 2) continue;
         out[axis] = std::isupper(ch) ? row[c] : -row[c];
     }
@@ -1786,7 +1787,7 @@ static std::string insta_original_of(const std::string& path) {
     const fs::path p(path);
     const std::string stem = p.stem().string();
     std::string ext = p.extension().string();
-    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    for (char& c : ext) c = spirula::ascii_lower(c);
     if (ext != ".prx" || stem.rfind("PRX_", 0) != 0) return {};
     for (const char* e : {".insv", ".INSV"}) {
         const fs::path v = p.parent_path() / ("VID_" + stem.substr(4) + e);
@@ -2614,7 +2615,7 @@ TelemetryCheck telemetry_check(const Telemetry& t) {
                     const double c[3] = {accel_lp[i].x, accel_lp[i].y, accel_lp[i].z};
                     double o[3] = {0, 0, 0};
                     for (int k = 0; k < 3; k++) {
-                        const int axis = std::tolower(t.orientation_axes[k]) - 'x';
+                        const int axis = spirula::ascii_lower(t.orientation_axes[k]) - 'x';
                         if (axis >= 0 && axis < 3) o[k] = c[axis];
                     }
                     permuted[i].x = o[0]; permuted[i].y = o[1]; permuted[i].z = o[2];

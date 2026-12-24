@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/Ascii.h"
 #include "nn/Device.h"
 #include "core/HostMemory.h"
 #include "core/Env.h"
@@ -85,8 +86,8 @@ inline std::vector<std::string> parse_worker_devices(const std::string& csv) {
     while (start <= csv.size()) {
         const size_t comma = csv.find(',', start);
         std::string uuid = csv.substr(start, comma == std::string::npos ? comma : comma - start);
-        std::transform(uuid.begin(), uuid.end(), uuid.begin(), [](unsigned char c) {
-            return (char)std::tolower(c);
+        std::transform(uuid.begin(), uuid.end(), uuid.begin(), [](char c) {
+            return spirula::ascii_lower(c);
         });
         if (uuid.size() != 37 || uuid.compare(0, 5, "uuid:") != 0 ||
             !std::all_of(uuid.begin() + 5, uuid.end(), [](unsigned char c) {

@@ -5,6 +5,7 @@
  * shared code is the vendored stb_image_write PNG encoder.
  */
 
+#include "core/Ascii.h"
 #include "core/AtomicFile.h"
 #include "data/JsonWrite.h"
 #include "mesh/MeshExport.h"
@@ -481,7 +482,7 @@ void write_gltf_file(const MeshData& mesh, MeshColorMode mode,
 MeshFormatSpec parse_one_mesh_format(const std::string& token) {
     std::string s = token;
     std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return (char)std::tolower(c); });
+                   [](char c) { return spirula::ascii_lower(c); });
     if (!s.empty() && s[0] == '.') s.erase(s.begin());
 
     MeshFormatSpec spec;
@@ -569,7 +570,7 @@ const char* mesh_color_token(MeshColorMode mode) {
 bool parse_mesh_color(const std::string& token, MeshColorMode& out) {
     std::string s = token;
     std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return (char)std::tolower(c); });
+                   [](char c) { return spirula::ascii_lower(c); });
     for (int i = 0; i < kNumMeshColorModes; ++i)
         if (s == mesh_color_token((MeshColorMode)i)) {
             out = (MeshColorMode)i;

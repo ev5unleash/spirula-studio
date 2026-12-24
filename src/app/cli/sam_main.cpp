@@ -11,6 +11,7 @@
 
 #include "app/FlagValues.h"
 #include "app/Tools.h"
+#include "core/Ascii.h"
 #include "i18n/catalog/Cli.h"
 #include "i18n/catalog/MaskEdit.h"
 #include "i18n/catalog/SamHelp.h"
@@ -527,7 +528,8 @@ int cmd_track(const Options& o) {
     for (const auto& e : fs::directory_iterator(o.frames, ec)) {
         if (!e.is_regular_file() || image_discovery::is_hidden(e.path())) continue;
         std::string ext = e.path().extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](char c) { return spirula::ascii_lower(c); });
         if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" ||
             ext == ".exr" || ext == ".tif" || ext == ".tiff")
             files.push_back(e.path().string());

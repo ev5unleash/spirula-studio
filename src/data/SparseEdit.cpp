@@ -1,5 +1,6 @@
 // SparseEdit.cpp -- see SparseEdit.h.
 
+#include "core/Ascii.h"
 #include "core/BufferedFile.h"
 #include "data/SparseEdit.h"
 
@@ -87,6 +88,7 @@ struct ImageDrops {
         root = fs::absolute(dataset_dir).lexically_normal();
         image_root = colmap ? root / DatasetParserConfig{}.image_dir : root;
         for (const auto& name : drop) {
+            dsparse::require_utf8_name(name);
             const fs::path path = fs::path(name).lexically_normal();
             names.insert(path);
             if (path.has_parent_path() && path.is_relative())
@@ -98,6 +100,7 @@ struct ImageDrops {
 
     bool contains(std::string_view name) const {
         if (empty()) return false;
+        dsparse::require_utf8_name(name);
         const fs::path path = fs::path(name).lexically_normal();
         if (names.count(path) || names.count(path.filename())) return true;
         if (path.is_absolute()) return false;
@@ -622,7 +625,7 @@ SparseFormat detect_sparse_format(const std::string& dataset_dir, ColmapModelFil
          !ec && it != end; it.increment(ec)) {
         if (!it->is_regular_file(ec) || image_discovery::is_hidden(it->path())) continue;
         std::string e = it->path().extension().string();
-        for (char& c : e) c = (char)std::tolower((unsigned char)c);
+        for (char& c : e) c = spirula::ascii_lower(c);
         if (e == ".xml" || e == ".psx") return SparseFormat::Metashape;
     }
     return SparseFormat::None;

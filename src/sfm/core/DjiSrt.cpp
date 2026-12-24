@@ -4,6 +4,7 @@
 // as `key: value`, `key value`, `key(a, b, c)` and `F/value` items, and the
 // keys each dialect names a quantity by are looked up afterwards.
 
+#include "core/Ascii.h"
 #include "sfm/core/DjiSrt.h"
 
 #include <algorithm>
@@ -96,7 +97,7 @@ void scan_items(const std::string& s, std::vector<Item>& items) {
         while (key_end > i && s[key_end - 1] == '.') key_end--;
         Item it;
         it.key = s.substr(i, key_end - i);
-        for (char& c : it.key) c = (char)std::tolower((unsigned char)c);
+        for (char& c : it.key) c = spirula::ascii_lower(c);
         size_t k = j;
         while (k < n && (s[k] == ' ' || s[k] == '\t')) k++;
         if (k < n && s[k] == '(') {

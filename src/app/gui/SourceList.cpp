@@ -1,5 +1,6 @@
 // SourceList.cpp -- see SourceList.h.
 
+#include "core/Ascii.h"
 #include "data/ImageDiscovery.h"
 #include "app/gui/SourceList.h"
 #include "app/LogLuts.h"
@@ -34,7 +35,7 @@ std::string sanitize_name(std::string s) {
 // `/lab/images` and `/lab/omni/images` are two different inputs whose own
 // names are both "images", so the folder ABOVE is what tells them apart.
 bool is_generic_folder_name(std::string n) {
-    for (char& c : n) c = (char)std::tolower((unsigned char)c);
+    for (char& c : n) c = spirula::ascii_lower(c);
     return n == "images" || n == "image" || n == "img" || n == "imgs" ||
            n == "photos" || n == "pictures" || n == "pics" || n == "frames" ||
            n == "input" || n == "inputs" || n == "data";
@@ -44,7 +45,7 @@ bool is_generic_folder_name(std::string n) {
 // the layout `sfm auto`'s nested-images shorthand exists for, and taking that
 // shorthand drops every other input from the reconstruction.
 bool is_reserved_dataset_name(std::string n) {
-    for (char& c : n) c = (char)std::tolower((unsigned char)c);
+    for (char& c : n) c = spirula::ascii_lower(c);
     return n == "images" || n == "masks" || n == "sparse" || n == "features" ||
            n == "depths" || n == "normals" || n == "colmap" || n == "outputs" ||
            image_discovery::combined_masks_name(n);
@@ -89,7 +90,7 @@ fs::path camera_media_root(const fs::path& p) {
     for (const fs::path& part : p) {
         at /= part;
         std::string n = part.string();
-        for (char& c : n) c = (char)std::tolower((unsigned char)c);
+        for (char& c : n) c = spirula::ascii_lower(c);
         if (n == "dcim") return at;
     }
     return {};
@@ -100,7 +101,7 @@ fs::path camera_media_root(const fs::path& p) {
 bool named_images(const fs::path& p) {
     std::string n = p.filename().empty() ? p.parent_path().filename().string()
                                          : p.filename().string();
-    for (char& c : n) c = (char)std::tolower((unsigned char)c);
+    for (char& c : n) c = spirula::ascii_lower(c);
     return n == "images";
 }
 
@@ -200,7 +201,7 @@ void assign_source_subdirs(std::vector<PrepInput>& sources) {
         std::string base = source_folder_base(s);
         if (is_reserved_dataset_name(base)) base += "_input";
         const auto lower = [](std::string v) {
-            for (char& c : v) c = (char)std::tolower((unsigned char)c);
+            for (char& c : v) c = spirula::ascii_lower(c);
             return v;
         };
         // Folders differing only in case are one folder on Windows and macOS.

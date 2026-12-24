@@ -1,3 +1,4 @@
+#include "core/Ascii.h"
 #include "data/ImageProbe.h"
 
 #include "core/ImageFile.h"
@@ -23,7 +24,7 @@ namespace {
 
 bool header_has_alpha(const std::string& path) {
     std::string ext = std::filesystem::path(path).extension().string();
-    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    for (char& c : ext) c = spirula::ascii_lower(c);
     if (ext == ".jpg" || ext == ".jpeg") return false;
     if (imagefile::handles(path)) {
         imagefile::Info info;

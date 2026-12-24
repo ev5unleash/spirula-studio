@@ -1,6 +1,7 @@
 // MaskPrompt.cpp -- see MaskPrompt.h.
 
 #include "app/gui/MaskPrompt.h"
+#include "core/Ascii.h"
 
 #include "app/gui/Layout.h"
 #include "app/gui/ModelCache.h"
@@ -99,7 +100,7 @@ std::string trim(const std::string& s) {
 }
 
 std::string lower(std::string s) {
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    for (char& c : s) c = spirula::ascii_lower(c);
     return s;
 }
 

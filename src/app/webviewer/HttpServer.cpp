@@ -1,6 +1,7 @@
 // HttpServer.cpp -- see HttpServer.h.
 
 #include "app/webviewer/HttpServer.h"
+#include "core/Ascii.h"
 
 #include <cctype>
 #include <chrono>
@@ -137,7 +138,7 @@ const char* status_text(int code) {
 }
 
 std::string lower(std::string s) {
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    for (char& c : s) c = spirula::ascii_lower(c);
     return s;
 }
 

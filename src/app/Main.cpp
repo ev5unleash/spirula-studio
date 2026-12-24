@@ -13,6 +13,7 @@
 #include "app/OwnWeights.h"
 #include "app/Tools.h"
 #include "app/VulkanLayers.h"
+#include "core/Ascii.h"
 #include "core/LicenseTexts.h"
 #include "i18n/Locale.h"
 #ifdef SS_TOOL_BENCH
@@ -149,7 +150,7 @@ const Tool* tool_from_argv0(const char* argv0) {
     std::string s = argv0;
     const size_t slash = s.find_last_of("/\\");
     if (slash != std::string::npos) s = s.substr(slash + 1);
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    for (char& c : s) c = spirula::ascii_lower(c);
     if (s.size() > 4 && s.compare(s.size() - 4, 4, ".exe") == 0)
         s.resize(s.size() - 4);
     for (const char* prefix : {"spirula-", "ssplat-"})

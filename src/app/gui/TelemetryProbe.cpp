@@ -1,6 +1,7 @@
 // TelemetryProbe.cpp -- see TelemetryProbe.h.
 
 #include "app/gui/TelemetryProbe.h"
+#include "core/Ascii.h"
 
 #include "data/ImageDiscovery.h"
 
@@ -23,7 +24,7 @@ namespace {
 bool is_photo(const fs::path& p) {
     if (image_discovery::is_hidden(p)) return false;
     std::string e = p.extension().string();
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e == ".jpg" || e == ".jpeg" || e == ".tif" || e == ".tiff";
 }
 #endif

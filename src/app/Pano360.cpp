@@ -1,6 +1,7 @@
 // Pano360.cpp -- see app/Pano360.h.
 
 #include "app/Pano360.h"
+#include "core/Ascii.h"
 
 #include "app/SphereLenses.h"
 
@@ -966,7 +967,7 @@ bool kandao_unstitched(const std::string& path, int width, int height) {
 
 bool packed_lens_path(const std::string& path) {
     std::string e = std::filesystem::path(path).extension().string();
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e == ".insp" || e == ".lrv" || e == ".prx" || e == ".lrf" || e == ".xrf";
 }
 

@@ -488,6 +488,11 @@ foreach(test_src ${SS_CORE_TESTS})
     ss_configure_app(${test_name})
 endforeach()
 
+# Image names are read in the process code page the application runs with.
+if(WIN32)
+    target_sources(relative_image_path_test PRIVATE ${SS_SRC}/app/utf8.manifest)
+endif()
+
 target_sources(point_save_test PRIVATE
     ${SS_SRC}/app/gui/edit/EditDoc.cpp
     ${SS_SRC}/app/gui/edit/PointsDoc.cpp

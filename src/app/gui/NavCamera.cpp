@@ -2,6 +2,7 @@
 // v3 / quat helpers, `cam`, and `Nav`.
 
 #include "app/gui/NavCamera.h"
+#include "core/Ascii.h"
 
 #include <GLFW/glfw3.h>
 
@@ -386,7 +387,7 @@ int fly_key(char us_letter) {
     const int untranslated = ImGuiKey_A + (us_letter - 'a');
     const char* name = glfwGetKeyName(GLFW_KEY_A + (us_letter - 'a'), 0);
     if (!name || !name[0] || name[1]) return untranslated;
-    const char c = (char)std::tolower((unsigned char)name[0]);
+    const char c = spirula::ascii_lower(name[0]);
     if (c >= 'a' && c <= 'z') return ImGuiKey_A + (c - 'a');
     if (c >= '0' && c <= '9') return ImGuiKey_0 + (c - '0');
     static const char punct[] = "`-=[]\\,;'./";
