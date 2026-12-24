@@ -412,6 +412,15 @@ PostSplitCameras bake_post_split(const ParsedDataset& ds,
 // ===========================================================================
 namespace dsparse {
 
+// A network share or device path (UNC, \\?\, \\.\, \??\): opening one leaves the machine.
+inline bool is_network_path(const std::string& p) {
+    const auto sep = [](char c) { return c == '/' || c == '\\'; };
+    return (p.size() > 1 && sep(p[0]) && sep(p[1])) ||
+           (p.size() > 3 && sep(p[0]) && p[1] == '?' && p[2] == '?' && sep(p[3]));
+}
+// Throws when a path listed inside a file is one; call before any join or probe.
+void require_local_path(const std::string& listed);
+
 ColmapPoints3D read_seed_pointcloud(const std::string& dataset_dir,
                                    const std::string& path);
 
