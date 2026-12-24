@@ -488,6 +488,11 @@ foreach(test_src ${SS_CORE_TESTS})
     ss_configure_app(${test_name})
 endforeach()
 
+# Image names are read in the process code page the application runs with.
+if(WIN32)
+    target_sources(relative_image_path_test PRIVATE ${SS_SRC}/app/utf8.manifest)
+endif()
+
 target_sources(point_save_test PRIVATE
     ${SS_SRC}/app/gui/edit/EditDoc.cpp
     ${SS_SRC}/app/gui/edit/PointsDoc.cpp
@@ -1076,6 +1081,18 @@ if(SS_BUILD_SAM)
     set_property(TARGET licenses_cli_test PROPERTY CXX_STANDARD 17)
     target_compile_options(licenses_cli_test PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
+endif()
+
+# Bad command lines through the real binary; the tools it calls must be in it.
+if(SS_BUILD_GUI AND SS_BUILD_SAM AND SS_BUILD_SFM)
+    add_executable(cli_errors_test ${SS_SRC}/app/tests/cli_errors_test.cpp
+        ${SS_SRC}/app/gui/Subprocess.cpp)
+    target_include_directories(cli_errors_test PRIVATE ${SS_SRC})
+    target_link_libraries(cli_errors_test PRIVATE Threads::Threads)
+    set_property(TARGET cli_errors_test PROPERTY CXX_STANDARD 17)
+    target_compile_options(cli_errors_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
+    ss_add_cpu_test(cli_errors_test SPIRULA)
 endif()
 
 find_program(SS_PYTHON NAMES python3 python)

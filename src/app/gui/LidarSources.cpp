@@ -2,6 +2,7 @@
 // switches a run with them has (app/gui/LidarStep.h does the work).
 
 #include "app/gui/GuiApp.h"
+#include "core/Ascii.h"
 
 #include "app/LidarDataset.h"
 #include "app/gui/Ui.h"
@@ -27,7 +28,7 @@ namespace {
 
 std::string lower_ext(const std::string& path) {
     std::string ext = fs::path(path).extension().string();
-    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    for (char& c : ext) c = spirula::ascii_lower(c);
     return ext;
 }
 

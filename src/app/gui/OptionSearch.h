@@ -1,18 +1,18 @@
 #pragma once
 
+#include "core/Ascii.h"
 #include "i18n/Message.h"
 
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gui::option_search {
 
 inline std::string lower_ascii(std::string s) {
-    for (char& c : s)
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    return s;
+    return spirula::ascii_lower(std::move(s));
 }
 
 inline void add_text(std::string& out, const spirula::i18n::Msg& msg) {

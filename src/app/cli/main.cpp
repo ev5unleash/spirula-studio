@@ -489,8 +489,11 @@ int spirula_train_main(int argc, char** argv) {
 
         select_and_print_devices(device_flag, device_set);
 
-        const fs::path log_file = runlog::open(run_log, runlog::dataset_dir(cfg.data), "train",
-                                               runlog::file_stamp());
+        // Opening the log creates folders, which a mistyped --data must not get.
+        std::error_code data_ec;
+        std::string log_dir = runlog::dataset_dir(cfg.data);
+        if (!fs::is_directory(log_dir, data_ec)) log_dir.clear();
+        const fs::path log_file = runlog::open(run_log, log_dir, "train", runlog::file_stamp());
         write_run_settings(run_log, cfg, preset, argc, argv);
 
         // ---- Session -------------------------------------------------------

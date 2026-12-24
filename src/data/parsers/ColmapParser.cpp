@@ -2,6 +2,7 @@
 // readers, frame assembly and pose conventions. Shared bake helpers live in
 // DatasetCommon.cpp.
 
+#include "core/Ascii.h"
 #include "core/BufferedFile.h"
 #include "core/HardwareThreads.h"
 #include "core/ColmapBinaryExtent.h"
@@ -249,7 +250,8 @@ struct TextReader {
     size_t pos = 0;
 
     explicit TextReader(const std::string& p)
-        : data(spirula::read_file_bytes(p, "ColmapParser")) {}
+        : data(spirula::read_file_bytes(p, "ColmapParser")),
+          pos(data.size() - spirula::skip_bom(data).size()) {}
     // next non-comment, non-empty line; false at EOF
     bool next_line(const char** s, const char** e, bool trim_end = true) {
         while (pos < data.size()) {
@@ -640,7 +642,10 @@ static int64_t colmap_model_num_images(const fs::path& dir) {
     if (t) {
         std::string line;
         int64_t rows = 0;
+        bool first = true;
         while (std::getline(t, line)) {
+            if (first) line.erase(0, line.size() - spirula::skip_bom(line).size());
+            first = false;
             if (!line.empty() && line[0] == '#') {
                 size_t p = line.find("Number of images:");
                 if (p != std::string::npos)
@@ -838,7 +843,10 @@ ParsedDataset parse_colmap_dataset(const std::string& dataset_dir,
     std::vector<const ColmapImage*> listed;
     listed.reserve(images.size());
     for (const auto& [id, im] : images) listed.push_back(&im);
-    for (const ColmapImage* im : listed) dsparse::require_local_path(im->name);
+    for (const ColmapImage* im : listed) {
+        dsparse::require_utf8_name(im->name);
+        dsparse::require_local_path(im->name);
+    }
     std::vector<fs::path> paths(listed.size());
     std::vector<char> found(listed.size(), 0);
     const int64_t n_listed = (int64_t)listed.size();
@@ -1088,7 +1096,7 @@ static bool metashape_here(const std::string& dataset_dir,
          it.increment(ec)) {
         if (!it->is_regular_file(ec) || image_discovery::is_hidden(it->path())) continue;
         std::string ext = it->path().extension().string();
-        for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
+        for (auto& c : ext) c = spirula::ascii_lower(c);
         if ((ext == ".xml" || ext == ".psx") &&
             looks_like_metashape(it->path(), ext == ".psx"))
             return true;

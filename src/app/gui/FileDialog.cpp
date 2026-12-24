@@ -1,6 +1,7 @@
 // FileDialog.cpp -- see FileDialog.h.
 
 #include "app/gui/FileDialog.h"
+#include "core/Ascii.h"
 
 #include "app/gui/Layout.h"
 #include "app/gui/Ui.h"
@@ -35,7 +36,7 @@ std::string home_dir() {
 }
 
 std::string lower(std::string s) {
-    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : s) c = spirula::ascii_lower(c);
     return s;
 }
 

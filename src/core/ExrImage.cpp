@@ -6,6 +6,7 @@
 // lives in a per-worker Scratch allocated once -- tens of MB faulted in per
 // call would serialize the workers on the kernel's mmap_lock.
 
+#include "core/Ascii.h"
 #include "core/ExrImage.h"
 
 #include "core/ColorSpace.h"
@@ -960,8 +961,8 @@ bool dwa_match(const DwaRule& r, const std::string& suffix, int type) {
     for (size_t i = 0; i < suffix.size(); i++) {
         char a = suffix[i], b = r.suffix[i];
         if (r.nocase) {
-            a = (char)std::tolower((unsigned char)a);
-            b = (char)std::tolower((unsigned char)b);
+            a = spirula::ascii_lower(a);
+            b = spirula::ascii_lower(b);
         }
         if (a != b) return false;
     }

@@ -315,6 +315,21 @@ SS_MSG(image_missing,
     RU("{0} не существует; пропускается"),
     TR("{0} yok; atlanıyor"));
 
+SS_MSG(image_name_not_utf8,
+    EN("Image name is not UTF-8, re-export the model: {0}"),
+    JA("画像名が UTF-8 ではありません。モデルを書き出し直してください: {0}"),
+    ZH_HANS("图像名称不是 UTF-8，请重新导出模型: {0}"),
+    ZH_HANT("影像名稱不是 UTF-8，請重新匯出模型: {0}"),
+    KO("이미지 이름이 UTF-8이 아닙니다. 모델을 다시 내보내세요: {0}"),
+    DE("Bildname ist nicht UTF-8, Modell neu exportieren: {0}"),
+    FR("Nom d'image non UTF-8, réexportez le modèle : {0}"),
+    ES("El nombre de imagen no es UTF-8, vuelva a exportar el modelo: {0}"),
+    PT("O nome da imagem não é UTF-8, exporte o modelo novamente: {0}"),
+    IT("Il nome dell'immagine non è UTF-8, riesportare il modello: {0}"),
+    NL("Afbeeldingsnaam is geen UTF-8, exporteer het model opnieuw: {0}"),
+    RU("Имя изображения не в UTF-8, экспортируйте модель заново: {0}"),
+    TR("Görüntü adı UTF-8 değil, modeli yeniden dışa aktarın: {0}"));
+
 // ===========================================================================
 // Metashape
 // ===========================================================================

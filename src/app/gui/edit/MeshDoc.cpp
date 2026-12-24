@@ -1,6 +1,7 @@
 // MeshDoc.cpp -- see MeshDoc.h.
 
 #include "app/gui/edit/MeshDoc.h"
+#include "core/Ascii.h"
 
 #include "i18n/catalog/Edit.h"
 
@@ -167,7 +168,7 @@ void keep_to_own_files(meshing::MeshFormatSpec& spec, meshing::MeshColorMode mod
 meshing::MeshFormatSpec sibling_format(const std::string& path, const meshing::MeshData& m) {
     std::string ext = std::filesystem::path(path).extension().string();
     if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
-    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    for (char& c : ext) c = spirula::ascii_lower(c);
     meshing::MeshFormatSpec spec = meshing::parse_one_mesh_format(ext);
     const meshing::MeshColorMode mode = !m.UV.empty() && !m.texture.empty()
         ? meshing::MeshColorMode::Texture : meshing::MeshColorMode::None;

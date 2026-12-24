@@ -1,6 +1,7 @@
 // PresetFile.cpp -- see PresetFile.h.
 
 #include "app/gui/PresetFile.h"
+#include "core/Ascii.h"
 
 #include "app/AppPaths.h"
 #include "core/AtomicFile.h"
@@ -70,7 +71,7 @@ std::string preset_file_name(const std::string& name) {
     bool dash = false;
     for (unsigned char ch : name) {
         if (std::isalnum(ch)) {
-            out += (char)std::tolower(ch);
+            out += spirula::ascii_lower(ch);
             dash = false;
         } else if (ch >= 0x80) {
             // Keep non-ASCII bytes: a Japanese or Russian preset name is a

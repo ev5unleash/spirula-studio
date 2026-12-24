@@ -623,6 +623,33 @@ int main() {
               tag + ": selected copy reports its filtered point count");
     }
 
+    // A byte order mark ahead of a comment or ahead of a row, through an edit and a reload.
+    for (bool comment : {true, false}) {
+        const std::string tag = comment ? "BOM, then comment" : "BOM, then row";
+        const fs::path dir = root / (comment ? "bom_comment" : "bom_row");
+        const fs::path model = dir / "sparse" / "0";
+        write_colmap(model, cams, pts, true);
+        for (const char* name : {"cameras.txt", "images.txt", "points3D.txt"}) {
+            std::string body = bytes_of(model / name);
+            if (!comment) body.erase(0, body.find('\n') + 1);
+            std::ofstream(model / name, std::ios::binary) << "\xEF\xBB\xBF" << body;
+        }
+        try {
+            check(spirula::seed_point_count(model) == (int64_t)pts.size() / 3, tag + ": point count");
+            check(spirula::read_sparse_stats(dir.string()).image_names.size() == cams.size(),
+                  tag + ": every image in the stats");
+            const ParsedDataset before = parse(dir);
+            spirula::SparseKeep keep = keep_all;
+            keep.points[0] = 0;
+            keep.drop_images.push_back("img_0.jpg");
+            spirula::sparse_write_filtered(dir.string(), keep, &T);
+            compare(before, parse(dir), T, {all_cams.begin() + 1, all_cams.end()},
+                    {all_pts.begin() + 1, all_pts.end()}, tag);
+        } catch (const std::exception& e) {
+            check(false, tag + ": " + e.what());
+        }
+    }
+
     for (bool text : {false, true}) {
         const std::string tag = text ? "text names" : "binary names";
         const fs::path dir = root / tag;

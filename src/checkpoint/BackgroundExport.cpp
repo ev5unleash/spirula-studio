@@ -1,4 +1,5 @@
 #include "checkpoint/BackgroundExport.h"
+#include "core/Ascii.h"
 
 #include "core/CheckpointIO.h"
 #include "core/ColorSpace.h"
@@ -258,7 +259,7 @@ SkyImageFrame sky_image_frame(const fs::path& file, const uint8_t* data, size_t 
         if (tag == kSkyFrameTraining) return SkyImageFrame::Training;
     }
     std::string name = file.filename().u8string();
-    for (char& c : name) c = (char)std::tolower((unsigned char)c);
+    for (char& c : name) c = spirula::ascii_lower(c);
     return name == "background.webp" ? SkyImageFrame::Training : SkyImageFrame::Other;
 }
 

@@ -2,6 +2,7 @@
 // used by every format parser. Also built into the WebAssembly viewer, so
 // nothing here may reach the engine or the host camera math.
 
+#include "core/Ascii.h"
 #include "core/ColorSpace.h"
 #include "core/HardwareThreads.h"
 #include "data/DatasetParser.h"
@@ -62,7 +63,7 @@ std::vector<uint8_t> read_exif_orientations(const std::string& mode,
 #pragma omp parallel for schedule(dynamic, 16) num_threads(spirula::omp_threads())
     for (int64_t i = 0; i < n; i++) {
         std::string ext = fs::path(paths[i]).extension().string();
-        for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+        for (char& c : ext) c = spirula::ascii_lower(c);
         if (ext == ".jpg" || ext == ".jpeg") out[i] = (uint8_t)sfm::exifOrientation(paths[i]);
     }
     if (std::all_of(out.begin(), out.end(), [](uint8_t o) { return o == 1; })) out.clear();
@@ -679,6 +680,19 @@ void require_local_path(const std::string& listed) {
     if (is_network_path(listed))
         throw std::runtime_error(spirula::i18n::format(
             spirula::i18n::msg::data::listed_path_network, {listed}));
+}
+
+void require_utf8_name(std::string_view name) {
+#ifdef _WIN32
+    if (spirula::valid_utf8(name)) return;
+    std::string shown(name);
+    for (char& c : shown)
+        if (static_cast<unsigned char>(c) >= 0x80) c = '?';
+    throw std::runtime_error(spirula::i18n::format(
+        spirula::i18n::msg::data::image_name_not_utf8, {shown}));
+#else
+    (void)name;
+#endif
 }
 
 std::vector<std::string> find_aux_files(const std::string& aux_dir,

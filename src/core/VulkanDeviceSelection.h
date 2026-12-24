@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <climits>
+#include "core/Ascii.h"
 #include "core/Env.h"
 #include "core/VulkanMemoryBudget.h"
 
@@ -179,7 +180,7 @@ inline Request parseRequest(const std::string& value) {
         return r;
     }
     std::string lower = v;
-    for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : lower) c = spirula::ascii_lower(c);
 
     if (lower == "auto" || v == "-1") {
         r.kind = Request::Kind::Auto;
@@ -354,7 +355,7 @@ inline Resolution resolveRequest(const Request& r,
         for (uint32_t i = 0; i < VK_UUID_SIZE; i++) {
             auto nibble = [](char c) {
                 return (uint8_t)(c <= '9' ? c - '0'
-                                          : std::tolower((unsigned char)c) - 'a' + 10);
+                                          : spirula::ascii_lower(c) - 'a' + 10);
             };
             want[i] = (uint8_t)(nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]));
         }
@@ -366,8 +367,8 @@ inline Resolution resolveRequest(const Request& r,
         int found = 0;
         for (size_t i = 0; i < devices.size(); i++) {
             std::string name = devices[i].name, needle = r.text;
-            for (auto& c : name) c = (char)std::tolower((unsigned char)c);
-            for (auto& c : needle) c = (char)std::tolower((unsigned char)c);
+            for (auto& c : name) c = spirula::ascii_lower(c);
+            for (auto& c : needle) c = spirula::ascii_lower(c);
             if (name.find(needle) == std::string::npos) continue;
             if (found == 0) picked = (int)i;
             found++;

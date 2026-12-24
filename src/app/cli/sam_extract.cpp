@@ -9,6 +9,7 @@
 //   spirula-sam extract clip.mp4 --skip 10 --model sam3-f16.ggml --text "person; car"
 
 #include "app/FfmpegVideo.h"
+#include "app/FlagValues.h"
 #include "app/FrameExtract.h"
 #include "app/FrameMask.h"
 #include "app/FrameMaskSvg.h"
@@ -222,18 +223,15 @@ void usage() {
 
 // Seconds, or [[h:]m:]s with a fraction.
 bool parse_seconds(const char* text, double& out) {
+    const std::string s = text;
+    const size_t parts = 1 + (size_t)std::count(s.begin(), s.end(), ':');
+    double v[3];
+    if (parts > 3 || !app::parse_numbers(s, ":", v, (int)parts)) return false;
     double total = 0.0;
-    int parts = 0;
-    for (const char* p = text; *p;) {
-        char* end = nullptr;
-        const double v = std::strtod(p, &end);
-        if (end == p || !(v >= 0.0) || ++parts > 3) return false;
-        total = total * 60.0 + v;
-        p = end;
-        if (*p == ':') p++;
-        else if (*p) return false;
+    for (size_t i = 0; i < parts; i++) {
+        if (v[i] < 0.0) return false;
+        total = total * 60.0 + v[i];
     }
-    if (parts == 0) return false;
     out = total;
     return true;
 }
@@ -295,52 +293,47 @@ bool parse_args(int argc, char** argv, Options& o) {
             return argv[++i];
         };
         if (a == "-o" || a == "--out") o.out_dir = next("--out");
-        else if (a == "-s" || a == "--skip") o.skip = std::atoi(next("--skip"));
-        else if (a == "-k" || a == "--keep") o.keep = std::atoi(next("--keep"));
-        else if (a == "-n" || a == "--max-frames") o.max_frames = std::atoi(next("--max-frames"));
+        else if (a == "-s" || a == "--skip") app::number_flag(o.skip, next("--skip"), a);
+        else if (a == "-k" || a == "--keep") app::number_flag(o.keep, next("--keep"), a);
+        else if (a == "-n" || a == "--max-frames")
+            app::number_flag(o.max_frames, next("--max-frames"), a);
         else if (a == "--start" || a == "--end") {
             const char* v = next(a.c_str());
             double t = 0.0;
-            if (!parse_seconds(v, t)) {
-                std::fprintf(stderr, "%s\n",
-                             spirula::i18n::format(
-                                 spirula::i18n::msg::cli::sam_unexpected_argument,
-                                 {a + " " + v}).c_str());
-                return false;
-            }
+            if (!parse_seconds(v, t)) app::reject_value(v, a);
             (a == "--start" ? o.clip_start : o.clip_end) = t;
         }
-        else if (a == "-q" || a == "--quality") o.quality = std::atoi(next("--quality"));
-        else if (a == "-r" || a == "--rotate") o.rotate = std::atoi(next("--rotate"));
+        else if (a == "-q" || a == "--quality") app::number_flag(o.quality, next("--quality"), a);
+        else if (a == "-r" || a == "--rotate") app::number_flag(o.rotate, next("--rotate"), a);
         else if (a == "--no-autorotate") o.auto_rotate = false;
         else if (a == "--autorotate") o.auto_rotate = true;
-        else if (a == "--scale") o.scale = std::strtof(next("--scale"), nullptr);
+        else if (a == "--scale") app::number_flag(o.scale, next("--scale"), a);
         else if (a == "--lut") o.lut = next("--lut");
-        else if (a == "--track") o.track = std::atoi(next("--track"));
+        else if (a == "--track") app::number_flag(o.track, next("--track"), a);
         else if (a == "--sync") o.sync = true;
         else if (a == "--adaptive") o.adaptive = true;
         else if (a == "--adaptive-range")
-            o.adaptive_range = std::strtof(next("--adaptive-range"), nullptr);
+            app::number_flag(o.adaptive_range, next("--adaptive-range"), a);
         else if (a == "--slam") o.slam = true;
-        else if (a == "--lenses") o.lenses = std::atoi(next("--lenses"));
+        else if (a == "--lenses") app::number_flag(o.lenses, next("--lenses"), a);
         else if (a == "--slam-overlap")
-            o.slam_overlap = std::strtof(next("--slam-overlap"), nullptr);
+            app::number_flag(o.slam_overlap, next("--slam-overlap"), a);
         else if (a == "--slam-focal")
-            o.slam_lens.focal_px = std::strtod(next("--slam-focal"), nullptr);
+            app::number_flag(o.slam_lens.focal_px, next("--slam-focal"), a);
         else if (a == "--slam-fisheye") o.slam_lens.fisheye = true;
         else if (a == "--slam-equirect") o.slam_lens.equirect = true;
         else if (a == "--slam-lens-exact") o.slam_lens.exact = true;
         else if (a == "--slam-mask") o.slam_mask = next("--slam-mask");
         else if (a == "--track-file") o.track_file = next("--track-file");
         else if (a == "--blur-reject")
-            o.blur_reject = std::strtof(next("--blur-reject"), nullptr);
+            app::number_flag(o.blur_reject, next("--blur-reject"), a);
         else if (a == "--similar")
-            o.similar = std::atoi(next("--similar"));
+            app::number_flag(o.similar, next("--similar"), a);
         else if (a == "--skipped-dir")
             o.skipped_dir = next("--skipped-dir");
         else if (a == "--report")
             o.report = next("--report");
-        else if (a == "--threads") o.threads = std::atoi(next("--threads"));
+        else if (a == "--threads") app::number_flag(o.threads, next("--threads"), a);
         else if (a == "--decoder") {
             const std::string d = next("--decoder");
             if (d == "auto") o.decoder = app::FrameDecoder::Auto;
@@ -386,17 +379,14 @@ bool parse_args(int argc, char** argv, Options& o) {
                 return false;
             }
         }
-        else if (a == "--360-size") o.pano.size = std::atoi(next("--360-size"));
+        else if (a == "--360-size") app::number_flag(o.pano.size, next("--360-size"), a);
         else if (a == "--360-orient") {
             const char* v = next("--360-orient");
-            if (std::sscanf(v, "%f,%f,%f", &o.pano.yaw, &o.pano.pitch,
-                            &o.pano.roll) != 3) {
-                std::fprintf(stderr, "%s\n",
-                             spirula::i18n::format(
-                                 spirula::i18n::msg::cli::sam_flag_needs_value,
-                                 {"--360-orient"}).c_str());
-                return false;
-            }
+            float ypr[3];
+            if (!app::parse_numbers(v, ",", ypr, 3)) app::reject_value(v, a);
+            o.pano.yaw = ypr[0];
+            o.pano.pitch = ypr[1];
+            o.pano.roll = ypr[2];
         }
         else if (a == "--model") o.model = next("--model");
         else if (a == "--text") o.text = next("--text");
@@ -405,15 +395,16 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--mask-keep") o.keep_subject = std::strcmp(next("--mask-keep"), "subject") == 0;
         else if (a == "--detector") o.detector = next("--detector");
         else if (a == "--detector-threshold")
-            o.detector_threshold = std::strtof(next("--detector-threshold"), nullptr);
+            app::number_flag(o.detector_threshold, next("--detector-threshold"), a);
         else if (a == "--mask-out") o.mask_dir = next("--mask-out");
-        else if (a == "--detect-every") o.detect_every = std::atoi(next("--detect-every"));
-        else if (a == "--memory-frames") o.memory_frames = std::atoi(next("--memory-frames"));
-        else if (a == "--max-size") o.max_size = std::atoi(next("--max-size"));
-        else if (a == "--threshold") o.threshold = std::strtof(next("--threshold"), nullptr);
-        else if (a == "--nms") o.nms = std::strtof(next("--nms"), nullptr);
+        else if (a == "--detect-every") app::number_flag(o.detect_every, next("--detect-every"), a);
+        else if (a == "--memory-frames")
+            app::number_flag(o.memory_frames, next("--memory-frames"), a);
+        else if (a == "--max-size") app::number_flag(o.max_size, next("--max-size"), a);
+        else if (a == "--threshold") app::number_flag(o.threshold, next("--threshold"), a);
+        else if (a == "--nms") app::number_flag(o.nms, next("--nms"), a);
         else if (a == "--dilate-ratio")
-            o.dilate_ratio = std::strtof(next("--dilate-ratio"), nullptr);
+            app::number_flag(o.dilate_ratio, next("--dilate-ratio"), a);
         else if (a == "--overlay") o.overlay = true;
         else if (a == "--device") o.device = next("--device");
         else if (a == "--profile") o.profile = true;

@@ -184,9 +184,12 @@ int main() {
     // ---- which file the trainer picks ----
     {
         const std::string ds = dir.string();
+        const fs::path accented = fs::u8path("\xC3\xA9.json");
+        fs::copy_file(dir / "roi" / "B.json", dir / "roi" / accented);
         const std::vector<std::string> files = list_roi_files(ds);
-        check(files.size() == 2 && fs::path(files[0]).filename() == "a.json" &&
-                  fs::path(files[1]).filename() == "B.json",
+        check(files.size() == 3 && fs::path(files[0]).filename() == "a.json" &&
+                  fs::path(files[1]).filename() == "B.json" &&
+                  fs::path(files[2]).filename() == accented,
               "listed by name, ignoring case");
         RoiChoice c = resolve_roi_setting("", ds);
         check(c.automatic && c.path == files[0], "unset: the first file, automatically");

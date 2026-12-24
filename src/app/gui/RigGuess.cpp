@@ -1,4 +1,5 @@
 #include "app/gui/RigGuess.h"
+#include "core/Ascii.h"
 
 #include <algorithm>
 #include <cctype>
@@ -26,7 +27,7 @@ std::vector<std::string> tokenize(const std::string& name) {
             const bool camel = std::isupper(c) && std::islower(prev);
             if (kind_change || camel) flush();
         }
-        cur += (char)std::tolower(c);
+        cur += spirula::ascii_lower(c);
     }
     flush();
     return out;

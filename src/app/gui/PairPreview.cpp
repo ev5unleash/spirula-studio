@@ -1,6 +1,7 @@
 // PairPreview.cpp -- see PairPreview.h.
 
 #include "app/gui/PairPreview.h"
+#include "core/Ascii.h"
 
 #include "app/gui/FeatureOverlay.h"
 #include "app/gui/Layout.h"
@@ -61,7 +62,7 @@ std::vector<std::string> stems_from_images(const std::string& dir) {
         if (image_discovery::skip_ignored(it)) continue;
         if (!it->is_regular_file(ec)) continue;
         std::string e = it->path().extension().string();
-        for (char& c : e) c = (char)std::tolower((unsigned char)c);
+        for (char& c : e) c = spirula::ascii_lower(c);
         if (e == ".jpg" || e == ".jpeg" || e == ".png" || e == ".webp" ||
             e == ".tif" || e == ".tiff" || e == ".bmp" || e == ".exr")
             files.push_back(it->path());

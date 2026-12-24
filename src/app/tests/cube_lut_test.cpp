@@ -153,6 +153,14 @@ int main() {
                "steep LUT preserves close 10-bit levels that RGB8 input collapses");
     }
 
+    {
+        const fs::path p = fs::temp_directory_path() / "bom.cube";
+        std::ofstream(p, std::ios::binary) << "\xEF\xBB\xBF" << "LUT_3D_SIZE 2\n"
+            << "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        expect(app::load_cube_lut(p.string(), lut, err) && lut.size == 2,
+               "a .cube saved with a BOM loads " + err);
+    }
+
     // What must be refused rather than half-read.
     {
         const fs::path p = fs::temp_directory_path() / "short.cube";

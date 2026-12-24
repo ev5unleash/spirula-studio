@@ -140,7 +140,6 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(std::string, normal_dir, "normals", "dataset", "basic", "<data>/<folder>") \
     X(bool, load_depths, true, "dataset", "basic", "")                       \
     X(bool, load_normals, true, "dataset", "basic", "")                      \
-    X(float, depth_unit_scale_factor, 0.001f, "dataset", "expert", "")       \
     X(std::string, colmap_recon_dir, "", "dataset", "basic", "<data>/<folder>") \
     X(std::string, metashape_xml, "", "dataset", "advanced", "<data>/<file>.xml") \
     X(std::string, metashape_ply, "", "dataset", "advanced", "<data>/<file>.ply") \
@@ -254,7 +253,6 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(bool, densify_learned_score, false, "detail", "advanced", "")          \
     X(float, densify_oversize_split_fraction, 0.15f, "detail", "advanced", "") \
     X(float, densify_oversize_score_blend, 1.0f, "detail", "advanced", "")   \
-    X(bool, use_long_axis_split, true, "detail", "expert", "")               \
     X(TrainVec3f, long_axis_split_opacity_k, train_v3f(0.5f, 0.55f, 15000.0f), "detail", "basic", "") \
     X(float, max_split_fraction, 0.1f, "detail", "advanced", "")             \
     X(float, densify_min_split_opacity, 0.05f, "detail", "advanced", "")     \
@@ -327,7 +325,6 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(float, opacity_reg_decay_power, 1.0f, "shape", "expert", "")           \
     X(float, scale_reg_decay_power, 0.4f, "shape", "expert", "")             \
     X(float, opacity_decay, 0.0f, "shape", "basic", "")                      \
-    X(float, scale_decay, 0.0f, "shape", "basic", "")                        \
     X(float, erank_reg, 0.001f, "shape", "basic", "")                        \
     X(int, erank_reg_warmup, 0, "shape", "advanced", "")                     \
     X(std::string, erank_reg_warmup_schedule, "linear", "shape", "advanced", "linear|cosine|quadratic|quartic|step") \
@@ -465,7 +462,7 @@ struct TrainConfig {
     X(exif_orientation) X(orientation_method) X(center_method) X(auto_scale_poses) \
     X(outlier_threshold) X(scene_center) X(scene_center_threshold) X(eval_mode) \
     X(train_split_fraction) \
-    X(eval_interval) X(depth_unit_scale_factor) X(validation_fraction) \
+    X(eval_interval) X(validation_fraction) \
     X(warp_to_pinhole) X(warp_spherical_to_pinhole) X(warp_face_fit) \
     X(warp_back_face) \
     X(load_masks) \

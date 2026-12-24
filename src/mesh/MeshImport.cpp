@@ -1,5 +1,6 @@
 // MeshImport.cpp -- see MeshImport.h.
 
+#include "core/Ascii.h"
 #include "core/BufferedFile.h"
 #include "mesh/MeshImport.h"
 
@@ -33,7 +34,7 @@ std::string lower_ext(const std::string& path) {
     if (dot == std::string::npos || (slash != std::string::npos && dot < slash))
         return "";
     std::string e = path.substr(dot);
-    for (char& c : e) c = (char)std::tolower((unsigned char)c);
+    for (char& c : e) c = spirula::ascii_lower(c);
     return e;
 }
 
@@ -1162,7 +1163,7 @@ bool read_stl(const std::string& path, MeshData& out, std::string& error) {
     float nrm[3] = {0, 0, 0}, v[9];
     int got = 0;
     while (in >> word) {
-        for (char& c : word) c = (char)std::tolower((unsigned char)c);
+        for (char& c : word) c = spirula::ascii_lower(c);
         if (word == "facet") {
             if (!(in >> word)) break;               // "normal"
             in >> nrm[0] >> nrm[1] >> nrm[2];

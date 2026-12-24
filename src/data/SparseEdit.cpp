@@ -1,5 +1,6 @@
 // SparseEdit.cpp -- see SparseEdit.h.
 
+#include "core/Ascii.h"
 #include "core/BufferedFile.h"
 #include "data/SparseEdit.h"
 
@@ -87,6 +88,7 @@ struct ImageDrops {
         root = fs::absolute(dataset_dir).lexically_normal();
         image_root = colmap ? root / DatasetParserConfig{}.image_dir : root;
         for (const auto& name : drop) {
+            dsparse::require_utf8_name(name);
             const fs::path path = fs::path(name).lexically_normal();
             names.insert(path);
             if (path.has_parent_path() && path.is_relative())
@@ -98,6 +100,7 @@ struct ImageDrops {
 
     bool contains(std::string_view name) const {
         if (empty()) return false;
+        dsparse::require_utf8_name(name);
         const fs::path path = fs::path(name).lexically_normal();
         if (names.count(path) || names.count(path.filename())) return true;
         if (path.is_absolute()) return false;
@@ -622,7 +625,7 @@ SparseFormat detect_sparse_format(const std::string& dataset_dir, ColmapModelFil
          !ec && it != end; it.increment(ec)) {
         if (!it->is_regular_file(ec) || image_discovery::is_hidden(it->path())) continue;
         std::string e = it->path().extension().string();
-        for (char& c : e) c = (char)std::tolower((unsigned char)c);
+        for (char& c : e) c = spirula::ascii_lower(c);
         if (e == ".xml" || e == ".psx") return SparseFormat::Metashape;
     }
     return SparseFormat::None;
@@ -714,6 +717,7 @@ SparseStats read_sparse_stats(const std::string& dataset_dir) {
         }
     } else {
         BufferedInputFile f(files.images.path);
+        if (f.peek() == 0xEF) f.ignore(3);  // byte order mark
         std::string line, obs;
         while (std::getline(f, line)) {
             if (!is_colmap_image_text_header(line)) continue;
@@ -766,6 +770,7 @@ SparseStats read_sparse_stats(const std::string& dataset_dir) {
         return out;
     }
     BufferedInputFile f(files.points.path);
+    if (f.peek() == 0xEF) f.ignore(3);
     std::string line;
     out.track_beg.push_back(0);
     while (std::getline(f, line)) {
@@ -885,6 +890,10 @@ SparseBaseline load_baseline(const std::string& dataset_dir) {
         case SparseFormat::Colmap: {
             b.images = read_file(b.colmap.images.path);
             b.points = read_file(b.colmap.points.path);
+            // Rows are indexed by line, as the parser counts them.
+            for (auto [text, table] : {std::pair{b.colmap.images.text, &b.images},
+                                       std::pair{b.colmap.points.text, &b.points}})
+                if (text) table->erase(0, table->size() - spirula::skip_bom(*table).size());
             const fs::path frames = b.colmap.images.path.parent_path() / "frames.bin";
             if (fs::exists(frames, ec)) b.frames = read_file(frames);
             break;

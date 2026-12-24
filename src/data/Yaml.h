@@ -13,6 +13,7 @@
 // silent misreading: anchors, aliases, tags, multiple documents, and flow
 // collections spanning lines (use JSON for those).
 
+#include "core/Ascii.h"
 #include "data/Json.h"
 
 #include <cctype>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yaml_detail {
@@ -59,14 +61,14 @@ inline std::string rtrim(std::string s) {
     return s;
 }
 
-inline std::vector<Line> split(const std::string& text) {
+inline std::vector<Line> split(std::string_view text) {
     std::vector<Line> out;
     size_t i = 0;
     int n = 1;
     while (i <= text.size()) {
         size_t e = text.find('\n', i);
         if (e == std::string::npos) e = text.size();
-        std::string raw = text.substr(i, e - i);
+        const std::string raw(text.substr(i, e - i));
         Line l;
         l.number = n++;
         // A tab in the indent is never valid YAML and misreads silently.
@@ -351,10 +353,11 @@ struct Reader {
 
 // YAML, or JSON when the document opens with a flow collection.
 inline JsonValue yaml_parse(const std::string& text) {
-    size_t p = text.find_first_not_of(" \t\r\n");
-    if (p != std::string::npos && (text[p] == '{' || text[p] == '['))
+    const std::string_view body = spirula::skip_bom(text);
+    const size_t p = body.find_first_not_of(" \t\r\n");
+    if (p != std::string_view::npos && (body[p] == '{' || body[p] == '['))
         return json_parse(text);
-    yaml_detail::Reader r{yaml_detail::split(text), 0};
+    yaml_detail::Reader r{yaml_detail::split(body), 0};
     // A leading `---` is a document start, not content.
     if (!r.at_end() && r.cur().text == "---") r.i++;
     if (r.at_end()) return JsonValue{};

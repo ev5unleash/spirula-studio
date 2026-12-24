@@ -6,7 +6,9 @@
 // dataset readers already probe by name. transforms.json is NOT rewritten: a
 // tool that edits a user's dataset description can corrupt it.
 
+#include "app/FlagValues.h"
 #include "app/Tools.h"
+#include "core/Ascii.h"
 
 #include "app/AppPaths.h"
 #include "app/InferenceWorker.h"
@@ -961,13 +963,16 @@ int spirula_geometry_main(int argc, char** argv) {
         else if (a == "--image-dir") o.image_dir = next();
         else if (a == "--model") o.model = next();
         else if (a == "--install") o.install = next();
-        else if (a == "--max-size") o.max_size = std::atoi(next());
-        else if (a == "--num-tokens") o.num_tokens = std::atoi(next());
-        else if (a == "--refine-steps") o.refine_steps = std::max(0, std::atoi(next()));
+        else if (a == "--max-size") app::number_flag(o.max_size, next(), a);
+        else if (a == "--num-tokens") app::number_flag(o.num_tokens, next(), a);
+        else if (a == "--refine-steps") {
+            app::number_flag(o.refine_steps, next(), a);
+            o.refine_steps = std::max(0, o.refine_steps);
+        }
         else if (a == "--depth") o.want_depth = true;
         else if (a == "--no-normal") o.want_normal = false;
         else if (a == "--normal-format") o.normal_format = next();
-        else if (a == "--jpeg-quality") o.jpeg_quality = std::atoi(next());
+        else if (a == "--jpeg-quality") app::number_flag(o.jpeg_quality, next(), a);
         else if (a == "--depth-units") o.depth_mm = std::string(next()) == "mm";
         else if (a == "--ray-depth") { if (!tri(next(), o.ray_depth)) { usage(); return 2; } }
         else if (a == "--split") { if (!tri(next(), o.split)) { usage(); return 2; } }
@@ -979,7 +984,11 @@ int spirula_geometry_main(int argc, char** argv) {
         }
         else if (a == "--overwrite") o.overwrite = true;
         else if (a == "--worker") o.worker = true;
-        else if (a == "--worker-threads") o.worker_threads = std::max(1, std::atoi(next()));
+        else if (a == "--worker-threads") {
+            int threads = 0;
+            app::number_flag(threads, next(), a);
+            o.worker_threads = (unsigned)std::max(1, threads);
+        }
         else if (a == "--worker-devices") o.worker_devices = next();
         else if (a == "--worker-memory-mb") {
             const std::string value = next();
@@ -1268,7 +1277,7 @@ int spirula_geometry_main(int argc, char** argv) {
                     auto canonical = fs::weakly_canonical(path).generic_string();
 #ifdef _WIN32
                     std::transform(canonical.begin(), canonical.end(), canonical.begin(),
-                        [](unsigned char c) { return (char)std::tolower(c); });
+                        [](char c) { return spirula::ascii_lower(c); });
 #endif
                     NN_CHECK(owned.insert(canonical).second,
                              "multiple images own geometry output %s", path.string().c_str());

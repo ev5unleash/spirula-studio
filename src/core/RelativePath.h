@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <string>
 
+#include "core/Ascii.h"
+
 namespace spirula {
 
 namespace detail {
@@ -24,7 +26,7 @@ inline void match_drive_case(std::filesystem::path& path,
     const std::string rp = path.root_name().u8string();
     const std::string rb = base.root_name().u8string();
     if (rp != rb && rp.size() == 2 && rb.size() == 2 && rp[1] == ':' && rb[1] == ':' &&
-        std::tolower((unsigned char)rp[0]) == std::tolower((unsigned char)rb[0]) &&
+        spirula::ascii_lower(rp[0]) == spirula::ascii_lower(rb[0]) &&
         path.has_root_directory()) {
         std::string s = path.generic_u8string();
         if (s.size() >= 2 && s[1] == ':') {

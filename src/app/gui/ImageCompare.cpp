@@ -1,6 +1,7 @@
 // ImageCompare.cpp -- see ImageCompare.h.
 
 #include "app/gui/ImageCompare.h"
+#include "core/Ascii.h"
 
 #include "backend/api/BackendRuntime.h"
 #include "app/DepthColor.h"
@@ -243,7 +244,7 @@ GridPlan plan_grid(int n, bool lone, const ImVec2& avail, float aspect,
 }
 
 std::string lower(std::string s) {
-    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    for (char& c : s) c = spirula::ascii_lower(c);
     return s;
 }
 

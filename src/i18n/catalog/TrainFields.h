@@ -1022,40 +1022,6 @@ SS_MSG(load_normals_help,
     TR("Veri kümesinde normal haritaları varsa onları kullanır. Normal rehberliğini "
        "beslerler; yok saymak için kapatın."));
 
-SS_MSG(depth_unit_scale_factor,
-    EN("Depth unit scale"), JA("深度の単位スケール"),
-    ZH_HANS("深度单位比例"), ZH_HANT("深度單位比例"), KO("깊이 단위 배율"),
-    DE("Maßstab der Tiefenwerte"), FR("Échelle des unités de profondeur"),
-    ES("Escala de las unidades de profundidad"),
-    PT("Escala das unidades de profundidade"),
-    IT("Scala delle unità di profondità"),
-    NL("Schaal van de diepte-eenheden"), RU("Масштаб единиц глубины"),
-    TR("Derinlik birimi ölçeği"));
-SS_MSG(depth_unit_scale_factor_help,
-    EN("Multiplier that turns the stored depth values into scene units. The default "
-       "reads them as millimeters."),
-    JA("保存されている深度値をシーンの単位に直す倍率です。既定ではミリメートル"
-       "として読みます。"),
-    ZH_HANS("把存储的深度值换算成场景单位的倍数。默认按毫米读取。"),
-    ZH_HANT("把儲存的深度值換算成場景單位的倍數。預設按毫米讀取。"),
-    KO("저장된 깊이 값을 장면 단위로 바꾸는 배수입니다. 기본값은 밀리미터로 읽"
-       "습니다."),
-    DE("Faktor, der die gespeicherten Tiefenwerte in Szeneneinheiten umrechnet. "
-       "Der Standard liest sie als Millimeter."),
-    FR("Facteur qui convertit les valeurs de profondeur enregistrées en unités "
-       "de scène. Par défaut, elles sont lues en millimètres."),
-    ES("Factor que convierte los valores de profundidad guardados en unidades "
-       "de escena. Por defecto se leen como milímetros."),
-    PT("Fator que converte os valores de profundidade guardados em unidades de "
-       "cena. Por padrão são lidos como milímetros."),
-    IT("Fattore che converte i valori di profondità salvati in unità di scena. "
-       "Per impostazione predefinita vengono letti come millimetri."),
-    NL("Factor die de opgeslagen dieptewaarden omrekent naar scène-eenheden. "
-       "Standaard worden ze als millimeters gelezen."),
-    RU("Множитель, переводящий сохранённые значения глубины в единицы сцены. "
-       "По умолчанию они читаются как миллиметры."),
-    TR("Saklanan derinlik değerlerini sahne birimine çeviren çarpan. Varsayılan "
-       "onları milimetre olarak okur."));
 
 SS_MSG(colmap_recon_dir,
     EN("COLMAP reconstruction folder"), JA("COLMAP の再構成フォルダ"),
@@ -4077,27 +4043,6 @@ SS_MSG(densify_oversize_score_blend_help,
     RU("Вес ошибки при выборе крупных сплатов для деления. 0 — лишь превышение размера, 1 — обычная оценка. Между ними учитывает размер и ошибку."),
     TR("Bölünecek büyük splat seçiminde hata ağırlığı. 0 yalnız boyut aşımını, 1 normal hata puanını kullanır. Arası boyutu ve hatayı birlikte gözetir."));
 
-SS_MSG(use_long_axis_split,
-    EN("Split along the long axis"), JA("長い軸で分割する"),
-    ZH_HANS("沿长轴分裂"), ZH_HANT("沿長軸分裂"), KO("긴 축을 따라 분할"),
-    DE("Entlang der langen Achse teilen"), FR("Diviser selon le grand axe"),
-    ES("Dividir por el eje largo"), PT("Dividir pelo eixo longo"),
-    IT("Dividere lungo l'asse maggiore"), NL("Splitsen langs de lange as"),
-    RU("Делить вдоль длинной оси"), TR("Uzun eksen boyunca böl"));
-SS_MSG(use_long_axis_split_help,
-    EN("Split stretched splats along their long axis when adding detail, rather than splitting them evenly.\nGives less blurry distant background in large outdoor scenes."),
-    JA("細部を足すとき、細長いスプラットを均等にではなく長い軸に沿って分割します。\n広い屋外のシーンで、遠景のぼやけが減ります。"),
-    ZH_HANS("在补充细节时，沿长轴分裂被拉长的泼溅，而不是均匀分裂。\n可以让大型户外场景中的远景背景不那么糊。"),
-    ZH_HANT("在補充細節時，沿長軸分裂被拉長的潑濺，而不是均勻分裂。\n可以讓大型戶外場景中的遠景背景不那麼糊。"),
-    KO("디테일을 더할 때 길쭉한 스플랫을 균등하게가 아니라 긴 축을 따라 나눕니다.\n넓은 실외 장면에서 먼 배경이 덜 뭉개집니다."),
-    DE("Gestreckte Splats beim Ergänzen von Detail entlang ihrer langen Achse teilen statt gleichmäßig.\nErgibt in großen Außenszenen einen weniger unscharfen fernen Hintergrund."),
-    FR("Diviser les splats étirés selon leur grand axe quand on ajoute du détail, au lieu de les couper également.\nDonne un arrière-plan lointain moins flou dans les grandes scènes extérieures."),
-    ES("Dividir los splats estirados por su eje largo al añadir detalle, en vez de partirlos por igual.\nDa un fondo lejano menos borroso en grandes escenas exteriores."),
-    PT("Dividir os splats esticados pelo seu eixo longo ao acrescentar detalhe, em vez de parti-los igualmente.\nDá um fundo distante menos borrado em grandes cenas ao ar livre."),
-    IT("Divide gli splat allungati lungo l’asse maggiore invece che in modo uniforme.\nRiduce la sfocatura dello sfondo lontano nelle grandi scene all’aperto."),
-    NL("Uitgerekte splats bij het toevoegen van detail langs hun lange as splitsen in plaats van gelijk.\nGeeft een minder wazige verre achtergrond in grote buitenscènes."),
-    RU("При добавлении деталей делить вытянутые сплаты вдоль длинной оси, а не пополам поровну.\nВ больших уличных сценах дальний фон получается менее размытым."),
-    TR("Ayrıntı eklerken uzamış splat'ları eşit bölmek yerine uzun eksenleri boyunca böler.\nBüyük dış mekân sahnelerinde uzak arka planı daha az bulanık yapar."));
 
 SS_MSG(long_axis_split_opacity_k,
     EN("Opacity kept when splitting"), JA("分割後に残す不透明度"),
@@ -6115,39 +6060,6 @@ SS_MSG(opacity_decay_help,
     RU("Слегка гасить непрозрачность каждого сплата на каждом шаге, освобождая слабые для повторного использования.\nЗамена opacity_reg, действующая одинаково на все сплаты."),
     TR("Her adımda her splat'ın saydamsızlığını biraz soldurur ve zayıf olanları yeniden kullanıma açar.\nopacity_reg'e alternatiftir ve tüm splat'lara eşit davranır."));
 
-SS_MSG(scale_decay,
-    EN("Size decay"), JA("大きさの減衰"), ZH_HANS("尺寸衰减"),
-    ZH_HANT("尺寸衰減"), KO("크기 감쇠"), DE("Abklingen der Größe"),
-    FR("Décroissance de la taille"), ES("Decaimiento del tamaño"),
-    PT("Decaimento do tamanho"), IT("Decadimento della dimensione"),
-    NL("Afname van de grootte"), RU("Затухание размера"), TR("Boyut sönümü"));
-SS_MSG(scale_decay_help,
-    EN("Shrink every splat slightly each step. An alternative to scale_reg that "
-       "acts on all splats equally."),
-    JA("すべてのスプラットを毎ステップ少しずつ縮めます。scale_reg の代わりに使"
-       "え、すべてのスプラットに等しく効きます。"),
-    ZH_HANS("每一步都把所有泼溅稍稍缩小。可作为 scale_reg 的替代，对所有泼溅一"
-            "视同仁。"),
-    ZH_HANT("每一步都把所有潑濺稍稍縮小。可作為 scale_reg 的替代，對所有潑濺一"
-            "視同仁。"),
-    KO("매 스텝마다 모든 스플랫을 조금씩 줄입니다. scale_reg의 대안이며 모든 "
-       "스플랫에 똑같이 작용합니다."),
-    DE("Jeden Splat bei jedem Schritt ein wenig verkleinern. Eine Alternative "
-       "zu scale_reg, die alle Splats gleich behandelt."),
-    FR("Rétrécir légèrement chaque splat à chaque étape. Une solution de rechange "
-       "à scale_reg, qui agit sur tous les splats de la même façon."),
-    ES("Encoger un poco cada splat en cada paso. Una alternativa a scale_reg "
-       "que actúa igual sobre todos los splats."),
-    PT("Encolher um pouco cada splat a cada passo. Uma alternativa ao scale_reg "
-       "que age igualmente sobre todos os splats."),
-    IT("Rimpicciolire un poco ogni splat a ogni passo. Un'alternativa a scale_reg "
-       "che agisce allo stesso modo su tutti gli splat."),
-    NL("Elke splat bij elke stap iets verkleinen. Een alternatief voor scale_reg "
-       "dat alle splats gelijk behandelt."),
-    RU("Слегка уменьшать каждый сплат на каждом шаге. Замена scale_reg, действующая "
-       "одинаково на все сплаты."),
-    TR("Her adımda her splat'ı biraz küçültür. scale_reg'e alternatiftir ve tüm "
-       "splat'lara eşit davranır."));
 
 SS_MSG(erank_reg,
     EN("Roundness (erank)"), JA("丸さ（erank）"), ZH_HANS("圆度（erank）"),
