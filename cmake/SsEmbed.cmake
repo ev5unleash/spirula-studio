@@ -1,6 +1,8 @@
 # Embedding data files into the executables as byte arrays, so the apps are
 # self-contained (no runtime lookup of viewer.html, fonts or icons).
 
+include(SsDownload)
+
 # ss_hex_to_literal(<hex string> <out var>)
 #
 # Bytes as a C++ string literal, not a `{0x..,}` array: the array form costs
@@ -144,16 +146,14 @@ function(ss_cjk_faces)
 
         if(id IN_LIST wanted)
             set(dst ${CMAKE_BINARY_DIR}/fonts/${file})
-            if(NOT EXISTS ${dst})
+            set(have "")
+            if(EXISTS ${dst})
+                file(SHA256 ${dst} have)
+            endif()
+            if(NOT have STREQUAL sha)
                 message(STATUS "Downloading CJK font ${file} (${bytes} bytes)")
-                file(DOWNLOAD ${url} ${dst}
-                     EXPECTED_HASH SHA256=${sha}
-                     SHOW_PROGRESS
-                     STATUS dl_status)
-                list(GET dl_status 0 dl_code)
-                if(NOT dl_code EQUAL 0)
-                    list(GET dl_status 1 dl_msg)
-                    file(REMOVE ${dst})
+                ss_download(${url} ${dst} ${sha} dl_msg SHOW_PROGRESS)
+                if(dl_msg)
                     message(FATAL_ERROR
                         "SS_FONT_CJK=${SS_FONT_CJK} needs ${file}, and the "
                         "download failed: ${dl_msg}\n"

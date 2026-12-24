@@ -1,4 +1,5 @@
 #include "core/BufferedFile.h"
+#include "core/CheckedImageWrite.h"
 #include "core/FileLock.h"
 #include "core/FileStamp.h"
 #include "app/LidarDataset.h"
@@ -8,6 +9,7 @@
 #include "app/ScanDepth.h"
 #include "core/CameraModel.h"
 #include "core/HardwareThreads.h"
+#include "core/SetAside.h"
 #include "data/CameraMath.h"
 #include "data/DatasetParser.h"
 #include "data/ImageDiscovery.h"
@@ -16,8 +18,8 @@
 #include "data/JsonWrite.h"
 #include "data/PointCloudFile.h"
 #include "external/stb_image.h"
-#include "external/stb_image_write.h"
 #include "i18n/Message.h"
+#include "i18n/catalog/Data.h"
 #include "i18n/catalog/Lidar.h"
 
 #include <algorithm>
@@ -383,7 +385,7 @@ void write_normal_png(const fs::path& path, const std::vector<float>& n, int w, 
         for (int c = 0; c < 3; c++)
             px[k * 3 + c] = (uint8_t)std::lround(std::clamp(127.5f + 127.5f * v[c], 0.0f, 255.0f));
     }
-    if (!stbi_write_png(path.string().c_str(), w, h, 3, px.data(), w * 3))
+    if (!spirula::write_image_checked(path, px.data(), w, h, 3))
         throw std::runtime_error("cannot write " + path.string());
 }
 
@@ -741,7 +743,7 @@ int64_t render_views_of(const std::vector<std::string>& clouds,
         for (size_t j = 0; j < px.size(); j += 3) lit += px[j] | px[j + 1] | px[j + 2];
         if (lit < (int64_t)kSide * kSide / 4) continue;
         const fs::path out = fs::path(images_dir) / v.name;
-        if (!stbi_write_jpg(out.string().c_str(), kSide, kSide, 3, px.data(), 95)) continue;
+        if (!spirula::write_image_checked(out, px.data(), kSide, kSide, 3, 95)) continue;
         Anchor a;
         a.name = v.name;
         a.R = v.R;
@@ -1331,6 +1333,14 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
     std::exception_ptr failure;
     int64_t done = 0;
     if (opt.depth_maps) {
+        // Only maps this step wrote on an earlier run are written over.
+        const JsonValue* wrote = last.find("depth_maps");
+        if (!(ours && wrote && wrote->as_bool()))
+            for (const char* name : {"depths", "normals"}) {
+                const fs::path moved = spirula::set_aside(ds / name);
+                if (!moved.empty())
+                    log(format(spirula::i18n::msg::data::kept_previous, {moved.string()}));
+            }
         fs::create_directories(ds / "depths", ec);
         fs::create_directories(ds / "normals", ec);
     }
@@ -1595,6 +1605,7 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
         w.end();
         w.field("residual_m", res.residual_m);
         w.field("signature", sig);
+        w.field("depth_maps", opt.depth_maps);
         w.field("model", model_hash(model_dir));
         w.end();
         std::ofstream f(model_dir / kAlignedMarker, std::ios::trunc);

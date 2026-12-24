@@ -119,6 +119,24 @@ SS_MSG(opt_model,
     RU("Какие веса запускать.\n- Идентификатор берёт файл, выбранный через `spirula weights`.\n- Путь к .pt, .pth, .safetensors или .onnx берётся как есть.\n- Крупнее — медленнее и лишь немного точнее."),
     TR("Hangi ağırlıkların çalışacağı.\n- Bir kimlik `spirula weights` ile seçilen dosyayı kullanır.\n- Bir .pt, .pth, .safetensors veya .onnx yolu olduğu gibi kullanılır.\n- Büyüğü daha yavaştır ve yalnızca biraz daha iyidir."));
 
+SS_MSG(moge_noncommercial,
+    EN("MoGe weights are CC BY-NC-SA 4.0: non-commercial use only."),
+    JA("MoGe の重みは CC BY-NC-SA 4.0 です。非商用利用に限ります。"),
+    ZH_HANS("MoGe 权重采用 CC BY-NC-SA 4.0：仅限非商业用途。"),
+    ZH_HANT("MoGe 權重採用 CC BY-NC-SA 4.0：僅限非商業用途。"),
+    KO("MoGe 가중치는 CC BY-NC-SA 4.0입니다. 비상업적 용도로만 쓸 수 "
+       "있습니다."),
+    DE("MoGe-Gewichte: CC BY-NC-SA 4.0, nur nicht kommerzielle Nutzung."),
+    FR("Poids MoGe sous CC BY-NC-SA 4.0 : usage non commercial uniquement."),
+    ES("Los pesos de MoGe son CC BY-NC-SA 4.0: solo uso no comercial."),
+    PT("Os pesos do MoGe são CC BY-NC-SA 4.0: apenas uso não comercial."),
+    IT("I pesi di MoGe sono CC BY-NC-SA 4.0: solo uso non commerciale."),
+    NL("MoGe-gewichten vallen onder CC BY-NC-SA 4.0: alleen "
+       "niet-commercieel gebruik."),
+    RU("Веса MoGe под лицензией CC BY-NC-SA 4.0: только некоммерческое "
+       "использование."),
+    TR("MoGe ağırlıkları CC BY-NC-SA 4.0: yalnızca ticari olmayan kullanım."));
+
 SS_MSG(opt_max_size,
     EN("Longest side of the maps written, and of one image the network runs.\nA split sizes its faces to match the written maps (--face-res). 1064 is what the model's own pipeline uses."),
     JA("書き出すマップと、ネットワークが 1 枚で処理する画像の長辺です。\n- 分割時の面は書き出すマップに合わせた大きさになります (--face-res)。\n- 1064 はモデル本来のパイプラインが使う大きさです。"),

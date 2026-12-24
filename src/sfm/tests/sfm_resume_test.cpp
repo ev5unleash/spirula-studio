@@ -120,13 +120,13 @@ static void testSignatures(int& fails) {
     // Moving a workspace keeps extraction signatures identical when masks live inside it.
     {
         check(stageSignature(base, CMD_EXTRACT, "/tmp/old/dataset") == ext0 &&
-                  stageSignature(base, CMD_EXTRACT, "/mnt/nas/moved/dataset") == ext0,
+                  stageSignature(base, CMD_EXTRACT, "/srv/nas/moved/dataset") == ext0,
               "empty masks keep extract signature invariant across moves", fails);
         SfmConfig a = base, b = base;
         a.mask_dir = "/tmp/old/dataset/masks";
-        b.mask_dir = "/mnt/nas/moved/dataset/masks";
+        b.mask_dir = "/srv/nas/moved/dataset/masks";
         check(stageSignature(a, CMD_EXTRACT, "/tmp/old/dataset") ==
-                  stageSignature(b, CMD_EXTRACT, "/mnt/nas/moved/dataset"),
+                  stageSignature(b, CMD_EXTRACT, "/srv/nas/moved/dataset"),
               "workspace-relative masks keep extract signature invariant across moves", fails);
         check(spirula::relative_to_dir("/tmp/old/dataset/images/", "/tmp/old/dataset") == "images",
               "relative_to_dir strips trailing slash", fails);

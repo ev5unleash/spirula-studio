@@ -4,12 +4,14 @@
 #include "app/FrameMask.h"
 
 #include "app/FrameLook.h"
+#include "core/CheckedImageWrite.h"
 #include "core/CubicBezier.h"
 #include "core/ImageFile.h"
 #include "core/PolygonFill.h"
 
 #include "external/stb_image.h"
-#include "external/stb_image_write.h"
+#include "i18n/Message.h"
+#include "i18n/catalog/Cli.h"
 #include "nn/core/Parallel.h"
 #include "sfm/core/Mask.h"
 
@@ -1142,6 +1144,11 @@ std::map<std::string, std::vector<std::string>> group_frames_by_camera(
 
 int64_t apply_frame_stencil(const FrameStencilRun& run,
                             const FrameStencilSinks& sinks, std::string& error) {
+    std::error_code ec;
+    if (!run.dry_run && fs::equivalent(run.mask_dir, run.image_dir, ec)) {
+        error = spirula::i18n::format(spirula::i18n::msg::cli::sam_out_is_input, {run.mask_dir});
+        return -1;
+    }
     auto skip = run.skip_dirs;
     if (!run.merge_dir.empty()) skip.push_back(run.merge_dir);
     const auto groups = group_frames_by_camera(run.image_dir, skip);
@@ -1152,7 +1159,6 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
     int64_t total = 0;
     for (const auto& [rel, files] : groups) total += (int64_t)files.size();
 
-    std::error_code ec;
     const fs::path image_root(run.image_dir), mask_root(run.mask_dir);
     const fs::path merge_root(run.merge_dir);
     int64_t written = 0, seen = 0;
@@ -1241,7 +1247,7 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
                 // file. Unlink first, so this only ever adds a file.
                 std::error_code rm;
                 fs::remove(it.dst, rm);
-                if (rm || !stbi_write_png(it.dst.c_str(), it.w, it.h, 1, px.data(), it.w)) {
+                if (rm || !spirula::write_image_checked(it.dst, px.data(), it.w, it.h, 1)) {
                     std::lock_guard<std::mutex> lk(sink_mu);
                     merge_error = it.dst;
                     failed = true;
@@ -1277,7 +1283,7 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
                 fs::copy_file(s.first, it.dst, fs::copy_options::overwrite_existing, ec);
                 if (!ec) { written++; continue; }
             }
-            if (!stbi_write_png(it.dst.c_str(), it.w, it.h, 1, s.px.data(), it.w)) {
+            if (!spirula::write_image_checked(it.dst, s.px.data(), it.w, it.h, 1)) {
                 error = it.dst;
                 return -1;
             }
@@ -1333,7 +1339,7 @@ int64_t binary_mask_tree(const std::string& image_dir, const std::string& masks,
             std::vector<uint8_t> px = read_mask_classes(it.src, it.w, it.h, flip);
             for (uint8_t& v : px)
                 v = v == kMaskKeep || (segment_only && v == kMaskIgnore) ? 255 : 0;
-            if (!stbi_write_png(it.dst.c_str(), it.w, it.h, 1, px.data(), it.w)) {
+            if (!spirula::write_image_checked(it.dst, px.data(), it.w, it.h, 1)) {
                 std::lock_guard<std::mutex> lk(mu);
                 error = it.dst;
                 failed = true;

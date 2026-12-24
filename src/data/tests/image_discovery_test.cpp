@@ -68,6 +68,16 @@ int main() {
               ".photos/hidden.png", ".spirula-progressive-user/ordinary.png", ".spirula-progressive.png"},
           "unrelated hidden folders and similar filenames remain discoverable by skip_cache");
 
+    const fs::path kept = root / "kept";
+    write_image(kept / "images" / "a.png");
+    for (const char* dir : {"images_previous", "masks_previous_2", "depths_previous",
+                            "normals_previous_3"})
+        write_image(kept / dir / "a.png");
+    write_image(kept / "images_previous_trip" / "a.png");
+    check(discover(kept, true) == std::set<std::string>{"images/a.png",
+              "images_previous_trip/a.png"},
+          "earlier results are not photographs; other names are");
+
     check(image_discovery::is_hidden("._IMG_0001.HEIC") &&
               image_discovery::is_hidden(".DS_Store") &&
               image_discovery::is_hidden(".Trashes"),

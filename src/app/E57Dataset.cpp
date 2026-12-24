@@ -2,14 +2,16 @@
 
 #include "app/DepthPng.h"
 #include "app/ScanDepth.h"
+#include "core/CheckedImageWrite.h"
 #include "core/CameraModel.h"
 #include "core/HardwareThreads.h"
+#include "core/SetAside.h"
 #include "data/JsonWrite.h"
 #include "data/PointCloudFile.h"
 #include "data/SparseEdit.h"
 #include "external/stb_image.h"
-#include "external/stb_image_write.h"
 #include "i18n/Message.h"
+#include "i18n/catalog/Data.h"
 #include "i18n/catalog/E57.h"
 
 #include <algorithm>
@@ -23,7 +25,6 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -103,15 +104,6 @@ std::string image_name(const e57::Image& im, const std::string& stem) {
     return stem + (im.png.empty() ? ".jpg" : ".png");
 }
 
-// The files of `dir` this run did not write: an earlier run's, of images this
-// one leaves out, which masking would otherwise walk as frames.
-void remove_others(const fs::path& dir, const std::set<std::string>& keep) {
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, ec))
-        if (e.is_regular_file(ec) && !keep.count(e.path().filename().string()))
-            fs::remove(e.path(), ec);
-}
-
 // E57 marks a valid pixel with any non-zero value; the trainer keeps one from
 // 128 up.
 void write_mask(const std::vector<uint8_t>& png, const fs::path& path) {
@@ -119,7 +111,7 @@ void write_mask(const std::vector<uint8_t>& png, const fs::path& path) {
     unsigned char* px = stbi_load_from_memory(png.data(), (int)png.size(), &w, &h, &c, 1);
     if (!px) throw std::runtime_error("E57: an image mask is not a readable PNG");
     for (int64_t i = 0; i < (int64_t)w * h; i++) px[i] = px[i] ? 255 : 0;
-    const bool ok = stbi_write_png(path.string().c_str(), w, h, 1, px, w) != 0;
+    const bool ok = spirula::write_image_checked(path, px, w, h, 1);
     stbi_image_free(px);
     if (!ok) throw std::runtime_error("cannot write " + path.string());
 }
@@ -284,7 +276,7 @@ void write_normal_png(const fs::path& path, const std::vector<float>& n, int w, 
         for (int c = 0; c < 3; c++)
             px[k * 3 + c] = (uint8_t)std::lround(std::clamp(127.5f + 127.5f * v[c], 0.0f, 255.0f));
     }
-    if (!stbi_write_png(path.string().c_str(), w, h, 3, px.data(), w * 3))
+    if (!spirula::write_image_checked(path, px.data(), w, h, 3))
         throw std::runtime_error("cannot write " + path.string());
 }
 
@@ -447,20 +439,23 @@ E57DatasetResult write_e57_dataset(const E57DatasetOptions& opt,
     std::error_code ec;
     if (!opt.overwrite && fs::is_directory(out, ec) && !fs::is_empty(out, ec))
         throw std::runtime_error(format(emsg::err_not_empty, {out.string()}));
-    // Masks are made of these images, by the scanner or by masking, and a new
-    // run makes its own; corrections live in mask_edits/ and are re-applied.
-    fs::remove_all(out / "masks", ec);
+    // Masking and training walk these folders whole, so earlier contents move
+    // out; mask_edits/ stays and is re-applied.
+    for (const char* name : {"images", "masks", "depths", "normals", "transforms.json",
+                             "sparse_pc.ply", "gauge.txt"}) {
+        const fs::path moved = spirula::set_aside(out / name);
+        if (!moved.empty())
+            log(format(spirula::i18n::msg::data::kept_previous, {moved.string()}));
+    }
     fs::create_directories(out / "images", ec);
     if (ec) throw std::runtime_error("cannot create " + (out / "images").string());
     std::vector<std::string> image_paths(frames.size()), mask_paths(frames.size());
-    std::set<std::string> written;
     for (size_t k = 0; k < frames.size(); k++) {
         if (cancelled()) { res.cancelled = true; return res; }
         log(format(emsg::progress_images, {(long long)k + 1, (long long)frames.size()}));
         const e57::Image& im = images[frames[k].index];
         const std::string name = image_name(im, frames[k].stem);
         image_paths[k] = "images/" + name;
-        written.insert(name);
         write_file(out / image_paths[k], reader.read_blob(im.png.empty() ? im.jpeg : im.png));
         if (!im.mask.empty()) {
             fs::create_directories(out / "masks", ec);
@@ -468,7 +463,6 @@ E57DatasetResult write_e57_dataset(const E57DatasetOptions& opt,
             write_mask(reader.read_blob(im.mask), out / mask_paths[k]);
         }
     }
-    remove_others(out / "images", written);
 
     // One pass over the points feeds everything that needs them: the seed
     // cloud, the cloud the depth maps are rendered from, and the check.
@@ -625,13 +619,6 @@ E57DatasetResult write_e57_dataset(const E57DatasetOptions& opt,
         if (failure) std::rethrow_exception(failure);
         if (cancelled()) { res.cancelled = true; return res; }
         res.depth_maps = done;
-        std::set<std::string> maps;
-        for (const Frame& f : frames) maps.insert(f.stem + ".png");
-        remove_others(out / "depths", maps);
-        remove_others(out / "normals", maps);
-    } else {
-        fs::remove_all(out / "depths", ec);
-        fs::remove_all(out / "normals", ec);
     }
 
     if (seeds && !seed_xyz.empty()) {

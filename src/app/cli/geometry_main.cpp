@@ -1034,6 +1034,8 @@ int spirula_geometry_main(int argc, char** argv) {
     if (!o.want_depth && !o.want_normal) return 0;
     if (o.worker && (!o.worker_devices.empty() || !app::worker_begin())) return 2;
     if (o.worker) nn::set_parallel_threads(o.worker_threads);
+    const bool moge_id = app::geometry_id_uses_moge(o.model);
+    if (!o.worker && moge_id) std::fprintf(stderr, "%s\n", G::moge_noncommercial.get());
     // Resolve once before weights load; all later stages inherit the UUID.
     // Explicit --device beats SS_VK_DEVICE, then Auto.
     const spirula::vkselect::Request req =
@@ -1092,6 +1094,9 @@ int spirula_geometry_main(int argc, char** argv) {
         uint64_t model_host_bytes = 0;
         const int patch = app::geometry_model_preflight(
             o.model, o.want_depth, o.want_normal, model_host_bytes);
+        // A MoGe file given by path: only MoGe takes any input size.
+        if (!o.worker && !moge_id && patch == 1)
+            std::fprintf(stderr, "%s\n", G::moge_noncommercial.get());
 
         // ---- camera plans --------------------------------------------------
         auto make_warp = [&](size_t g) {

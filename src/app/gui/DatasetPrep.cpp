@@ -29,6 +29,7 @@
 
 #include "core/AtomicFile.h"
 #include "core/BufferedFile.h"
+#include "core/CheckedImageWrite.h"
 #include "core/HardwareThreads.h"
 #include "core/ImageFile.h"
 #include "core/ImageOrient.h"
@@ -39,7 +40,7 @@
 #include "sfm/core/Telemetry.h"
 #endif
 #include "external/stb_image.h"      // stbi_info (image size probe), stbi_load
-#include "external/stb_image_write.h"  // stbi_write_jpg (the photo re-encode)
+#include "external/stb_image_write.h"  // stbi_write_jpg_to_func (the photo re-encode)
 
 #if defined(SS_BUILD_SAM) || defined(SS_HAVE_VIDEO)
 #include "app/FrameExtract.h"
@@ -1120,7 +1121,8 @@ void collect_image_folders(const fs::path& dir, const std::string& rel, int dept
     for (fs::directory_iterator it(dir, kWalk, ec), end; !ec && it != end;
          it.increment(ec)) {
         if (image_discovery::generated_cache(it->path()) || image_discovery::is_hidden(it->path()) ||
-            image_discovery::combined_masks_path(it->path())) continue;
+            image_discovery::combined_masks_path(it->path()) ||
+            image_discovery::previous_result_path(it->path())) continue;
         if (it->is_directory(ec)) {
             if (!is_mask_folder(it->path().string()) &&
                 !is_mask_edits_folder(it->path().string()) &&
@@ -3058,8 +3060,8 @@ bool warp_canvases(const fs::path& from, const fs::path& to,
                 app::pano360_apply(maps[i], px, w, h, per_view, out.data());
                 const std::string path =
                     (to / views[i].dir / (f.stem().string() + ".jpg")).string();
-                if (!stbi_write_jpg(path.c_str(), maps[i].width, maps[i].height, 3,
-                                    out.data(), kPhotoJpegQuality))
+                if (!spirula::write_image_checked(path, out.data(), maps[i].width,
+                                                  maps[i].height, 3, kPhotoJpegQuality))
                     ok = false;
             });
         }
@@ -3248,10 +3250,7 @@ bool write_jpeg_with_exif(const fs::path& to, int w, int h, int channels,
         if (drop_focal) sfm::exifClearFocal(exif.data() + 6, exif.size() - 6);
         sfm::jpegInsertApp1(jpeg, exif);
     }
-    std::ofstream f(to, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write((const char*)jpeg.data(), (std::streamsize)jpeg.size());
-    return (bool)f;
+    return spirula::write_bytes_checked(to, jpeg.data(), jpeg.size());
 }
 
 // A HEIC photo as the JPEG at `to`, through a temporary name so an interrupted
@@ -3352,7 +3351,7 @@ bool convert_to_jpeg(const fs::path& from, const fs::path& to,
 
     if (alpha) {
         fs::create_directories(mask_to.parent_path(), ec);
-        ok = stbi_write_png(mask_to.string().c_str(), dw, dh, 1, mask.data(), dw) != 0;
+        ok = spirula::write_image_checked(mask_to, mask.data(), dw, dh, 1);
     }
     if (ok)
         ok = write_jpeg_with_exif(to, dw, dh, color, rgb,
@@ -3391,8 +3390,7 @@ bool split_packed_image(const fs::path& from, const std::vector<fs::path>& to,
         ok = is_jpeg_ext(to[k])
                  ? write_jpeg_with_exif(to[k], lw, lh, 3, lens.data(), exif,
                                         /*drop_focal=*/true)
-                 : stbi_write_png(to[k].string().c_str(), lw, lh, 3, lens.data(),
-                                  lw * 3) != 0;
+                 : spirula::write_image_checked(to[k], lens.data(), lw, lh, 3);
     }
     stbi_image_free(px);
     if (!ok)
