@@ -6392,6 +6392,49 @@ SS_MSG(batch_log_job_failed,
     NL("Batchtaak {0} mislukt: {1}"),
     RU("Задача пакета {0} не выполнена: {1}"),
     TR("Toplu iş {0} başarısız oldu: {1}"));
+SS_MSG(batch_list_kept,
+    EN("The queue file could not be read and was kept as {0}"),
+    JA("キューのファイルを読み込めなかったため、{0} として残しました"),
+    ZH_HANS("无法读取队列文件，已保留为 {0}"),
+    ZH_HANT("無法讀取佇列檔案，已保留為 {0}"),
+    KO("대기열 파일을 읽을 수 없어 {0}(으)로 보관했습니다"),
+    DE("Die Warteschlangendatei war nicht lesbar und wurde als {0} "
+       "aufbewahrt"),
+    FR("Le fichier de file d'attente était illisible et a été conservé sous "
+       "{0}"),
+    ES("No se pudo leer el archivo de la cola; se ha conservado como {0}"),
+    PT("Não foi possível ler o arquivo da fila; ele foi mantido como {0}"),
+    IT("Impossibile leggere il file della coda; è stato conservato come {0}"),
+    NL("Het wachtrijbestand was niet leesbaar en is bewaard als {0}"),
+    RU("Файл очереди не удалось прочитать; он сохранён как {0}"),
+    TR("Kuyruk dosyası okunamadı ve {0} olarak saklandı"));
+
+SS_MSG(batch_would_rebuild,
+    EN("This row would rebuild finished work. Run it from New dataset to "
+       "confirm: {0}"),
+    JA("この行は完了済みの作業を作り直します。"
+       "「新規データセット」から実行して確認してください: {0}"),
+    ZH_HANS("此行会重做已完成的工作。请从“新建数据集”运行它以确认: {0}"),
+    ZH_HANT("此列會重做已完成的工作。請從「新增資料集」執行它以確認: {0}"),
+    KO("이 행은 완료된 작업을 다시 만듭니다. '새 데이터셋'에서 실행해 "
+       "확인하세요: {0}"),
+    DE("Diese Zeile würde fertige Arbeit neu erstellen. Zum Bestätigen über "
+       "„Neuer Datensatz“ starten: {0}"),
+    FR("Cette ligne referait un travail terminé. Lancez-la depuis « Nouveau "
+       "jeu de données » pour confirmer : {0}"),
+    ES("Esta fila rehacería trabajo terminado. Ejecútela desde «Nuevo "
+       "conjunto de datos» para confirmar: {0}"),
+    PT("Esta linha refaria trabalho concluído. Execute-a em «Novo conjunto» "
+       "para confirmar: {0}"),
+    IT("Questa riga rifarebbe lavoro già completato. Avviala da «Nuovo set "
+       "di dati» per confermare: {0}"),
+    NL("Deze rij zou voltooid werk opnieuw maken. Start hem via ‘Nieuwe "
+       "dataset’ om te bevestigen: {0}"),
+    RU("Эта строка переделает готовую работу. Запустите её из «Новый "
+       "набор», чтобы подтвердить: {0}"),
+    TR("Bu satır biten işi yeniden yapar. Onaylamak için “Yeni veri "
+       "kümesi”nden çalıştırın: {0}"));
+
 SS_MSG(batch_log_job_stopped,
     EN("Batch task {0} was stopped."),
     JA("バッチ作業 {0} を停止しました。"),

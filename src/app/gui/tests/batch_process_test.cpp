@@ -307,6 +307,72 @@ static void queue_save_denial() {
     SS_CHECK(loaded.size() == 1 && loaded.front().dataset == row.dataset);
 }
 
+static std::string bytes_of(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+static void queue_unreadable() {
+    const auto file = fs::path(app::config_dir()) / "batch.json";
+    const auto bad = fs::path(app::config_dir()) / "batch.json.bad";
+    const char* broken[] = {
+        R"({"rows":[{"dataset":"one"},{"data)",
+        "{}",
+        R"({"rows":{}})",
+        R"({"rows":[{"dataset":"one"},7]})",
+        R"({"rows":[{"dataset":"one"},{"dataset":7}]})",
+        R"({"rows":[{"dataset":"one"},{"sources":"a"}]})",
+        R"({"rows":[{"dataset":"one"},{"sources":[1]}]})",
+        R"({"rows":[{"runs":[{"cap_max":5}]}]})",
+        R"({"rows":[{"runs":[7]}]})",
+        R"({"rows":[{"mesh":{"formats":"ply"}}]})",
+        R"({"jobs":[{"dataset":"one"},{"output_dir":[]}]})",
+    };
+    gui::BatchRow row;
+    row.dataset = "new";
+    for (const std::string text : broken) {
+        std::ofstream(file, std::ios::binary) << text;
+        const int before = failures;
+        std::string kept;
+        SS_CHECK(gui::load_batch_list(&kept).empty());
+        SS_CHECK(kept == bad.string());
+        SS_CHECK(!fs::exists(file));
+        SS_CHECK(bytes_of(bad) == text);
+        gui::save_batch_list({row});
+        SS_CHECK(bytes_of(bad) == text);
+        if (failures != before) std::printf("  input: %s\n", text.c_str());
+    }
+
+    fs::remove(bad);
+    fs::remove(file);
+    SS_CHECK(gui::load_batch_list().empty());
+    SS_CHECK(!fs::exists(bad));
+    for (const char* text : {R"({"rows":[]})", R"({"jobs":[]})"}) {
+        std::ofstream(file, std::ios::binary) << text;
+        SS_CHECK(gui::load_batch_list().empty());
+        SS_CHECK(fs::exists(file) && !fs::exists(bad));
+    }
+}
+
+// Last: a queue that cannot be set aside stays unwritable for the process.
+static void queue_unmovable() {
+    const auto file = fs::path(app::config_dir()) / "batch.json";
+    const auto bad = fs::path(app::config_dir()) / "batch.json.bad";
+    fs::remove_all(bad);
+    fs::create_directory(bad);
+    std::ofstream(bad / "keep") << "keep";
+    std::ofstream(file, std::ios::binary) << "{";
+    SS_CHECK(gui::load_batch_list().empty());
+    bool refused = false;
+    try {
+        gui::save_batch_list({});
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    SS_CHECK(refused);
+    SS_CHECK(bytes_of(file) == "{");
+}
+
 static void running_task_forecast() {
     std::vector<gui::BatchTask> tasks(3);
     tasks[0].status = gui::BatchStatus::Done;
@@ -501,6 +567,8 @@ int main() {
     flat_row_under_360();
     mixed_360_rows();
     output_outside_camera_folder(root);
+    queue_unreadable();
+    queue_unmovable();
     fs::remove_all(root);
     std::printf("batch_process_test: %d failures\n", failures);
     return failures ? 1 : 0;
