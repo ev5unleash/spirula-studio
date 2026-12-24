@@ -303,7 +303,8 @@ void TrainRunner::start_training(const TrainConfig& cfg, const std::string& pres
             std::lock_guard<std::mutex> lk(_mu);
             _error = e.what();
             // Before the phase: whoever sees the run idle must see this too.
-            if (s->stop_requested.load() && s->save_on_stop.load() && !s->final_saved())
+            if (_phase == Phase::Training && s->stop_requested.load() &&
+                s->save_on_stop.load() && !s->final_saved())
                 _stop_save_failed = true;
             _phase = Phase::TrainError;
         }

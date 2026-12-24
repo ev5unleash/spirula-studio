@@ -295,6 +295,7 @@ void GuiApp::request_close() {
 
 void GuiApp::report_failed_stop_save() {
     if (!_runner.take_stop_save_failure()) return;
+    cancel_batch();  // a queue stopped from its own screen has not ended yet
     _batch_cmd_due.clear();
     _pending = Pending::None;
     _pending_then = nullptr;
