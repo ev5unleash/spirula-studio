@@ -4227,23 +4227,12 @@ bool DatasetPrep::gather_photos(const PrepJob& job, const PrepInput& in,
             if (move) {
                 fs::rename(m.from, dst, op_ec);
                 if (!op_ec) { tally.moved++; return true; }
-                // Another filesystem: copy, then drop the original only once the
-                // copy is on disk and the original is unchanged. The copy is dated
-                // now, so the transfer check takes the original's stamp.
+                // Another filesystem. The copy is dated now, so the transfer check
+                // takes the original's stamp from `copied`.
                 op_ec.clear();
-                SourceStamp before, after;
-                const bool stamped = stamp_source(m.from, before);
-                const fs::path part = part_of(dst);
-                fs::copy_file(m.from, part, op_ec);
-                if (!op_ec && fs::file_size(part, op_ec) != before.size && !op_ec)
-                    op_ec = std::make_error_code(std::errc::io_error);
-                if (!op_ec && publish(part, dst, op_ec)) {
-                    if (stamped && stamp_source(m.from, after) && after.size == before.size &&
-                        after.time == before.time) {
-                        std::error_code rm_ec;
-                        fs::remove(m.from, rm_ec);
-                        copied[i] = before;
-                    }
+                const auto copy = [](const fs::path& from, const fs::path& part,
+                                     std::error_code& ec) { fs::copy_file(from, part, ec); };
+                if (move_by_copy(m.from, dst, copy, copied[i], op_ec)) {
                     tally.moved++;
                     return true;
                 }
@@ -4885,6 +4874,24 @@ void DatasetPrep::fit_shared_borders(PrepJob& job, const std::vector<std::string
                       100.0f * app::kept_fraction(circles[0], 512, std::max(1, 512 * h / w)));
         log(fmt(lmsg::frame_mask_border, {names, pct}), /*detail=*/false);
     }
+}
+
+bool move_by_copy(const fs::path& from, const fs::path& to, const CopyStep& copy,
+                  std::optional<SourceStamp>& removed, std::error_code& ec) {
+    SourceStamp before, after;
+    const bool stamped = stamp_source(from, before);
+    const fs::path part = part_of(to);
+    copy(from, part, ec);
+    if (!ec && fs::file_size(part, ec) != before.size && !ec)
+        ec = std::make_error_code(std::errc::io_error);
+    if (ec || !publish(part, to, ec)) return false;
+    if (stamped && stamp_source(from, after) && after.size == before.size &&
+        after.time == before.time) {
+        std::error_code rm_ec;
+        fs::remove(from, rm_ec);
+        removed = before;
+    }
+    return true;
 }
 
 }  // namespace gui

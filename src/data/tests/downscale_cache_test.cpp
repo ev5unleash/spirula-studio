@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -453,7 +454,7 @@ void test_fitted_scope(const fs::path& root) {
 }  // namespace
 
 int main() {
-    const fs::path base = fs::temp_directory_path() / ("ss_downscale_cache_" + std::to_string(::rand()));
+    const fs::path base = fs::temp_directory_path() / ("ss_downscale_cache_" + std::to_string(std::random_device{}()));
     for (CacheMode mode : {CacheMode::CPU, CacheMode::DISK}) {
         g_mode = mode;
         const fs::path root = base / (mode == CacheMode::CPU ? "cpu" : "disk");

@@ -673,11 +673,7 @@ HttpResponse handle_screenshot(const HttpRequest& r) {
 // Every route goes through this: the server is on the loopback interface, but
 // a page in a browser can still reach it, and these are GETs with effects.
 HttpServer::Handler guard(HttpServer::Handler h) {
-    return [h](const HttpRequest& r) -> HttpResponse {
-        if (!st().token.empty() && r.get("token") != st().token)
-            return err_json(403, "bad or missing token=");
-        return h(r);
-    };
+    return token_guard(st().token, std::move(h));
 }
 
 std::string make_token() {

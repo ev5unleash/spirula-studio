@@ -134,7 +134,8 @@ int main() {
                     "relative dataset or seed did not resolve its explicit file");
         }
         {
-            const auto cache = work_root(dataset) / "cache";
+            // Two 64-digit names pass MAX_PATH under a long %TEMP%.
+            const auto cache = spirula::long_path(work_root(dataset) / "cache");
             const auto kept = cache / std::string(64, 'a'), emptied = cache / std::string(64, 'b');
             const auto pairs = cache / "pairs-v4" / "run-1", lookalike = cache / "notes" / "run-2";
             for (const auto& directory : {kept / "run-11" / "nested", emptied / "run-22", kept / "run-notdigits", pairs, lookalike})

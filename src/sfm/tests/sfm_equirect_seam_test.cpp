@@ -103,6 +103,8 @@ struct Result {
     std::vector<double> S, g, poses, points;
 };
 
+struct NoDouble {};
+
 Result evaluate(BAProblem P, RealCfg real, const char* loss) {
     SolverOptions opt;
     opt.real = real;
@@ -117,6 +119,7 @@ Result evaluate(BAProblem P, RealCfg real, const char* loss) {
 
     BundleSolver solver(P, opt);
     solver.init();
+    if (real == RealCfg::F64 && solver.real() != real) throw NoDouble{};
     if (solver.real() != real) throw std::runtime_error("requested scalar mode unavailable");
     Result out;
     out.initial = solver.computeCost();
@@ -152,13 +155,22 @@ bool variantBuilt(RealCfg real, const char* loss) {
     return sfm::findSpirv(name.c_str(), &words) != nullptr;
 }
 
+bool noDouble = false;
+
 bool testVariant(const BAProblem& base, RealCfg real, const char* loss) {
     if (!variantBuilt(real, loss)) {
         std::printf("%-8s %-8s SKIP (variant not built)\n", realCfgName(real), loss);
         return true;
     }
     const Result host = evaluate(base, RealCfg::CPU, loss);
-    const Result device = evaluate(base, real, loss);
+    Result device;
+    try {
+        device = evaluate(base, real, loss);
+    } catch (const NoDouble&) {
+        std::printf("%-8s %-8s SKIP (no double on this device)\n", realCfgName(real), loss);
+        noDouble = true;
+        return true;
+    }
     const double cost_err = std::fabs(device.initial - host.initial) / std::max(1.0, host.initial);
     const double S_err = relativeMax(device.S, host.S);
     const double g_err = relativeMax(device.g, host.g);
@@ -191,7 +203,7 @@ int run(int, char**) {
         for (RealCfg real : {RealCfg::F32, RealCfg::F64})
             ok = testVariant(base, real, loss) && ok;
     std::printf("%s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+    return !ok ? 1 : noDouble ? 77 : 0;
 }
 
 }  // namespace

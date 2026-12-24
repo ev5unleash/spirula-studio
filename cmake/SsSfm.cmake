@@ -211,13 +211,18 @@ endforeach()
 
 foreach(test_name IN ITEMS
         sfm_attitude_test sfm_block_scale_test sfm_calibration_test sfm_essential_test
-        sfm_exif_test sfm_feature_compaction_test sfm_fixed_rotation_ba_test
+        sfm_exif_gps_prior_test sfm_exif_test sfm_feature_compaction_test sfm_fixed_rotation_ba_test
         sfm_frontend_policy_test sfm_geometry_test sfm_global_frontend_test
         sfm_global_position_cost_test sfm_global_position_test sfm_global_tracks_test
         sfm_ground_level_test sfm_lens_calib_test sfm_live_matches_test sfm_manifest_test
-        sfm_mask_test sfm_merge_test sfm_metric_test sfm_point_error_test
+        sfm_mask_test sfm_merge_test sfm_metric_test sfm_point_error_test sfm_ransac_test
         sfm_relative_view_graph_test sfm_resume_test sfm_rotation_average_test sfm_seed_test
-        sfm_sensor_gauge_test sfm_sensor_prior_test sfm_telemetry_test sfm_track_policy_test
-        sfm_view_graph_calibration_test)
+        sfm_sensor_gauge_test sfm_sensor_prior_test sfm_spill_test sfm_telemetry_test
+        sfm_track_policy_test sfm_view_graph_calibration_test)
     ss_add_cpu_test(${test_name})
 endforeach()
+
+# Needs a Vulkan device, so it stays out of the headless label.
+add_test(NAME sfm_equirect_seam_test COMMAND sfm_equirect_seam_test)
+set_tests_properties(sfm_equirect_seam_test PROPERTIES
+    LABELS gpu TIMEOUT 120 SKIP_RETURN_CODE 77)

@@ -288,7 +288,7 @@ void data_manager(const std::string& image, CacheMode mode, const char* name) {
         auto dm = make(0);
         int halves = 0, fulls = 0;
         bool shapes = true;
-        for (int k = 0; k < 64; ++k) {
+        for (int k = 0; k < 512; ++k) {
             const DecodedBatch& b = *dm->next_train_step().subs[0];
             if (b.resolution_divisor == 2) {
                 ++halves;
@@ -299,7 +299,7 @@ void data_manager(const std::string& image, CacheMode mode, const char* name) {
                 shapes &= b.width == W && b.intrins[0] == 10.0f && b.rgb_buffer[3] == 20;
             }
         }
-        check(halves == 1 && fulls == 63, tag + "one pass at half size, the rest at the loaded size");
+        check(halves == 1 && fulls == 511, tag + "one pass at half size, the rest at the loaded size");
         check(shapes, tag + "each batch's size, intrinsics and pixels match its divisor");
         const auto cached = dscache::path_for_size(image, 4, 4);
         check(dscache::usable_size(cached, 4, 4), tag + "progressive level persisted on disk");

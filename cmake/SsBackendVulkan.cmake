@@ -119,6 +119,9 @@ foreach(test_src ${SS_ENGINE_TESTS})
     target_compile_options(${test_name} PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
 endforeach()
+# Needs a Vulkan device, so it stays out of the headless label.
+add_test(NAME checkpoint_ply COMMAND checkpoint_ply)
+set_tests_properties(checkpoint_ply PROPERTIES LABELS gpu TIMEOUT 120)
 
 # The app targets build against the
 # portable engine + Vulkan backend instead.

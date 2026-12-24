@@ -784,6 +784,35 @@ void test_move_across_drives() {
 #endif
 }
 
+void test_move_by_copy() {
+    const fs::path root = scratch("move_by_copy");
+    const auto write = [](const fs::path& p, const char* text) { std::ofstream(p) << text; };
+    const auto read = [](const fs::path& p) {
+        std::ifstream in(p);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    for (const bool changes : {false, true}) {
+        const fs::path from = root / "from.jpg", to = root / "to.jpg";
+        write(from, "photo");
+        const gui::CopyStep copy = [&](const fs::path& f, const fs::path& part,
+                                       std::error_code& ec) {
+            fs::copy_file(f, part, ec);
+            if (changes) write(f, "rewritten");
+        };
+        std::optional<gui::dataset_ownership::SourceStamp> removed;
+        std::error_code ec;
+        const bool published = gui::move_by_copy(from, to, copy, removed, ec);
+        check(published && read(to) == "photo", "move by copy: the copy is published");
+        if (changes)
+            check(!removed && fs::exists(from) && read(from) == "rewritten",
+                  "move by copy: a source changed mid-copy is kept");
+        else
+            check(removed && !fs::exists(from), "move by copy: an unchanged source is removed");
+        std::error_code rm;
+        fs::remove(to, rm);
+    }
+}
+
 // Eight photographs, two of them smeared. Left out, they are deleted from
 // images/ unless asked for -- and never when images/ holds the only copy.
 void test_skipped_photos() {
@@ -1861,6 +1890,7 @@ int main(int argc, char** argv) {
     test_heif_folder();
     test_skipped_photos();
     test_move_across_drives();
+    test_move_by_copy();
     test_frames_reel_counts_images();
     test_packed_photo_one_lens();
     test_packed_photo_keeps_exif();

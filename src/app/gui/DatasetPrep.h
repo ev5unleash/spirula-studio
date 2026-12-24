@@ -15,6 +15,7 @@
 #include "app/Pano360Probe.h"
 #include "app/gui/FilmReel.h"
 #include "app/gui/PrepProgress.h"
+#include "data/DatasetOwnership.h"
 #include "data/ImageColors.h"
 
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace sfm::resume { class WorkspaceLock; }
@@ -1072,5 +1074,14 @@ private:
     bool _split_later = false;            // packed lenses wait for the review
     bool _sorted = false;                 // sort_frames ran on some input
 };
+
+using CopyStep = std::function<void(const std::filesystem::path& from,
+                                    const std::filesystem::path& part, std::error_code& ec)>;
+
+// The move across filesystems: `copy` writes a part file that is published as `to`. `from`
+// is deleted, and `removed` set, only if it did not change since before the copy.
+bool move_by_copy(const std::filesystem::path& from, const std::filesystem::path& to,
+                  const CopyStep& copy,
+                  std::optional<dataset_ownership::SourceStamp>& removed, std::error_code& ec);
 
 }  // namespace gui

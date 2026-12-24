@@ -507,6 +507,19 @@ int main(int argc, char** argv) {
         check(false, std::string("Metashape poses: ") + e.what());
     }
 
+    {
+        const fs::path root = base / "cut_transforms";
+        fs::create_directories(root);
+        write_nerfstudio(root, {"images/a.png"});
+        fs::resize_file(root / "transforms.json", fs::file_size(root / "transforms.json") / 2);
+        try {
+            parse_nerfstudio_dataset(root.string(), cfg);
+            check(false, "a cut transforms.json is refused");
+        } catch (const std::exception&) {
+            check(true, "a cut transforms.json is refused");
+        }
+    }
+
     // RealityScan's three mask exports, and an image name that is a prefix of another's.
     {
         const fs::path md = base / "realityscan_masks" / "masks";

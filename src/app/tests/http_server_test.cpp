@@ -17,6 +17,7 @@
 #endif
 
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -126,12 +127,18 @@ bool can_start(const std::string& host) {
 }  // namespace
 
 int main() {
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);   // one case sends after the server has closed
+#endif
     int toggles = 0;
     auto routes = [&](HttpServer& server) {
         server.route("/ping", [](const HttpRequest& r) {
             return HttpResponse::text(200, "pong " + r.get("n"));
         });
         server.route("/", [](const HttpRequest&) { return HttpResponse::text(200, "page"); });
+        server.route("/act", token_guard("secret", [](const HttpRequest&) {
+            return HttpResponse::text(200, "acted");
+        }));
         server.route("/toggle", [&toggles](const HttpRequest&) {
             toggles++;
             return HttpResponse::text(200, "toggled");
@@ -200,6 +207,14 @@ int main() {
            "an Origin after the headers counted");
 
     expect(!can_start("127.0.0.1"), "a second server bound the same port");
+
+    // The terminator follows later: a server without the cap would answer it.
+    const std::string huge = "GET /ping?n=3 HTTP/1.1\r\n" + local + "X: " + std::string(70000, 'a');
+    expect(!has(get(huge, "\r\n\r\n"), "pong"), "a head past 65536 bytes was answered");
+
+    expect(status("GET /act", local) == 403, "a request with no token was served");
+    expect(status("GET /act?token=wrong", local) == 403, "a wrong token was served");
+    expect(status("GET /act?token=secret", local) == 200, "the right token was refused");
 
     auto stopped = std::async(std::launch::async, [&] { server.stop(); });
     require(stopped.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
