@@ -1461,20 +1461,22 @@ void printFolderCoverage(const std::vector<Reconstruction>& models,
         if (kv.second.first == 0) L::warn(Tag::Run, M::sum_folder_empty, {kv.first});
 }
 
-// Feature stems carry no extension; map every file under the images folder
-// from "<relative path without extension>" to its real name.
+// Maps every name a feature set can carry (its file's, less ".bin") and every
+// image's own name to the image under `imagedir`.
 static std::map<std::string, std::string> imageStemMap(const std::string& imagedir) {
     std::map<std::string, std::string> stem2name;
     if (imagedir.empty()) return stem2name;
+    std::vector<fs::path> rels;
     for (fs::recursive_directory_iterator it(imagedir), end; it != end; ++it) {
         if (image_discovery::skip_ignored(it)) continue;
-        if (it->is_regular_file() && !isSidecar(it->path())) {
-            fs::path rel = relativeTo(it->path(), imagedir);
-            fs::path stem = rel;
-            stem.replace_extension();
-            stem2name[stem.generic_string()] = rel.generic_string();
-        }
+        if (it->is_regular_file() && isImageExt(it->path().extension().string()) &&
+            !isSidecar(it->path()))
+            rels.push_back(relativeTo(it->path(), imagedir));
     }
+    std::vector<fs::path> names = featureFileNames(rels);
+    for (size_t i = 0; i < rels.size(); i++)
+        stem2name[names[i].replace_extension().generic_string()] = rels[i].generic_string();
+    for (const fs::path& rel : rels) stem2name.emplace(rel.generic_string(), rel.generic_string());
     return stem2name;
 }
 
@@ -1889,9 +1891,8 @@ std::string featureDirDigest(const fs::path& featdir, bool legacy_full_paths = f
                                    .count()));
     }
     std::sort(rows.begin(), rows.end());
-    uint64_t h = 1469598103934665603ull;   // FNV-1a
-    for (const std::string& s : rows)
-        for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    uint64_t h = kFnvBasis;
+    for (const std::string& s : rows) h = fnv1a(h, s.data(), s.size());
     char buf[24];
     std::snprintf(buf, sizeof buf, "%016llx.%zu", (unsigned long long)h, rows.size());
     return buf;
@@ -1906,17 +1907,21 @@ bool containsImageDirectory(const fs::path& outdir, const fs::path& imagedir) {
     }
 }
 
-// Is `feat` a whole feature file that describes `img` as it stands now? By
-// mtime: regenerated frames or masks leave the settings identical. Given
-// `older`, a whole file with a newer image or mask passes and sets it.
+// Is `feat` a whole feature file of `img` and `mask` as they are? v7 records
+// both; older files go by date. `older` lets a stale whole file pass and sets it.
 bool featuresAreCurrent(const fs::path& feat, const fs::path& img,
                         const std::string& mask, uint32_t& count,
                         bool* older = nullptr) {
     std::error_code fe, ie, me;
     const auto t = fs::last_write_time(feat, fe);
     if (fe) return false;
-    bool stale = t < fs::last_write_time(img, ie) || ie;
-    stale = stale || (!mask.empty() && t < fs::last_write_time(mask, me) && !me);
+    bool stale;
+    if (const std::optional<bool> stamped = featureStampCurrent(feat, img, mask)) {
+        stale = !*stamped;
+    } else {
+        stale = t < fs::last_write_time(img, ie) || ie;
+        stale = stale || (!mask.empty() && t < fs::last_write_time(mask, me) && !me);
+    }
     if (stale && !older) return false;
     if (older) *older = stale;
     return peekFeatures(feat.string(), count);
@@ -1924,9 +1929,15 @@ bool featuresAreCurrent(const fs::path& feat, const fs::path& img,
 
 }  // namespace
 
+// A kept feature file that no longer matches its image or mask.
+struct TrustedFeature {
+    fs::path feature, image;
+    std::string mask;
+};
+
 static int extractDirectoryImpl(const std::string& imagedir, const fs::path& outdir,
                                 const SfmConfig& cfg, ExtractStats& stats, bool reuse,
-                                std::vector<fs::path>* trusted, bool reset,
+                                std::vector<TrustedFeature>* trusted, bool reset,
                                 const std::function<void()>& on_ready) {
     if (containsImageDirectory(outdir, imagedir)) {
         L::fail(Tag::Extract, M::extract_output_contains_images, {outdir.string()});
@@ -2046,9 +2057,14 @@ static int extractDirectoryImpl(const std::string& imagedir, const fs::path& out
     const size_t n_all = paths.size();
     std::vector<fs::path> outs(n_all);
     std::set<fs::path> live;
+    // Named over every image found, so an unreadable one still counts for a collision.
+    std::vector<fs::path> rels(found.size());
+    for (size_t i = 0; i < found.size(); i++) rels[i] = relativeTo(found[i], imagedir);
+    const std::vector<fs::path> names = featureFileNames(rels);
+    std::map<std::string, size_t> found_at;
+    for (size_t i = 0; i < found.size(); i++) found_at[found[i].string()] = i;
     for (size_t k = 0; k < n_all; k++) {
-        outs[k] = outdir / relativeTo(paths[k], imagedir);
-        outs[k].replace_extension(".bin");
+        outs[k] = outdir / names[found_at.at(paths[k])];
         if (!canWriteFeatureFile(outs[k])) {
             L::fail(Tag::Extract, M::extract_not_feature_file, {outs[k].string()});
             return 1;
@@ -2077,7 +2093,7 @@ static int extractDirectoryImpl(const std::string& imagedir, const fs::path& out
                 todo.push_back(k);
                 continue;
             }
-            if (older) trusted->push_back(outs[k]);
+            if (older) trusted->push_back({outs[k], paths[k], mask});
             stats.reused++;
             stats.features += count;
             stats.images++;
@@ -2129,6 +2145,7 @@ static int extractDirectoryImpl(const std::string& imagedir, const fs::path& out
     // Everything after extract() reads only the image and its features, so it
     // runs on its own thread while the device works on the next image.
     static const std::string kNoPath;
+    std::vector<std::pair<FileStamp, FileStamp>> before(paths.size());
     auto postProcess = [&](size_t k, GrayImage& img, FeatureSet& f) {
         if (colmap_corners) centerExtractedKeypoints(f, cfg.features == "sift");
         if (img.exif_mirror_dropped && !stats.warned_exif_mirror) {
@@ -2137,10 +2154,12 @@ static int extractDirectoryImpl(const std::string& imagedir, const fs::path& out
                     {fs::path(paths[k]).filename().string()});
         }
         sampleFeatureColors(f, img);
+        f.image_stamp = stampFile(paths[k], before[k].first);
         uint32_t dropped = 0;
         const std::string& mpath =
             k < lopt.mask_paths.size() ? lopt.mask_paths[k] : kNoPath;
         if (!mpath.empty()) {
+            f.mask_stamp = stampFile(mpath, before[k].second);
             if (img.mask.empty()) {
                 stats.mask_unreadable++;
                 L::warn(Tag::Extract, M::extract_mask_undecodable,
@@ -2204,6 +2223,12 @@ static int extractDirectoryImpl(const std::string& imagedir, const fs::path& out
     // One image is held back, so the extractor knows the next one and can
     // queue its device work before finishing this one on the host.
     std::optional<std::pair<size_t, GrayImage>> held;
+    // Taken before the decode: a file changed meanwhile gets no stamp.
+    for (size_t k = 0; k < paths.size(); k++) {
+        statFile(paths[k], before[k].first);
+        if (k < lopt.mask_paths.size() && !lopt.mask_paths[k].empty())
+            statFile(lopt.mask_paths[k], before[k].second);
+    }
     loadImagesInOrder(
         paths, plan, lopt,
         [&](size_t k, GrayImage& img) {
@@ -2227,9 +2252,8 @@ static int extractDirectoryImpl(const std::string& imagedir, const fs::path& out
 }
 
 int extractDirectory(const std::string& imagedir, const fs::path& outdir,
-                     const SfmConfig& cfg, ExtractStats& stats, bool reuse,
-                     std::vector<fs::path>* trusted) {
-    return extractDirectoryImpl(imagedir, outdir, cfg, stats, reuse, trusted, false, {});
+                     const SfmConfig& cfg, ExtractStats& stats, bool reuse) {
+    return extractDirectoryImpl(imagedir, outdir, cfg, stats, reuse, nullptr, false, {});
 }
 
 int loadFeatureDir(const std::string& featdir, const SfmConfig& cfg, bool with_descriptors,
@@ -2999,7 +3023,7 @@ AutoResult run_auto(SfmConfig& cfg, const AutoInputs& in,
     // ---- 1. extract ----
     double t0 = now();
     ExtractStats est;
-    std::vector<fs::path> trusted;
+    std::vector<TrustedFeature> trusted;
     if (int rc = extractDirectoryImpl(_imagedir, featdir, cfg, est, !reset_features,
                                       keep_features ? &trusted : nullptr, reset_features,
                                       update_resume)) {
@@ -3046,10 +3070,11 @@ AutoResult run_auto(SfmConfig& cfg, const AutoInputs& in,
         legacy_sig ? old_extract + stageSignature(cfg, CMD_MATCH) + match_extra + "features=" +
                          featureDirDigest(featdir, /*legacy_full_paths=*/true) + "\n"
                    : std::string();
-    // Kept features older than their image or mask are dated now, so the next
-    // run counts them current as well.
-    for (const fs::path& p : trusted)
-        fs::last_write_time(p, fs::file_time_type::clock::now(), rm_ec);
+    // Kept features that are stale are restamped, or before v7 dated now, so the
+    // next run counts them current as well.
+    for (const TrustedFeature& f : trusted)
+        if (!restampFeature(f.feature, f.image, f.mask))
+            fs::last_write_time(f.feature, fs::file_time_type::clock::now(), rm_ec);
     MatchResume mres;
     mres.dir = rdir;
     mres.signature =
@@ -3316,7 +3341,11 @@ AutoResult run_auto(SfmConfig& cfg, const AutoInputs& in,
     // Verdict, so a batch run can be scanned without reading every number.
     // Thresholds are deliberately loose -- this flags "obviously broken", not
     // "not as good as COLMAP".
-    const double frac = est.images ? (double)reg / est.images : 0.0;
+    if (est.failed || est.unreadable)
+        L::out(Tag::Run, M::extract_dir_failed,
+               {(long long)est.failed, (long long)est.unreadable});
+    const size_t asked = est.images + est.failed + est.unreadable;
+    const double frac = asked ? (double)reg / asked : 0.0;
     // Everything the exit code says, said as data. A front end reads this
     // instead of the status: 3 and 4 cannot both be reported, and this can.
     auto emitResult = [&](bool part) {

@@ -11,6 +11,7 @@
 #include "i18n/catalog/Brand.h"
 #include "i18n/catalog/Dataset.h"
 #include "i18n/catalog/Gui.h"
+#include "i18n/catalog/Log.h"
 
 #include "imgui.h"
 
@@ -24,6 +25,7 @@
 namespace i18n = spirula::i18n;
 namespace msg = spirula::i18n::msg::gui;
 namespace dmsg = spirula::i18n::msg::dataset;
+namespace lmsg = spirula::i18n::msg::log;
 
 namespace gui {
 
@@ -235,7 +237,11 @@ void GuiApp::draw_status_bar() {
     }
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
-    if (training) {
+    if (!training && _pending == Pending::Quit && _stop_confirmed && _finish_cmd_run.busy()) {
+        // Quit is waiting for the command; a second close cuts it off.
+        ui::TextRaw(i18n::format(lmsg::finish_cmd_running,
+                                 {_finish_cmd_run.program()}));
+    } else if (training) {
         ui::Text(msg::screen_training);
         const spirula::TrainerProgress p = _runner.latest_progress();
         if (ph == TrainRunner::Phase::Training && p.total_steps > 0) {

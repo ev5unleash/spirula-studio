@@ -158,6 +158,7 @@ void TrainRunner::shutdown() {
 void TrainRunner::release_engine() {
     shutdown();
     _engine_ready = false;
+    if (_session) _released_unsaved = !_session->final_saved();
     _session.reset();
     engine_reset();
 }
@@ -169,6 +170,7 @@ void TrainRunner::load_dataset(const TrainConfig& cfg, const std::string& preset
         std::lock_guard<std::mutex> lk(_mu);
         _error.clear();
     }
+    _stop_save_failed = false;
     _session.reset(new TrainerSession());
     _session->cfg = cfg;
     _session->preset = preset;
@@ -202,6 +204,7 @@ void TrainRunner::start_training(const TrainConfig& cfg, const std::string& pres
         _val = {};
         _val_points.clear();
     }
+    _stop_save_failed = false;
     _session.reset(new TrainerSession());
     _session->cfg = cfg;
     _session->preset = preset;
@@ -299,6 +302,10 @@ void TrainRunner::start_training(const TrainConfig& cfg, const std::string& pres
         } catch (const std::exception& e) {
             std::lock_guard<std::mutex> lk(_mu);
             _error = e.what();
+            // Before the phase: whoever sees the run idle must see this too.
+            if (_phase == Phase::Training && s->stop_requested.load() &&
+                s->save_on_stop.load() && !s->final_saved())
+                _stop_save_failed = true;
             _phase = Phase::TrainError;
         }
     });

@@ -640,13 +640,5 @@ int sam_cli_extract(int argc, char** argv) {
     }
     std::printf("%s", app::format_extract_stats(stats, base.string(),
                                                 !o.model.empty()).c_str());
-    if (stats.write_failures) {
-        std::fprintf(stderr, "%s %s\n",
-                     spirula::i18n::msg::data::word_warning.get(),
-                     spirula::i18n::format(
-                         spirula::i18n::msg::data::write_failures,
-                         {stats.write_failures}).c_str());
-        rc = 1;
-    }
     return rc;
 }

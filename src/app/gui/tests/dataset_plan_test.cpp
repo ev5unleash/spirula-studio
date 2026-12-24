@@ -8,6 +8,7 @@
 #include "app/gui/tests/shared_settings_fixture.h"
 #include "app/gui/DatasetPlan.h"
 #include "app/gui/SfmRunner.h"
+#include "app/gui/SourceList.h"
 #include "data/DatasetOwnership.h"
 #include "data/Json.h"
 #include "sfm/core/Resume.h"
@@ -201,6 +202,16 @@ void test_newer_record() {
 
 int main() {
     test_newer_record();
+    {
+        std::vector<PrepInput> rows(2);
+        rows[0].path = "/a/Trip";
+        rows[1].path = "/b/trip";
+        assign_source_subdirs(rows);
+        std::string first = rows[0].subdir, second = rows[1].subdir;
+        for (std::string* name : {&first, &second})
+            for (char& c : *name) c = (char)std::tolower((unsigned char)c);
+        expect(first != second, "inputs differing only in case get folders of their own");
+    }
     const fs::path ws = fs::temp_directory_path() / "spirula_dataset_plan_test";
     for (bool recorded : {false, true})
         test_masks_remade_over_a_keep(ws.string() + "_combine", recorded);

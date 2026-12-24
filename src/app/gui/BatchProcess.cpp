@@ -201,11 +201,26 @@ void write_preset(JsonWriter& w, const char* key, const BatchPreset& p) {
     w.end();
 }
 
+// A value of the wrong type would read as absent and be lost at the next save.
+const JsonValue& expect(const JsonValue& v, JsonValue::Type type) {
+    if (v.type != type) throw std::runtime_error("unexpected type");
+    return v;
+}
+
+const JsonValue* typed(const JsonValue& j, const char* key, JsonValue::Type type) {
+    const JsonValue* v = j.find(key);
+    if (v) expect(*v, type);
+    return v;
+}
+
+using Json = JsonValue::Type;
+
 BatchPreset read_preset(const JsonValue* v) {
     BatchPreset p;
-    if (!v || !v->is_object()) return p;
-    if (const JsonValue* s = v->find("path")) p.path = s->as_string();
-    if (const JsonValue* s = v->find("name")) p.name = s->as_string();
+    if (!v) return p;
+    expect(*v, Json::Object);
+    if (const JsonValue* s = typed(*v, "path", Json::String)) p.path = s->str;
+    if (const JsonValue* s = typed(*v, "name", Json::String)) p.name = s->str;
     return p;
 }
 
@@ -223,10 +238,12 @@ void write_mask(JsonWriter& w, const char* key, int mask,
 
 int read_mask(const JsonValue* v, const char* const* names, int n) {
     int mask = 0;
-    if (!v || !v->is_array()) return 0;
-    for (const JsonValue& e : v->arr)
+    if (!v) return 0;
+    for (const JsonValue& e : expect(*v, Json::Array).arr) {
+        expect(e, Json::String);
         for (int i = 0; i < n; i++)
-            if (e.as_string() == names[i]) mask |= 1 << i;
+            if (e.str == names[i]) mask |= 1 << i;
+    }
     return mask;
 }
 
@@ -920,34 +937,37 @@ namespace {
 
 // Row-level overrides keep queues written before per-run settings readable.
 void read_overrides(const JsonValue& j, BatchRun& run) {
-    if (const JsonValue* v = j.find("cap_max")) run.cap_max = v->as_string();
-    if (const JsonValue* v = j.find("sh_degree")) run.sh_degree = v->as_string();
-    if (const JsonValue* v = j.find("num_iterations"))
-        run.iterations = v->as_string();
-    if (const JsonValue* v = j.find("floater_suppression"))
-        run.floater_suppression = v->as_string();
-    if (const JsonValue* v = j.find("roi_region")) run.roi_region = v->as_string();
+    if (const JsonValue* v = typed(j, "cap_max", Json::String)) run.cap_max = v->str;
+    if (const JsonValue* v = typed(j, "sh_degree", Json::String)) run.sh_degree = v->str;
+    if (const JsonValue* v = typed(j, "num_iterations", Json::String))
+        run.iterations = v->str;
+    if (const JsonValue* v = typed(j, "floater_suppression", Json::String))
+        run.floater_suppression = v->str;
+    if (const JsonValue* v = typed(j, "roi_region", Json::String)) run.roi_region = v->str;
 }
 
 BatchRow read_row(const JsonValue& j) {
     BatchRow r;
-    if (const JsonValue* v = j.find("sources"); v && v->is_array())
+    expect(j, Json::Object);
+    if (const JsonValue* v = typed(j, "sources", Json::Array))
         for (const JsonValue& e : v->arr)
-            if (!e.as_string().empty()) r.sources.push_back(e.as_string());
-    if (const JsonValue* v = j.find("dataset")) r.dataset = v->as_string();
-    if (const JsonValue* v = j.find("image_dir")) r.image_dir = v->as_string();
-    if (const JsonValue* v = j.find("mask_dir")) r.mask_dir = v->as_string();
-    if (const JsonValue* v = j.find("mask_flipped")) r.mask_flipped = v->as_bool(false);
-    if (const JsonValue* v = j.find("model")) r.model = v->as_string();
-    if (const JsonValue* v = j.find("output_dir")) r.output_dir = v->as_string();
-    if (const JsonValue* v = j.find("partition")) r.partition = v->as_string();
-    if (const JsonValue* v = j.find("partition_part")) r.partition_part = (int)v->as_int(-1);
-    if (const JsonValue* v = j.find("partition_budget")) r.partition_budget = v->as_string();
+            if (!expect(e, Json::String).str.empty()) r.sources.push_back(e.str);
+    if (const JsonValue* v = typed(j, "dataset", Json::String)) r.dataset = v->str;
+    if (const JsonValue* v = typed(j, "image_dir", Json::String)) r.image_dir = v->str;
+    if (const JsonValue* v = typed(j, "mask_dir", Json::String)) r.mask_dir = v->str;
+    if (const JsonValue* v = typed(j, "mask_flipped", Json::Bool)) r.mask_flipped = v->b;
+    if (const JsonValue* v = typed(j, "model", Json::String)) r.model = v->str;
+    if (const JsonValue* v = typed(j, "output_dir", Json::String)) r.output_dir = v->str;
+    if (const JsonValue* v = typed(j, "partition", Json::String)) r.partition = v->str;
+    if (const JsonValue* v = typed(j, "partition_part", Json::Number))
+        r.partition_part = (int)v->num;
+    if (const JsonValue* v = typed(j, "partition_budget", Json::String))
+        r.partition_budget = v->str;
     r.dataset_preset = read_preset(j.find("dataset_preset"));
     if (r.dataset_preset.path.empty() && r.dataset_preset.name.empty())
         r.dataset_preset.name = "general";
 
-    if (const JsonValue* m = j.find("mesh"); m && m->is_object()) {
+    if (const JsonValue* m = typed(j, "mesh", Json::Object)) {
         r.mesh.preset = read_preset(m->find("preset"));
         r.mesh.colors = read_mask(m->find("colors"), kMeshColorModes,
                                   kNumMeshColorModes);
@@ -961,35 +981,42 @@ BatchRow read_row(const JsonValue& j) {
     // between them: every run keeps the numbers the row used to carry.
     BatchRun shared;
     read_overrides(j, shared);
-    if (const JsonValue* v = j.find("runs"); v && v->is_array()) {
+    if (const JsonValue* v = typed(j, "runs", Json::Array)) {
         for (const JsonValue& e : v->arr) {
             BatchRun run;
+            expect(e, Json::Object);
             run.preset = read_preset(e.find("preset"));
             read_overrides(e, run);
-            if (const JsonValue* b = e.find("mesh")) run.mesh = b->as_bool(true);
+            if (const JsonValue* b = typed(e, "mesh", Json::Bool)) run.mesh = b->b;
             r.runs.push_back(std::move(run));
         }
-    } else if (const JsonValue* v = j.find("train_presets"); v && v->is_array()) {
+    } else if (const JsonValue* v = typed(j, "train_presets", Json::Array)) {
         for (const JsonValue& e : v->arr) {
             BatchRun run = shared;
             run.preset = read_preset(&e);
             r.runs.push_back(std::move(run));
         }
     }
-    if (const JsonValue* v = j.find("stages"); v && v->is_array())
+    if (const JsonValue* v = typed(j, "stages", Json::Array))
         for (int i = 0; i < kNumBatchStages && i < (int)v->arr.size(); i++)
-            r.stages[i] = v->arr[(size_t)i].as_bool();
-    if (const JsonValue* v = j.find("enabled")) r.enabled = v->as_bool(true);
-    if (const JsonValue* v = j.find("done")) r.done = v->as_bool(false) && !r.enabled;
+            r.stages[i] = expect(v->arr[(size_t)i], Json::Bool).b;
+    if (const JsonValue* v = typed(j, "enabled", Json::Bool)) r.enabled = v->b;
+    if (const JsonValue* v = typed(j, "done", Json::Bool)) r.done = v->b && !r.enabled;
     return r;
 }
+
+// Why the unreadable queue could not be set aside; saving would destroy it.
+std::string queue_held;
 
 }  // namespace
 
 
-std::vector<BatchRow> load_batch_list() {
-    std::vector<BatchRow> out;
+std::vector<BatchRow> load_batch_list(std::string* kept) {
+    const fs::path path = batch_list_path();
+    std::error_code ec;
+    if (!fs::exists(path, ec) && !ec) return {};
     try {
+        std::vector<BatchRow> out;
         const JsonValue root = json_parse_file(batch_list_path());
         if (const JsonValue* rows = root.find("rows"); rows && rows->is_array()) {
             for (const JsonValue& j : rows->arr) out.push_back(read_row(j));
@@ -999,29 +1026,38 @@ std::vector<BatchRow> load_batch_list() {
         if (const JsonValue* jobs = root.find("jobs"); jobs && jobs->is_array()) {
             for (const JsonValue& j : jobs->arr) {
                 BatchRow r;
+                expect(j, Json::Object);
                 r.stages[(int)BatchStage::Train] = true;
-                if (const JsonValue* v = j.find("dataset")) r.dataset = v->as_string();
-                if (const JsonValue* v = j.find("output_dir"))
-                    r.output_dir = v->as_string();
+                if (const JsonValue* v = typed(j, "dataset", Json::String))
+                    r.dataset = v->str;
+                if (const JsonValue* v = typed(j, "output_dir", Json::String))
+                    r.output_dir = v->str;
                 BatchRun run;
                 read_overrides(j, run);
-                if (const JsonValue* v = j.find("preset_path"))
-                    run.preset.path = v->as_string();
-                if (const JsonValue* v = j.find("preset_name"))
-                    run.preset.name = v->as_string();
+                if (const JsonValue* v = typed(j, "preset_path", Json::String))
+                    run.preset.path = v->str;
+                if (const JsonValue* v = typed(j, "preset_name", Json::String))
+                    run.preset.name = v->str;
                 if (run.preset.name.empty()) run.preset.name = "3dgs";
                 r.runs.push_back(std::move(run));
                 out.push_back(std::move(r));
             }
+            return out;
         }
     } catch (const std::exception&) {
-        // A missing or unreadable list starts empty.
     }
-    return out;
+    fs::path bad = path;
+    bad += ".bad";
+    fs::rename(path, bad, ec);
+    if (ec) queue_held = ec.message();
+    else if (kept) *kept = bad.string();
+    return {};
 }
 
 
 void save_batch_list(const std::vector<BatchRow>& rows) {
+    if (!queue_held.empty())
+        throw std::runtime_error(batch_list_path() + ": " + queue_held);
     JsonWriter w;
     w.object();
     w.key("rows").array();

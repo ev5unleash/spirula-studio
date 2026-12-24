@@ -199,11 +199,16 @@ void assign_source_subdirs(std::vector<PrepInput>& sources) {
         }
         std::string base = source_folder_base(s);
         if (is_reserved_dataset_name(base)) base += "_input";
+        const auto lower = [](std::string v) {
+            for (char& c : v) c = (char)std::tolower((unsigned char)c);
+            return v;
+        };
+        // Folders differing only in case are one folder on Windows and macOS.
         std::string name = base;
-        for (int n = 2; std::find(taken.begin(), taken.end(), name) != taken.end();
+        for (int n = 2; std::find(taken.begin(), taken.end(), lower(name)) != taken.end();
              n++)
             name = base + "_" + std::to_string(n);
-        taken.push_back(name);
+        taken.push_back(lower(name));
         s.subdir = name;
     }
 }

@@ -276,6 +276,10 @@ void GuiApp::request_close() {
         _render_exit_confirm = true;
         return;
     }
+    if (_roi_editor.dirty()) {
+        _roi_editor.guard([this] { request_close(); });
+        return;
+    }
     if (training_busy()) {
         _pending = Pending::Quit;
         _pending_then = [this] { _quit = true; };
@@ -289,10 +293,29 @@ void GuiApp::request_close() {
     _quit = true;
 }
 
+void GuiApp::report_failed_stop_save() {
+    if (!_runner.take_stop_save_failure()) return;
+    cancel_batch();  // a queue stopped from its own screen has not ended yet
+    _batch_cmd_due.clear();
+    _pending = Pending::None;
+    _pending_then = nullptr;
+    _stop_confirmed = false;
+    forget_open_intents();
+    request_screen(Screen::Train);
+    _toasts.push(Toasts::Kind::Error,
+                 i18n::format(msg::training_failed_note, {_runner.error()}));
+}
+
 void GuiApp::run_pending_if_stopped() {
-    if (_pending == Pending::None || native_work_busy()) return;
+    if (native_work_busy()) return;
+    report_failed_stop_save();
+    if (_pending == Pending::None) return;
     // A queue told to stop now winds down over the next frame or two.
     if (_batch_active && _batch_stop_now) return;
+    // Quitting destroys the runner, which cancels a finish command still running.
+    if (_pending == Pending::Quit && _stop_confirmed &&
+        (!_batch_cmd_due.empty() || _finish_cmd_run.busy()))
+        return;
     // Only fire once the user confirmed the stop (or training was never
     // busy); a dismissed modal must not leave a delayed action armed.
     if (!_stop_confirmed) {

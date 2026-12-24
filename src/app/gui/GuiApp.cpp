@@ -70,7 +70,9 @@ GuiApp::GuiApp() {
     _recent.start_probe(classify_recent_model);
     _recent_probed_at = 0.0;
     _source_probe.set_gate(_source_view.gate());
-    _batch = load_batch_list();
+    std::string kept;
+    _batch = load_batch_list(&kept);
+    if (!kept.empty()) log(i18n::format(msg::batch_list_kept, {kept}));
     apply_preset("3dgs");
     // Built-in when it is there, COLMAP when it is not; effective_engine()
     // overrides this anyway if the stored choice is unavailable.
@@ -586,6 +588,11 @@ void GuiApp::frame() {
     poll_dataset_finish_command();
     for (const std::string& line : take_ignored_notes()) log(line);
     pump_dense_delete();
+    // After a stop has landed, so a command never runs ahead of the final save.
+    if (!training_busy()) {
+        report_failed_stop_save();
+        if (!_batch_cmd_due.empty()) run_batch_command(std::exchange(_batch_cmd_due, {}));
+    }
     run_pending_if_stopped();
     if (!_edit_train_dataset.empty()) open_edited_dataset();
     // vit-giant2 is two files, and so is ALIKED with LightGlue: both fetches
@@ -620,7 +627,9 @@ void GuiApp::frame() {
             if (!toasts_quiet()) {
                 auto open = [this] { request_screen(Screen::Train); };
                 if (ph == TrainRunner::Phase::Done)
-                    _toasts.push(Toasts::Kind::Done, msg::training_complete.get(),
+                    _toasts.push(_runner.saved_on_stop() ? Toasts::Kind::Done : Toasts::Kind::Error,
+                                 (_runner.saved_on_stop() ? msg::training_complete
+                                                          : msg::training_nothing_saved).get(),
                                  fs::absolute(s->out_dir, ec).u8string(), open,
                                  fs::absolute(s->out_dir, ec).u8string());
                 else

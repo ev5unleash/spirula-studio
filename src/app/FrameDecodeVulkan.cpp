@@ -354,6 +354,11 @@ bool decode_lockstep_vulkan(const FrameExtractJob& o, const FrameExtractSinks& s
             drain();
             return false;
         }
+        if (sinks.halted && sinks.halted()) {
+            release_ahead();
+            drain();
+            return false;
+        }
         Buffered b;
         b.h.resize(n);
         const double t0 = nn::now_ms();

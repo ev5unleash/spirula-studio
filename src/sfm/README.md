@@ -278,6 +278,7 @@ them — a stale cache is reused, never rejected:
 | v4 | `i32 extract_width, extract_height` | 0, so `pixelScale() == 1` — thresholds in source pixels, which is what those files were produced under |
 | v5 | `u8 has_scores`, then (if 1) `count` f32 detection scores | every response 0, which is what SIFT persisted |
 | v6 | `u8 exif_orientation` | 1, the orientation of a file carrying no tag |
+| v7 | the image's `u64 size, i64 mtime, u64 FNV-1a`, then the mask's (all zero: none) | nothing recorded, so reuse compares file dates |
 
 ## Building
 
