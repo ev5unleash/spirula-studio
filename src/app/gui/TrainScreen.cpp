@@ -784,15 +784,17 @@ void GuiApp::draw_train_controls() {
                 ui::TextColoredWrappedRaw(kErr, _runner.error());
             if (ph == TrainRunner::Phase::Done) {
                 const bool saved = _runner.saved_on_stop();
+                auto* s = _runner.session();
+                const bool nothing = !saved && s && s->save_on_stop.load();
+                ImGui::PushTextWrapPos();
                 ui::TextColored(saved ? kOk : kWarn,
-                                saved ? msg::training_complete
-                                      : msg::training_stopped_unsaved);
-                if (auto* s = _runner.session()) {
-                    ImGui::PushTextWrapPos();
+                                saved     ? msg::training_complete
+                                : nothing ? msg::training_nothing_saved
+                                          : msg::training_stopped_unsaved);
+                if (s && !nothing)
                     ui::TextDisabled(saved ? msg::saved_to : msg::unsaved_note,
                                      {s->out_dir.string()});
-                    ImGui::PopTextWrapPos();
-                }
+                ImGui::PopTextWrapPos();
             }
             // A batch owns the runner between its tasks, so the queue's own
             // next row is what starts -- never a click here.

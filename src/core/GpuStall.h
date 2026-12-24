@@ -8,11 +8,15 @@
 #include "core/Env.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 
 namespace spirula {
+
+// Called just before a stalled wait ends the process; the crash log installs it.
+inline std::atomic<void (*)(const char*)> g_gpu_stall_report{nullptr};
 
 class GpuStallWatch {
 public:

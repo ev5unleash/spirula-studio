@@ -306,6 +306,8 @@ public:
     // Clear before stop_requested to end the run without writing the final
     // checkpoint: whatever the last periodic save left on disk is the result.
     std::atomic<bool> save_on_stop{true};
+    // Whether this run wrote its final checkpoint; read once train() has returned.
+    bool final_saved() const { return _final_saved; }
     std::atomic<bool> render_pending{false};
     std::atomic<int>  cur_step{0};
     std::atomic<bool>  early_stopped{false};

@@ -51,6 +51,10 @@ public:
     bool on_viewport_input(const ViewportInput& in) override;
     void draw_viewport_overlay(const ViewportOverlay& v) override;
 
+    // Asks first when the region has unsaved changes.
+    void guard(std::function<void()> then);
+    bool dirty() const { return _editable && _doc != _saved; }
+
 private:
     enum class Mode { Adjust = 0, Move, Resize, Rotate };
     // What a press took hold of: the selected shape's own handles or sides,
@@ -82,9 +86,6 @@ private:
     void save();
     void delete_file();
     void refresh_files();
-    // Asks first when the region has unsaved changes.
-    void guard(std::function<void()> then);
-    bool dirty() const { return _editable && _doc != _saved; }
 
     // ---- frames: the shapes are kept in the dataset's frame, edited in the
     // shared frame the viewport navigates, where +Z is up ----
