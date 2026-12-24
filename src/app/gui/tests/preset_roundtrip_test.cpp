@@ -392,7 +392,7 @@ static void test_mesh_preset() {
     p.job.extra_args = "--verbose";
     // What the preset must NOT carry.
     p.job.checkpoint = "C:/runs/one";
-    p.job.data_dir = "C:/datasets/one";
+    p.job.data_dir = "/srv/data/one";
     p.job.output = "C:/runs/one/mesh";
 
     const std::string path = own(gui::PresetKind::Mesh, "mesh.json");
