@@ -31,7 +31,7 @@ namespace {
 // loads. Mirroring Meta's originals rather than converting them ourselves is
 // deliberate: one published artifact, one checksum, one place to look when a
 // checkpoint misbehaves.
-const char* kBaseUrl = "https://huggingface.co/PABannier/sam3.cpp/resolve/main/";
+const char* kBaseUrl = "https://huggingface.co/PABannier/sam3.cpp/resolve/a3892b63b918e872671322e116982a8910f0ffb7/";
 
 // The same bytes and cache names gdino::resolve_model and birefnet::resolve_model
 // use, so a file this screen downloads is one they verify and load.
@@ -41,18 +41,21 @@ const ExtraFile kGdinoTiny{
     "https://huggingface.co/IDEA-Research/grounding-dino-tiny/resolve/main/model.safetensors",
     "https://modelscope.cn/models/IDEA-Research/grounding-dino-tiny/resolve/master/"
     "model.safetensors",
-    689359096ull};
+    689359096ull,
+    "1a2412ef99bd74bcd3c2a246fa1e48581f8889a1300c9051974741314fc042f3"};
 const ExtraFile kGdinoBase{
     "grounding-dino-base.safetensors",
     "https://huggingface.co/IDEA-Research/grounding-dino-base/resolve/main/model.safetensors",
     "https://modelscope.cn/models/IDEA-Research/grounding-dino-base/resolve/master/"
     "model.safetensors",
-    933400872ull};
+    933400872ull,
+    "5548f844c928c4b6f411fa8cbcc2bfa8dbbba437cb1d513975519f93c2a9ed21"};
 const ExtraFile kBertVocab{
     "bert-base-uncased-vocab.txt",
     "https://huggingface.co/IDEA-Research/grounding-dino-tiny/resolve/main/vocab.txt",
     "https://modelscope.cn/models/IDEA-Research/grounding-dino-tiny/resolve/master/vocab.txt",
-    231508ull};
+    231508ull,
+    "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"};
 
 std::string cache_file(const char* name) {
     return (fs::path(app::cache_dir()) / "models" / name).string();
@@ -80,27 +83,33 @@ const std::vector<ModelEntry>& model_catalog() {
          0, true, MaskModelKind::Sam, nullptr, nullptr, nullptr, true},
         {"sam2.1-large", "sam2.1_hiera_large_f16.ggml",
          &dmsg::model_sam21_large_label, &dmsg::model_sam21_large_blurb,
-         430ull << 20, false},
+         430ull << 20, false, MaskModelKind::Sam, nullptr, nullptr,
+         "db302b5854ca86dc1b5af4a7de55a1b5827f81ca05325805eddb545ace7db74b"},
         {"sam2.1-base-plus", "sam2.1_hiera_base_plus_f16.ggml",
          &dmsg::model_sam21_baseplus_label, &dmsg::model_sam21_baseplus_blurb,
-         156ull << 20, false},
+         156ull << 20, false, MaskModelKind::Sam, nullptr, nullptr,
+         "a54f43aaeb42bb226c7fdaef5fd36b25b8dca7b374ec3ae2e5aae2395edd94c8"},
         {"sam2.1-small", "sam2.1_hiera_small_f16.ggml",
          &dmsg::model_sam21_small_label, &dmsg::model_sam21_small_blurb,
-         89ull << 20, false},
+         89ull << 20, false, MaskModelKind::Sam, nullptr, nullptr,
+         "acae059dd766240b072d0a3a062df3df1de06ddfd9f0b904593bdfd4b2222a93"},
         {"sam2.1-tiny", "sam2.1_hiera_tiny_f16.ggml",
          &dmsg::model_sam21_tiny_label, &dmsg::model_sam21_tiny_blurb,
-         76ull << 20, false},
+         76ull << 20, false, MaskModelKind::Sam, nullptr, nullptr,
+         "98ea059bb39bcf42a3109ee14ab3d25650adb737e896362716e2737d7833ae95"},
         {"birefnet", "birefnet-general.safetensors",
          &dmsg::model_birefnet_label, &dmsg::model_birefnet_blurb,
          444473596ull, false, MaskModelKind::Subject,
          "https://huggingface.co/ZhengPeng7/BiRefNet/resolve/main/model.safetensors",
-         "https://modelscope.cn/models/modelscope/BiRefNet/resolve/master/model.safetensors"},
+         "https://modelscope.cn/models/modelscope/BiRefNet/resolve/master/model.safetensors",
+         "9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154"},
         {"birefnet-lite", "birefnet-lite.safetensors",
          &dmsg::model_birefnet_lite_label, &dmsg::model_birefnet_lite_blurb,
          177634392ull, false, MaskModelKind::Subject,
          "https://huggingface.co/ZhengPeng7/BiRefNet_lite/resolve/main/model.safetensors",
          "https://modelscope.cn/models/1038lab/BiRefNet/resolve/master/"
-         "BiRefNet_lite.safetensors"},
+         "BiRefNet_lite.safetensors",
+         "4417d89795250e698c3cb0ae8df15743810065f646f48a694fdfa7ca052d0815"},
     };
     return kCatalog;
 }
@@ -285,7 +294,8 @@ bool FileDownload::start(const ModelEntry& e, const TextDetector* d) {
         for (const ExtraFile* x : {d->weights, d->vocab})
             if (!file_is_cached(cache_file(x->file), x->bytes)) {
                 start(PendingDownload{x->url, cache_file(x->file), x->bytes,
-                                      spirula::mirror_for(x->file, x->mirror)});
+                                      spirula::mirror_for(x->file, x->mirror),
+                                      x->sha256});
                 return true;
             }
     return false;

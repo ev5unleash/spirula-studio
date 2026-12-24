@@ -181,7 +181,8 @@ void GuiApp::draw_font_offer(float wrap) {
     } else {
         if (ui::Button(msg::font_download, ImVec2(px(340.0f), 0))) {
             _font_fetching = f;
-            _font_download.start(PendingDownload{f->url, cjk_face_download_path(*f), f->bytes});
+            _font_download.start(PendingDownload{f->url, cjk_face_download_path(*f), f->bytes,
+                                                  {}, f->sha256});
         }
         if (_font_download.state() == FileDownload::State::Failed)
             ui::TextColoredWrapped(kErr, msg::font_failed,

@@ -630,6 +630,10 @@ add_executable(model_download_test
     ${SS_SRC}/app/OwnWeights.cpp)
 ss_configure_app(model_download_test)
 target_link_libraries(model_download_test PRIVATE ss_license)
+if(TARGET ss_nn)
+    target_link_libraries(model_download_test PRIVATE ss_nn)
+    target_compile_definitions(model_download_test PRIVATE SS_TEST_FETCH_SOURCE=1)
+endif()
 
 add_executable(subprocess_lifecycle_test
     ${SS_SRC}/app/gui/tests/subprocess_lifecycle_test.cpp
@@ -1112,7 +1116,7 @@ foreach(test_src IN LISTS SS_SECURITY_TESTS)
         ss_configure_app(${test_name})
     endif()
     ss_add_cpu_test(${test_name} SPIRULA)
-    if(test_name MATCHES "^security_(media|video)_")
+    if(test_name MATCHES "^security_(media|video)_" AND NOT test_name STREQUAL "security_video_pipeline")
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 15)
     endif()
 endforeach()

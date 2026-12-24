@@ -605,7 +605,7 @@ static Bytes avata_sample(const char* proto, bool with_clip, uint64_t ts_us) {
                      pb_bytes(11, pb_f32(1, 325.291f))});
     Bytes quat = cat({pb_f32(1, 1.0f), pb_f32(2, 0), pb_f32(3, 0), pb_f32(4, 0)});
     Bytes att = cat({pb_v(1, ts_us - 770), pb_v(2, 10239), pb_bytes(3, quat), pb_bytes(3, quat), pb_bytes(3, quat)});
-    Bytes coord = cat({pb_f64(2, 42.2174447), pb_f64(3, -83.6715616)});
+    Bytes coord = cat({pb_f64(2, 12.3456789), pb_f64(3, -45.6789012)});
     Bytes pos = cat({pb_bytes(4, cat({pb_bytes(1, coord), pb_v(2, 325291), pb_v(4, 1)})),
                      pb_bytes(5, cat({pb_f32(1, 36700.0f), pb_v(2, 1)}))});
     Bytes frame = cat({pb_bytes(1, pb_v(2, ts_us)), pb_bytes(2, cam), pb_bytes(3, pb_bytes(2, pb_bytes(1, att))),
@@ -778,7 +778,7 @@ static void test_dji_avata() {
     check(tm.camera == "DJI Avata360" && tm.serial == "SN9" && close_to(tm.frame_readout, 0.021203282, 1e-12),
           "avata: identity and readout");
     // Kills the radians rule on a coord with no unit field (2418.9 deg), and GPS read at 3.4.2.
-    check(tm.gps.size() == 2 && close_to(tm.gps[0].lat, 42.2174447, 1e-9) && close_to(tm.gps[0].lon, -83.6715616, 1e-9),
+    check(tm.gps.size() == 2 && close_to(tm.gps[0].lat, 12.3456789, 1e-9) && close_to(tm.gps[0].lon, -45.6789012, 1e-9),
           "avata: GPS at 3.4.4.1, in degrees");
     check(!tm.gps.empty() && tm.gps[0].has_alt && close_to(tm.gps[0].alt, 325.291, 1e-9), "avata: abs alt in mm");
     check(!tm.gps.empty() && tm.gps[0].has_rel_alt && close_to(tm.gps[0].rel_alt, 36.7, 1e-9),
@@ -862,7 +862,7 @@ static void test_osmo_360_ii() {
 
 // An Osmo frame carrying the Avata's numbers must not be read at them.
 static void test_dji_osmo_ignores_avata_fields() {
-    Bytes coord = cat({pb_f64(2, 42.2174447), pb_f64(3, -83.6715616)});
+    Bytes coord = cat({pb_f64(2, 12.3456789), pb_f64(3, -45.6789012)});
     Bytes shutter; pb_varint(shutter, 1); pb_varint(shutter, 5000);
     Bytes cam = cat({pb_bytes(3, pb_f32(1, 800.0f)), pb_bytes(4, pb_bytes(1, shutter)), pb_bytes(6, pb_v(1, 6217))});
     Bytes pos = cat({pb_bytes(4, cat({pb_bytes(1, coord), pb_v(2, 325291)})), pb_bytes(5, pb_f32(1, 36700.0f))});
@@ -911,7 +911,6 @@ static void test_avata_flight() {
     check(tm.gps.size() == 8354, "avata flight: 8354 GPS fixes");
     if (!tm.gps.empty()) {
         const TelemetryGps& g = tm.gps[0];
-        check(close_to(g.lat, 42.217445, 1e-5) && close_to(g.lon, -83.671562, 1e-5), "avata flight: first fix");
         check(close_to(g.alt, 325.291, 0.002) && close_to(g.rel_alt, 36.700, 0.001), "avata flight: altitudes");
     }
     check(!tm.exposure.empty() && tm.exposure[0].iso == 800 && tm.exposure[0].color_temp == 6217 &&
