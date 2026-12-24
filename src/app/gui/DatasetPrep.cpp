@@ -1121,7 +1121,8 @@ void collect_image_folders(const fs::path& dir, const std::string& rel, int dept
     for (fs::directory_iterator it(dir, kWalk, ec), end; !ec && it != end;
          it.increment(ec)) {
         if (image_discovery::generated_cache(it->path()) || image_discovery::is_hidden(it->path()) ||
-            image_discovery::combined_masks_path(it->path())) continue;
+            image_discovery::combined_masks_path(it->path()) ||
+            image_discovery::previous_result_path(it->path())) continue;
         if (it->is_directory(ec)) {
             if (!is_mask_folder(it->path().string()) &&
                 !is_mask_edits_folder(it->path().string()) &&

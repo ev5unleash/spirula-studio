@@ -108,7 +108,9 @@ Files that are not are placed through their images, before the fit:
 
 **Files.** The completed model is renamed from `sparse.lidar_tmp/` to
 `sparse/0`. Depth and normal maps are written in place and can be incomplete
-after cancellation; rerun with `--overwrite`. The numbered input models are
+after cancellation; rerun with `--overwrite`. Existing `depths/` and `normals/`
+that this step did not write first move to `depths_previous/` and
+`normals_previous/` (then `_previous_2`, ...). The numbered input models are
 moved to `sparse_unaligned/`, where a rerun reads them. If a new reconstruction
 takes their place, the older originals move to the first free `sparse_unaligned.N`.
 A run holds `sparse.lidar_lock` in the dataset; a second run on it is refused.
