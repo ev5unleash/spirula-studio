@@ -671,6 +671,8 @@ static int cmdExtract(int argc, char** argv) {
     std::unique_ptr<IFeatureExtractor> ext =
         createFeatureExtractor(cfg.features, cfg.sift, cfg.aliked, cfg.loma);
     FeatureSet fset = ext->extract(img);
+    fset.image_stamp = stampFile(image);
+    if (!maskpath.empty()) fset.mask_stamp = stampFile(maskpath);
     const bool colmap_corners = experimentInt("SFM_PIXEL_CENTER", 0, 1) != 0;
     if (colmap_corners) centerExtractedKeypoints(fset, cfg.features == "sift");
     sampleFeatureColors(fset, img);

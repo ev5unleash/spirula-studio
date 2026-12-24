@@ -1675,6 +1675,64 @@ void test_alpha_conversion_preserves_masks() {
           "Redo writes the new alpha mask and keeps the moved mask unchanged");
 }
 
+// A photo already in images/ is reused only when it is what its source holds now.
+void test_existing_destinations() {
+    const auto bytes = [](const fs::path& p) {
+        std::vector<uint8_t> data;
+        mk::read_file(p.string(), data);
+        return data;
+    };
+    const fs::path root = scratch("existing_destinations");
+    const fs::path a = root / "a", b = root / "b";
+    for (int i = 0; i < 3; ++i) {
+        const std::string name = "p" + std::to_string(i);
+        write_jpg(a / (name + ".jpg"), 32, 24, i);
+        write_png(root / "png_a" / (name + ".png"), 32, 24, 0);
+        write_png(root / "png_b" / (name + ".png"), 32, 24, 255);
+    }
+    gui::RunProgress prog;
+    std::string error;
+    gui::PrepInput in;
+
+    gui::PrepJob copy;
+    copy.workspace = (root / "copied").string();
+    copy.photo_import = gui::PhotoImport::Copy;
+    in.path = a.string();
+    copy.inputs = {in};
+    check(run_prep(copy, prog, error), "existing: first copy: " + error);
+    const fs::path cut = root / "copied" / "images" / "p0.jpg";
+    const std::vector<uint8_t> whole = bytes(a / "p0.jpg");
+    fs::remove(cut);
+    std::ofstream(cut, std::ios::binary).write((const char*)whole.data(), 16);
+    check(run_prep(copy, prog, error) && bytes(cut) == whole && bytes(a / "p0.jpg") == whole,
+          "existing: a truncated destination is copied again: " + error);
+
+    gui::PrepJob convert = copy;
+    convert.workspace = (root / "converted").string();
+    convert.photo_import = gui::PhotoImport::ConvertJpeg;
+    convert.inputs.front().path = (root / "png_a").string();
+    check(run_prep(convert, prog, error), "existing: first conversion: " + error);
+    const fs::path jpeg = root / "converted" / "images" / "p0.jpg";
+    const std::vector<uint8_t> black = bytes(jpeg);
+    convert.inputs.front().path = (root / "png_b").string();
+    convert.redo_frames = true;
+    check(run_prep(convert, prog, error) && !black.empty() && bytes(jpeg) != black,
+          "existing: Redo rewrites a converted JPEG from the new source: " + error);
+
+    for (const gui::PhotoImport mode : {gui::PhotoImport::Copy, gui::PhotoImport::Move}) {
+        const std::string how = mode == gui::PhotoImport::Move ? "Move" : "Copy";
+        const fs::path ws = root / ("foreign_" + how), mine = ws / "images" / "p0.jpg";
+        write_jpg(mine, 32, 24, 77);
+        const std::vector<uint8_t> before = bytes(mine);
+        gui::PrepJob job = copy;
+        job.workspace = ws.string();
+        job.photo_import = mode;
+        check(!run_prep(job, prog, error) && error.find("p0.jpg") != std::string::npos &&
+                  bytes(mine) == before && bytes(a / "p0.jpg") == whole,
+              "existing: " + how + " neither replaces nor reuses another photo of that name: " + error);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--combined-masks") {
         test_combined_mask_cases();
@@ -1692,6 +1750,7 @@ int main(int argc, char** argv) {
     test_redo_preserves_imports();
     test_jpeg_conversion_with_existing_png();
     test_alpha_conversion_preserves_masks();
+    test_existing_destinations();
     test_hidden_dotfiles_ignored();
     test_photo_folder_sequences();
     test_geometry_reel_outputs();

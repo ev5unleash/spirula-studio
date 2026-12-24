@@ -1024,6 +1024,8 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/CubeLut.cpp
         ${SS_SRC}/app/LogLuts.cpp
         ${SS_SRC}/app/Pano360.cpp
+        ${SS_SRC}/app/gui/SourceList.cpp
+        ${SS_SRC}/app/gui/RigGuess.cpp
         ${SS_FILM_REEL_SOURCES})
     ss_configure_app(dataset_plan_test)
 
@@ -1034,8 +1036,6 @@ if(SS_BUILD_GUI)
         ${SS_SRC}/app/gui/tests/batch_process_test.cpp
         ${SS_BATCH_TEST_SOURCES}
         ${SS_SRC}/app/gui/BatchProcess.cpp
-        ${SS_SRC}/app/gui/SourceList.cpp
-        ${SS_SRC}/app/gui/RigGuess.cpp
         ${SS_SRC}/app/gui/DatasetPreset.cpp
         ${SS_SRC}/app/gui/TrainPreset.cpp
         ${SS_SRC}/app/gui/MeshPreset.cpp

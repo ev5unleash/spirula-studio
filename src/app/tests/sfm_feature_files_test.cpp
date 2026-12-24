@@ -1,6 +1,7 @@
 #include "app/gui/Subprocess.h"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -41,6 +42,36 @@ void write(const fs::path& path, std::string_view bytes) {
 bool has_bytes(const fs::path& path, std::string_view expected) {
     std::ifstream f(path, std::ios::binary);
     return f && std::string(std::istreambuf_iterator<char>(f), {}) == expected;
+}
+
+// A feature file with no keypoints: v6, or v7 with the stamp of `image` as it is now.
+std::string feature_file(const fs::path& image = {}) {
+    std::string out = "VKFT";
+    const auto put = [&](const auto value) {
+        out.append(reinterpret_cast<const char*>(&value), sizeof value);
+    };
+    put(uint32_t(image.empty() ? 6 : 7));
+    put(int32_t(16));
+    put(int32_t(16));
+    put(uint32_t(0));    // count
+    put(uint32_t(128));  // dim
+    put(uint32_t(0));    // dtype
+    put(uint8_t(0));     // colors
+    put(double(0));      // exif focal
+    put(uint32_t(0));    // exif camera
+    put(int32_t(16));
+    put(int32_t(16));
+    put(uint8_t(0));  // scores
+    put(uint8_t(1));  // orientation
+    if (image.empty()) return out;
+    std::ifstream f(image, std::ios::binary);
+    uint64_t hash = 1469598103934665603ull;
+    for (char c; f.get(c);) hash = (hash ^ (unsigned char)c) * 1099511628211ull;
+    put(uint64_t(fs::file_size(image)));
+    put(int64_t(fs::last_write_time(image).time_since_epoch().count()));
+    put(hash);
+    for (int i = 0; i < 3; i++) put(uint64_t(0));  // no mask
+    return out;
 }
 
 }  // namespace
@@ -224,5 +255,50 @@ int main(int argc, char** argv) {
     run("match", load, {"--pairs", "exhaustive", "-o", (root / "matched.bin").string()});
     check(log.find("Images: 2   Pairs: 1") != std::string::npos &&
           has_bytes(load / "foreign.bin", foreign), "matching loads both features and skips foreign BIN");
+    // Extraction that reuses every file needs no device; matching then fails for want of one.
+    const auto reused = [&](int n) {
+        return log.find("already wrote: " + std::to_string(n) + "/2 images") != std::string::npos;
+    };
+    const std::vector<std::string> keep_stems{"--reuse-features", "keep"};
+    {
+        const fs::path photos = root / "stems" / "images", ws = root / "stems" / "ws";
+        for (const char* name : {"a.jpg", "a.png"}) write(photos / name, image);
+        for (const char* name : {"a.jpg.bin", "a.png.bin", "a.bin"})
+            write(ws / "features" / name, feature_file());
+        std::vector<std::string> options = keep_stems;
+        options.insert(options.end(), {"-o", ws.string()});
+        run("auto", photos, options);
+        check(reused(2) && fs::exists(ws / "features" / "a.jpg.bin") &&
+              fs::exists(ws / "features" / "a.png.bin") && !fs::exists(ws / "features" / "a.bin"),
+              "two photos sharing a stem keep a feature file each");
+    }
+    {
+        const fs::path photos = root / "stamp" / "images", ws = root / "stamp" / "ws";
+        const fs::path first = photos / "one.ppm", second = photos / "two.ppm";
+        write(first, image);
+        write(second, image);
+        write(ws / "features" / "one.bin", feature_file(first));
+        write(ws / "features" / "two.bin", feature_file());
+        std::vector<std::string> options = keep_stems;
+        options.insert(options.end(), {"-o", ws.string()});
+        run("auto", photos, options);
+        const bool stamped = reused(2);
+        check(stamped, "a stamped file and a v6 file of unchanged photos are both reused");
+
+        const auto older = fs::last_write_time(first) - std::chrono::hours(1);
+        fs::last_write_time(first, older);
+        fs::last_write_time(second, older);
+        run("auto", photos, options);
+        check(reused(2), "a date change alone does not discard features");
+
+        std::string other = image;
+        other.back() = 'b';
+        write(first, other);
+        fs::last_write_time(first, older);
+        options[1] = "auto";
+        run("auto", photos, options);
+        check(stamped && reused(1), "a photo replaced by an older-dated one is extracted again");
+    }
+
     return failures != 0;
 }
