@@ -1452,6 +1452,7 @@ private:
     // belongs to this machine, not to the rows.
     std::string _batch_cmd;
     CommandRunner _finish_cmd_run;
+    std::string _batch_cmd_due;   // the queue's message, until training is idle
 
     FileDialog _dialog;
     PickAction _pick = PickAction::None;

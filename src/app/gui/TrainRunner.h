@@ -90,10 +90,10 @@ public:
     void release_engine();
 
     Phase phase() const { return _phase.load(); }
-    // Did the finished run write a final checkpoint? False only after a stop
-    // the user asked not to save.
+    // Did the finished run write a final checkpoint? False after a stop without
+    // saving, and when the save interval is 0.
     bool saved_on_stop() const {
-        return !_session || _session->save_on_stop.load();
+        return _session ? _session->final_saved() : !_released_unsaved;
     }
     bool engine_ready() const { return _engine_ready.load(); }
     // The engine is a process-global singleton, and something else (a splat
@@ -151,6 +151,7 @@ private:
     std::thread _worker;
     std::atomic<Phase> _phase{Phase::Idle};
     std::atomic<bool> _engine_ready{false};
+    bool _released_unsaved = false;   // saved_on_stop() once the session is gone
 
     std::mutex              _data_mu;
     std::condition_variable _data_cv;

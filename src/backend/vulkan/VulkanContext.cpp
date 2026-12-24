@@ -782,6 +782,8 @@ bool Context::wait(uint64_t value) {
                 "(SS_GPU_STALL_SECONDS); terminating without driver teardown\n",
                 watch.limit_seconds());
             std::fflush(stderr);
+            if (const auto report = spirula::g_gpu_stall_report.load())
+                report("the GPU stopped responding");
             std::_Exit(EXIT_FAILURE);
         }
     }

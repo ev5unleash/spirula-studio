@@ -563,6 +563,17 @@ int suite() {
             cleanup(chain);
         }
     }
+    {
+        const fs::path scene = root / "scene";
+        fs::create_directory(scene);
+        std::ofstream(root / "scene.bat") << "rem";
+        std::ofstream(scene / "model.ply") << "ply";
+        // Without the separator, a shell resolves `scene` to the script beside it.
+        const std::string want = (scene / "").u8string();
+        check(gui::folder_to_open(scene.u8string()) == want, "a folder is opened as a folder");
+        check(gui::folder_to_open((scene / "model.ply").u8string()) == want, "a file opens its folder");
+        check(gui::folder_to_open((root / "gone" / "file").u8string()).empty(), "nothing opens without a folder");
+    }
     fs::remove_all(root);
     return failures == 0 ? 0 : 1;
 }

@@ -158,6 +158,7 @@ void TrainRunner::shutdown() {
 void TrainRunner::release_engine() {
     shutdown();
     _engine_ready = false;
+    _released_unsaved = _session && !_session->final_saved();
     _session.reset();
     engine_reset();
 }

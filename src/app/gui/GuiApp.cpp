@@ -586,6 +586,9 @@ void GuiApp::frame() {
     poll_dataset_finish_command();
     for (const std::string& line : take_ignored_notes()) log(line);
     pump_dense_delete();
+    // After a stop has landed, so a command never runs ahead of the final save.
+    if (!_batch_cmd_due.empty() && !training_busy())
+        run_batch_command(std::exchange(_batch_cmd_due, {}));
     run_pending_if_stopped();
     if (!_edit_train_dataset.empty()) open_edited_dataset();
     // vit-giant2 is two files, and so is ALIKED with LightGlue: both fetches
@@ -620,7 +623,9 @@ void GuiApp::frame() {
             if (!toasts_quiet()) {
                 auto open = [this] { request_screen(Screen::Train); };
                 if (ph == TrainRunner::Phase::Done)
-                    _toasts.push(Toasts::Kind::Done, msg::training_complete.get(),
+                    _toasts.push(Toasts::Kind::Done,
+                                 (_runner.saved_on_stop() ? msg::training_complete
+                                                          : msg::training_nothing_saved).get(),
                                  fs::absolute(s->out_dir, ec).u8string(), open,
                                  fs::absolute(s->out_dir, ec).u8string());
                 else

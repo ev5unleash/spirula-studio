@@ -126,6 +126,18 @@ bool ui_busy() {
     return gui::gamepad_deflected();
 }
 
+// The console is gone by now, so on Windows stderr alone shows nothing.
+void report_start_error(const char* text) {
+    std::fprintf(stderr, "%s\n", text);
+#ifdef _WIN32
+    wchar_t body[1024] = {}, caption[256] = {};
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, body, 1023);
+    MultiByteToWideChar(CP_UTF8, 0, spirula::i18n::msg::brand::window_title.get(), -1,
+                        caption, 255);
+    MessageBoxW(nullptr, body, caption, MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+#endif
+}
+
 }  // namespace
 
 int spirula_gui_main(int argc, char** argv) {
@@ -150,8 +162,7 @@ int spirula_gui_main(int argc, char** argv) {
 
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit()) {
-        std::fprintf(stderr, "%s\n",
-                     spirula::i18n::msg::log::err_glfw_init.get());
+        report_start_error(spirula::i18n::msg::log::err_glfw_init.get());
         return 1;
     }
     gui::make_x11_errors_nonfatal();
@@ -199,8 +210,7 @@ int spirula_gui_main(int argc, char** argv) {
         window = glfwCreateWindow(win_w, win_h, "Spirula Studio " SS_VERSION, nullptr, nullptr);
     }
     if (!window) {
-        std::fprintf(stderr, "%s\n",
-                     spirula::i18n::msg::log::err_window_create.get());
+        report_start_error(spirula::i18n::msg::log::err_window_create.get());
         glfwTerminate();
         return 1;
     }

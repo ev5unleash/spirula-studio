@@ -276,6 +276,10 @@ void GuiApp::request_close() {
         _render_exit_confirm = true;
         return;
     }
+    if (_roi_editor.dirty()) {
+        _roi_editor.guard([this] { request_close(); });
+        return;
+    }
     if (training_busy()) {
         _pending = Pending::Quit;
         _pending_then = [this] { _quit = true; };
@@ -293,6 +297,8 @@ void GuiApp::run_pending_if_stopped() {
     if (_pending == Pending::None || native_work_busy()) return;
     // A queue told to stop now winds down over the next frame or two.
     if (_batch_active && _batch_stop_now) return;
+    // Quitting destroys the runner, which cancels a finish command still running.
+    if (_pending == Pending::Quit && (!_batch_cmd_due.empty() || _finish_cmd_run.busy())) return;
     // Only fire once the user confirmed the stop (or training was never
     // busy); a dismissed modal must not leave a delayed action armed.
     if (!_stop_confirmed) {

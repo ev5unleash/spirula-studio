@@ -375,18 +375,25 @@ void SegmentPanel::start_detect() {
         // The same pixels the panel draws the ellipse over, and the same ones
         // the run fits on: a turned or unwrapped frame has its border
         // somewhere else than the file it came out of.
-        app::BorderAccumulator acc;
-        scan_preview_frames(src, frames, folder,
-                            [&](const uint8_t* rgb, int w, int h) {
-                                acc.add(rgb, w, h, 3);
-                            },
-                            _cancel);
-        if (_cancel.load()) return;
-        const app::BorderDetect found = acc.frames() >= 2 ? acc.finish(o)
-                                                          : app::BorderDetect{};
-        std::lock_guard<std::mutex> lk(_mu);
-        _border_pending = found;
-        _border_ready = true;
+        try {
+            app::BorderAccumulator acc;
+            scan_preview_frames(src, frames, folder,
+                                [&](const uint8_t* rgb, int w, int h) {
+                                    acc.add(rgb, w, h, 3);
+                                },
+                                _cancel);
+            if (_cancel.load()) return;
+            const app::BorderDetect found = acc.frames() >= 2 ? acc.finish(o)
+                                                              : app::BorderDetect{};
+            std::lock_guard<std::mutex> lk(_mu);
+            _border_pending = found;
+            _border_ready = true;
+        } catch (const std::exception& e) {
+            if (!_cancel.load()) {
+                std::lock_guard<std::mutex> lk(_mu);
+                _error = e.what();
+            }
+        }
     });
 }
 
