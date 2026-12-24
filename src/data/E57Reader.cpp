@@ -324,6 +324,7 @@ Reader::Reader(const std::string& path) : _path(path) {
         fail(path + " is truncated: " + std::to_string(actual) + " of " +
              std::to_string(_length) + " bytes");
 
+    if (xml_length > _length) fail(path + ": the XML section is longer than the file");
     std::string xml(xml_length, '\0');
     read_logical(xml_offset, xml.data(), xml.size());
     const XmlNode root = xml_parse(xml);
@@ -381,7 +382,8 @@ std::vector<uint8_t> Reader::read_blob(const Blob& b) {
     uint8_t h[16];
     read_logical(b.offset, h, sizeof h);
     if (h[0] != kBlobSection) fail("a blob does not point at a blob section");
-    if (b.length + sizeof h > le64(h + 8)) fail("a blob is longer than its section");
+    if (b.length > _length || b.length + sizeof h > le64(h + 8))
+        fail("a blob is longer than its section");
     std::vector<uint8_t> out((size_t)b.length);
     read_logical(to_physical(to_logical(b.offset) + sizeof h), out.data(), out.size());
     return out;
