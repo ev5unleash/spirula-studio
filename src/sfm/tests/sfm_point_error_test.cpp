@@ -10,6 +10,10 @@
 #include "sfm/Pipeline.h"
 #include "sfm/tests/TestMain.h"
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 using namespace sfm;
 namespace fs = std::filesystem;
 
@@ -84,7 +88,12 @@ static int pointErrorTest(int, char**) {
         if (e.is_regular_file())
             first.push_back({e.path().lexically_relative(dir), bytes(e.path())});
     // A move that fails part way leaves every earlier model where it was.
-    {
+#ifdef _WIN32
+    const bool can_block_move = true;
+#else
+    const bool can_block_move = geteuid() != 0;  // root ignores the permission
+#endif
+    if (can_block_move) {
 #ifdef _WIN32
         std::ifstream held(dir / "1" / "images.bin", std::ios::binary);
 #else

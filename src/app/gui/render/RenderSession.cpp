@@ -116,7 +116,8 @@ void RenderSession::close(bool switching) {
                 _project.placement = primary_placement();
                 save_project(_project, path);
                 if (!switching) _log.push_back(format(msg::project_autosaved, {path}));
-            } catch (const std::exception&) {
+            } catch (const std::exception& e) {
+                _log.push_back(e.what());
             }
         }
     }

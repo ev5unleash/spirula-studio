@@ -55,7 +55,8 @@ inline bool combined_masks_path(const std::filesystem::path& path) {
 
 // A folder an earlier result was moved to (core/SetAside.h).
 inline bool previous_result_path(const std::filesystem::path& path) {
-    const std::basic_string_view<std::filesystem::path::value_type> name(path.filename().native());
+    const auto file = path.filename();
+    const std::basic_string_view<std::filesystem::path::value_type> name(file.native());
     for (const char* base : {"images_previous", "masks_previous", "depths_previous",
                              "normals_previous", "models_previous"})
         if (numbered_name(name, base)) return true;

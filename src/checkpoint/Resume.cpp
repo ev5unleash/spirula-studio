@@ -162,10 +162,10 @@ void verify_checkpoint(const fs::path& tar_path) {
         }
         if (sha.hex() != want->as_string()) throw damaged(m.name);
     }
-    for (const auto& [name, hex] : sums.obj)
+    for (const auto& entry : sums.obj)
         if (std::none_of(v.members.begin(), v.members.end(),
-                         [&](const TarMember& m) { return m.name == name; }))
-            throw damaged(name);
+                         [&](const TarMember& m) { return m.name == entry.first; }))
+            throw damaged(entry.first);
 }
 
 
