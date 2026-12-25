@@ -666,6 +666,9 @@ static int cmdExtract(int argc, char** argv) {
                     {image, cfg.mask_dir});
     }
     const auto* color = spirula::image_color_for(cfg.image_colors, fs::path(image).filename());
+    FileStamp image_before, mask_before;  // a file changed meanwhile gets no stamp
+    statFile(image, image_before);
+    if (!maskpath.empty()) statFile(maskpath, mask_before);
     GrayImage img = loadGrayImage(image, cfg.max_image_size, /*want_color=*/true, maskpath,
                                   color ? color->gamut : cfg.image_gamut,
                                   color ? color->linear : std::optional<bool>{cfg.image_is_linear},
@@ -677,8 +680,8 @@ static int cmdExtract(int argc, char** argv) {
     std::unique_ptr<IFeatureExtractor> ext =
         createFeatureExtractor(cfg.features, cfg.sift, cfg.aliked, cfg.loma);
     FeatureSet fset = ext->extract(img);
-    fset.image_stamp = stampFile(image);
-    if (!maskpath.empty()) fset.mask_stamp = stampFile(maskpath);
+    fset.image_stamp = stampFile(image, image_before);
+    if (!maskpath.empty()) fset.mask_stamp = stampFile(maskpath, mask_before);
     const bool colmap_corners = experimentInt("SFM_PIXEL_CENTER", 0, 1) != 0;
     if (colmap_corners) centerExtractedKeypoints(fset, cfg.features == "sift");
     sampleFeatureColors(fset, img);

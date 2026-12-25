@@ -2242,6 +2242,7 @@ static int extractDirectoryImpl(const std::string& imagedir, const fs::path& out
             L::fail(Tag::Extract, M::extract_failed_file,
                     {fs::path(paths[k]).filename().string(), err});
             stats.failed++;
+            fs::remove(outs[k]);  // features of the photo this one replaced
         });
     if (held) {
         cancel::check();
