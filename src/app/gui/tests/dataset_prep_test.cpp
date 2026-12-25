@@ -8,6 +8,7 @@
 // that `sparse/0` is not a dataset; what becomes of the pictures a blur
 // threshold leaves out; and that the frames reel lists every image.
 
+#include "sfm/core/Mask.h"
 #include "app/FrameMask.h"
 #include "app/gui/DatasetPrep.h"
 #include "app/gui/DatasetRecord.h"
@@ -338,13 +339,124 @@ void test_keep_completed_standard_masks() {
           "Keep does not rerun segmentation over a completed standard mask set");
 }
 
+// Every mask name SfM accepts has to survive a flip, in place or gathered.
+void test_named_masks(bool stencil, bool gathered) {
+    const fs::path root = scratch("named_masks");
+    const fs::path source = root / "source", ws = gathered ? root / "ws" : source;
+    constexpr int w = 64, h = 48;
+    const std::vector<uint8_t> input = box(w, h, 0, 0, w / 2, h);
+    const char* masks[] = {"0.jpg.png", "1_mask.png", "2.png"};
+    fs::create_directories(source / "masks");
+    fs::create_directories(ws);
+    for (int i = 0; i < 3; ++i) {
+        write_jpg(source / "images" / (std::to_string(i) + ".jpg"), w, h, i);
+        stbi_write_png((source / "masks" / masks[i]).string().c_str(), w, h, 1, input.data(), w);
+    }
+    gui::PrepJob job;
+    job.workspace = ws.string();
+    job.photo_import = gathered ? gui::PhotoImport::Copy : gui::PhotoImport::InPlace;
+    job.flip_found_masks = true;
+    gui::PrepInput in;
+    in.path = (source / "images").string();
+    in.mask_dir = (source / "masks").string();
+    std::string error;
+    if (stencil)
+        check(app::parse_mask_shapes("-rect 0,0.5,1,0.75", in.stencil.mask.shapes, error),
+              "parsed frame mask");
+    job.inputs = {in};
+    gui::RunProgress progress;
+    std::atomic<bool> cancel{false};
+    gui::DatasetPrep prep(&progress, {}, cancel);
+    gui::PrepResult out;
+    check(prep.run(job, out, error), "prepared named masks: " + error);
+    const sfm::MaskIndex index(out.mask_dir);
+    for (int i = 0; i < 3; ++i) {
+        const std::string found = index.find(std::to_string(i) + ".jpg");
+        int mw = 0, mh = 0;
+        std::vector<uint8_t> px;
+        check(app::load_stencil(found, mw, mh, px) && mw == w && mh == h &&
+                  !px[10 * w + 10] && px[10 * w + 50] && (!px[30 * w + 50]) == stencil,
+              std::string("flip reaches the mask named ") + masks[i] +
+                  (gathered ? " (copied)" : " (in place)") + (stencil ? " + frame mask" : ""));
+        check(mask_hash(source / "masks" / masks[i]) == mask_hash(source / "masks" / masks[0]),
+              "named input masks keep their bytes");
+    }
+}
+
+// A photo takes its own folder's mask or the mask root's, never another camera's.
+void test_masks_stay_with_their_camera() {
+    const fs::path source = scratch("own_camera_masks");
+    constexpr int w = 64, h = 48;
+    const std::vector<uint8_t> input = box(w, h, 0, 0, w / 2, h);
+    fs::create_directories(source / "masks" / "cam0");
+    for (const char* name : {"cam0/0001.png", "0002.png"})
+        stbi_write_png((source / "masks" / name).string().c_str(), w, h, 1, input.data(), w);
+    const char* photos[] = {"cam0/0001", "cam1/0001", "cam1/0002"};
+    for (int i = 0; i < 3; ++i)
+        write_jpg(source / "images" / (std::string(photos[i]) + ".jpg"), w, h, i);
+    gui::PrepJob job;
+    job.workspace = source.string();
+    job.photo_import = gui::PhotoImport::InPlace;
+    job.flip_found_masks = true;
+    gui::PrepInput in;
+    in.path = (source / "images").string();
+    in.mask_dir = (source / "masks").string();
+    job.inputs = {in};
+    gui::RunProgress progress;
+    std::atomic<bool> cancel{false};
+    gui::DatasetPrep prep(&progress, {}, cancel);
+    gui::PrepResult out;
+    std::string error;
+    check(prep.run(job, out, error), "prepared per-camera masks: " + error);
+    for (int i = 0; i < 3; ++i) {
+        const bool own = i != 1;
+        int mw = 0, mh = 0;
+        std::vector<uint8_t> px;
+        check(app::load_stencil((fs::path(out.mask_dir) / (std::string(photos[i]) + ".png")).string(),
+                                mw, mh, px) &&
+                  mw == w && mh == h && !px[10 * w + 10] == own && px[10 * w + 50],
+              std::string(photos[i]) + (own ? " takes its own mask" : " keeps everything"));
+    }
+}
+
+// A frame-mask run cancelled after cam0, then started again.
+void test_stencil_rerun_after_cancel() {
+    const fs::path root = scratch("stencil_rerun");
+    constexpr int w = 64, h = 48;
+    for (const char* cam : {"cam0", "cam1"}) write_jpg(root / "images" / cam / "0001.jpg", w, h, 0);
+    app::FrameStencilRun run;
+    run.image_dir = (root / "images").string();
+    run.mask_dir = (root / "masks").string();
+    std::string err;
+    check(app::parse_mask_shapes("-rect 0,0,0.5,1", run.stencil.cameras["cam0"].mask.shapes, err) &&
+              app::parse_mask_shapes("-rect 0.5,0,1,1", run.stencil.cameras["cam1"].mask.shapes, err),
+          "parsed per-camera frame masks");
+    std::atomic<bool> cancel{false};
+    app::FrameStencilSinks sinks;
+    sinks.cancel = &cancel;
+    sinks.camera = [&](const std::string& camera, int64_t) { cancel = camera == "cam1"; };
+    check(app::apply_frame_stencil(run, sinks, err) == 1, "frame masks cancelled after cam0");
+    check(app::apply_frame_stencil(run, app::FrameStencilSinks{}, err) == 2, "rerun: " + err);
+    int mw = 0, mh = 0;
+    std::vector<uint8_t> px;
+    check(app::load_stencil((root / "masks" / "cam1" / "0001.png").string(), mw, mh, px) &&
+              mw == w && mh == h && px[10 * w + 10] && !px[10 * w + 50],
+          "rerun: cam1 gets only its own frame mask");
+}
+
 void test_combined_mask_cases() {
+    test_masks_stay_with_their_camera();
+    test_stencil_rerun_after_cancel();
     test_failed_index_move();
     test_keep_completed_standard_masks();
     test_combined_masks(false, false, false, false, -1, true);
     test_combined_masks(true, false, false, false);
     test_combined_masks(true, true, false, false);
     test_combined_masks(false, false, true, true);
+    test_named_masks(false, false);
+    test_named_masks(true, false);
+    test_named_masks(false, true);
+    test_named_masks(true, true);
     for (bool legacy : {false, true})
         for (int flipped : {0, 1})
             test_combined_masks(false, false, legacy, false, flipped);

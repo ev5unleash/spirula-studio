@@ -9,6 +9,7 @@
 #include "core/CubicBezier.h"
 #include "core/ImageFile.h"
 #include "core/PolygonFill.h"
+#include "data/DatasetParser.h"
 
 #include "external/stb_image.h"
 #include "i18n/Message.h"
@@ -1143,6 +1144,14 @@ std::map<std::string, std::vector<std::string>> group_frames_by_camera(
     return groups;
 }
 
+fs::path mask_output(const fs::path& mask_root, const fs::path& rel_image) {
+    std::error_code ec;
+    fs::path full = mask_root / rel_image;
+    full += ".png";
+    if (fs::exists(full, ec)) return full;
+    return mask_root / rel_image.parent_path() / (rel_image.stem().string() + ".png");
+}
+
 int64_t apply_frame_stencil(const FrameStencilRun& run,
                             const FrameStencilSinks& sinks, std::string& error) {
     std::error_code ec;
@@ -1209,14 +1218,14 @@ int64_t apply_frame_stencil(const FrameStencilRun& run,
                 if (!rasterize_frame_mask(fm, dw, dh, s.px, error)) return -1;
                 turn_pixels(inverse_turn(t), 1, s.px, dw, dh);
             }
-            const std::string name = fs::path(f).stem().string() + ".png";
-            const fs::path dst = mask_root / rel / name;
+            const fs::path image = fs::path(rel) / fs::path(f).filename();
+            const fs::path dst = mask_output(mask_root, image);
             fs::create_directories(dst.parent_path(), ec);
-            const fs::path src = merge_root.empty() ? dst : merge_root / rel / name;
-            const bool have_src = (merge_root.empty() ? !run.replace : true) &&
-                                  fs::exists(src, ec);
-            items.push_back({dst.string(), have_src ? src.string() : std::string(),
-                             w, h, key_turn});
+            // The input's mask by the trainer's rule; read back, only this frame's own output.
+            std::string src = !merge_root.empty()
+                ? dsparse::find_aux_file(run.merge_dir, image.string(), "mask")
+                : !run.replace && fs::exists(dst, ec) ? dst.string() : std::string();
+            items.push_back({dst.string(), std::move(src), w, h, key_turn});
         }
 
         // A frame with a mask to fold in cannot share the stencil image: it
@@ -1324,8 +1333,9 @@ int64_t binary_mask_tree(const std::string& image_dir, const std::string& masks,
         for (const std::string& f : files) {
             const fs::path name = fs::path(rel) / (fs::path(f).stem().string() + ".png");
             Item it;
-            if (!fs::exists(fs::path(masks) / name, ec) || !image_size(f, it.w, it.h)) continue;
-            it.src = (fs::path(masks) / name).string();
+            it.src = dsparse::find_aux_file(masks, (fs::path(rel) / fs::path(f).filename()).string(),
+                                            "mask");
+            if (it.src.empty() || !image_size(f, it.w, it.h)) continue;
             it.dst = (fs::path(out) / name).string();
             fs::create_directories(fs::path(it.dst).parent_path(), ec);
             items.push_back(std::move(it));

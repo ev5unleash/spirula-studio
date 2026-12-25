@@ -38,6 +38,7 @@
 #include "core/Sha256.h"
 #include <utility>
 #include "sfm/core/Exif.h"
+#include "data/DatasetParser.h"
 #ifdef SS_TOOL_SFM
 #include "sfm/core/Telemetry.h"
 #endif
@@ -4454,11 +4455,9 @@ static void record_mask_outputs(const fs::path& root, const std::string& images,
         const fs::path dir = rel.empty() ? fs::path(masks) : fs::path(masks) / rel;
         auto& reads = sources[dir];
         reads.push_back(file);
-        if (!merge_from.empty()) {
-            const fs::path mask = fs::path(merge_from) / rel / (file.stem().string() + ".png");
-            std::error_code ec;
-            if (fs::is_regular_file(mask, ec)) reads.push_back(mask);
-        }
+        const std::string mask =
+            dsparse::find_aux_file(merge_from, (rel / file.filename()).string(), "mask");
+        if (!mask.empty()) reads.push_back(mask);
     }
     owned::add_sources(root, sources);
 }
@@ -4581,7 +4580,7 @@ bool DatasetPrep::generate_masks_builtin(const PrepJob& job, const PrepInput& in
 
     // Without `train` the masks are the input's own, read from `merge_from`
     // (or the mask itself) and folded with the stencil and the sky here.
-    const fs::path mask_root(masks), merge_root(merge_from);
+    const fs::path mask_root(masks);
     const bool flip_base = !train && !in.mask_dir.empty() && flip_mask_input(job, merge_from);
     // The trainer's mask in the model's frame (`turn` from the stored one):
     // the input's own without `train`, then the stencil. mask_frames folds the
@@ -4590,11 +4589,12 @@ bool DatasetPrep::generate_masks_builtin(const PrepJob& job, const PrepInput& in
                        sam::Mask& mask, std::string& why) {
         if (!train) {
             const fs::path rel = under_root(source, image_root);
-            const fs::path name = rel.parent_path() / (rel.stem().string() + ".png");
             int w = mask.width, h = mask.height;
             spirula::oriented_size(app::inverse_turn(turn).turns_cw, w, h);
-            mask.data = app::read_mask_classes(
-                ((merge_from.empty() ? mask_root : merge_root) / name).string(), w, h, flip_base);
+            const std::string own = merge_from.empty()
+                ? app::mask_output(mask_root, rel).string()
+                : dsparse::find_aux_file(merge_from, rel.string(), "mask");
+            mask.data = app::read_mask_classes(own, w, h, flip_base);
             mask.width = w;
             mask.height = h;
             app::turn_pixels(turn, 1, mask.data, mask.width, mask.height);
@@ -4632,7 +4632,7 @@ bool DatasetPrep::generate_masks_builtin(const PrepJob& job, const PrepInput& in
                 if (isolated && _cancel.load()) { error = lmsg::err_cancelled.get(); return false; }
                 const fs::path rel = under_root(files[i], image_root);
                 Dst& d = dsts[i];
-                d.path = mask_root / rel.parent_path() / (rel.stem().string() + ".png");
+                d.path = app::mask_output(mask_root, rel);
                 if (isolated) owners.claim(d.path);
                 d.write = !(resume && !isolated && fs::exists(d.path, ec));
             }

@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -211,6 +212,10 @@ struct FrameStencilSinks {
     std::function<void(int64_t done, int64_t total)> progress;
     const std::atomic<bool>* cancel = nullptr;
 };
+
+// The mask to write for `rel_image`: an existing <name>.png outranks <stem>.png.
+std::filesystem::path mask_output(const std::filesystem::path& mask_root,
+                                  const std::filesystem::path& rel_image);
 
 // Writes one mask per image into `mask_dir`, mirroring the image tree.
 // Returns how many were written, or -1 with `error` set.
