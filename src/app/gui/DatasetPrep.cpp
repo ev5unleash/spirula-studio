@@ -1321,10 +1321,11 @@ std::vector<std::string> workspace_artifacts(const std::string& workspace,
     const fs::path ws(workspace);
     if (workspace.empty() || !fs::is_directory(ws, ec)) return out;
 
-    const auto add = [&](const char* name) {
+    const auto add = [&](const char* name, bool may_unlink = false) {
         const fs::path p = ws / name;
         const auto status = fs::symlink_status(p, ec);
-        if (fs::is_regular_file(status) || (fs::is_directory(status) && !fs::is_empty(p, ec)))
+        if (fs::is_regular_file(status) || (fs::is_directory(status) && !fs::is_empty(p, ec)) ||
+            (may_unlink && sfm::isFeatureDirectoryLink(status)))
             out.push_back(p.string());
     };
     const auto add_owned = [&](const fs::path& name, bool is_input) {
@@ -1352,7 +1353,8 @@ std::vector<std::string> workspace_artifacts(const std::string& workspace,
         if (kind == "depth") add("depths");
     }
     if (record.step(Step::Masks).complete) add(kLegacyFeatureMaskDirName);
-    for (const char* name : {"features", "matches.bin", "matches.bin.bak",
+    add("features", true);
+    for (const char* name : {"matches.bin", "matches.bin.bak",
                              ".spirula-recon", ".spirula-frames"})
         add(name);
     if (record.step(Step::Model).present) add(".progress");
@@ -1394,7 +1396,7 @@ void clear_workspace_artifacts(const sfm::resume::WorkspaceLock& lock,
             ec = lock.clear();
         } else if (name == "features") {
             try {
-                sfm::sweepStaleFeatures(spirula::long_path(target));
+                sfm::clearWorkspaceFeatures(spirula::long_path(target));
             } catch (const fs::filesystem_error& e) {
                 ec = e.code();
             }

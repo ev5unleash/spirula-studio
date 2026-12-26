@@ -1661,6 +1661,34 @@ void test_clear_imports() {
                   fs::exists(ws / "database.db"), "Clear leaves model outputs without a record");
     check(fs::exists(ws / "features" / "original.bin") && !fs::exists(ws / "features" / "cache.bin"),
           "Clear sweeps recognised features without deleting other files");
+
+    const fs::path root = scratch("clear_linked_features");
+    const fs::path linked_ws = root / "workspace", target = root / "shared";
+    const fs::path linked = linked_ws / "features", feature = target / "cache.bin";
+    fs::create_directory(linked_ws);
+    fs::create_directory(target);
+    std::ofstream(feature, std::ios::binary) << "VKFT";
+    std::error_code link_ec;
+    fs::create_directory_symlink(target, linked, link_ec);
+#ifdef _WIN32
+    if (link_ec && gui::run_process({"cmd.exe", "/d", "/c", "mklink", "/J",
+                                    linked.string(), target.string()},
+                                   root.string(), [](const std::string&) {}, false) == 0)
+        link_ec.clear();
+#endif
+    if (!link_ec) {
+        const sfm::resume::WorkspaceLock linked_lock(linked_ws.string());
+        gui::clear_workspace_artifacts(linked_lock, inputs,
+                                       gui::workspace_artifacts(linked_ws.string(), inputs),
+                                       [](const std::string&) {});
+        std::ifstream file(feature, std::ios::binary);
+        std::string magic;
+        file >> magic;
+        check(fs::symlink_status(linked).type() == fs::file_type::not_found && magic == "VKFT",
+              "Clear removes the workspace feature link but preserves its target features");
+    } else {
+        std::printf("SKIP linked feature cleanup: %s\n", link_ec.message().c_str());
+    }
 }
 
 void test_redo_preserves_imports() {

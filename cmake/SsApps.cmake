@@ -654,9 +654,27 @@ target_compile_options(subprocess_lifecycle_test PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
 ss_add_cpu_test(subprocess_lifecycle_test)
 # Its child-process readiness deadlines assume an otherwise quiet host.
-set_tests_properties(subprocess_lifecycle_test PROPERTIES RUN_SERIAL TRUE)
-
-if(SS_BUILD_SFM)
+ set_tests_properties(subprocess_lifecycle_test PROPERTIES RUN_SERIAL TRUE)
+ 
+ if(WIN32)
+     add_executable(trusted_tool_lookup_test
+         ${SS_SRC}/app/gui/tests/trusted_tool_lookup_test.cpp
+         ${SS_SRC}/app/utf8.manifest
+         ${SS_SRC}/app/gui/Subprocess.cpp)
+     target_include_directories(trusted_tool_lookup_test PRIVATE ${SS_SRC})
+     target_link_libraries(trusted_tool_lookup_test PRIVATE Threads::Threads)
+     set_property(TARGET trusted_tool_lookup_test PROPERTY CXX_STANDARD 17)
+     target_compile_options(trusted_tool_lookup_test PRIVATE
+         $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
+     ss_add_cpu_test(trusted_tool_lookup_test)
+     set_tests_properties(trusted_tool_lookup_test PROPERTIES TIMEOUT 15)
+     if(SS_BUILD_SAM)
+         ss_add_cpu_test(trusted_tool_launch_test TARGET trusted_tool_lookup_test SPIRULA)
+         set_tests_properties(trusted_tool_launch_test PROPERTIES TIMEOUT 45)
+     endif()
+ endif()
+ 
+ if(SS_BUILD_SFM)
     add_executable(sfm_feature_files_test ${SS_SRC}/app/tests/sfm_feature_files_test.cpp)
     target_include_directories(sfm_feature_files_test PRIVATE ${SS_SRC})
     target_compile_definitions(sfm_feature_files_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

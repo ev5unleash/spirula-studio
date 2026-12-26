@@ -110,6 +110,11 @@ GUI (Basic Options) for remote monitoring.
 | `gui/Subprocess.h/.cpp` | Cross-platform subprocess with merged stdout/stderr line streaming + kill-on-cancel (fork/execvp + process group on POSIX, CreateProcess + pipe on Windows). Bare `\r` ends a log line (ffmpeg/curl progress). `split_args()` splits a typed-in argument string the way a shell would for the simple cases -- a line break separates like any other space and a backslash before one continues the line, so a multi-line command pasted out of a terminal splits into what its author meant -- and `command_argv()` builds an argv from a typed-in command line with a token replaced by `safe_arg(value)` -- the value lands in ONE argument whether or not the user quoted the token, and `safe_arg` leaves nothing in it that a JSON payload or a command line would have to escape (quotes curl to `”` / `’`, a backslash becomes `/`, control characters become spaces). Guarded by `command_argv_test`. `ProcessReader` is the other direction: a child's stdout read as bytes (stderr still line by line), which is how `FfmpegVideo` takes decoded pictures out of ffmpeg. GUI-free, and linked into the CLI for that. |
 | `gui/CommandRunner.h/.cpp` | One external command the user asked for, run on a thread because the GUI cannot block on it: the same `drain_log()` shape as the other runners, plus `take_exit_code()`, which reports an outcome once so the caller can say "not found" (`kSpawnFailed`), "exited with code N" or "finished". It knows nothing about what it runs -- the caller hands it an argv. |
 
+On Windows, Spirula disables implicit working-directory lookup and passes only
+absolute `PATH` entries to its children. For a project-local helper or one in a
+folder with a semicolon in its name, set its executable path in Tool Locations
+or use an explicit path in the launch command.
+
 `run_process`, `ProcessPipe` and `ProcessReader` own nested work until the direct
 child exits: cancellation, destruction and abrupt owner death terminate it.
 Windows assigns a non-inheritable kill-on-close job atomically during creation

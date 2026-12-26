@@ -118,7 +118,7 @@ std::string sweep_sfm_intermediates(const std::string& ws,
         if (!held || (held->workspace() != ws &&
                       !fs::equivalent(held->workspace(), dir, ec)))
             held = &own.emplace(ws);
-        sfm::sweepStaleFeatures(dir / "features");
+        sfm::clearWorkspaceFeatures(dir / "features");
         remove_tree(dir / ".progress");
         held->clear();
         fs::remove(dir / "matches.bin", ec);
