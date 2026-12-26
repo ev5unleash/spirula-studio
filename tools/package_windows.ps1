@@ -1,4 +1,4 @@
-# Zip spirula.exe with its licences and the Visual C++ / OpenMP DLLs it imports.
+# Zip spirula.exe with its notices and optional regional fonts, without DLLs.
 #   tools/package_windows.ps1 [-BuildDir DIR] [-Out DIR] [-Tag vX.Y.Z]
 # Prints the zip's path. A tag (default: GITHUB_REF's) must match --version.
 param([string]$BuildDir, [string]$Out, [string]$Tag)
@@ -29,41 +29,43 @@ function Get-Newest($dir) {
         Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty FullName
 }
 $dumpbin = Join-Path (Get-Newest "$vs\VC\Tools\MSVC") 'bin\Hostx64\x64\dumpbin.exe'
-$redist = Get-ChildItem (Join-Path (Get-Newest "$vs\VC\Redist\MSVC") 'x64') -Directory |
-    Where-Object Name -Match '\.(CRT|OpenMP)$'
 
-# Imports that Windows provides; vulkan-1.dll comes with the GPU driver.
-$system = 'advapi32', 'dbghelp', 'gdi32', 'imm32', 'kernel32', 'ole32', 'opengl32', 'pdh',
-          'shell32', 'user32', 'vulkan-1', 'ws2_32' | ForEach-Object { "$_.dll" }
-$ship = @{}
-$queue = [System.Collections.Generic.Queue[string]]::new()
-$queue.Enqueue($exe)
-while ($queue.Count) {
-    $file = $queue.Dequeue()
-    $listing = & $dumpbin /nologo /dependents $file
-    if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $file" }
-    foreach ($line in $listing) {
-        if ($line -notmatch '^\s+(\S+\.dll)\s*$') { continue }
-        $name = $Matches[1].ToLowerInvariant()
-        if ($ship.ContainsKey($name)) { continue }
-        $dll = $redist | ForEach-Object { Join-Path $_.FullName $name } |
-            Where-Object { Test-Path $_ } | Select-Object -First 1
-        if ($dll) {
-            $ship[$name] = $dll
-            $queue.Enqueue($dll)
-        } elseif ($name -notlike 'api-ms-win-*' -and $system -notcontains $name) {
-            throw "$file imports $name, which is neither redistributable nor part of Windows"
-        }
+# External prerequisites: Windows, the GPU driver's Vulkan loader, and the
+# installed Microsoft Visual C++ x64 Redistributable (including OpenMP).
+$allowed = 'advapi32', 'dbghelp', 'gdi32', 'imm32', 'kernel32', 'ole32', 'opengl32', 'pdh',
+           'shell32', 'user32', 'vulkan-1', 'ws2_32', 'msvcp140', 'msvcp140_2', 'vcomp140',
+           'vcruntime140', 'vcruntime140_1' | ForEach-Object { "$_.dll" }
+$listing = & $dumpbin /nologo /dependents $exe
+if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $exe" }
+$imports = $listing | Select-String '^\s+(.+?\.dll)\s*$'
+if (-not $imports) { throw "dumpbin reported no DLL imports for $exe" }
+foreach ($import in $imports) {
+    $name = $import.Matches[0].Groups[1].Value
+    if ($name -notlike 'api-ms-win-*' -and $allowed -notcontains $name) {
+        throw "$exe imports $name, which is not a known Windows, Vulkan, or Visual C++ runtime dependency"
     }
 }
 
-$files = @($exe, (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.txt'))
-$files += $ship.Values
-# A regional build (SS_FONT_CJK) keeps its faces beside the executable.
-$fonts = Join-Path $BuildDir 'fonts'
-if (Test-Path $fonts) { $files += $fonts }
-
+$notices = 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt'
+$files = @($exe) + @(foreach ($notice in $notices) { Join-Path $root $notice })
 New-Item -ItemType Directory -Force $Out | Out-Null
 $zip = Join-Path (Resolve-Path $Out).Path "spirula-$label-windows-vulkan-x86_64.zip"
-Compress-Archive -Path $files -DestinationPath $zip -Force
+Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
+
+# Only the regional OTF faces go under fonts/, not the whole build directory.
+$fonts = Join-Path $BuildDir 'fonts'
+if (Test-Path -LiteralPath $fonts -PathType Container) {
+    $faces = Get-ChildItem -LiteralPath $fonts -File -Filter '*.otf'
+    if ($faces) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Update)
+        try {
+            foreach ($face in $faces) {
+                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $face.FullName, "fonts/$($face.Name)")
+            }
+        } finally {
+            $archive.Dispose()
+        }
+    }
+}
 $zip

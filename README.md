@@ -64,7 +64,7 @@ v1.0 is tested by hand on Windows with an AMD GPU. The Linux and macOS packages 
 
 First launch:
 
-- **Windows:** unzip the whole archive, keeping the DLLs beside `spirula.exe`, and double click it. The program is not code signed; if SmartScreen stops it, choose *More info*, then *Run anyway*. Vulkan comes with your GPU driver.
+- **Windows:** install or update the [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). Unzip into a new folder so old runtime DLLs cannot override the installed version, then double-click `spirula.exe`. The program is not code signed; if SmartScreen stops it, choose *More info*, then *Run anyway*. Vulkan comes with your GPU driver.
 - **macOS** (13 or newer, Apple silicon): open the `.dmg` and drag the app to Applications. It is not notarized, so the first launch is blocked; allow it under *System Settings > Privacy & Security > Open Anyway*.
 - **Linux:** needs glibc 2.38 or newer (e.g. Ubuntu 24.04), the Vulkan loader, libgomp and libOpenGL. Unzip, then run `chmod +x spirula && ./spirula`.
 

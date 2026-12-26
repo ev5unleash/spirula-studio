@@ -1,6 +1,6 @@
-// `spirula --licenses` through the real binary: it prints the bundled libraries'
-// and the downloadable models' licences, and no command asks for or records an
-// acceptance. Scratch config directory, stdin from /dev/null.
+// `spirula --licenses` through the real binary: it prints the program notice,
+// bundled libraries' licences and downloadable models' licences, and no command
+// asks for or records an acceptance. Scratch config directory, stdin from /dev/null.
 
 #include <algorithm>
 #include <cstdio>
@@ -88,7 +88,13 @@ int main(int argc, char** argv) {
     fresh();
     Run r = run("--lang en --licenses");
     check(r.code == 0, "--licenses exits 0");
-    check(has(r.out, "GNU GENERAL PUBLIC LICENSE") &&
+    const auto gpl = r.out.find("GNU GENERAL PUBLIC LICENSE");
+    check(gpl != std::string::npos &&
+              r.out.find("\nSpirula Studio\n\n"
+                         "Copyright (C) 2024-2026 harry7557558 and contributors; "
+                         "changes in this fork are copyright (C) 2026 ev5unleash.\n\n") < gpl,
+          "the Spirula Studio copyright notice precedes the GPLv3");
+    check(gpl != std::string::npos &&
               has(r.out, "Version 3, 29 June 2007") && has(r.out, "END OF TERMS AND CONDITIONS"),
           "the GPLv3 in full");
     check(has(r.out, "https://github.com/ev5unleash/spirula-studio"), "the fork's source address");

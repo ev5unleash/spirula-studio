@@ -95,6 +95,7 @@ def render_cpp(release):
            '#include "core/LicenseTexts.h"', "", "namespace spirula::license {", "",
            "const char* const kReleaseLicenses[] = {"]
     # MSVC limits both individual raw literals and their combined length.
+    out.extend(piece + "," for piece in literals(notice("NOTICE") + "\n"))
     out.extend(piece + "," for piece in literals(release))
     out.extend(["nullptr,", "};", ""])
     for symbol, source in MODEL_LICENSES:

@@ -16,15 +16,17 @@ compiling its own copy.
 
 Always build through the dev scripts.
 
-`spirula --licenses` prints the project's source address, the GNU GPLv3,
-and the full [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt), including
+`spirula --licenses` prints the project's source address, the program
+[copyright notice](../NOTICE), the GNU GPLv3 and the full
+[`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt), including
 the components used only on macOS or Linux. The GPLv3 is also in [`LICENSE`](../LICENSE).
 Builds with the inference layer also print the terms for the three model
 weights it can download: SAM 2.1, Grounding DINO and BiRefNet.
 
 When updating a bundled component, copy its license from that upstream
-revision and run `python tools/gen_license_texts.py` to regenerate the
-committed notice file and embedded texts.
+revision. After changing `NOTICE` or a license, run
+`python tools/gen_license_texts.py` to regenerate the committed third-party
+notices and embedded texts.
 
 ## CMake layout
 
@@ -329,12 +331,12 @@ suppress).
 
 ## Packaging
 
-Every package holds the program, `LICENSE` and `THIRD_PARTY_NOTICES.txt`. The
-Linux zip is just those three. The Windows zip adds the Visual C++ and OpenMP
-DLLs the program imports. The macOS disk image holds an `.app`, without which
-the Dock shows a Terminal icon and Finder has no way to launch it. The Linux
-dock's equivalent is a desktop entry, which the GUI writes for itself when it
-starts (`src/app/gui/DesktopEntry.h`).
+Every package holds the program, `NOTICE`, `LICENSE` and `THIRD_PARTY_NOTICES.txt`.
+The macOS disk image includes the three legal files both at its root and in
+the app's `Contents/Resources` folder, so they stay with the app when copied
+to Applications. The `.app` lets Finder launch the program and gives it a Dock
+icon. On Linux the GUI writes a desktop entry when it starts
+(`src/app/gui/DesktopEntry.h`).
 
 The version is `SS_VERSION` in `cmake/SsOptions.cmake`. A build with
 `GITHUB_REF=refs/tags/v<number>` in its environment, as CI has on a tag, takes
@@ -346,9 +348,9 @@ On Windows, from the repository root after a build:
 powershell -ExecutionPolicy Bypass -File tools\package_windows.ps1  # [-BuildDir DIR] [-Out DIR] [-Tag vX.Y.Z]
 ```
 
-It needs the Visual C++ tools, whose `dumpbin` and redistributable folder it
-uses, and it fails on an import that is neither redistributable nor part of
-Windows. `vulkan-1.dll` is not packaged: the GPU driver installs it.
+The script uses Visual C++ `dumpbin` to reject DLL imports outside Windows,
+the Microsoft x64 runtime and the Vulkan loader. It does not package DLLs.
+The GPU driver installs `vulkan-1.dll`.
 
 On macOS:
 
@@ -365,10 +367,11 @@ Xcode.
 
 ### Windows: the Visual C++ runtime
 
-The Windows binary links the CRT dynamically (`MSVCP140*.dll`,
-`VCRUNTIME140*.dll`, `VCOMP140.dll`). The zip carries these beside the
-executable. A copy of the bare `.exe` instead uses the machine's Microsoft
-Visual C++ Redistributable, which is often years old.
+Install or update the [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+before starting Spirula. It supplies the Visual C++ and OpenMP runtimes
+(`MSVCP140*.dll`, `VCRUNTIME140*.dll`, `VCOMP140.dll`). Extract the zip
+into a new folder: Windows loads DLLs beside the executable before the
+installed copies.
 
 MSVC 14.40 (VS 2022 17.10) made `std::mutex`'s and `condition_variable`'s
 constructors `constexpr`: the storage is zeroed and `_Mtx_init_in_situ` is

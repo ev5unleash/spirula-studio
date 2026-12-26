@@ -81,7 +81,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$EXE" "$APP/Contents/MacOS/spirula"
-cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.txt" "$APP/Contents/Resources/"
+cp "$ROOT/NOTICE" "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.txt" "$APP/Contents/Resources/"
 
 # A regional build (SS_FONT_CJK=sc|tc|jp|kr|all) ships its face beside the
 # executable, and inside the bundle that is Contents/MacOS.
@@ -166,7 +166,7 @@ if [ "$MAKE_DMG" = 1 ]; then
 
     cp -R "$APP" "$STAGE/"
     ln -s /Applications "$STAGE/Applications"
-    cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.txt" "$STAGE/"
+    cp "$ROOT/NOTICE" "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.txt" "$STAGE/"
     rm -f "$DMG"
 
     if ! hdiutil create -volname "Spirula Studio" -srcfolder "$STAGE" \

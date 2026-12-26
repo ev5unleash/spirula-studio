@@ -145,7 +145,7 @@ jobs:
             *) VERSION=$(git rev-parse --short=7 HEAD) ;;
           esac
           ASSET=spirula-$VERSION-ubuntu-vulkan-$ARCH.zip
-          zip -j "$ASSET" build_vulkan/spirula LICENSE THIRD_PARTY_NOTICES.txt
+          zip -j "$ASSET" build_vulkan/spirula LICENSE NOTICE THIRD_PARTY_NOTICES.txt
           echo "ASSET=$ASSET" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v7
@@ -313,7 +313,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libvulkan1 libgl1 libgomp1
           unzip assets/spirula-*.zip -d unpacked
-          test -s unpacked/LICENSE && test -s unpacked/THIRD_PARTY_NOTICES.txt
+          for file in LICENSE NOTICE THIRD_PARTY_NOTICES.txt; do
+            test -s "unpacked/$file" || { echo "::error::$file is missing or empty"; exit 1; }
+          done
           chmod +x unpacked/spirula
           unpacked/spirula --version
           unpacked/spirula --licenses >/dev/null
@@ -322,9 +324,14 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           hdiutil attach assets/spirula-*.dmg -nobrowse -mountpoint "$RUNNER_TEMP/dmg"
-          test -s "$RUNNER_TEMP/dmg/LICENSE" && test -s "$RUNNER_TEMP/dmg/THIRD_PARTY_NOTICES.txt"
+          for file in LICENSE NOTICE THIRD_PARTY_NOTICES.txt; do
+            test -s "$RUNNER_TEMP/dmg/$file" || { echo "::error::$file is missing or empty in the DMG root"; exit 1; }
+          done
           cp -R "$RUNNER_TEMP/dmg/Spirula Studio.app" .
           hdiutil detach "$RUNNER_TEMP/dmg"
+          for file in LICENSE NOTICE THIRD_PARTY_NOTICES.txt; do
+            test -s "Spirula Studio.app/Contents/Resources/$file" || { echo "::error::$file is missing or empty in the app bundle"; exit 1; }
+          done
           "Spirula Studio.app/Contents/MacOS/spirula" --version
           "Spirula Studio.app/Contents/MacOS/spirula" --licenses >/dev/null
 
@@ -339,11 +346,13 @@ jobs:
           Expand-Archive vulkan_rt.zip vulkan_rt
           Copy-Item vulkan_rt\*\x64\vulkan-1.dll "$env:SystemRoot\System32"
           Expand-Archive (Get-Item assets\spirula-*.zip) unpacked
-          # The runner has its own Visual C++ runtime, so --version cannot miss these.
-          foreach ($file in 'LICENSE', 'THIRD_PARTY_NOTICES.txt', 'msvcp140.dll', 'msvcp140_2.dll',
-                            'vcomp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
-              if (-not (Test-Path "unpacked\$file")) { throw "$file is missing from the zip" }
+          foreach ($file in 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt') {
+              $notice = Get-Item -LiteralPath "unpacked\$file"
+              if ($notice.PSIsContainer -or $notice.Length -eq 0) { throw "$file is not a nonempty file in the zip" }
           }
+          # Use the runner's installed Visual C++ runtime, not a bundled DLL.
+          $dlls = Get-ChildItem -LiteralPath unpacked -Filter '*.dll' -File -Recurse -Force
+          if ($dlls) { throw "zip contains DLLs: $($dlls.FullName -join ', ')" }
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           .\unpacked\spirula.exe --version
           if ($LASTEXITCODE -ne 0) { exit 1 }

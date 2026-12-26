@@ -58,9 +58,11 @@ GPU. The Linux and macOS packages are not tested by hand.
   memory use in training.
 - Some model weights are no longer downloaded for you: you choose a weights file
   on your disk. `spirula --licenses` prints the model licenses.
-- The Windows zip includes the Visual C++ and OpenMP libraries it needs.
-- Release packages hold `LICENSE` and the third-party notices, and releases
-  publish `SHA256SUMS`. `spirula --licenses` prints the full GPLv3 text.
+- Windows requires the Microsoft Visual C++ x64 Redistributable. Install it
+  separately and unpack the zip into a new folder.
+- Release packages include `NOTICE`, `LICENSE` and the third-party notices.
+  `spirula --licenses` prints the program copyright, GPLv3 and component
+  notices. Releases publish `SHA256SUMS`.
 - A second run on a viewer port that is in use now fails on Windows.
 
 ### Fixed

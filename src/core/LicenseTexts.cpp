@@ -4,6 +4,11 @@
 namespace spirula::license {
 
 const char* const kReleaseLicenses[] = {
+R"LIC(Spirula Studio
+
+Copyright (C) 2024-2026 harry7557558 and contributors; changes in this fork are copyright (C) 2026 ev5unleash.
+
+)LIC",
 R"LIC(                    GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
 
