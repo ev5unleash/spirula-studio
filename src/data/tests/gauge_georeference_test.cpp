@@ -68,7 +68,8 @@ int main() {
     {
         const ParsedDataset ds = read(dir, head + "origin_lat 1.5\norigin_lon 2.5\n");
         check(ds.gauge_geo.ok && ds.gauge_geo.alt_source.empty(), "an origin with no height");
-        const JsonValue* geo = transform_json(ds).find("georeference");
+        const JsonValue j = transform_json(ds);
+        const JsonValue* geo = j.find("georeference");
         check(geo && !geo->find("origin_alt") && !geo->find("alt_source"),
               "... writes none to the json either");
     }
