@@ -94,6 +94,23 @@ void test_copy(const fs::path& dir) {
     doc.save(kPly, (dir / "copy.ply").string(), nullptr);
     check(load(dir / "copy.ply").F.size() == 1, "a copy holds the edit");
     check(run.siblings() == siblings && bytes_of(run.ply) == source, "a copy changes no other file");
+    check(refuses(doc, kGlb, run.glb) && run.siblings() == siblings && bytes_of(run.ply) == source,
+          "a copy cannot replace a linked output");
+    check(refuses(doc, kGlb, dir / "." / run.glb.filename()) && run.siblings() == siblings,
+          "an alternate path to a linked output is also refused");
+    check(refuses(doc, kGlb, dir / "m") && run.siblings() == siblings,
+          "the generated file name cannot replace a linked output");
+    const fs::path absent = dir / "absent";
+    check(refuses(doc, kGlb, absent / ".." / "m") && !fs::exists(absent) &&
+              run.siblings() == siblings && bytes_of(run.ply) == source,
+          "a missing directory cannot hide a linked output or be created on refusal");
+    const fs::path link = dir / "link.glb";
+    std::error_code ec;
+    fs::create_hard_link(run.glb, link, ec);
+    if (!ec)
+        check(refuses(doc, kGlb, link) && fs::equivalent(link, run.glb) &&
+                  run.siblings() == siblings && bytes_of(run.ply) == source,
+              "a hard link to a linked output is also refused");
 }
 
 void test_in_place(const fs::path& dir) {

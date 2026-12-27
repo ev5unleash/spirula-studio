@@ -68,6 +68,9 @@ GPU. The Linux and macOS packages are not tested by hand.
 ### Fixed
 
 - Clearing or redoing a project no longer deletes photos moved into it.
+- **Save a Copy** in the mesh editor no longer overwrites another output from
+  the same run. If a mesh save fails, Spirula restores the previous textures
+  and glTF buffers it replaced.
 - Saving an edited point cloud keeps its other columns and double precision.
   Overwrite refuses a PLY layout it cannot keep, and suggests saving a copy.
 - Damaged PLY files are rejected with a clear error.
