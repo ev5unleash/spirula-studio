@@ -12,6 +12,7 @@
 #include "app/CrashLog.h"
 #include "app/OwnWeights.h"
 #include "app/Tools.h"
+#include "app/Version.h"
 #include "app/VulkanLayers.h"
 #include "core/Ascii.h"
 #include "core/LicenseTexts.h"
@@ -161,7 +162,7 @@ const Tool* tool_from_argv0(const char* argv0) {
 }
 
 void print_usage() {
-    std::printf("Spirula Studio " SS_VERSION "\n\n");
+    std::printf("Spirula Studio %s\n\n", spirula::kVersion);
 #ifdef SS_TOOL_GUI
     std::printf("  spirula                        %s\n",
                 cmsg::usage_open_app.get());
@@ -370,7 +371,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (a == "--version" || a == "-v") {
-            std::printf("%s\n", SS_VERSION);
+            std::printf("%s\n", spirula::kVersion);
             return 0;
         }
     }
