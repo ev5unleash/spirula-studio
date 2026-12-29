@@ -6,6 +6,7 @@
 
 #include "app/CrashLog.h"
 
+#include "app/Version.h"
 #include "core/CrashNotes.h"
 #include "core/Env.h"
 #include "core/GpuStall.h"
@@ -299,12 +300,10 @@ void begin_report() {
     put("time:    ");
     put_utc((long long)std::time(nullptr));
     put("\nversion: ");
-#ifdef SS_VERSION
-    put(SS_VERSION);
-#else
-    put("unknown");
-#endif
-    put("\nbuild:   " __DATE__ " " __TIME__ "\npid:     ");
+    put(spirula::kVersion);
+    put("\nbuild:   ");
+    put(spirula::kBuildTimestamp);
+    put("\npid:     ");
 #ifdef _WIN32
     put_dec(GetCurrentProcessId());
 #else
