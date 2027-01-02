@@ -180,7 +180,7 @@ void check_publish(const fs::path& dir, const std::vector<Vec3>& scan) {
     const fs::path marker = model / kAlignedMarker;
     const JsonValue marker_json = json_parse_file((ds / marker).string());
     check(first.images == 3 && first.seed_points > 0 && snapshot(ds / backup / "0") == original &&
-              marker_json.find("model") && !marker_json.find("images_bin") &&
+              marker_json.find("model") && marker_json.find("images_bin") &&
               !marker_json.find("images_bin_stamp"),
           "publish 1: original backed up and output marked by hash");
 
@@ -200,7 +200,7 @@ void check_publish(const fs::path& dir, const std::vector<Vec3>& scan) {
 
     const fs::path forced = copy("forced"), copied = copy("ds2"), replaced = copy("replaced"),
                    legacy = copy("legacy"), edited = copy("edited"), extra = copy("extra"),
-                   busy = copy("busy");
+                   busy = copy("busy"), older = copy("older");
     touch(ds);
     write_lidar_dataset(opt, log);
     check(unchanged(ds), "publish 2: touch reuses the aligned model and preserves the original");
@@ -246,6 +246,30 @@ void check_publish(const fs::path& dir, const std::vector<Vec3>& scan) {
                   what.find("sparse_unaligned") != std::string::npos;
     }
     check(refused && snapshot(legacy) == before, "publish 6: ambiguous legacy stamp leaves files alone");
+
+    // What a build before `model` reads of this marker.
+    opt.dataset = older.string();
+    {
+        const auto field = [&](const char* key) {
+            const JsonValue* v = marker_json.find(key);
+            return v ? v->as_string() : std::string();
+        };
+        std::ofstream f(older / marker);
+        f << "{\"images_bin\":\"" << field("images_bin") << "\",\"signature\":\""
+          << field("signature") << "\"}";
+        close_fixture(f);
+    }
+    touch(older);
+    const auto older_model = snapshot(older / model);
+    write_lidar_dataset(opt, log);
+    check(snapshot(older / model) == older_model && snapshot(older / backup) == kept,
+          "publish: images_bin alone recognizes the aligned model after touch");
+    write_fixture_model(older / model, 0.125);
+    const auto older_new = snapshot(older / model);
+    write_lidar_dataset(opt, log);
+    check(snapshot(older / "sparse_unaligned.1") == kept &&
+              snapshot(older / backup / "0") == older_new,
+          "publish: images_bin alone tells a new reconstruction");
 
     opt.dataset = edited.string();
     write_fixture_model(dir / "edited_src", 0.125);

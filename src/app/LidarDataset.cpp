@@ -2018,6 +2018,8 @@ DatasetResult write_lidar_dataset(const DatasetOptions& opt,
         w.field("residual_m", res.residual_m);
         w.field("signature", sig);
         w.field("model", model_hash(model_dir));
+        // All that builds before `model` check: without it they take any model here for ours.
+        w.field("images_bin", hex(file_hash(model_dir / "images.bin")));
         w.end();
         std::ofstream f(model_dir / kAlignedMarker, std::ios::trunc);
         f << w.str();
