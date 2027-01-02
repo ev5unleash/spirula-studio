@@ -171,6 +171,7 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(std::string, eval_mode, "all", "dataset", "advanced", "fraction|filename|interval|all") \
     X(int, eval_interval, 8, "dataset", "advanced", "")                      \
     X(float, train_split_fraction, 0.9f, "dataset", "advanced", "")          \
+    X(float, drop_shaky_fraction, 0.0f, "dataset", "advanced", "")           \
     X(float, validation_fraction, 0.0f, "dataset", "expert", "")             \
     X(int, validation_every, 500, "dataset", "expert", "")                   \
     X(std::optional<bool>, validation_color_correct, std::nullopt, "dataset", "expert", "") \
@@ -489,7 +490,7 @@ struct TrainConfig {
     X(metashape_psx) X(train_resolution_divisor) X(max_resolution) X(downscale_rounding_mode) \
     X(exif_orientation) X(orientation_method) X(center_method) X(auto_scale_poses) \
     X(outlier_threshold) X(scene_center) X(scene_center_threshold) X(eval_mode) \
-    X(train_split_fraction) \
+    X(train_split_fraction) X(drop_shaky_fraction) \
     X(eval_interval) X(depth_unit_scale_factor) X(validation_fraction) \
     X(warp_to_pinhole) X(warp_spherical_to_pinhole) X(warp_face_fit) \
     X(warp_back_face) \

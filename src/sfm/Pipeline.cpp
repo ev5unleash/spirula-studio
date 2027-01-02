@@ -297,6 +297,7 @@ SensorCaptures loadSensorCaptures(const SfmConfig& cfg, bool verbose) {
         // The file's stamps count its own frames: not ones re-timed by hand.
         if (!(in.fps > 0) || std::fabs(in.fps - t.video_fps) < 1e-6 * t.video_fps)
             lc->cap.frame_times = t.frame_times;
+        lc->cap.shake = frameShake(t);
         lc->cap.timeline = &lc->timeline;
         lc->cap.carrier = t.carrier;
         L::out(Tag::Orient, M::sensor_file,
@@ -1333,6 +1334,34 @@ void writeRigs(const fs::path& dir, const Reconstruction& m, const RigTable* rig
     }
 }
 
+// shake.txt beside a model: when each photo was taken and how far the camera
+// turned while it was exposed, for the photos a gyro and shutter log cover.
+static void writeShake(const fs::path& dir, const Reconstruction& m,
+                       const std::vector<SensorCapture>& caps) {
+    std::string rows;
+    for (const auto& [id, im] : m.images) {
+        const int c = im.registered ? sensor_detail::captureOf(caps, im.name) : -1;
+        const int idx = sensor_detail::stemIndex(im.name);
+        if (c < 0 || idx < 0) continue;
+        const SensorCapture& cap = caps[(size_t)c];
+        const double t = telemetry_frame_time(cap.frame_times, cap.fps, idx) + cap.time_offset;
+        const FrameShake* s = shakeAt(cap.shake, t, 0.6 / cap.fps);   // not its neighbour's
+        if (!s) continue;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%.4f %.6g ", s->t, s->degrees);
+        rows += buf + im.name + "\n";
+    }
+    const fs::path path = dir / "shake.txt";
+    if (rows.empty()) {
+        fs::remove(path);   // an earlier run's
+        return;
+    }
+    const std::string text = "# How far the camera turned during each exposure, from spirula sfm.\n"
+                             "# seconds degrees name\n" + rows;
+    if (!spirula::write_file_atomic(path, text.data(), text.size()))
+        throw std::runtime_error("cannot write model metadata: " + path.string());
+}
+
 RigTable readRigs(const fs::path& dir, Reconstruction& m) {
     std::ifstream f(dir / "rigs.txt");
     if (!f) return {};
@@ -1391,7 +1420,9 @@ RigTable readRigs(const fs::path& dir, Reconstruction& m) {
 // single-model dataset still writes exactly `sparse/0`.
 void writeModels(std::vector<Reconstruction>& models, const fs::path& dir,
                  bool verbose, const std::vector<ModelGauge>& gauge, const RigTable* rigs,
-                 const std::optional<spirula::ImageColor>& point_color) {
+                 const std::optional<spirula::ImageColor>& point_color,
+                 const SensorCaptures* sensors) {
+    const std::vector<SensorCapture> caps = sensors ? sensors->caps() : std::vector<SensorCapture>{};
     for (size_t i = 0; i < models.size(); i++) {
         fs::path p = dir / std::to_string(i);
         fs::create_directories(p);
@@ -1399,6 +1430,7 @@ void writeModels(std::vector<Reconstruction>& models, const fs::path& dir,
         models[i].writeBinary(p.string());
         if (i < gauge.size()) writeGauge(p, gauge[i], point_color);
         writeRigs(p, models[i], rigs);
+        writeShake(p, models[i], caps);
         if (verbose)
             L::err(Tag::Map, M::map_wrote_model,
                    {(long long)i, (long long)models[i].numRegistered(),
@@ -3279,7 +3311,7 @@ AutoResult run_auto(SfmConfig& cfg, const AutoInputs& in,
     // one camera per frame size is not that.
     const size_t n_cameras = models.empty() ? 0 : models.front().cameras.size();
     splitCamerasBySize(models, feats);
-    writeModels(models, sparsedir, verbose, gauge, &rigs, cfg.point_color);
+    writeModels(models, sparsedir, verbose, gauge, &rigs, cfg.point_color, &sensors);
     // In the mapper's frame, not the gauge's: a scorer that aligns by Sim3 reads both alike.
     if (!ast.pre_weld.empty()) {
         resolveImageNames(ast.pre_weld, _imagedir);

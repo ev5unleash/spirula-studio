@@ -1122,7 +1122,8 @@ static int cmdMap(int argc, char** argv) {
         fixGauge(models, cfg, cfg.image_dir, opt.verbose, map_gauge, &sensors, mapped);
     recolorPoints(models, cfg);
     splitCamerasBySize(models, feats);
-    if (!output.empty()) writeModels(models, output, opt.verbose, map_gauge, &rigs, cfg.point_color);
+    if (!output.empty())
+        writeModels(models, output, opt.verbose, map_gauge, &rigs, cfg.point_color, &sensors);
     if (!output.empty() && !ast.pre_weld.empty()) {
         resolveImageNames(ast.pre_weld, cfg.image_dir);
         writeModels(ast.pre_weld, fs::path(output) / "pre_weld", opt.verbose, {}, &rigs);
@@ -1235,7 +1236,7 @@ static int cmdMerge(int argc, char** argv) {
     const bool merge_metric =
         fixGauge(models, cfg, cfg.image_dir, mo.verbose, merge_gauge, &merge_sensors);
     recolorPoints(models, cfg);
-    writeModels(models, fs::path(output), mo.verbose, merge_gauge);
+    writeModels(models, fs::path(output), mo.verbose, merge_gauge, nullptr, std::nullopt, &merge_sensors);
     // In place, the models that were absorbed must not stay behind as stale
     // directories claiming to be reconstructions.
     if (cfg.in_place)

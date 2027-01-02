@@ -276,7 +276,8 @@ void splitCamerasBySize(std::vector<Reconstruction>& models,
 void writeModels(std::vector<Reconstruction>& models,
                  const std::filesystem::path& dir, bool verbose,
                  const std::vector<ModelGauge>& gauge = {}, const RigTable* rigs = nullptr,
-                 const std::optional<spirula::ImageColor>& point_color = std::nullopt);
+                 const std::optional<spirula::ImageColor>& point_color = std::nullopt,
+                 const SensorCaptures* sensors = nullptr);
 void writeRigs(const std::filesystem::path& dir, const Reconstruction& m, const RigTable* rigs);
 // The rigs.txt writeRigs left beside a model, as a table over its image names
 // with each member's calibration in `m.rigs`. Empty when there is no file.

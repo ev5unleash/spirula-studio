@@ -887,6 +887,11 @@ each came from. Plain text, and read by the viewer: a model that says
 grid legend is in metres. Nothing requires the file, so a reconstruction
 COLMAP wrote is simply one that says nothing.
 
+`sparse/N/shake.txt` sits beside it when a telemetry file carried both gyro and
+shutter data (`map/FrameShake.h`): `seconds degrees name` per photo, the degrees
+being the mean turning rate over the frame's readout, less the gyro's per-axis
+median, times the shutter. Training's `drop_shaky_fraction` ranks photos by it.
+
 A model placed by GPS — the video's log, EXIF fixes, or the frame the mapper
 held — is in east-north-up metres about the point the fixes were converted
 around, and the file says where that is:

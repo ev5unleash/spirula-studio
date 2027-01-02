@@ -1702,6 +1702,43 @@ SS_MSG(train_split_fraction_help,
     TR("eval_mode `fraction` iken eğitim için kullanılan görüntü oranı; kalanı "
        "ayrılır."));
 
+SS_MSG(drop_shaky_fraction,
+    EN("Leave out shakiest photos"), JA("ぶれの大きい写真を除外"),
+    ZH_HANS("排除抖动最明显的照片"), ZH_HANT("排除晃動最明顯的相片"),
+    KO("가장 많이 흔들린 사진 제외"),
+    DE("Stark verwackelte Fotos auslassen"), FR("Exclure les photos les plus bougées"),
+    ES("Omitir las fotos más movidas"), PT("Omitir as fotos mais tremidas"),
+    IT("Escludi le foto più mosse"), NL("Meest bewogen foto's overslaan"),
+    RU("Исключить фото с самой сильной тряской"),
+    TR("En sarsıntılı fotoğrafları atla"));
+SS_MSG(drop_shaky_fraction_help,
+    EN("Share of training photos to skip, shakiest first according to the video's gyro. "
+       "0 keeps all. All photos still help place cameras. About 0.28 helped on shaky 180° video."),
+    JA("動画のジャイロでぶれの大きい順に学習から除外する写真の割合です。0 ですべて残します。"
+       "カメラ位置は全写真から求めます。ぶれの多い 180° 動画では約 0.28 が有効でした。"),
+    ZH_HANS("训练时排除的照片比例，按视频陀螺仪测得的抖动幅度从大到小排除。0 保留全部。"
+            "仍用所有照片估算相机位置。对抖动明显的 180° 视频，设为 0.28 左右有帮助。"),
+    ZH_HANT("訓練時排除的相片比例，依影片陀螺儀測得的晃動幅度由大到小排除。0 保留全部。"
+            "仍用所有相片估算相機位置。對晃動明顯的 180° 影片，設為 0.28 左右有幫助。"),
+    KO("영상 자이로 기준으로 흔들림이 심한 사진부터 학습에서 제외할 비율입니다. 0이면 모두 유지합니다. "
+       "카메라 위치는 모든 사진으로 계산합니다. 흔들린 180° 영상에선 약 0.28이 유용했습니다."),
+    DE("Anteil der Trainingsfotos, die entfallen: laut Video-Gyro die verwackeltsten zuerst. "
+       "0 behält alle. Kameraposen aus allen Fotos. Bei wackligem 180°-Video half ca. 0,28."),
+    FR("Part des photos à omettre à l'entraînement, les plus bougées d'abord selon le gyro vidéo. "
+       "0 garde tout. Poses d'après toutes les photos. ~0,28 a aidé en vidéo 180° instable."),
+    ES("Fracción de fotos a omitir al entrenar, las más movidas primero según el giroscopio del vídeo. "
+       "0 guarda todas. Cámaras a partir de todas. ~0,28 ayudó en vídeo 180° movido."),
+    PT("Fração de fotos omitidas no treino, as mais tremidas primeiro pelo giroscópio do vídeo. "
+       "0 mantém todas. Câmeras calculadas com todas. ~0,28 ajudou em vídeo 180° tremido."),
+    IT("Quota di foto da saltare in addestramento: prima le più mosse per il giroscopio del video. "
+       "0 le tiene tutte. Pose da tutte le foto. ~0,28 ha aiutato con video mossi a 180°."),
+    NL("Aandeel over te slaan trainingsfoto's: volgens de videogyro de meest bewogen eerst. "
+       "0 houdt alles. Cameraposes uit alle foto's. ~0,28 hielp bij schokkerige 180°-video."),
+    RU("Доля фото вне обучения: сначала с самой сильной тряской по гироскопу видео. "
+       "0 оставляет все. Позиции камер по всем фото. При тряске в видео 180° помогло около 0,28."),
+    TR("Eğitimde atlanacak fotoğraf oranı: video jiroskobuna göre önce en sarsıntılılar. "
+       "0 hepsini tutar. Kamera konumları tüm fotoğraflardan. Titrek 180° videoda ~0,28 işe yaradı."));
+
 SS_MSG(validation_fraction,
     EN("Validation share"), JA("検証に使う割合"), ZH_HANS("验证集比例"),
     ZH_HANT("驗證集比例"), KO("검증에 쓰는 비율"),

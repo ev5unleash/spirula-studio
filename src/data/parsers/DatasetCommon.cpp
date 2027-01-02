@@ -631,6 +631,66 @@ std::vector<int64_t> train_subset(int64_t n, const std::vector<std::string>& nam
     return keep;
 }
 
+void drop_shaky_photos(const std::string& recon_dir, const std::vector<std::string>& names,
+                       const DatasetParserConfig& cfg, std::vector<int64_t>& subset,
+                       ParsedDataset& ds) {
+    if (cfg.split != "train" || !(cfg.drop_shaky_fraction > 0.0f)) return;
+    // 48 frames at 23.976 fps, the gap the setting was measured with, is 2.002 s.
+    constexpr double kMaxGap = 2.01;
+    const fs::path file = fs::path(recon_dir) / "shake.txt";
+    std::ifstream f(file);
+    std::map<std::string, std::pair<double, double>> scores;   // name -> seconds, degrees
+    std::string line, name;
+    while (std::getline(f, line)) {
+        std::istringstream in(line);
+        double t, degrees;
+        if (!(in >> t >> degrees >> std::ws) || !std::getline(in, name)) continue;
+        if (!name.empty() && name.back() == '\r') name.pop_back();
+        scores[name] = {t, degrees};
+    }
+
+    struct Photo { size_t slot; std::string folder; double t, degrees; int64_t prev = -1, next = -1; };
+    std::vector<Photo> photos;
+    for (size_t i = 0; i < subset.size(); i++) {
+        const auto it = scores.find(names[(size_t)subset[i]]);
+        if (it == scores.end()) continue;
+        photos.push_back({i, fs::path(it->first).parent_path().string(), it->second.first, it->second.second});
+    }
+    if (photos.empty())
+        throw std::runtime_error(spirula::i18n::format(
+            spirula::i18n::msg::data::shaky_scores_missing, {file.string()}));
+    std::stable_sort(photos.begin(), photos.end(), [](const Photo& a, const Photo& b) {
+        return a.folder != b.folder ? a.folder < b.folder : a.t < b.t;
+    });
+    for (size_t i = 1; i < photos.size(); i++)
+        if (photos[i].folder == photos[i - 1].folder) {
+            photos[i].prev = (int64_t)i - 1;
+            photos[i - 1].next = (int64_t)i;
+        }
+    std::vector<size_t> order(photos.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b) { return photos[a].degrees > photos[b].degrees; });
+
+    ds.shaky_scored = (int64_t)photos.size();
+    ds.shaky_asked = std::llround((double)cfg.drop_shaky_fraction * (double)photos.size());
+    std::vector<char> out(subset.size(), 0);
+    for (size_t i : order) {
+        if (ds.shaky_dropped >= ds.shaky_asked) break;
+        const Photo& p = photos[i];
+        if (p.prev < 0 || p.next < 0) continue;
+        Photo &before = photos[(size_t)p.prev], &after = photos[(size_t)p.next];
+        if (after.t - before.t > kMaxGap) continue;
+        before.next = p.next;
+        after.prev = p.prev;
+        out[p.slot] = 1;
+        ds.shaky_dropped++;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < subset.size(); i++)
+        if (!out[i]) subset[kept++] = subset[i];
+    subset.resize(kept);
+}
 
 void assign_val_split(ParsedDataset& ds, float validation_fraction) {
     const int64_t n = ds.num_cameras;

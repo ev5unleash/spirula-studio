@@ -647,6 +647,7 @@ ParsedDataset parse_nerfstudio_meta(const JsonValue& meta,
     std::vector<int64_t> subset = dsparse::train_subset(n_all, names, cfg);
 
     ParsedDataset ds;
+    dsparse::drop_shaky_photos(root.string(), names, cfg, subset, ds);
     const int64_t N = (int64_t)subset.size();
     ds.num_cameras = N;
     ds.train_frame_scale = (float)(scale_factor != 0.0 ? 1.0 / scale_factor : 1.0);

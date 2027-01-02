@@ -359,10 +359,12 @@ int cmdBa(int argc, char** argv) {
             rec.updatePointErrors();
             rec.writeBinary(out_path);
             sfm::writeRigs(out_path, rec, rigs.empty() ? nullptr : &rigs);
-            const fs::path gauge = fs::path(file) / "gauge.txt";
-            if (fs::exists(gauge) && !fs::equivalent(file, out_path))
-                fs::copy_file(gauge, fs::path(out_path) / "gauge.txt",
-                              fs::copy_options::overwrite_existing);
+            for (const char* name : {"gauge.txt", "shake.txt"}) {
+                if (fs::equivalent(file, out_path)) break;
+                const fs::path from = fs::path(file) / name, to = fs::path(out_path) / name;
+                fs::remove(to);   // another model's
+                if (fs::exists(from)) fs::copy_file(from, to);
+            }
         } else {
             writePly(out_path.c_str(), P.points);
         }

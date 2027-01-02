@@ -500,6 +500,8 @@ foreach(test_src ${SS_CORE_TESTS})
     ss_configure_app(${test_name})
 endforeach()
 
+add_test(NAME shaky_photos_test COMMAND shaky_photos_test)
+set_tests_properties(shaky_photos_test PROPERTIES LABELS "cpu;headless" TIMEOUT 15)
 add_test(NAME rosbag_test COMMAND rosbag_test)
 set_tests_properties(rosbag_test PROPERTIES LABELS "cpu;headless" TIMEOUT 60)
 add_test(NAME cloud_registration_test COMMAND cloud_registration_test)

@@ -341,6 +341,47 @@ SS_MSG(image_missing,
     RU("{0} не существует; пропускается"),
     TR("{0} yok; atlanıyor"));
 
+SS_MSG(shaky_photos_dropped,
+    EN("Shakiest photos left out of training: {0} of {1} (asked for {2})"),
+    JA("ぶれが大きく学習から除外した写真: {1} 枚中 {0} 枚（指定: {2} 枚）"),
+    ZH_HANS("训练时排除的抖动最明显的照片：{0}/{1}（要求排除 {2}）"),
+    ZH_HANT("訓練時排除的晃動最明顯的相片：{0}/{1}（要求排除 {2}）"),
+    KO("흔들림이 심해 학습에서 제외한 사진: 전체 {1}장 중 {0}장(요청: {2}장)"),
+    DE("Stark verwackelte Fotos vom Training ausgeschlossen: {0} von {1} (angefordert: {2})"),
+    FR("Photos les plus bougées exclues de l'entraînement : {0} sur {1} (nombre demandé : {2})"),
+    ES("Fotos más movidas omitidas del entrenamiento: {0} de {1} (cantidad solicitada: {2})"),
+    PT("Fotos mais tremidas omitidas do treino: {0} de {1} (quantidade solicitada: {2})"),
+    IT("Foto più mosse escluse dall'addestramento: {0} su {1} (numero richiesto: {2})"),
+    NL("Meest bewogen foto's overgeslagen bij de training: {0} van {1} (gevraagd: {2})"),
+    RU("Из обучения исключены фото с самой сильной тряской: {0} из {1} (запрошено: {2})"),
+    TR("Eğitimde atlanan en sarsıntılı fotoğraflar: {0}/{1} (istenen: {2})"));
+
+SS_MSG(shaky_scores_missing,
+    EN("--drop-shaky-fraction needs {0}. Reconstruct with spirula sfm from a video "
+       "that recorded gyro and shutter data, or set it to 0"),
+    JA("--drop-shaky-fraction には {0} が必要です。ジャイロとシャッター速度を記録した動画から "
+       "spirula sfm で再構成するか、値を 0 にしてください"),
+    ZH_HANS("--drop-shaky-fraction 需要 {0}。请用 spirula sfm 从记录了陀螺仪和快门数据的视频重建，或将此选项设为 0"),
+    ZH_HANT("--drop-shaky-fraction 需要 {0}。請用 spirula sfm 從記錄了陀螺儀和快門資料的影片重建，或將此選項設為 0"),
+    KO("--drop-shaky-fraction에 {0} 파일이 필요합니다. 자이로와 셔터 속도를 기록한 동영상으로 "
+       "spirula sfm을 실행해 재구성하거나 값을 0으로 설정하세요"),
+    DE("--drop-shaky-fraction benötigt {0}. Mit spirula sfm aus einem Video mit Gyrodaten "
+       "und Verschlusszeiten rekonstruieren oder den Wert auf 0 setzen"),
+    FR("--drop-shaky-fraction nécessite {0}. Reconstruisez avec spirula sfm à partir d'une vidéo "
+       "avec données du gyro et temps de pose, ou réglez l'option sur 0"),
+    ES("--drop-shaky-fraction necesita {0}. Reconstruya con spirula sfm a partir de un vídeo "
+       "con datos de giroscopio y obturación o ponga la opción a 0"),
+    PT("--drop-shaky-fraction requer {0}. Reconstrua com spirula sfm a partir de um vídeo "
+       "com dados do giroscópio e do obturador ou defina a opção como 0"),
+    IT("--drop-shaky-fraction richiede {0}. Ricostruire con spirula sfm da un video "
+       "con dati del giroscopio e tempi di posa o impostare l'opzione su 0"),
+    NL("--drop-shaky-fraction vereist {0}. Reconstrueer met spirula sfm uit een video "
+       "met gyrogegevens en sluitertijden of zet de optie op 0"),
+    RU("--drop-shaky-fraction требует {0}. Выполните реконструкцию с помощью spirula sfm "
+       "по видео с данными гироскопа и выдержки или задайте значение 0"),
+    TR("--drop-shaky-fraction için {0} gerekli. Jiroskop ve enstantane verileri içeren "
+       "bir videodan spirula sfm ile yeniden oluşturun veya seçeneği 0 yapın"));
+
 // ===========================================================================
 // Metashape
 // ===========================================================================

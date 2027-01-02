@@ -786,6 +786,23 @@ own up.
 - `interval` — index `% eval_interval == 0` is eval, rest train.
 - `filename` — basename contains `train` / `eval`.
 
+`drop_shaky_fraction` leaves that share of the training photos out of training,
+shakiest first. Every photo still places cameras, and centring, scale and the
+eval split are what they were without it. It reads `shake.txt`, which
+`spirula sfm` writes beside a model when the video recorded gyro and shutter
+data: how many degrees the camera turned while each photo was exposed.
+Photos without a score are kept, and so is any photo whose neighbours would end
+up more than 2 s apart, so a sparse capture can lose fewer than asked; the log
+says how many. 0 (the default) keeps every photo. 0.28 gave sharper edges on
+three shaky 180° walks and did little on 360° video. Validation photos are taken
+from what is left.
+
+For a model made from one video that has no `shake.txt`, `spirula sfm merge` of
+that one model with `--telemetry` and a new output folder writes it; the copy is
+re-levelled and has no `rigs.txt`. LiDAR-aligned copies of a model do not carry
+it. Scores use the file's own frame times, not the clock offset `spirula sfm` fits
+between video and gyro, as the walks above were tested that way.
+
 `validation_fraction` additionally holds out a linspace-spread slice, scored
 like the eval split every `validation_every` steps (masked PSNR/SSIM when the
 view has a mask), after colour correction and alignment like eval's `cc_`,

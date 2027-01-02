@@ -144,6 +144,10 @@ struct DatasetParserConfig {
     // matching get_train_eval_split_fraction). 0 = no validation set.
     float validation_fraction = 0.0f;
 
+    // Share of the training photos to leave out, shakiest first by the model's
+    // shake.txt (sfm/map/FrameShake.h). 0 keeps them all.
+    float drop_shaky_fraction = 0.0f;
+
     // Train/eval split:
     //   "all"      -> every image trains (default).
     //   "fraction" -> linspace-spread ceil(N * train_split_fraction) train.
@@ -250,6 +254,10 @@ struct ParsedDataset {
     // Per-INPUT train/val partition (validation_fraction).
     std::vector<int32_t>     train_indices;
     std::vector<int32_t>     val_indices;
+
+    // What drop_shaky_fraction did: photos left out, photos with a shake score
+    // it chose from, and photos it was asked to leave out. All 0 when off.
+    int64_t                  shaky_dropped = 0, shaky_scored = 0, shaky_asked = 0;
 
     // Seed point cloud in the training frame. Empty when the dataset has
     // none, which is the trainer's cue to draw one (--random-init).
@@ -467,6 +475,13 @@ std::vector<int64_t> train_subset(int64_t n, const std::vector<std::string>& nam
 
 // validation_fraction partition of 0..N-1 into ds.train_indices/val_indices.
 void assign_val_split(ParsedDataset& ds, float validation_fraction);
+
+// Takes the shakiest photos out of `subset` for cfg.drop_shaky_fraction, never
+// leaving a gap over 2 s. `names` are the model's own; a model without scores
+// throws, and the eval split is left alone.
+void drop_shaky_photos(const std::string& recon_dir, const std::vector<std::string>& names,
+                       const DatasetParserConfig& cfg, std::vector<int64_t>& subset,
+                       ParsedDataset& ds);
 
 // gauge.txt in `dir` (sfm/Pipeline.h writes one, and so does an E57 import):
 // what the frame is worth. Absent, both flags stay false.

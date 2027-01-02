@@ -24,6 +24,7 @@
 #include "core/ColorSpace.h"
 #include "core/ImageFile.h"
 #include "i18n/catalog/Log.h"
+#include "i18n/catalog/Data.h"
 #include "data/CameraMath.h"
 #include "data/ImageProbe.h"
 #include "data/RandomPoints.h"
@@ -1140,6 +1141,11 @@ std::string train_config_error(const TrainConfig& c) {
         std::snprintf(buf, sizeof buf, "%g", (double)c.validation_fraction);
         return lfmt(lmsg::err_bad_flag_value, {"--validation-fraction", buf});
     }
+    if (!(c.drop_shaky_fraction >= 0.0f && c.drop_shaky_fraction < 1.0f)) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%g", (double)c.drop_shaky_fraction);
+        return lfmt(lmsg::err_bad_flag_value, {"--drop-shaky-fraction", buf});
+    }
     if (c.validation_every < 0)
         return lfmt(lmsg::err_bad_flag_value,
                     {"--validation-every", std::to_string(c.validation_every)});
@@ -1470,6 +1476,7 @@ void TrainerSession::load_dataset() {
     pcfg.depth_dir            = cfg.depth_dir;
     pcfg.normal_dir           = cfg.normal_dir;
     pcfg.validation_fraction  = cfg.validation_fraction;
+    pcfg.drop_shaky_fraction  = cfg.drop_shaky_fraction;
     pcfg.eval_mode            = cfg.eval_mode;
     pcfg.eval_interval        = cfg.eval_interval;
     pcfg.train_split_fraction = cfg.train_split_fraction;
@@ -1488,6 +1495,9 @@ void TrainerSession::load_dataset() {
     pcfg.metashape_ply           = cfg.metashape_ply;
     pcfg.metashape_psx           = cfg.metashape_psx;
     ds = parse_dataset(cfg.data, pcfg, cfg.data_format);
+    if (ds.shaky_scored > 0)
+        log(lfmt(spirula::i18n::msg::data::shaky_photos_dropped,
+                 {(long long)ds.shaky_dropped, (long long)ds.shaky_scored, (long long)ds.shaky_asked}));
     roi.reset();
     apply_partition_config(ds);
     load_region();

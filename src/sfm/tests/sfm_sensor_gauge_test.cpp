@@ -2,12 +2,17 @@
 // known IMU-to-lens rotation, IMU noise, biases, a GPS log, a clock offset
 // and a random model gauge, recovered to a fraction of a degree and a
 // percent. Prints FAIL lines and returns the count.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "sfm/Pipeline.h"
 #include "sfm/core/Model.h"
 #include "sfm/core/SensorTimeline.h"
 #include "sfm/core/Telemetry.h"
@@ -92,7 +97,65 @@ static RunResult runScenario(const Scenario& sc, SensorMode mode = SensorMode::A
     return out;
 }
 
+// shake.txt: a biased gyro that turns only from 1.0 to 1.5 s, frames half a
+// second apart, and photos whose capture, shutter or gyro is missing.
+static void testShakeFile() {
+    namespace fs = std::filesystem;
+    Telemetry t;
+    for (int i = 0; i <= 4000; i++) {
+        const double s = i * 1e-3;
+        t.gyro.push_back({s, 0.25, -0.1 + (s >= 1.0 && s <= 1.5 ? 2.0 : 0.0), 0});
+    }
+    t.frame_readout = 0.02;
+    for (int i = 0; i < 9; i++) {
+        TelemetryExposure e;
+        e.t = 0.5 * i;
+        e.shutter = i == 3 ? -1 : 0.01;
+        t.exposure.push_back(e);
+    }
+    SensorCaptures sensors;
+    sensors.loaded.push_back(std::make_unique<LoadedCapture>());
+    SensorCapture& cap = sensors.loaded[0]->cap;
+    cap.prefix = "walk";
+    cap.fps = 2;
+    cap.shake = frameShake(t);
+    cap.timeline = &sensors.loaded[0]->timeline;
+    Reconstruction rec;
+    uint32_t id = 0;
+    for (const char* name : {"walk/a b/00001.png", "walk/a b/00002.png", "walk/a b/00003.png",
+                             "walk/a b/00008.png", "other/00002.png"}) {
+        Image im;
+        im.id = ++id;
+        im.name = name;
+        im.registered = true;
+        rec.images[im.id] = im;
+    }
+    std::vector<Reconstruction> models = {rec};
+    const fs::path dir = fs::temp_directory_path() /
+        ("sfm-shake-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    writeModels(models, dir, false, {}, nullptr, std::nullopt, &sensors);
+    std::map<std::string, double> got;
+    {
+        std::ifstream f(dir / "0" / "shake.txt");
+        std::string line, name;
+        while (std::getline(f, line)) {
+            std::istringstream in(line);
+            double when, deg;
+            if (in >> when >> deg >> std::ws && std::getline(in, name)) got[name] = deg;
+        }
+    }
+    check(got.size() == 2, "shake.txt lists only the photos both logs cover");
+    check(std::fabs(got["walk/a b/00001.png"]) < 1e-6, "a still frame reads 0 through the gyro's bias");
+    const double want = 2.0 * 0.01 * 180 / M_PI;
+    check(std::fabs(got["walk/a b/00002.png"] - want) < 0.01 * want, "a turning frame reads rate x shutter");
+    writeModels(models, dir, false);
+    check(!fs::exists(dir / "0" / "shake.txt"), "no telemetry, no shake.txt");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 int cmdSensorGaugeTest(int, char**) {
+    testShakeFile();
     // ---- T1: IMU + GPS, the ordinary case -----------------------------------
     {
         Scenario sc;

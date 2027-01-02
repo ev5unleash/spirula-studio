@@ -21,6 +21,7 @@
 #include "sfm/core/Pose.h"
 #include "sfm/core/SensorTimeline.h"
 #include "sfm/geometry/LinAlg.h"
+#include "sfm/map/FrameShake.h"
 #include "sfm/map/ImuExtrinsic.h"
 #include "sfm/map/ImuScale.h"
 #include "sfm/map/MetricGauge.h"
@@ -37,6 +38,7 @@ struct SensorCapture {
     double time_offset = 0;    // seconds added to every frame time
     double readout = 0;        // rolling-shutter readout, seconds
     std::vector<double> frame_times;   // the carrier's stamp per frame, or empty
+    std::vector<FrameShake> shake;     // empty without a gyro and a shutter log
     const SensorTimeline* timeline = nullptr;
     TelemetryCarrier carrier = TelemetryCarrier::None;
 
@@ -146,6 +148,17 @@ inline bool underPrefix(const std::string& name, const std::string& prefix) {
     return name[prefix.size()] == '/';
 }
 
+// The capture `name` was taken in: the longest prefix over it, -1 for none.
+inline int captureOf(const std::vector<SensorCapture>& caps, const std::string& name) {
+    int best = -1;
+    for (size_t c = 0; c < caps.size(); c++) {
+        if (!caps[c].timeline || !(caps[c].fps > 0)) continue;
+        if (!underPrefix(name, caps[c].prefix)) continue;
+        if (best < 0 || caps[c].prefix.size() > caps[(size_t)best].prefix.size()) best = (int)c;
+    }
+    return best;
+}
+
 inline double huberW(double r, double sigma) {
     const double x = std::fabs(r) / sigma;
     return x <= 1.345 ? 1.0 : 1.345 / x;
@@ -219,12 +232,7 @@ private:
         for (const auto& kv : _rec.images) {
             const Image& im = kv.second;
             if (!im.registered) continue;
-            int best = -1;
-            for (size_t c = 0; c < _caps.size(); c++) {
-                if (!_caps[c].timeline || !(_caps[c].fps > 0)) continue;
-                if (!underPrefix(im.name, _caps[c].prefix)) continue;
-                if (best < 0 || _caps[c].prefix.size() > _caps[(size_t)best].prefix.size()) best = (int)c;
-            }
+            const int best = captureOf(_caps, im.name);
             const int idx = stemIndex(im.name);
             if (best < 0 || idx < 0) {
                 out.frames_untimed++;

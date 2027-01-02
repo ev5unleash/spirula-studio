@@ -274,13 +274,7 @@ public:
         offset_.assign(caps_.size(), {});
         std::map<std::pair<int, uint32_t>, int> groups;
         for (uint32_t i = 0; i < n; i++) {
-            int best = -1;
-            for (size_t c = 0; c < caps_.size(); c++) {
-                if (!caps_[c].timeline || !(caps_[c].fps > 0)) continue;
-                if (!underPrefix(names[i], caps_[c].prefix)) continue;
-                if (best < 0 || caps_[c].prefix.size() > caps_[(size_t)best].prefix.size())
-                    best = (int)c;
-            }
+            const int best = captureOf(caps_, names[i]);
             const int idx = stemIndex(names[i]);
             if (best < 0 || idx < 0) continue;
             const SensorCapture& cap = caps_[(size_t)best];
